@@ -233,18 +233,22 @@ fn name_block(t: &Theme, s: &Sleeve, width: f32, title_style: TextStyle) -> El {
     name
 }
 
-pub fn view(app: &App, t: &Theme, cx: &mut Cx<App>, mut s: Sleeve) -> El {
+/// How the sleeve lays out at the page's width: stacked above the list
+/// (and on a phone, centred), and the widths of the cover and of the
+/// column's head (title, versions, buttons).
+struct Layout {
+    content_w: f32,
+    stacked: bool,
+    phone: bool,
+    art_w: f32,
+    head_w: f32,
+}
+
+fn layout(t: &Theme, cx: &mut Cx<App>) -> Layout {
     let view_w = cx.layout_size("sleeve-view").map_or(956.0 + 2.0 * t.pad(), |r| r[0]);
     let content_w = view_w - 2.0 * t.pad();
-    let tracks: &[TrackListItem] = s.album.as_ref().map_or(&[], |a| a.tracks);
-    // Compilation buckets can hold thousands of songs. Keep the full queue,
-    // but mount only visible rows, using the same page scroller as Library.
-    // Base this on the unfiltered collection so searching does not swap layouts.
-    let virtual_list = tracks.len() > 200;
     let stacked = content_w < STACK_BELOW_PX;
     let phone = stacked && Bp::of(window_size(cx)[0]) == Bp::Narrow;
-
-    // The column.
     let (art_w, head_w) = if !stacked {
         (280.0, 280.0)
     } else if phone {
@@ -252,6 +256,23 @@ pub fn view(app: &App, t: &Theme, cx: &mut Cx<App>, mut s: Sleeve) -> El {
     } else {
         (176.0, content_w - 176.0 - 24.0)
     };
+    Layout { content_w, stacked, phone, art_w, head_w }
+}
+
+/// The width the column gives its head (title, versions, buttons).
+pub fn head_width(t: &Theme, cx: &mut Cx<App>) -> f32 {
+    layout(t, cx).head_w
+}
+
+pub fn view(app: &App, t: &Theme, cx: &mut Cx<App>, mut s: Sleeve) -> El {
+    let Layout { content_w, stacked, phone, art_w, head_w } = layout(t, cx);
+    let tracks: &[TrackListItem] = s.album.as_ref().map_or(&[], |a| a.tracks);
+    // Compilation buckets can hold thousands of songs. Keep the full queue,
+    // but mount only visible rows, using the same page scroller as Library.
+    // Base this on the unfiltered collection so searching does not swap layouts.
+    let virtual_list = tracks.len() > 200;
+
+    // The column.
     let title_style = if stacked && !phone {
         with_lh(font(30.0, 600.0), 33.0).tracking(-0.75)
     } else {
