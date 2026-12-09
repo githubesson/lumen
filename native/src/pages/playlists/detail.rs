@@ -79,7 +79,8 @@ pub struct Detail {
     /// The auto-download poll's current timer.
     poll: u64,
     pub table: tracks::State,
-    /// What the table shows, kept by [`sync`]: `tracks` sorted for display
+    /// What the table shows, kept by [`Detail::derive`] (on every
+    /// [`Detail::set_tracks`] and from [`sync`]): `tracks` sorted for display
     /// (`order`, the play queue's order) then filtered by the search, as
     /// indices into `tracks` and as queue items (the selection's rows), and
     /// the whole sorted play queue.
@@ -157,6 +158,32 @@ impl Detail {
         self.ids = list.iter().map(|e| e.track_id.clone()).collect();
         self.tracks = rows;
         self.tracks_rev += 1;
+        // The table's indices point into the rows, so redo them now: a view
+        // runs between the handler that removed a row and the next frame's
+        // `sync`, and stale indices point past the end. The search stays the
+        // one they were made with; `sync` applies a new one.
+        let q = std::mem::take(&mut self.shown_query);
+        self.derive(q);
+    }
+
+    /// Sort the rows for display when they or the sort changed, then filter
+    /// them by `q`. Returns whether what the table shows changed.
+    fn derive(&mut self, q: String) -> bool {
+        let sorted = (self.tracks_rev, self.sort, self.sort_asc);
+        let rows = self.tracks.as_deref().unwrap_or(&[]);
+        if self.sorted_of != Some(sorted) {
+            self.order = logic::sort_for_display(rows, self.sort, self.sort_asc);
+            self.queue_items = self.order.iter().map(|&i| rows[i].as_track()).collect();
+            self.sorted_of = Some(sorted);
+        } else if self.shown_query == q {
+            return false;
+        }
+        // The rows as the table shows them: sorted, then filtered by the search.
+        self.shown_idx = if q.is_empty() { self.order.clone() } else { self.order.iter().copied().filter(|&i| logic::search_key(&rows[i]).contains(&q)).collect() };
+        self.shown_items = self.shown_idx.iter().map(|&i| rows[i].as_track()).collect();
+        self.shown_rev += 1;
+        self.shown_query = q;
+        true
     }
 }
 
@@ -178,22 +205,7 @@ pub fn queue_source(app: &App) -> &[TrackListItem] {
 /// sort did). Returns whether it did.
 pub fn sync(app: &mut App) -> bool {
     let q = app.pages.playlists.fields.search.text.trim().to_lowercase();
-    let Some(d) = app.pages.playlists.detail.as_mut() else { return false };
-    let sorted = (d.tracks_rev, d.sort, d.sort_asc);
-    let rows = d.tracks.as_deref().unwrap_or(&[]);
-    if d.sorted_of != Some(sorted) {
-        d.order = logic::sort_for_display(rows, d.sort, d.sort_asc);
-        d.queue_items = d.order.iter().map(|&i| rows[i].as_track()).collect();
-        d.sorted_of = Some(sorted);
-    } else if d.shown_query == q {
-        return false;
-    }
-    // The rows as the table shows them: sorted, then filtered by the search.
-    d.shown_idx = if q.is_empty() { d.order.clone() } else { d.order.iter().copied().filter(|&i| logic::search_key(&rows[i]).contains(&q)).collect() };
-    d.shown_items = d.shown_idx.iter().map(|&i| rows[i].as_track()).collect();
-    d.shown_rev += 1;
-    d.shown_query = q;
-    true
+    app.pages.playlists.detail.as_mut().is_some_and(|d| d.derive(q))
 }
 
 type Then = Box<dyn FnOnce(&mut App) + Send>;
