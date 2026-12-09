@@ -109,35 +109,37 @@ pub fn pluralize(n: usize, word: &str) -> String {
     crate::format::pluralize(n as u64, word)
 }
 
+/// A test row: `id` as its track id and title, nothing else set.
+#[cfg(test)]
+pub(super) fn entry(position: u32, id: &str) -> PlaylistTrackEntry {
+    PlaylistTrackEntry {
+        position,
+        track_id: id.into(),
+        db_track_id: None,
+        source: None,
+        source_id: None,
+        source_album_id: None,
+        title: id.into(),
+        album_id: None,
+        album_title: None,
+        track_no: None,
+        duration_ms: 0,
+        artist: None,
+        has_cover: None,
+        cover_url: None,
+        added_by_id: None,
+        added_by: None,
+        added_at: String::new(),
+        play_count: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::api::Role;
     use crate::core::track_sort::{collate, sort_title_key};
     use std::cmp::Ordering;
-
-    fn entry(position: u32, id: &str) -> PlaylistTrackEntry {
-        PlaylistTrackEntry {
-            position,
-            track_id: id.into(),
-            db_track_id: None,
-            source: None,
-            source_id: None,
-            source_album_id: None,
-            title: id.into(),
-            album_id: None,
-            album_title: None,
-            track_no: None,
-            duration_ms: 0,
-            artist: None,
-            has_cover: None,
-            cover_url: None,
-            added_by_id: None,
-            added_by: None,
-            added_at: String::new(),
-            play_count: None,
-        }
-    }
 
     fn playlist(role: Option<EffectiveRole>, visibility: Visibility) -> Playlist {
         serde_json::from_value(serde_json::json!({"id": "p", "name": "P"})).map(|p: Playlist| Playlist {

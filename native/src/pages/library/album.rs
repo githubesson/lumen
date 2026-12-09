@@ -482,7 +482,8 @@ fn run(app: &mut App, action: impl FnOnce(&crate::api::Client) -> crate::api::Ap
     );
 }
 
-/// `ReleaseVersionPicker`: segments that share the column, a menu past three.
+/// `ReleaseVersionPicker`: segments that share the column while their
+/// labels fit it, else a menu (always past three).
 fn version_picker(app: &App, t: &Theme, cx: &mut Cx<App>, versions: &[ArtistRelease], current: &str, artist: &str) -> El {
     let labels = logic::release_version_labels(versions);
     let options: Vec<(String, String, String)> = versions
@@ -490,7 +491,11 @@ fn version_picker(app: &App, t: &Theme, cx: &mut Cx<App>, versions: &[ArtistRele
         .zip(labels)
         .map(|(v, l)| (api::search::search_entity_id(&v.id, v.source, v.source_id.as_deref()), l.label, l.description))
         .collect();
-    if options.len() > 3 {
+    // Each segment's label plus its 9 px sides, inside the group's 3 px padding.
+    let label_style = font(14.0, 500.0);
+    let natural: Vec<f32> = options.iter().map(|(_, l, _)| rune::text::measure(l, &[], label_style, None).0 + 18.0).collect();
+    let fits = natural.iter().sum::<f32>() + 6.0 <= super::sleeve::head_width(t, cx);
+    if options.len() > 3 || !fits {
         let opts: Vec<SelectOption> = options
             .iter()
             .map(|(v, l, d)| SelectOption { title: Some(d.clone()), ..SelectOption::new(v.clone(), l.clone()) })
@@ -507,8 +512,6 @@ fn version_picker(app: &App, t: &Theme, cx: &mut Cx<App>, versions: &[ArtistRele
     // Each segment takes its label's width plus an equal share of the rest
     // (`flex: 1 1 auto`), across the column (or its own width, stacked).
     let column = cx.layout_size("sleeve-versions").map(|s| s[0]);
-    let label_style = font(14.0, 500.0);
-    let natural: Vec<f32> = options.iter().map(|(_, l, _)| rune::text::measure(l, &[], label_style, None).0 + 18.0).collect();
     let mut group = row().key("sleeve-versions").w_full().h(32.0).padding(3.0).items_center().radius(t.radius_lg()).fill(t.c.muted).role("tablist").label("Version");
     let free = column.map_or(0.0, |w| (w - 6.0 - natural.iter().sum::<f32>()).max(0.0)) / options.len() as f32;
     for (n, ((value, label, description), w)) in options.into_iter().zip(natural).enumerate() {

@@ -327,6 +327,11 @@ fn on_drag(app: &mut App, g: &mut rune::Drag, tx: &mut Tx, r: Gesture) {
     }
 }
 
+/// The `n`th row the table shows, if it still has one there.
+fn shown_entry(d: &Detail, n: usize) -> Option<&PlaylistTrackEntry> {
+    d.tracks.as_deref()?.get(*d.shown_idx.get(n)?)
+}
+
 /// The Tracks tab under the page's `head` (header, error, toolbar): the
 /// whole page, whose rows are the content's virtual rows (only those near
 /// the viewport are built), or the empty state.
@@ -359,10 +364,7 @@ pub fn page(app: &App, t: &Theme, cx: &mut Cx<App>, d: &Detail, p: &Playlist, pe
         panel = panel.child(track_select::selection_bar(app, t, TRACKS_LIST, shown_source, BarPlace::Inline));
     }
     let head = head.child(panel.child(header(app, t, &c, selecting)));
-    let row_key = |d: &Detail, n: usize| -> String {
-        let e = &d.tracks.as_deref().unwrap_or(&[])[d.shown_idx[n]];
-        format!("pl-row-{}-{}", e.position, e.track_id)
-    };
+    let row_key = |d: &Detail, n: usize| shown_entry(d, n).map(|e| format!("pl-row-{}-{}", e.position, e.track_id));
     crate::ui::track_list::virtual_page(
         t,
         "playlist",
@@ -370,11 +372,11 @@ pub fn page(app: &App, t: &Theme, cx: &mut Cx<App>, d: &Detail, p: &Playlist, pe
         (d.shown_rev, selecting, c.title.to_bits()),
         head.key("playlist-head"),
         None,
-        move |app: &App, n| detail::detail(app).filter(|d| n < d.shown_idx.len()).map_or_else(|| format!("pl-row-{n}"), |d| row_key(d, n)),
+        move |app: &App, n| detail::detail(app).and_then(|d| row_key(d, n)).unwrap_or_else(|| format!("pl-row-{n}")),
         move |app: &App, n| {
             let t = app.theme();
-            let Some(d) = detail::detail(app).filter(|d| n < d.shown_idx.len()) else { return el() };
-            let e = &d.tracks.as_deref().unwrap_or(&[])[d.shown_idx[n]];
+            let Some(d) = detail::detail(app) else { return el() };
+            let Some(e) = shown_entry(d, n) else { return el() };
             let sel = app.widgets.lists.selection(TRACKS_LIST);
             track_row(
                 app,

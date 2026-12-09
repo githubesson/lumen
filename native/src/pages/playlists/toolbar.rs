@@ -64,7 +64,7 @@ pub fn toolbar(app: &App, t: &Theme, d: &Detail, collabs: bool, settings: bool) 
                     .child(ico(if d.sort_asc { &i::ARROW_UP } else { &i::ARROW_DOWN }, 14.0, t.c.muted_foreground).group_color(t.c.foreground))
                     .on_press(|app: &mut App| {
                         if let Some(d) = detail_mut(app) {
-                            d.sort_asc = !d.sort_asc;
+                            d.set_sort(d.sort, !d.sort_asc);
                         }
                     }),
             );
