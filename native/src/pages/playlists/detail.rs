@@ -823,12 +823,14 @@ mod tests {
         assert_eq!(d.shown_idx, [1, 2, 0]);
         d.set_sort(SortKey::Title, false);
         assert_eq!(d.shown_idx, [0, 2, 1]);
-        // Picking it again leaves the virtual rows' version alone.
-        let rev = d.shown_rev;
-        d.set_sort(SortKey::Title, false);
-        assert_eq!(d.shown_rev, rev);
         d.set_tracks(Some(logic::remove_entry(d.tracks.as_deref().unwrap(), 0)));
         assert_in_step(&d);
         assert_eq!(d.shown_idx, [1, 0]);
+        // The Select fires on re-picking its current value: under a search,
+        // that must not filter again or re-version the virtual rows.
+        d.derive("a".into());
+        let (rev, shown) = (d.shown_rev, d.shown_idx.clone());
+        d.set_sort(SortKey::Title, false);
+        assert_eq!((d.shown_rev, &d.shown_idx), (rev, &shown));
     }
 }
