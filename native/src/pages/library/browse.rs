@@ -79,10 +79,14 @@ pub fn view(app: &App, t: &Theme, cx: &mut Cx<App>, view: View, query: &str, sea
     // The head is a virtual row of the track list's page, so it measures
     // its own width (the content's, less `.view`'s padding).
     let width = cx.layout_size("lib-head").map_or_else(|| content_width(t, cx, "lib-view"), |s| s[0]);
+    // The Tracks tab's Play all and Shuffle play (native only) sit on the
+    // title's row, so the toolbar, the count and the table keep the web's
+    // spacing.
+    let actions = (!searching && view == View::Tracks).then(|| play_actions(t, &app.pages.library.tracks));
     let head = col()
         .key("lib-head")
         .w_full()
-        .child(page_header(t, "Library", Some(count), None))
+        .child(page_header(t, "Library", Some(count), actions))
         .child(toolbar::view(app, t, cx, view, query, search_type));
     if searching {
         return super::search::view(app, t, head, query, search_type, width);
@@ -132,17 +136,25 @@ pub fn refreshable(key: &str, stale: bool) -> El {
     col().key(key).w_full().opacity(if stale { 0.55 } else { 1.0 }).opacity_motion(motion::ease_out(150.0))
 }
 
+/// Play all and Shuffle play for the whole library (native only), off
+/// until the first page is in and while a new sort loads.
+fn play_actions(t: &Theme, p: &Paged<TrackListItem>) -> El {
+    let off = p.items.as_ref().is_none_or(|v| v.is_empty()) || p.stale();
+    row()
+        .gap(8.0)
+        .child(
+            crate::ui::Btn::new("library-play", "Play all").primary().icon(&crate::ui::icons::PLAY_FILLED).icon_size(16.0).disabled(off).build(t)
+                .on_press(|app: &mut App| crate::overlays::collection_play::library(app, false)),
+        )
+        .child(crate::ui::blocks::shuffle_button(t, "library-shuffle", off).on_press(|app: &mut App| crate::overlays::collection_play::library(app, true)))
+}
+
 /// `TracksView`: the count and any error under the toolbar, then the table
 /// (the page's virtual rows) or the grid of track cards.
 fn tracks_view(app: &App, t: &Theme, mut head: El, grid_w: f32) -> El {
     let s = &app.pages.library;
     let p = &s.tracks;
     head = head.child(list_meta(t, p.len().map(|n| n as u64), p.total, "track"));
-    head = head.child(rune::row().gap(8.0).flex_wrap()
-        .child(crate::ui::Btn::new("library-play", "Play all").primary().icon(&crate::ui::icons::PLAY_FILLED).icon_size(16.0).disabled(p.items.as_ref().is_none_or(|v| v.is_empty()) || p.stale()).build(t)
-            .on_press(|app: &mut App| crate::overlays::collection_play::library(app, false)))
-        .child(crate::ui::blocks::shuffle_button(t, "library-shuffle", p.items.as_ref().is_none_or(|v| v.is_empty()) || p.stale())
-            .on_press(|app: &mut App| crate::overlays::collection_play::library(app, true))));
     if let Some(e) = &p.error {
         head = head.child(error_banner(t, e));
     }
