@@ -164,8 +164,12 @@ impl Detail {
         self.rederive();
     }
 
-    /// The table's sort from now on, shown from the next view on.
+    /// The table's sort from now on, shown from the next view on. Picking
+    /// the sort it already has changes nothing.
     pub(super) fn set_sort(&mut self, sort: SortKey, asc: bool) {
+        if (sort, asc) == (self.sort, self.sort_asc) {
+            return;
+        }
         self.sort = sort;
         self.sort_asc = asc;
         self.rederive();
@@ -819,6 +823,10 @@ mod tests {
         assert_eq!(d.shown_idx, [1, 2, 0]);
         d.set_sort(SortKey::Title, false);
         assert_eq!(d.shown_idx, [0, 2, 1]);
+        // Picking it again leaves the virtual rows' version alone.
+        let rev = d.shown_rev;
+        d.set_sort(SortKey::Title, false);
+        assert_eq!(d.shown_rev, rev);
         d.set_tracks(Some(logic::remove_entry(d.tracks.as_deref().unwrap(), 0)));
         assert_in_step(&d);
         assert_eq!(d.shown_idx, [1, 0]);
