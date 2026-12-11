@@ -408,6 +408,24 @@ func TestInstallBesideStepsFromName(t *testing.T) {
 	}
 }
 
+func TestInstallBesideStepsFromNameWithoutHardLinks(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"Song.mp3", "Song-1.mp3"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("taken"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A missing source fails os.Link before it looks at the target, so the
+	// O_EXCL fallback is the branch that finds Song-1.mp3 taken.
+	got, err := installBeside(filepath.Join(dir, "gone.part"), filepath.Join(dir, "Song-1.mp3"), filepath.Join(dir, "Song.mp3"))
+	if err == nil || got != filepath.Join(dir, "Song-2.mp3") {
+		t.Fatalf("got %q %v", got, err)
+	}
+	if pathExists(got) {
+		t.Fatalf("%s left behind", got)
+	}
+}
+
 func TestSaveReusesAFileThatAppearsAtTheTargetMidDownload(t *testing.T) {
 	target := filepath.Join(t.TempDir(), "Song.mp3")
 	got, existing, err := Save(&copyOnRead{path: target, content: "ID3 audio", body: strings.NewReader("ID3 audio")}, target)
