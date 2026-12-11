@@ -9,7 +9,12 @@ const mock = vi.hoisted(() => ({
   footer: {} as Record<string, unknown>,
   moreBy: {} as { artist?: string; onOpenArtist?: unknown },
   moreByArgs: [] as unknown[],
-  list: {} as { onEndReached?: () => void; onEndReachedThreshold?: number; onLayout?: unknown },
+  list: {} as {
+    onEndReached?: () => void;
+    onEndReachedThreshold?: number;
+    onLayout?: unknown;
+    removeClippedSubviews?: boolean;
+  },
   screen: {} as { scrollEdgeEffects?: { top: string } },
 }));
 vi.mock("react-native", () => ({
@@ -126,6 +131,11 @@ beforeEach(() => {
     { id: "t2", title: "Two", artist: "Band", track_no: 2 },
   ];
   mock.moreByArgs = [];
+});
+
+it("leaves track recycling to FlashList without native clipping", () => {
+  renderToStaticMarkup(<AlbumDetailScreen />);
+  expect(mock.list.removeClippedSubviews).toBe(false);
 });
 
 it("closes the page with the release's date, length and copyright", () => {
