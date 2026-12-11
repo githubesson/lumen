@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strings"
 
 	"github.com/google/uuid"
 
+	"github.com/githubesson/lumen/internal/dbtext"
 	"github.com/githubesson/lumen/internal/library"
 	"github.com/githubesson/lumen/internal/tidal"
 	"github.com/githubesson/lumen/internal/trackref"
@@ -107,71 +109,122 @@ func materializeTIDALTrack(ctx context.Context, lib *library.Store, tidalClient 
 	})
 }
 
-func resolveTrackRowID(ctx context.Context, lib *library.Store, tidalClient *tidal.Client, viewer uuid.UUID, raw string, createRemote bool) (uuid.UUID, error) {
-	id, _, err := resolveTrackEntry(ctx, lib, tidalClient, viewer, raw, createRemote)
-	return id, err
+// resolveTrackEntries batches existing rows and then walks the request in
+// order. This preserves duplicates and the first error, and only materializes
+// a missing TIDAL track when an add actually reaches it.
+func resolveTrackEntries(ctx context.Context, lib *library.Store, client *tidal.Client, viewer uuid.UUID, raw []string, createRemote bool) ([]library.TrackRow, error) {
+	refs := make([]trackref.Ref, 0, min(len(raw), maxPlaylistTrackAddBatch))
+	var localIDs []uuid.UUID
+	var tidalIDs []string
+	var parseErr error
+	for _, value := range raw {
+		ref, err := trackref.Parse(value)
+		if err != nil {
+			parseErr = fmt.Errorf("%w: %w", errBadTrackRef, err)
+			break
+		}
+		refs = append(refs, ref)
+		if ref.Source == trackref.SourceLocal {
+			localIDs = append(localIDs, ref.LocalID)
+		} else {
+			tidalIDs = append(tidalIDs, dbtext.Clean(ref.ID))
+		}
+	}
+
+	if len(refs) == 0 {
+		return nil, parseErr
+	}
+	local, err := lib.VisibleTrackRows(ctx, viewer, localIDs)
+	if err != nil {
+		return nil, err
+	}
+	// Clients may send the UUID of a TIDAL row from before auto-download.
+	for _, row := range local {
+		if row.TIDALID != "" {
+			tidalIDs = append(tidalIDs, strings.TrimSpace(row.TIDALID))
+		}
+	}
+	remote, err := lib.TIDALTrackRows(ctx, tidalIDs)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]library.TrackRow, 0, len(refs))
+	for _, ref := range refs {
+		if ref.Source == trackref.SourceLocal {
+			row, ok := local[ref.LocalID]
+			if !ok {
+				return nil, library.ErrNotFound
+			}
+			if row.TIDALID != "" {
+				if saved := remote[strings.TrimSpace(row.TIDALID)]; saved.Saved {
+					row.ID, row.ShownID = saved.ID, saved.ShownID
+				}
+			}
+			out = append(out, row)
+			continue
+		}
+		key := dbtext.Clean(ref.ID)
+		row, ok := remote[key]
+		if createRemote && client == nil && !row.Saved {
+			return nil, tidal.ErrNotConfigured
+		}
+		if !ok {
+			if !createRemote {
+				return nil, library.ErrNotFound
+			}
+			id, err := materializeTIDALTrack(ctx, lib, client, ref.ID)
+			if err != nil {
+				return nil, err
+			}
+			shown, err := lib.ShownTrack(ctx, id)
+			if err != nil {
+				return nil, err
+			}
+			row = library.TrackRow{ID: id, ShownID: shown}
+			remote[key] = row
+		}
+		row.TIDALID = ref.ID
+		out = append(out, row)
+	}
+	if parseErr != nil {
+		return nil, parseErr
+	}
+	return out, nil
 }
 
-// resolveSongRowID is resolveTrackRowID for writes that belong to the song
-// rather than to one of its files: plays, favorites, playlist entries. A
-// track hidden behind a linked track (a client may still hold its id) resolves
-// to that track, where the library shows the song, so the write isn't lost
-// with the hidden file.
-func resolveSongRowID(ctx context.Context, lib *library.Store, tidalClient *tidal.Client, viewer uuid.UUID, raw string, createRemote bool) (uuid.UUID, error) {
-	id, err := resolveTrackRowID(ctx, lib, tidalClient, viewer, raw, createRemote)
+func resolveTrackRowID(ctx context.Context, lib *library.Store, tidalClient *tidal.Client, viewer uuid.UUID, raw string, createRemote bool) (uuid.UUID, error) {
+	rows, err := resolveTrackEntries(ctx, lib, tidalClient, viewer, []string{raw}, createRemote)
 	if err != nil {
 		return uuid.Nil, err
 	}
-	return lib.ShownTrack(ctx, id)
+	return rows[0].ID, nil
 }
 
-// resolveTrackEntry is resolveTrackRowID that also reports the TIDAL id the
-// reference stands for ("" for local tracks), which a playlist entry keeps so
-// it can fall back to TIDAL if the saved copy it resolved to is deleted.
-// Local ids the viewer cannot see resolve to library.ErrNotFound.
-func resolveTrackEntry(ctx context.Context, lib *library.Store, tidalClient *tidal.Client, viewer uuid.UUID, raw string, createRemote bool) (uuid.UUID, string, error) {
-	return resolveTrackRef(ctx, lib, tidalClient, &viewer, raw, createRemote)
+// resolveSongRowID follows the link to the shown track for song-level writes.
+func resolveSongRowID(ctx context.Context, lib *library.Store, tidalClient *tidal.Client, viewer uuid.UUID, raw string, createRemote bool) (uuid.UUID, error) {
+	rows, err := resolveTrackEntries(ctx, lib, tidalClient, viewer, []string{raw}, createRemote)
+	if err != nil {
+		return uuid.Nil, err
+	}
+	return rows[0].ShownID, nil
 }
 
-// resolveTrackRowIDForRemoval resolves an id without the visibility check.
-// Only for removing the caller's own rows (e.g. unfavorite): those touch no
-// one else's data, and must keep working after the track is soft-deleted.
-func resolveTrackRowIDForRemoval(ctx context.Context, lib *library.Store, tidalClient *tidal.Client, raw string) (uuid.UUID, error) {
-	id, _, err := resolveTrackRef(ctx, lib, tidalClient, nil, raw, false)
-	return id, err
-}
-
-// resolveTrackRef checks local ids against viewer when viewer is non-nil.
-func resolveTrackRef(ctx context.Context, lib *library.Store, tidalClient *tidal.Client, viewer *uuid.UUID, raw string, createRemote bool) (uuid.UUID, string, error) {
+// Removal only touches the caller's own rows and must keep working after
+// a soft delete, so it deliberately skips the visibility check.
+func resolveTrackRowIDForRemoval(ctx context.Context, lib *library.Store, raw string) (uuid.UUID, error) {
 	ref, err := trackref.Parse(raw)
 	if err != nil {
-		return uuid.Nil, "", fmt.Errorf("%w: %w", errBadTrackRef, err)
+		return uuid.Nil, fmt.Errorf("%w: %w", errBadTrackRef, err)
 	}
-	switch ref.Source {
-	case trackref.SourceLocal:
-		if viewer != nil {
-			if err := lib.CheckTrackVisible(ctx, ref.LocalID, *viewer); err != nil {
-				return uuid.Nil, "", err
-			}
-		}
-		return lib.ResolveSavedTIDAL(ctx, ref.LocalID)
-	case trackref.SourceTIDAL:
-		var id uuid.UUID
-		if createRemote {
-			id, err = materializeTIDALTrack(ctx, lib, tidalClient, ref.ID)
-		} else {
-			id, err = lib.DownloadedTIDALTrack(ctx, ref.ID)
-			if errors.Is(err, library.ErrNotFound) {
-				id, err = lib.TrackIDForExternal(ctx, trackref.SourceTIDAL, ref.ID)
-			}
-		}
-		if err != nil {
-			return uuid.Nil, "", err
-		}
-		return id, ref.ID, nil
-	default:
-		return uuid.Nil, "", fmt.Errorf("%w: unsupported source %q", errBadTrackRef, ref.Source)
+	if ref.Source == trackref.SourceLocal {
+		id, _, err := lib.ResolveSavedTIDAL(ctx, ref.LocalID)
+		return id, err
 	}
+	id, err := lib.DownloadedTIDALTrack(ctx, ref.ID)
+	if errors.Is(err, library.ErrNotFound) {
+		return lib.TrackIDForExternal(ctx, trackref.SourceTIDAL, ref.ID)
+	}
+	return id, err
 }
 
 func sourceOrLocal(source string) string {

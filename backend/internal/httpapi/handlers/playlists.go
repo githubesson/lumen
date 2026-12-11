@@ -19,7 +19,6 @@ import (
 	"github.com/githubesson/lumen/internal/models"
 	"github.com/githubesson/lumen/internal/playlists"
 	"github.com/githubesson/lumen/internal/tidal"
-	"github.com/githubesson/lumen/internal/trackref"
 	"github.com/githubesson/lumen/internal/users"
 )
 
@@ -166,11 +165,7 @@ func (h *Playlists) listedTrack(w http.ResponseWriter, r *http.Request, viewer u
 	if raw == "" {
 		return nil, true
 	}
-	id, _, err := resolveTrackEntry(r.Context(), h.Library, h.TIDAL, viewer, raw, false)
-	if err == nil {
-		// Entries for a linked song sit on its shown track, as AddTracks puts them.
-		id, err = h.Library.ShownTrack(r.Context(), id)
-	}
+	id, err := resolveSongRowID(r.Context(), h.Library, h.TIDAL, viewer, raw, false)
 	if errors.Is(err, library.ErrNotFound) {
 		id, err = uuid.Nil, nil
 	}
@@ -181,17 +176,29 @@ func (h *Playlists) listedTrack(w http.ResponseWriter, r *http.Request, viewer u
 	return &id, true
 }
 
+func (h *Playlists) visiblePlaylist(w http.ResponseWriter, r *http.Request) (*playlists.PlaylistForUser, bool) {
+	u, ok := requireUser(w, r)
+	if !ok {
+		return nil, false
+	}
+	pid, ok := pathUUID(w, r, "id")
+	if !ok {
+		return nil, false
+	}
+	p, err := h.Store.GetForUser(r.Context(), pid, u.ID)
+	if err != nil {
+		writeStoreError(w, err)
+		return nil, false
+	}
+	return p, true
+}
+
 func (h *Playlists) Get(w http.ResponseWriter, r *http.Request) {
-	_, pid, role, ok := h.requireRole(w, r)
+	p, ok := h.visiblePlaylist(w, r)
 	if !ok {
 		return
 	}
-	p, err := h.Store.Get(r.Context(), pid)
-	if err != nil {
-		writeStoreError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, toPlaylistResp(p, role))
+	writeJSON(w, http.StatusOK, toPlaylistResp(&p.Playlist, p.EffectiveRole))
 }
 
 type updatePlaylistReq struct {
@@ -261,13 +268,8 @@ func (h *Playlists) Cover(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
-	_, pid, _, ok := h.requireRole(w, r)
+	p, ok := h.visiblePlaylist(w, r)
 	if !ok {
-		return
-	}
-	p, err := h.Store.Get(r.Context(), pid)
-	if err != nil {
-		writeStoreError(w, err)
 		return
 	}
 	if p.CoverArtPath == "" {
@@ -326,23 +328,23 @@ func (h *Playlists) DeleteCover(w http.ResponseWriter, r *http.Request) {
 // is one of allowed (any role when none are given), writing the error
 // response when it isn't: 404 to anyone who can't see the playlist at all,
 // 403 to someone who can but lacks the role, and 500 when the lookup fails.
-func (h *Playlists) requireRole(w http.ResponseWriter, r *http.Request, allowed ...string) (*models.User, uuid.UUID, string, bool) {
+func (h *Playlists) requireRole(w http.ResponseWriter, r *http.Request, allowed ...string) (*models.User, uuid.UUID, bool) {
 	u, ok := requireUser(w, r)
 	if !ok {
-		return nil, uuid.Nil, "", false
+		return nil, uuid.Nil, false
 	}
 	pid, ok := pathUUID(w, r, "id")
 	if !ok {
-		return nil, uuid.Nil, "", false
+		return nil, uuid.Nil, false
 	}
 	role, err := h.Store.EffectiveRole(r.Context(), pid, u.ID)
 	if err != nil {
 		writeStoreError(w, err)
-		return nil, uuid.Nil, "", false
+		return nil, uuid.Nil, false
 	}
 	if role == "" {
 		http.Error(w, "not found", http.StatusNotFound)
-		return nil, uuid.Nil, "", false
+		return nil, uuid.Nil, false
 	}
 	if len(allowed) > 0 && !slices.Contains(allowed, role) {
 		msg := "forbidden"
@@ -350,15 +352,14 @@ func (h *Playlists) requireRole(w http.ResponseWriter, r *http.Request, allowed 
 			msg = "owner-only"
 		}
 		http.Error(w, msg, http.StatusForbidden)
-		return nil, uuid.Nil, "", false
+		return nil, uuid.Nil, false
 	}
-	return u, pid, role, true
+	return u, pid, true
 }
 
 // requireOwner is requireRole for changes only the owner may make.
 func (h *Playlists) requireOwner(w http.ResponseWriter, r *http.Request) (*models.User, uuid.UUID, bool) {
-	u, pid, _, ok := h.requireRole(w, r, "owner")
-	return u, pid, ok
+	return h.requireRole(w, r, "owner")
 }
 
 func (h *Playlists) writePlaylist(w http.ResponseWriter, r *http.Request, pid uuid.UUID) {
@@ -404,7 +405,7 @@ type trackItem struct {
 }
 
 func (h *Playlists) ListTracks(w http.ResponseWriter, r *http.Request) {
-	u, pid, _, ok := h.requireRole(w, r)
+	u, pid, ok := h.requireRole(w, r)
 	if !ok {
 		return
 	}
@@ -416,14 +417,11 @@ func (h *Playlists) ListTracks(w http.ResponseWriter, r *http.Request) {
 	out := tracksResp{Tracks: make([]trackItem, 0, len(tracks))}
 	for _, t := range tracks {
 		source := sourceOrLocal(t.Source)
-		sourceID := t.ExternalID
-		if source == trackref.SourceLocal {
-			sourceID = t.TrackID.String()
-		}
+		id, dbID, sourceID := trackResponseIDs(source, t.TrackID, t.ExternalID, true)
 		ti := trackItem{
 			Position:      t.Position,
-			TrackID:       trackref.Canonical(source, t.TrackID, t.ExternalID),
-			DBTrackID:     t.TrackID.String(),
+			TrackID:       id,
+			DBTrackID:     dbID,
 			Source:        source,
 			SourceID:      sourceID,
 			SourceAlbumID: t.ExternalAlbumID,
@@ -483,7 +481,7 @@ type addTracksReq struct {
 const maxPlaylistTrackAddBatch = 1000
 
 func (h *Playlists) AddTracks(w http.ResponseWriter, r *http.Request) {
-	u, pid, _, ok := h.requireRole(w, r, "owner", "editor")
+	u, pid, ok := h.requireRole(w, r, "owner", "editor")
 	if !ok {
 		return
 	}
@@ -495,30 +493,27 @@ func (h *Playlists) AddTracks(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "too many track_ids in one request", http.StatusBadRequest)
 		return
 	}
-	ids := make([]uuid.UUID, 0, len(req.TrackIDs))
-	origins := make([]string, 0, len(req.TrackIDs))
-	addsTIDAL := false
-	for _, s := range req.TrackIDs {
-		id, origin, err := resolveTrackEntry(r.Context(), h.Library, h.TIDAL, u.ID, s, true)
-		if err == nil {
-			// A track hidden behind a linked track adds the song's shown one.
-			id, err = h.Library.ShownTrack(r.Context(), id)
-		}
-		if err != nil {
-			writeTrackResolveError(w, err)
-			return
-		}
-		ids = append(ids, id)
-		origins = append(origins, origin)
-		if origin != "" {
-			addsTIDAL = true
+	rows, err := resolveTrackEntries(r.Context(), h.Library, h.TIDAL, u.ID, req.TrackIDs, true)
+	if err != nil {
+		writeTrackResolveError(w, err)
+		return
+	}
+	ids := make([]uuid.UUID, len(rows))
+	var origins []string
+	for i, row := range rows {
+		ids[i] = row.ShownID
+		if row.TIDALID != "" {
+			if origins == nil {
+				origins = make([]string, len(rows))
+			}
+			origins[i] = row.TIDALID
 		}
 	}
 	if err := h.Store.AddEntries(r.Context(), pid, ids, origins, u.ID); err != nil {
 		writeStoreError(w, err)
 		return
 	}
-	if addsTIDAL && h.AutoDownload != nil {
+	if origins != nil && h.AutoDownload != nil {
 		h.AutoDownload.Kick()
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -555,7 +550,7 @@ func (h *Playlists) SetTIDALAutoDownload(w http.ResponseWriter, r *http.Request)
 }
 
 func (h *Playlists) RemoveTrack(w http.ResponseWriter, r *http.Request) {
-	_, pid, _, ok := h.requireRole(w, r, "owner", "editor")
+	_, pid, ok := h.requireRole(w, r, "owner", "editor")
 	if !ok {
 		return
 	}
@@ -576,7 +571,7 @@ type reorderReq struct {
 }
 
 func (h *Playlists) Reorder(w http.ResponseWriter, r *http.Request) {
-	u, pid, _, ok := h.requireRole(w, r, "owner", "editor")
+	u, pid, ok := h.requireRole(w, r, "owner", "editor")
 	if !ok {
 		return
 	}
@@ -584,16 +579,15 @@ func (h *Playlists) Reorder(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	ids := make([]uuid.UUID, 0, len(req.TrackIDs))
-	for _, s := range req.TrackIDs {
-		// Reordering can only reference rows already in this playlist. Do not
-		// materialize a new remote track before the exact-multiset validation.
-		id, err := resolveTrackRowID(r.Context(), h.Library, h.TIDAL, u.ID, s, false)
-		if err != nil {
-			writeTrackResolveError(w, err)
-			return
-		}
-		ids = append(ids, id)
+	// Reordering matches existing rows and must never create remote tracks.
+	rows, err := resolveTrackEntries(r.Context(), h.Library, h.TIDAL, u.ID, req.TrackIDs, false)
+	if err != nil {
+		writeTrackResolveError(w, err)
+		return
+	}
+	ids := make([]uuid.UUID, len(rows))
+	for i, row := range rows {
+		ids[i] = row.ID
 	}
 	if err := h.Store.ReplaceOrder(r.Context(), pid, u.ID, ids); err != nil {
 		if errors.Is(err, playlists.ErrInvalidOrder) {
@@ -632,7 +626,7 @@ func toCollabResp(c playlists.Collaborator) collaboratorResp {
 }
 
 func (h *Playlists) ListCollaborators(w http.ResponseWriter, r *http.Request) {
-	_, pid, _, ok := h.requireRole(w, r)
+	_, pid, ok := h.requireRole(w, r)
 	if !ok {
 		return
 	}

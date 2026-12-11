@@ -179,9 +179,15 @@ func TestRecentTimestampRepairAndReplayQueries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if counter.queries.Load() != 8 || data.Summary.HeadlineArtist == nil || data.Summary.HeadlineArtist.ID != artist ||
+	if counter.queries.Load() != 7 || data.Summary.HeadlineArtist == nil || data.Summary.HeadlineArtist.ID != artist ||
 		data.Summary.HeadlineArtist.Plays != 3 || data.Summary.TotalPlays != 4 || data.Summary.TotalMs != 3500 {
 		t.Fatalf("Replay: summary=%+v, queries=%d", data.Summary, counter.queries.Load())
+	}
+	counter.queries.Store(0)
+	before := old.Add(-time.Hour)
+	empty, err := library.NewStore(traced).ReplayStats(ctx, library.ReplayStatsParams{ViewerID: viewer, To: &before})
+	if err != nil || empty.Summary.TotalPlays != 0 || len(empty.AvailableYears) == 0 || counter.queries.Load() != 2 {
+		t.Fatalf("empty replay = %+v, queries=%d, error=%v", empty, counter.queries.Load(), err)
 	}
 }
 

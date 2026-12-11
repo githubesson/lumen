@@ -78,20 +78,13 @@ func (h *AdminUsers) departurePreview(ctx context.Context, target *models.User) 
 		Owned:    make([]ownedPlaylistItem, 0, len(owned)),
 	}
 	for _, p := range owned {
-		// An error fails the preview. Leaving the playlist out would leave
-		// the admin no disposition to give it, and every delete would 409
-		// again.
-		heir, ok, err := h.Playlists.SuggestedHeir(ctx, p.ID)
-		if err != nil {
-			return departurePreviewResp{}, err
-		}
 		item := ownedPlaylistItem{
 			PlaylistID:       p.ID.String(),
 			Name:             p.Name,
-			HasCollaborators: ok,
+			HasCollaborators: p.SuggestedHeir != nil,
 		}
-		if ok {
-			item.SuggestedHeirID = heir.String()
+		if p.SuggestedHeir != nil {
+			item.SuggestedHeirID = p.SuggestedHeir.String()
 		}
 		out.Owned = append(out.Owned, item)
 	}
@@ -186,27 +179,38 @@ func (h *AdminUsers) Delete(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
+		// Only apply dispositions for the playlists we just locked. A
+		// stale or unrelated playlist ID must never affect another owner.
+		var drop, transfer, owners []uuid.UUID
 		for _, pid := range owned {
 			if _, ok := dispoByID[pid]; !ok {
 				return errMissingDisposition
 			}
-		}
-		for _, pid := range owned {
-			newOwner, transfer := newOwners[pid]
-			if !transfer {
-				if _, err := tx.Exec(r.Context(), `DELETE FROM playlists WHERE id = $1`, pid); err != nil {
-					return err
-				}
-				continue
+			if newOwner, ok := newOwners[pid]; ok {
+				transfer = append(transfer, pid)
+				owners = append(owners, newOwner)
+			} else {
+				drop = append(drop, pid)
 			}
-			var exists bool
-			if err := tx.QueryRow(r.Context(), `SELECT EXISTS (SELECT 1 FROM users WHERE id = $1)`, newOwner).Scan(&exists); err != nil {
+		}
+		if len(transfer) != 0 {
+			var missing bool
+			if err := tx.QueryRow(r.Context(), `
+				SELECT EXISTS (
+					SELECT 1 FROM unnest($1::uuid[]) AS dest(id)
+					WHERE NOT EXISTS (SELECT 1 FROM users u WHERE u.id = dest.id)
+				)`, owners).Scan(&missing); err != nil {
 				return err
 			}
-			if !exists {
+			if missing {
 				return errNewOwnerNotFound
 			}
-			if err := playlists.TransferOwnershipTx(r.Context(), tx, pid, newOwner); err != nil {
+			if err := playlists.TransferOwnershipTx(r.Context(), tx, transfer, owners); err != nil {
+				return err
+			}
+		}
+		if len(drop) != 0 {
+			if _, err := tx.Exec(r.Context(), `DELETE FROM playlists WHERE id = ANY($1::uuid[])`, drop); err != nil {
 				return err
 			}
 		}

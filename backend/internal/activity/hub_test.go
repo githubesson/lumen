@@ -2,7 +2,9 @@ package activity
 
 import (
 	"encoding/json"
+	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
@@ -281,5 +283,125 @@ func TestQueueSnapshotsBelongToUserAndConnection(t *testing.T) {
 	cancelReplacement()
 	if len(h.Devices(user)) != 0 {
 		t.Fatal("disconnected device retained")
+	}
+}
+
+func TestCompletedCommandsExpireInOrder(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := NewHub()
+		user := uuid.New()
+		controller, cancel := h.Register(user, "controller")
+		defer cancel()
+		target, disconnect := h.Register(user, "target")
+		defer disconnect()
+		h.Announce(controller, "Controller", nil, true)
+		h.Announce(target, "Target", nil, true)
+		first := Command{CommandID: "one", TargetDeviceID: "target", Action: "next"}
+		second := Command{CommandID: "two", TargetDeviceID: "target", Action: "next"}
+		complete := func(cmd Command) {
+			t.Helper()
+			if result := h.RouteCommand(controller, cmd); result != nil {
+				t.Fatalf("route: %+v", result)
+			}
+			receiveCommand(t, target.Commands)
+			if !h.ResolveCommand(target, "applied", cmd.CommandID, "") {
+				t.Fatal("resolve")
+			}
+			receiveResult(t, controller.Results)
+		}
+		complete(first)
+		time.Sleep(completedCommandTTL / 2)
+		complete(second)
+		time.Sleep(completedCommandTTL / 2)
+		complete(first)
+		if got := h.RouteCommand(controller, second); got == nil || got.Status != "applied" {
+			t.Fatalf("lost unexpired result: %+v", got)
+		}
+		time.Sleep(completedCommandTTL / 2)
+		complete(second)
+		if got := h.RouteCommand(controller, first); got == nil || got.Status != "applied" {
+			t.Fatalf("lost reused ID: %+v", got)
+		}
+	})
+}
+
+func BenchmarkHubRetry(b *testing.B) {
+	h := NewHub()
+	user := uuid.New()
+	source, cancel := h.Register(user, "source")
+	defer cancel()
+	target, disconnect := h.Register(user, "target")
+	defer disconnect()
+	h.Announce(source, "source", nil, true)
+	h.Announce(target, "target", nil, true)
+	var cmd Command
+	for range 2000 {
+		cmd = Command{CommandID: uuid.NewString(), TargetDeviceID: "target", Action: "next"}
+		h.RouteCommand(source, cmd)
+		<-target.Commands
+		h.ResolveCommand(target, "applied", cmd.CommandID, "")
+		<-source.Results
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if h.RouteCommand(source, cmd) == nil {
+			b.Fatal("retry wasn't cached")
+		}
+	}
+}
+
+func TestHubDeviceSnapshotIsolationAndOrdering(t *testing.T) {
+	h := NewHub()
+	user := uuid.New()
+	caps := []string{" volume ", "playback", "", "playback"}
+	for _, id := range []string{"b", "c", "a"} {
+		sub, disconnect := h.Register(user, id)
+		defer disconnect()
+		name := "Phone"
+		if id == "c" {
+			name = "Desktop"
+		}
+		h.Announce(sub, name, caps, true)
+	}
+	caps[0] = "changed"
+	devices := h.Devices(user)
+	for i, want := range []string{"c", "a", "b"} {
+		if devices[i].DeviceID != want || !slices.Equal(devices[i].Capabilities, []string{"playback", "volume"}) {
+			t.Fatalf("device %d: %+v", i, devices[i])
+		}
+	}
+	devices[0].Capabilities[0] = "changed"
+	if h.Devices(user)[0].Capabilities[0] != "playback" {
+		t.Fatal("device capabilities leaked across snapshots")
+	}
+}
+
+func TestHubDisconnectFailsOnlyThisUsersPendingCommands(t *testing.T) {
+	h := NewHub()
+	setup := func() (*Subscription, *Subscription, func()) {
+		user := uuid.New()
+		src, cancel := h.Register(user, "source")
+		t.Cleanup(cancel)
+		target, disconnect := h.Register(user, "target")
+		t.Cleanup(disconnect)
+		h.Announce(src, "source", nil, true)
+		h.Announce(target, "target", nil, true)
+		if got := h.RouteCommand(src, Command{CommandID: "cmd", TargetDeviceID: "target", Action: "next"}); got != nil {
+			t.Fatalf("route: %+v", got)
+		}
+		receiveCommand(t, target.Commands)
+		return src, target, disconnect
+	}
+	a, _, disconnect := setup()
+	b, target, _ := setup()
+	disconnect()
+	if got := receiveResult(t, a.Results); got.Status != "offline" {
+		t.Fatalf("disconnected command: %+v", got)
+	}
+	if !h.ResolveCommand(target, "applied", "cmd", "") {
+		t.Fatal("other user's command lost")
+	}
+	if got := receiveResult(t, b.Results); got.Status != "applied" {
+		t.Fatalf("other user's command: %+v", got)
 	}
 }

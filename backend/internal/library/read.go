@@ -461,6 +461,7 @@ type TrackListItem struct {
 	Artist     string // primary artist, comma-joined for display
 	Aka        string // " • "-joined distinct alternate titles from track_aliases; empty when none
 	CreatedAt  time.Time
+	Favorited  bool // populated by ListRecent and ListFavorites
 	Owned      bool // true when the track is the viewer's own personal upload
 	Source     string
 	ExternalID string
@@ -1039,7 +1040,36 @@ func (s *Store) ListFavorites(ctx context.Context, userID uuid.UUID, limit, offs
 	if offset < 0 {
 		offset = 0
 	}
+	return s.listStatsTracks(ctx, userID, limit, offset, `
+		SELECT uts.track_id, uts.favorited_at AS at, uts.favorited
+		FROM user_track_stats uts
+		JOIN tracks t ON t.id = uts.track_id
+		WHERE uts.user_id = $1 AND uts.favorited
+		  AND t.deleted_at IS NULL AND `+trackVisibleP1+`
+		ORDER BY uts.favorited_at DESC NULLS LAST, uts.track_id
+		LIMIT $2 OFFSET $3`)
+}
+
+// ListRecent reads favorite state alongside the last play timestamp.
+func (s *Store) ListRecent(ctx context.Context, userID uuid.UUID, limit int) ([]TrackListItem, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	return s.listStatsTracks(ctx, userID, limit, 0, `
+		SELECT uts.track_id, uts.last_played_at AS at, uts.favorited
+		FROM user_track_stats uts
+		JOIN tracks t ON t.id = uts.track_id
+		WHERE uts.user_id = $1 AND uts.last_played_at IS NOT NULL
+		  AND t.deleted_at IS NULL AND `+trackVisibleP1+`
+		ORDER BY uts.last_played_at DESC, uts.track_id
+		LIMIT $2 OFFSET $3`)
+}
+
+// Select the visible page before joining artists and aliases. The track ID
+// breaks ties, including legacy favorites without a timestamp.
+func (s *Store) listStatsTracks(ctx context.Context, userID uuid.UUID, limit, offset int, pageSQL string) ([]TrackListItem, error) {
 	rows, err := s.db.Query(ctx, `
+		WITH page AS MATERIALIZED (`+pageSQL+`)
 		SELECT
 			t.id, t.title, t.album_id, COALESCE(a.title, ''),
 			COALESCE(t.track_no, 0), t.duration_ms,
@@ -1047,20 +1077,14 @@ func (s *Store) ListFavorites(ctx context.Context, userID uuid.UUID, limit, offs
 			`+akaSubquery+`,
 			COALESCE(t.owner_id = $1, FALSE) AS owned,
 			t.source, t.external_id, COALESCE(t.external_meta->>'cover_url', ''),
-			uts.favorited_at
-		FROM user_track_stats uts
-		JOIN tracks t ON t.id = uts.track_id AND t.deleted_at IS NULL
+			p.at, p.favorited
+		FROM page p
+		JOIN tracks t ON t.id = p.track_id
 		LEFT JOIN albums a ON a.id = t.album_id
 		LEFT JOIN track_artists ta ON ta.track_id = t.id
 		LEFT JOIN artists ar ON ar.id = ta.artist_id
-		WHERE uts.user_id = $1
-		  AND uts.favorited = TRUE
-		  AND `+trackVisibleP1+`
-		GROUP BY t.id, a.title, uts.favorited_at
-		-- The id breaks ties (equal or null timestamps) so OFFSET pages
-		-- neither repeat nor skip favorites.
-		ORDER BY uts.favorited_at DESC NULLS LAST, t.id
-		LIMIT $2 OFFSET $3`, userID, limit, offset)
+		GROUP BY t.id, a.title, p.at, p.favorited
+		ORDER BY p.at DESC NULLS LAST, t.id`, userID, limit, offset)
 	if err != nil {
 		return nil, err
 	}
@@ -1068,14 +1092,14 @@ func (s *Store) ListFavorites(ctx context.Context, userID uuid.UUID, limit, offs
 	out := make([]TrackListItem, 0, limit)
 	for rows.Next() {
 		var it TrackListItem
-		var favAt *time.Time
+		var at *time.Time
 		if err := rows.Scan(&it.ID, &it.Title, &it.AlbumID, &it.AlbumTitle,
 			&it.TrackNo, &it.DurationMS, &it.Artist, &it.Aka, &it.Owned,
-			&it.Source, &it.ExternalID, &it.CoverURL, &favAt); err != nil {
+			&it.Source, &it.ExternalID, &it.CoverURL, &at, &it.Favorited); err != nil {
 			return nil, err
 		}
-		if favAt != nil {
-			it.CreatedAt = *favAt
+		if at != nil {
+			it.CreatedAt = *at
 		}
 		out = append(out, it)
 	}
@@ -1107,67 +1131,24 @@ func (s *Store) FavoriteIDs(ctx context.Context, userID uuid.UUID, trackIDs []uu
 	return out, rows.Err()
 }
 
-// ListRecent uses the per-track timestamps maintained atomically with play
-// history, selecting the visible page before hydrating artist metadata.
-func (s *Store) ListRecent(ctx context.Context, userID uuid.UUID, limit int) ([]TrackListItem, error) {
-	if limit <= 0 || limit > 500 {
-		limit = 100
-	}
-	rows, err := s.db.Query(ctx, `
-		WITH last_play AS MATERIALIZED (
-			SELECT uts.track_id, uts.last_played_at AS played_at
-			FROM user_track_stats uts
-			JOIN tracks t ON t.id = uts.track_id
-			WHERE uts.user_id = $1 AND uts.last_played_at IS NOT NULL
-			  AND t.deleted_at IS NULL AND `+trackVisibleP1+`
-			ORDER BY uts.last_played_at DESC, uts.track_id ASC
-			LIMIT $2
-		)
-		SELECT
-			t.id, t.title, t.album_id, COALESCE(a.title, ''),
-			COALESCE(t.track_no, 0), t.duration_ms,
-			COALESCE(STRING_AGG(ar.name, ', ' ORDER BY ta.position) FILTER (WHERE ta.role = 'primary'), ''),
-			`+akaSubquery+`,
-			COALESCE(t.owner_id = $1, FALSE) AS owned,
-			t.source, t.external_id, COALESCE(t.external_meta->>'cover_url', ''),
-			lp.played_at
-		FROM last_play lp
-		JOIN tracks t ON t.id = lp.track_id AND t.deleted_at IS NULL
-		LEFT JOIN albums a ON a.id = t.album_id
-		LEFT JOIN track_artists ta ON ta.track_id = t.id
-		LEFT JOIN artists ar ON ar.id = ta.artist_id
-		WHERE `+trackVisibleP1+`
-		GROUP BY t.id, a.title, lp.played_at
-		ORDER BY lp.played_at DESC, t.id ASC`, userID, limit)
-	if err != nil {
-		return nil, err
-	}
-	return scanTrackListItems(rows, limit)
-}
-
 // RecordPlay bumps the user's play count for a track and appends a play_history
 // row. Caller is expected to gate this on a meaningful playback threshold
 // (e.g. 30s or 50% of track duration).
 func (s *Store) RecordPlay(ctx context.Context, userID, trackID uuid.UUID, completion float32) error {
-	tx, err := s.db.BeginTx(ctx, pgx.TxOptions{})
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback(ctx)
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO user_track_stats (user_id, track_id, play_count, last_played_at)
-		VALUES ($1, $2, 1, NOW())
-		ON CONFLICT (user_id, track_id) DO UPDATE
-		SET play_count = user_track_stats.play_count + 1,
-		    last_played_at = GREATEST(user_track_stats.last_played_at, EXCLUDED.last_played_at)`, userID, trackID); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(ctx, `
+	// Feeding the upsert's result to the insert keeps the stats-before-
+	// history lock order and rolls back both writes on either failure.
+	_, err := s.db.Exec(ctx, `
+		WITH played AS (
+			INSERT INTO user_track_stats (user_id, track_id, play_count, last_played_at)
+			VALUES ($1, $2, 1, NOW())
+			ON CONFLICT (user_id, track_id) DO UPDATE
+			SET play_count = user_track_stats.play_count + 1,
+			    last_played_at = GREATEST(user_track_stats.last_played_at, EXCLUDED.last_played_at)
+			RETURNING user_id, track_id
+		)
 		INSERT INTO play_history (user_id, track_id, completion)
-		VALUES ($1, $2, $3)`, userID, trackID, completion); err != nil {
-		return err
-	}
-	return tx.Commit(ctx)
+		SELECT user_id, track_id, $3 FROM played`, userID, trackID, completion)
+	return err
 }
 
 // Only fixed SQL fragments reach ORDER BY; request text is never interpolated.
