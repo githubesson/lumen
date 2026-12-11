@@ -184,16 +184,18 @@ func (s *Scanner) scanPin(ctx context.Context, pin Pin, summary *ScanSummary) er
 			continue
 		}
 		ctxMeta := BuildContext(data, pin, tab, rec)
-		sourceURLs := s.expandRecordURLs(ctx, rec.URLs)
-		for i, sourceURL := range sourceURLs {
-			sourceURL = strings.TrimSpace(sourceURL)
+		links := s.expandRecordURLs(ctx, rec.URLs)
+		for i, link := range links {
+			sourceURL := strings.TrimSpace(link.URL)
 			if sourceURL == "" {
 				summary.NoURL++
 				continue
 			}
+			trackCtx := ctxMeta
+			trackCtx.OneOfMany = link.OneOfMany
 			summary.Seen++
 			fallback := downloadfile.SanitizeName(rec.ItemName)
-			if len(sourceURLs) > 1 {
+			if len(links) > 1 {
 				fallback = fmt.Sprintf("%s_%d", fallback, i+1)
 			}
 			metadata := recordMetadata(data, pin, tab, rec, ctxMeta)
@@ -212,7 +214,7 @@ func (s *Scanner) scanPin(ctx context.Context, pin Pin, summary *ScanSummary) er
 				continue
 			}
 			status, resolvedURL, filePath, trackID, ingestInserted, err := s.downloadOne(
-				ctx, pin, destBase, rec, fallback, sourceURL, ctxMeta,
+				ctx, pin, destBase, rec, fallback, sourceURL, trackCtx,
 			)
 			if err != nil {
 				var skipErr downloadfile.SkipError
@@ -281,11 +283,12 @@ func (s *Scanner) scanPin(ctx context.Context, pin Pin, summary *ScanSummary) er
 
 // expandRecordURLs resolves each tracker URL into the concrete download URLs
 // it represents. A lastshare share or pixeldrain list link fans out into one
-// URL per audio file; every other URL passes through unchanged. A link whose
-// expansion fails is kept as-is so the normal download path records it as a
-// failure (with the underlying reason logged here).
-func (s *Scanner) expandRecordURLs(ctx context.Context, urls []string) []string {
-	out := make([]string, 0, len(urls))
+// URL per audio file, marked OneOfMany when there are several; every other
+// URL passes through unchanged. A link whose expansion fails is kept as-is so
+// the normal download path records it as a failure (with the underlying
+// reason logged here, since it can quote the host's response body).
+func (s *Scanner) expandRecordURLs(ctx context.Context, urls []string) []sourceurl.Link {
+	out := make([]sourceurl.Link, 0, len(urls))
 	for _, raw := range urls {
 		raw = strings.TrimSpace(raw)
 		if raw == "" {
@@ -299,10 +302,12 @@ func (s *Scanner) expandRecordURLs(ctx context.Context, urls []string) []string 
 			if s.Logger != nil {
 				s.Logger.Warn("artistgrid source url expansion failed", "url", raw, "err", err)
 			}
-			out = append(out, raw)
+			out = append(out, sourceurl.Link{URL: raw})
 			continue
 		}
-		out = append(out, expanded...)
+		for _, u := range expanded {
+			out = append(out, sourceurl.Link{URL: u, OneOfMany: len(expanded) > 1})
+		}
 	}
 	return out
 }
@@ -472,8 +477,9 @@ func (s *Scanner) applyTrackerMetadata(ctx context.Context, trackID uuid.UUID, t
 	if len(artists) == 0 && tc.Artist != "" {
 		artists = append(artists, tc.Artist)
 	}
-	patch := library.TrackPatch{
-		Title: &tc.Title,
+	patch := library.TrackPatch{}
+	if !tc.OneOfMany {
+		patch.Title = &tc.Title
 	}
 	if tc.Year > 0 {
 		patch.Year = &tc.Year

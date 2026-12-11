@@ -71,6 +71,10 @@ type TrackContext struct {
 	Composer    string
 	Comment     string
 	Featured    []string
+	// OneOfMany marks a file that is one of several its tracker link stood
+	// for (a lastshare share or pixeldrain list). The row's title names none
+	// of them in particular, so every tag but the title applies.
+	OneOfMany bool
 }
 
 func (s *Scanner) Run(ctx context.Context) {
@@ -196,20 +200,22 @@ func (s *Scanner) scanPin(ctx context.Context, pin Pin, summary *ScanSummary) er
 			summary.NoURL++
 			continue
 		}
-		trackCtx := BuildContext(tracker, pin, entry)
-		sourceURLs := s.expandRecordURLs(ctx, client, entry.Links)
-		for i, sourceURL := range sourceURLs {
-			sourceURL = strings.TrimSpace(sourceURL)
+		entryCtx := BuildContext(tracker, pin, entry)
+		links := s.expandRecordURLs(ctx, client, entry.Links)
+		for i, link := range links {
+			sourceURL := strings.TrimSpace(link.URL)
 			if sourceURL == "" {
 				summary.NoURL++
 				continue
 			}
+			trackCtx := entryCtx
+			trackCtx.OneOfMany = link.OneOfMany
 			summary.Seen++
 			fallback := downloadfile.SanitizeName(trackCtx.Title)
 			if fallback == "" || fallback == "unnamed" {
 				fallback = fmt.Sprintf("tracker-%d-entry-%d", pin.TrackerID, entry.ID)
 			}
-			if len(sourceURLs) > 1 {
+			if len(links) > 1 {
 				fallback = fmt.Sprintf("%s_%d", fallback, i+1)
 			}
 			metadata := entryMetadata(tracker, pin, entry, trackCtx)
@@ -441,8 +447,11 @@ func (s *Scanner) clientFor(pin Pin) *Client {
 	return &copy
 }
 
-func (s *Scanner) expandRecordURLs(ctx context.Context, client *Client, urls []string) []string {
-	out := make([]string, 0, len(urls))
+// expandRecordURLs resolves each tracker URL into the files it stands for
+// (see the artistgrid scanner's twin). A link whose expansion fails is kept
+// as-is so the download path records it as a failure.
+func (s *Scanner) expandRecordURLs(ctx context.Context, client *Client, urls []string) []sourceurl.Link {
+	out := make([]sourceurl.Link, 0, len(urls))
 	for _, raw := range urls {
 		raw = strings.TrimSpace(raw)
 		if raw == "" {
@@ -453,10 +462,12 @@ func (s *Scanner) expandRecordURLs(ctx context.Context, client *Client, urls []s
 			if s.Logger != nil {
 				s.Logger.Warn("api tracker source url expansion failed", "url", raw, "err", err)
 			}
-			out = append(out, raw)
+			out = append(out, sourceurl.Link{URL: raw})
 			continue
 		}
-		out = append(out, expanded...)
+		for _, u := range expanded {
+			out = append(out, sourceurl.Link{URL: u, OneOfMany: len(expanded) > 1})
+		}
 	}
 	return out
 }
@@ -666,7 +677,10 @@ func (s *Scanner) applyTrackerMetadata(ctx context.Context, trackID uuid.UUID, t
 	if len(artists) == 0 && tc.Artist != "" {
 		artists = append(artists, tc.Artist)
 	}
-	patch := library.TrackPatch{Title: &tc.Title}
+	patch := library.TrackPatch{}
+	if !tc.OneOfMany {
+		patch.Title = &tc.Title
+	}
 	if tc.Year > 0 {
 		patch.Year = &tc.Year
 	}

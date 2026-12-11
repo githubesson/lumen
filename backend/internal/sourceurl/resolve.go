@@ -27,13 +27,14 @@ func Resolve(ctx context.Context, rawURL string, resolveImgur func(context.Conte
 		return "", err
 	}
 	host := strings.ToLower(u.Hostname())
+	pixeldrainID := pixeldrain.FileID(rawURL)
 	switch {
 	case lastshare.IsShareURL(rawURL):
 		return "", fmt.Errorf("lastshare share could not be resolved to a file")
 	case pixeldrain.IsListURL(rawURL):
 		return "", fmt.Errorf("pixeldrain list could not be resolved to files")
-	case pixeldrain.FileID(rawURL) != "":
-		return pixeldrain.DownloadURL(pixeldrain.FileID(rawURL)), nil
+	case pixeldrainID != "":
+		return pixeldrain.DownloadURL(pixeldrainID), nil
 	case host == "pillows.su" || strings.HasSuffix(host, ".pillows.su"):
 		parts := PathParts(u.Path)
 		if len(parts) >= 2 && parts[0] == "f" {
@@ -47,6 +48,15 @@ func Resolve(ctx context.Context, rawURL string, resolveImgur func(context.Conte
 		return resolveImgur(ctx, id)
 	}
 	return rawURL, nil
+}
+
+// Link is one file a tracker link stands for, after Expand.
+type Link struct {
+	URL string
+	// OneOfMany is set when the tracker link stood for several files (a
+	// lastshare share or pixeldrain list), so the tracker row's title names
+	// none of them in particular.
+	OneOfMany bool
 }
 
 // Expand resolves Lastshare pages and pixeldrain lists to audio file URLs.
@@ -88,15 +98,21 @@ func expandPixeldrainList(ctx context.Context, rawURL string, client *http.Clien
 	if err != nil {
 		return nil, err
 	}
-	files := list.Files
 	if item >= 0 {
-		if item >= len(files) {
-			return nil, fmt.Errorf("pixeldrain list %s has no item %d", id, item)
+		// Pixeldrain opens a list link that names an item on that one file.
+		for _, f := range list.Files {
+			if f.Index != item {
+				continue
+			}
+			if !ingest.IsSupported(f.Name) {
+				return nil, fmt.Errorf("pixeldrain list %s item %d is not an audio file", id, item)
+			}
+			return []string{pixeldrain.FileURL(f.ID)}, nil
 		}
-		files = files[item : item+1]
+		return nil, fmt.Errorf("pixeldrain list %s has no item %d", id, item)
 	}
-	urls := make([]string, 0, len(files))
-	for _, f := range files {
+	urls := make([]string, 0, len(list.Files))
+	for _, f := range list.Files {
 		if ingest.IsSupported(f.Name) {
 			urls = append(urls, pixeldrain.FileURL(f.ID))
 		}

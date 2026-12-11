@@ -336,6 +336,10 @@ type TrackContext struct {
 	Composer    string
 	Comment     string
 	Featured    []string
+	// OneOfMany marks a file that is one of several its tracker link stood
+	// for (a lastshare share or pixeldrain list). The row's title names none
+	// of them in particular, so every tag but the title applies.
+	OneOfMany bool
 }
 
 func GuessPrimaryArtist(trackerName string) string {

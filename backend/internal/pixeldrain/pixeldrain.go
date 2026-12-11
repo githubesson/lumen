@@ -15,6 +15,7 @@ package pixeldrain
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
@@ -22,6 +23,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/githubesson/lumen/internal/httpx"
 )
@@ -41,7 +43,13 @@ const (
 	// otherwise cost a dial timeout per mirror.
 	mirrorTries = 3
 
+	// maxListBytes fits pixeldrain's largest lists (10,000 files at well
+	// under 1 KiB of JSON each).
 	maxListBytes = 16 << 20
+
+	// listTimeout bounds a list lookup, which runs outside the per-file
+	// download timeout.
+	listTimeout = 45 * time.Second
 )
 
 // hosts are pixeldrain's own domains. Detection is deliberately narrow, as for
@@ -50,6 +58,14 @@ var hosts = []string{"pixeldrain.com", "pixeldrain.net", "pixeldra.in"}
 
 // randIntN picks the first mirror. Tests replace it.
 var randIntN = rand.IntN
+
+// mirrorHeaderTimeout bounds how long a mirror may take to answer before the
+// next one is tried. Without it a mirror that accepts the connection and
+// never answers would use up the caller's whole per-file timeout. It covers
+// only the wait for headers, not the body. Tests lower it.
+var mirrorHeaderTimeout = 30 * time.Second
+
+var errMirrorSlow = errors.New("pixeldrain mirror did not answer in time")
 
 // FileID returns the id of the pixeldrain file raw points to, or "". It
 // accepts a file page (/u/{id}) and the API's file endpoint (/api/file/{id})
@@ -141,43 +157,89 @@ func mirrors(n int) []int {
 }
 
 // Do sends req, a GET for a pixeldrain file (FileID), through client. The
-// file comes from the speed-bypass mirrors first: a mirror that fails to
-// connect, refuses (403, 429) or errs (5xx) hands over to the next one. A
-// mirror's 404 is pixeldrain's own "not found" passed through, so it skips
-// straight to pixeldrain, which has the final say: its response comes back
-// with any status, for the caller's usual status check. A request for any
-// other URL is client.Do(req).
+// file comes from the speed-bypass mirrors first. A mirror hands over to the
+// next one when it fails to connect, takes longer than mirrorHeaderTimeout to
+// answer, refuses (403, 429), errs (5xx), or answers 2xx with something that
+// isn't pixeldrain's file response. Any other 4xx is about the file, so it
+// skips straight to pixeldrain. Pixeldrain has the final say: its response
+// comes back with any status, for the caller's usual status check. Any other
+// request is client.Do(req).
 func Do(client *http.Client, req *http.Request) (*http.Response, error) {
 	id := FileID(req.URL.String())
-	if id == "" {
+	if id == "" || req.Method != http.MethodGet {
 		return client.Do(req)
 	}
+mirrors:
 	for _, n := range mirrors(mirrorTries) {
-		resp, err := client.Do(withURL(req, mirrorURL(n, id)))
+		resp, err := tryMirror(client, withURL(req, mirrorURL(n, id)))
 		if err != nil {
 			if ctxErr := req.Context().Err(); ctxErr != nil {
 				return nil, err
 			}
 			continue
 		}
-		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		switch code := resp.StatusCode; {
+		case code >= 200 && code < 300 && resp.Header.Get("Content-Disposition") != "":
 			return resp, nil
-		}
-		discard(resp)
-		if resp.StatusCode == http.StatusNotFound {
-			break
+		case code >= 400 && code < 500 && code != http.StatusForbidden &&
+			code != http.StatusRequestTimeout && code != http.StatusTooManyRequests:
+			discard(resp)
+			break mirrors
+		default:
+			discard(resp)
 		}
 	}
 	return client.Do(withURL(req, DownloadURL(id)))
 }
 
+// tryMirror is client.Do(req), giving up on a mirror that hasn't answered
+// within mirrorHeaderTimeout. The deadline stops once headers arrive, so the
+// body can take as long as the caller's own context allows.
+func tryMirror(client *http.Client, req *http.Request) (*http.Response, error) {
+	ctx, cancel := context.WithCancelCause(req.Context())
+	timer := time.AfterFunc(mirrorHeaderTimeout, func() { cancel(errMirrorSlow) })
+	resp, err := client.Do(req.WithContext(ctx))
+	if !timer.Stop() {
+		// The deadline fired, maybe just as headers arrived: the body
+		// would fail mid-read, so treat the mirror as too slow.
+		if err == nil {
+			discard(resp)
+		}
+		cancel(nil)
+		return nil, errMirrorSlow
+	}
+	if err != nil {
+		cancel(nil)
+		return nil, err
+	}
+	resp.Body = &cancelOnClose{ReadCloser: resp.Body, cancel: func() { cancel(nil) }}
+	return resp, nil
+}
+
+// cancelOnClose releases a mirror attempt's context with its body.
+type cancelOnClose struct {
+	io.ReadCloser
+	cancel func()
+}
+
+func (b *cancelOnClose) Close() error {
+	err := b.ReadCloser.Close()
+	b.cancel()
+	return err
+}
+
 // withURL is req aimed at rawURL, which is built here and always parses.
+// Credentials the caller meant for req's host stay behind: the mirrors are a
+// third party.
 func withURL(req *http.Request, rawURL string) *http.Request {
 	u, _ := url.Parse(rawURL)
 	out := req.Clone(req.Context())
 	out.URL = u
 	// Clone keeps the original request's Host, which would override u's.
 	out.Host = ""
+	for _, h := range []string{"Authorization", "Cookie", "Proxy-Authorization"} {
+		out.Header.Del(h)
+	}
 	return out
 }
 
@@ -190,9 +252,11 @@ func discard(resp *http.Response) {
 
 // File is one file in a pixeldrain list.
 type File struct {
-	ID   string
-	Name string
-	Size int64
+	// Index is the file's position in the list, which "#item=N" links name.
+	Index int
+	ID    string
+	Name  string
+	Size  int64
 }
 
 // List is the part of a pixeldrain list the downloader needs.
@@ -208,6 +272,8 @@ func GetList(ctx context.Context, client *http.Client, id string) (List, error) 
 	if validID(id) == "" {
 		return List{}, fmt.Errorf("invalid pixeldrain list id")
 	}
+	ctx, cancel := context.WithTimeout(ctx, listTimeout)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiBase+"/list/"+url.PathEscape(id), nil)
 	if err != nil {
 		return List{}, err
@@ -237,12 +303,12 @@ func GetList(ctx context.Context, client *http.Client, id string) (List, error) 
 		return List{}, fmt.Errorf("pixeldrain list %s: decode: %w", id, err)
 	}
 	list := List{ID: id, Title: strings.TrimSpace(doc.Title)}
-	for _, f := range doc.Files {
+	for i, f := range doc.Files {
 		fileID := validID(f.ID)
 		if fileID == "" {
 			continue
 		}
-		list.Files = append(list.Files, File{ID: fileID, Name: strings.TrimSpace(f.Name), Size: f.Size})
+		list.Files = append(list.Files, File{Index: i, ID: fileID, Name: strings.TrimSpace(f.Name), Size: f.Size})
 	}
 	return list, nil
 }
@@ -260,7 +326,7 @@ func parse(raw string) (*url.URL, bool) {
 }
 
 func isHost(host string) bool {
-	host = strings.ToLower(host)
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
 	for _, h := range hosts {
 		if host == h || strings.HasSuffix(host, "."+h) {
 			return true
@@ -270,7 +336,7 @@ func isHost(host string) bool {
 }
 
 func isMirrorHost(host string) bool {
-	host = strings.ToLower(host)
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
 	return host == mirrorDomain || strings.HasSuffix(host, "."+mirrorDomain)
 }
 

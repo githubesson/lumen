@@ -3,10 +3,14 @@ package pixeldrain
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestFileID(t *testing.T) {
@@ -16,6 +20,7 @@ func TestFileID(t *testing.T) {
 		{"http://pixeldrain.net/u/AXCPM2gM?embed", "AXCPM2gM"},
 		{" https://pixeldra.in/u/AXCPM2gM ", "AXCPM2gM"},
 		{"https://PIXELDRAIN.COM/u/AXCPM2gM", "AXCPM2gM"},
+		{"https://pixeldrain.com./u/AXCPM2gM", "AXCPM2gM"},
 		{"https://pixeldrain.com/api/file/AXCPM2gM?download", "AXCPM2gM"},
 		{"https://cdn27.pixeldrain.eu.cc/api/file/AXCPM2gM", "AXCPM2gM"},
 		{"https://cdn.pixeldrain.eu.cc/AXCPM2gM", "AXCPM2gM"},
@@ -234,10 +239,189 @@ func TestGetList(t *testing.T) {
 	if (*asked)[0] != "https://pixeldrain.com/api/list/ezRuCtHM" {
 		t.Fatalf("asked %v", *asked)
 	}
-	if list.Title != "Demos" || len(list.Files) != 2 || list.Files[1] != (File{ID: "b2", Name: "two.flac", Size: 4}) {
+	if list.Title != "Demos" || len(list.Files) != 2 || list.Files[1] != (File{Index: 2, ID: "b2", Name: "two.flac", Size: 4}) {
 		t.Fatalf("list = %+v", list)
 	}
 	if _, err := GetList(context.Background(), client, "missing"); err == nil || !strings.Contains(err.Error(), "not found") {
 		t.Fatalf("missing list: %v", err)
+	}
+}
+
+func file(*http.Request) (*http.Response, error) {
+	h := http.Header{"Content-Disposition": {`inline; filename="song.flac"`}}
+	return respond(http.StatusOK, "audio", h), nil
+}
+
+func TestDoSkipsAMirrorAnswerThatIsNotAFile(t *testing.T) {
+	pinStart(t, 0)
+	client, asked := fakeHosts(t, map[string]func(*http.Request) (*http.Response, error){
+		"cdn18.pixeldrain.eu.cc": func(*http.Request) (*http.Response, error) {
+			return respond(http.StatusOK, "<html>parked</html>", http.Header{"Content-Type": {"text/html"}}), nil
+		},
+		"cdn19.pixeldrain.eu.cc": file,
+	})
+	resp, err := Do(client, get(t, context.Background(), "https://pixeldrain.com/u/AXCPM2gM"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if len(*asked) != 2 || resp.Header.Get("Content-Disposition") == "" {
+		t.Fatalf("asked %v, got %v", *asked, resp.Header)
+	}
+}
+
+func TestDoSortsMirrorRefusalsFromFileErrors(t *testing.T) {
+	for _, tc := range []struct {
+		code       int
+		nextMirror bool
+	}{
+		{http.StatusForbidden, true},
+		{http.StatusRequestTimeout, true},
+		{http.StatusTooManyRequests, true},
+		{http.StatusInternalServerError, true},
+		{http.StatusBadRequest, false},
+		{http.StatusGone, false},
+		{http.StatusUnavailableForLegalReasons, false},
+	} {
+		t.Run(fmt.Sprint(tc.code), func(t *testing.T) {
+			pinStart(t, 0)
+			client, asked := fakeHosts(t, map[string]func(*http.Request) (*http.Response, error){
+				"cdn18.pixeldrain.eu.cc": status(tc.code),
+				"cdn19.pixeldrain.eu.cc": file,
+				"pixeldrain.com":         file,
+			})
+			resp, err := Do(client, get(t, context.Background(), "https://pixeldrain.com/u/AXCPM2gM"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			next := "https://pixeldrain.com/api/file/AXCPM2gM"
+			if tc.nextMirror {
+				next = "https://cdn19.pixeldrain.eu.cc/api/file/AXCPM2gM"
+			}
+			if len(*asked) != 2 || (*asked)[1] != next {
+				t.Fatalf("asked %v, want %s second", *asked, next)
+			}
+		})
+	}
+}
+
+// toServer sends every request to srv, naming the host it was meant for in
+// X-Host, so a real server stands in for the mirrors.
+func toServer(srv *httptest.Server) *http.Client {
+	target, _ := url.Parse(srv.URL)
+	return &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		out := r.Clone(r.Context())
+		out.Header.Set("X-Host", r.URL.Host)
+		out.URL.Scheme, out.URL.Host, out.Host = target.Scheme, target.Host, ""
+		return http.DefaultTransport.RoundTrip(out)
+	})}
+}
+
+func TestDoGivesUpOnASilentMirrorButNotOnASlowBody(t *testing.T) {
+	pinStart(t, 0)
+	prev := mirrorHeaderTimeout
+	mirrorHeaderTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { mirrorHeaderTimeout = prev })
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Header.Get("X-Host") {
+		case "cdn18.pixeldrain.eu.cc":
+			<-r.Context().Done() // never answers
+		case "cdn19.pixeldrain.eu.cc":
+			w.Header().Set("Content-Disposition", `inline; filename="song.flac"`)
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+			time.Sleep(4 * mirrorHeaderTimeout)
+			_, _ = w.Write([]byte("audio"))
+		default:
+			t.Errorf("unexpected request to %s", r.Header.Get("X-Host"))
+		}
+	}))
+	defer srv.Close()
+	resp, err := Do(toServer(srv), get(t, context.Background(), "https://pixeldrain.com/u/AXCPM2gM"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil || string(body) != "audio" {
+		t.Fatalf("body %q, %v", body, err)
+	}
+	if host := resp.Request.Header.Get("X-Host"); host != "cdn19.pixeldrain.eu.cc" {
+		t.Fatalf("served by %s", host)
+	}
+}
+
+func TestDoKeepsCredentialsFromTheMirrors(t *testing.T) {
+	pinStart(t, 0)
+	client, _ := fakeHosts(t, map[string]func(*http.Request) (*http.Response, error){
+		"cdn18.pixeldrain.eu.cc": func(r *http.Request) (*http.Response, error) {
+			for _, h := range []string{"Authorization", "Cookie", "Proxy-Authorization"} {
+				if r.Header.Get(h) != "" {
+					t.Errorf("%s reached the mirror", h)
+				}
+			}
+			return file(r)
+		},
+	})
+	req := get(t, context.Background(), "https://pixeldrain.com/u/AXCPM2gM")
+	req.Header.Set("Authorization", "Bearer secret")
+	req.Header.Set("Cookie", "session=secret")
+	req.Header.Set("Proxy-Authorization", "Basic secret")
+	resp, err := Do(client, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if req.Header.Get("Cookie") == "" {
+		t.Fatal("the caller's request lost its own headers")
+	}
+}
+
+func TestDoSendsOtherMethodsAsIs(t *testing.T) {
+	client, asked := fakeHosts(t, map[string]func(*http.Request) (*http.Response, error){
+		"pixeldrain.com": status(http.StatusOK),
+	})
+	req, _ := http.NewRequest(http.MethodHead, "https://pixeldrain.com/u/AXCPM2gM", nil)
+	resp, err := Do(client, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if len(*asked) != 1 || (*asked)[0] != "https://pixeldrain.com/u/AXCPM2gM" {
+		t.Fatalf("asked %v", *asked)
+	}
+}
+
+func TestDoReturnsPixeldrainsErrorWhenEverythingFails(t *testing.T) {
+	pinStart(t, 0)
+	down := func(r *http.Request) (*http.Response, error) { return nil, errors.New(r.URL.Host + " is down") }
+	client, asked := fakeHosts(t, map[string]func(*http.Request) (*http.Response, error){
+		"cdn18.pixeldrain.eu.cc": down,
+		"cdn19.pixeldrain.eu.cc": down,
+		"cdn20.pixeldrain.eu.cc": down,
+		"pixeldrain.com":         down,
+	})
+	_, err := Do(client, get(t, context.Background(), "https://pixeldrain.com/u/AXCPM2gM"))
+	if err == nil || !strings.Contains(err.Error(), "pixeldrain.com is down") || len(*asked) != mirrorTries+1 {
+		t.Fatalf("got %v after %v", err, *asked)
+	}
+}
+
+func TestDoStopsWhenTheContextEndsLaterInTheLoop(t *testing.T) {
+	pinStart(t, 0)
+	ctx, cancel := context.WithCancel(context.Background())
+	client, asked := fakeHosts(t, map[string]func(*http.Request) (*http.Response, error){
+		"cdn18.pixeldrain.eu.cc": status(http.StatusServiceUnavailable),
+		"cdn19.pixeldrain.eu.cc": func(r *http.Request) (*http.Response, error) {
+			cancel()
+			return nil, r.Context().Err()
+		},
+	})
+	if _, err := Do(client, get(t, ctx, "https://pixeldrain.com/u/AXCPM2gM")); err == nil {
+		t.Fatal("expected an error")
+	}
+	if len(*asked) != 2 {
+		t.Fatalf("asked %v after the context ended", *asked)
 	}
 }

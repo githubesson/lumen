@@ -221,6 +221,22 @@ func TestIngestPathAppliesTrackerMetadataToAdoptedDownload(t *testing.T) {
 	if got := title(); got != "Tracker title" {
 		t.Fatalf("title after an adopted download = %q", got)
 	}
+
+	// One of several files a tracker link stood for: the row's title isn't
+	// this file's, so the file keeps its own while the era still applies.
+	listed := filepath.Join(root, "dl", "listed.flac")
+	writeTestFLAC(t, listed, "artistgrid-listed-"+sfx, "TITLE=Second Song", "ARTIST="+artist)
+	id, inserted = scanner.ingestPath(ctx, listed, TrackContext{Title: "Album Row", Artist: artist, Album: era, OneOfMany: true}, true)
+	if id == nil || !inserted {
+		t.Fatalf("listed download = %v, %v", id, inserted)
+	}
+	var gotTitle, gotAlbum string
+	if err := pool.QueryRow(ctx, `SELECT t.title, a.title FROM tracks t JOIN albums a ON a.id = t.album_id WHERE t.id=$1`, *id).Scan(&gotTitle, &gotAlbum); err != nil {
+		t.Fatal(err)
+	}
+	if gotTitle != "Second Song" || gotAlbum != era {
+		t.Fatalf("listed download = %q on %q, want its own title on the era", gotTitle, gotAlbum)
+	}
 }
 
 // A pin whose root is missing (an unmounted volume, say) fails the scan with

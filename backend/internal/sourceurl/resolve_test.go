@@ -65,18 +65,26 @@ func TestResolveRefusesAnUnexpandedPixeldrainList(t *testing.T) {
 
 func TestExpandPixeldrainList(t *testing.T) {
 	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.String() == "https://pixeldrain.com/api/list/missing" {
+			return &http.Response{StatusCode: 404, Status: "404 Not Found", Body: io.NopCloser(strings.NewReader(`{}`)), Header: make(http.Header)}, nil
+		}
 		if r.URL.String() != "https://pixeldrain.com/api/list/ezRuCtHM" {
 			t.Fatalf("unexpected request: %s", r.URL)
 		}
+		// The bad id is dropped, but "#item=N" still counts pixeldrain's
+		// positions, so b2 stays item 3.
 		body := `{"success":true,"files":[
-			{"id":"a1","name":"one.mp3"},{"id":"c3","name":"cover.jpg"},{"id":"b2","name":"two.flac"}]}`
+			{"id":"a1","name":"one.mp3"},{"id":"c3","name":"cover.jpg"},{"id":"../x","name":"bad.mp3"},{"id":"b2","name":"two.flac"}]}`
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
 	})}
 	for _, tc := range []struct{ source, want, err string }{
 		{"https://pixeldrain.com/l/ezRuCtHM", "https://pixeldrain.com/u/a1 https://pixeldrain.com/u/b2", ""},
-		{"https://pixeldrain.com/l/ezRuCtHM#item=2", "https://pixeldrain.com/u/b2", ""},
-		{"https://pixeldrain.com/l/ezRuCtHM#item=1", "", "contains no audio files"},
-		{"https://pixeldrain.com/l/ezRuCtHM#item=3", "", "has no item 3"},
+		{"https://pixeldrain.com/l/ezRuCtHM#item=3", "https://pixeldrain.com/u/b2", ""},
+		{"https://pixeldrain.com/api/list/ezRuCtHM#item=0", "https://pixeldrain.com/u/a1", ""},
+		{"https://pixeldrain.com/l/ezRuCtHM#item=1", "", "item 1 is not an audio file"},
+		{"https://pixeldrain.com/l/ezRuCtHM#item=2", "", "has no item 2"},
+		{"https://pixeldrain.com/l/ezRuCtHM#item=4", "", "has no item 4"},
+		{"https://pixeldrain.com/l/missing", "", "pixeldrain list missing not found"},
 	} {
 		got, err := Expand(context.Background(), tc.source, client)
 		if tc.err != "" {
