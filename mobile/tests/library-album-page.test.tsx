@@ -2,6 +2,7 @@ import React, { type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, expect, it, vi } from "vitest";
 import AlbumDetailScreen from "../app/(tabs)/(library,browse)/albums/[id]";
+import { ALBUM_TRACK_LIST_PROPS } from "../components/album-track-list";
 
 const mock = vi.hoisted(() => ({
   album: {} as Record<string, unknown>,
@@ -133,8 +134,9 @@ beforeEach(() => {
   mock.moreByArgs = [];
 });
 
-it("leaves track recycling to FlashList without native clipping", () => {
+it("uses the fixed album cells without native clipping", () => {
   renderToStaticMarkup(<AlbumDetailScreen />);
+  expect(mock.list).toMatchObject(ALBUM_TRACK_LIST_PROPS);
   expect(mock.list.removeClippedSubviews).toBe(false);
 });
 

@@ -53,6 +53,10 @@ The app uses native modules, so it runs in a [development
 build](https://docs.expo.dev/develop/development-builds/introduction/)
 (`expo-dev-client`), not Expo Go.
 
+FlashList 2.3.3 includes [the fix for missing rows during fast scrolling](https://github.com/Shopify/flash-list/pull/2510).
+The version-specific Expo install exclusion prevents `expo install --fix`
+from reverting it to SDK 57's suggested 2.0.2.
+
 ## Shared core
 
 Metro can't resolve symlinks outside the project root, so the shared package

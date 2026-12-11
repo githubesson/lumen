@@ -26,7 +26,7 @@ import {
   type Album,
   type TrackListItem,
 } from "@music-library/core";
-import { TRACK_FLASH_LIST_PERFORMANCE_PROPS } from "../../../../components/list-performance";
+import { ALBUM_TRACK_LIST_PROPS } from "../../../../components/album-track-list";
 import {
   useBottomDockInset,
   useDockScrollHandler,
@@ -188,7 +188,6 @@ export default function AlbumDetailScreen() {
     [onTrackPress, numbers, creditNames, currentId, isPlaying, coverInset],
   );
 
-  const keyExtractor = useCallback((t: TrackListItem) => t.id, []);
   const rowState = useMemo(() => ({ currentId, isPlaying }), [currentId, isPlaying]);
 
   const coverUri = useMemo(() => {
@@ -328,7 +327,7 @@ export default function AlbumDetailScreen() {
         }}
       />
       <FlashList
-        {...TRACK_FLASH_LIST_PERFORMANCE_PROPS}
+        {...ALBUM_TRACK_LIST_PROPS}
         onScroll={hero.onScroll}
         scrollEventThrottle={hero.scrollEventThrottle}
         onLayout={hero.onListLayout}
@@ -337,7 +336,6 @@ export default function AlbumDetailScreen() {
         onEndReachedThreshold={1}
         data={tracks}
         renderItem={renderItem}
-        keyExtractor={keyExtractor}
         extraData={rowState}
         ListHeaderComponent={header}
         ListFooterComponent={footer}
