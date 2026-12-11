@@ -20,7 +20,7 @@ export function ResumeCard({
   track: TrackListItem;
   onPress: (track: TrackListItem) => void;
 }) {
-  const { space, radius } = useTheme();
+  const { color, space, radius } = useTheme();
   const { width } = useWindowDimensions();
   const song = useTrackRowPresentation(track, { menu: false });
   const sleeve = Math.min(Math.round((width - 2 * space.lg) * 0.53), MAX_SLEEVE);
@@ -47,7 +47,7 @@ export function ResumeCard({
         padding: space.lg + space.xs,
         paddingTop: space.xl,
         gap: space.xl,
-        opacity: song.dimmed ? 0.5 : pressed ? 0.8 : 1,
+        opacity: (song.dimmed ? 0.5 : 1) * (pressed ? 0.8 : 1),
       })}
     >
       <CoverArt track={track} size={MAX_SLEEVE} radius={0} fill blurRadius={44} />
@@ -80,7 +80,19 @@ export function ResumeCard({
             boxShadow: "0 6px 16px rgba(0,0,0,0.44)",
           }}
         >
-          <CoverArt track={track} size={MAX_SLEEVE} fill priority="high" />
+          <CoverArt
+            track={track}
+            size={MAX_SLEEVE}
+            fill
+            priority="high"
+            fallback={
+              <SymbolView
+                name={{ ios: "music.note", android: "music_note", web: "music_note" }}
+                size={Math.round(sleeve * 0.22)}
+                tintColor={color.fgMuted}
+              />
+            }
+          />
         </View>
       </View>
       <View style={{ flexDirection: "row", alignItems: "center", gap: space.md }}>

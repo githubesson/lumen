@@ -6,6 +6,7 @@ import { ResumeCard } from "../components/library/resume-card";
 const mock = vi.hoisted(() => ({
   local: null as string | null,
   unavailableOffline: false,
+  pressed: false,
   width: 390,
   press: vi.fn(),
   play: vi.fn(),
@@ -30,7 +31,7 @@ vi.mock("react-native", () => ({
         aria-label={props.accessibilityLabel}
         aria-disabled={props.accessibilityState.disabled}
         title={props.accessibilityHint}
-        style={{ opacity: props.style({ pressed: false }).opacity }}
+        style={{ opacity: props.style({ pressed: mock.pressed }).opacity }}
       >
         {props.children}
       </button>
@@ -41,7 +42,9 @@ vi.mock("react-native", () => ({
   useWindowDimensions: () => ({ width: mock.width }),
 }));
 vi.mock("expo-haptics", () => ({ selectionAsync: vi.fn() }));
-vi.mock("expo-symbols", () => ({ SymbolView: () => null }));
+vi.mock("expo-symbols", () => ({
+  SymbolView: ({ name }: { name: { ios: string } }) => <i data-symbol={name.ios} />,
+}));
 vi.mock("expo-image", () => ({
   Image: ({ source, blurRadius }: { source: { uri?: string }; blurRadius?: number }) =>
     source.uri ? <img src={source.uri} alt={blurRadius ? "blurred" : "sleeve"} /> : null,
@@ -65,6 +68,7 @@ const track = { id: "latest", title: "Intro", artist: "Lights", duration_ms: 100
 beforeEach(() => {
   mock.local = null;
   mock.unavailableOffline = false;
+  mock.pressed = false;
   mock.width = 390;
   mock.play.mockClear();
 });
@@ -76,6 +80,7 @@ it("resumes the latest track and requests one cover size for both layers", () =>
   expect(html).toContain('aria-disabled="false"');
   expect(html).toContain('alt="blurred"');
   expect(html).toContain('alt="sleeve"');
+  expect(html).not.toContain('data-symbol="music.note"');
   const covers = html.match(/src="[^"]*\/api\/tracks\/latest\/cover\?size=\d+/g);
   expect(covers).toHaveLength(2);
   expect(covers?.[0]).toBe(covers?.[1]);
@@ -84,6 +89,14 @@ it("resumes the latest track and requests one cover size for both layers", () =>
   expect(resized.match(/src="[^"]*\/api\/tracks\/latest\/cover\?size=\d+/g)).toEqual(covers);
   mock.press();
   expect(mock.play).toHaveBeenCalledWith(track);
+});
+
+it("shows a music note on the sleeve without requesting missing artwork", () => {
+  const html = renderToStaticMarkup(
+    <ResumeCard track={{ ...track, has_cover: false }} onPress={mock.play} />,
+  );
+  expect(html).toContain('data-symbol="music.note"');
+  expect(html).not.toContain("/api/");
 });
 
 it("uses the download for both layers when offline", () => {
@@ -100,6 +113,9 @@ it("dims an undownloaded track offline but keeps the explanation accessible on t
   expect(html).toContain('title="Not downloaded');
   expect(html).not.toContain(' disabled=""');
   expect(html).toContain('aria-disabled="false"');
+  mock.pressed = true;
+  const pressed = renderToStaticMarkup(<ResumeCard track={track} onPress={mock.play} />);
+  expect(pressed).toContain("opacity:0.4");
   mock.press();
   expect(mock.play).toHaveBeenCalledWith(track);
 });

@@ -1,4 +1,4 @@
-import { memo, useSyncExternalStore } from "react";
+import { memo, useSyncExternalStore, type ReactNode } from "react";
 import { PixelRatio, StyleSheet, View } from "react-native";
 import { Image, type ImageProps } from "expo-image";
 import { albumArtUrl, trackArtUrl, type TrackSource } from "@music-library/core";
@@ -18,8 +18,10 @@ interface Props {
   fill?: boolean;
   /** Corner radius override; defaults to the theme's small radius. Use 0 when a parent surface does the clipping. */
   radius?: number;
-  /** Blurs the artwork (expo-image `blurRadius`), for a cover used as a colour wash. */
+  /** Blur a backdrop over the parent's colour, leaving it visible while the cover is missing. */
   blurRadius?: number;
+  /** Shown in the centre of the frame when the item has no artwork. */
+  fallback?: ReactNode;
 }
 
 /**
@@ -38,6 +40,7 @@ function CoverArtImpl({
   fill,
   radius,
   blurRadius,
+  fallback,
 }: Props) {
   const theme = useTheme();
   const requestSize = Math.max(1, Math.round(size * PixelRatio.get()));
@@ -64,7 +67,7 @@ function CoverArtImpl({
         frameSize,
         {
           borderRadius: radius ?? theme.radius.sm,
-          backgroundColor: theme.color.bgElev2,
+          backgroundColor: blurRadius ? "transparent" : theme.color.bgElev2,
         },
       ]}
     >
@@ -84,6 +87,8 @@ function CoverArtImpl({
             `${track ? (track.album_id ?? track.id) : album?.id}:${requestSize}${localCover ? ":local" : ""}`
           }
         />
+      ) : fallback ? (
+        <View style={styles.fallback}>{fallback}</View>
       ) : null}
     </View>
   );
@@ -93,6 +98,11 @@ const styles = StyleSheet.create({
   frame: {
     overflow: "hidden",
     borderCurve: "continuous",
+  },
+  fallback: {
+    flex: 1,
+    alignItems: "center",
+    justifyContent: "center",
   },
 });
 
