@@ -359,6 +359,55 @@ func TestSaveBesideAPageComparesWholeFiles(t *testing.T) {
 	}
 }
 
+// A name taken while a download was in flight sends it to the next free
+// name counted from the one asked for, not from the taken name.
+func TestSaveStepsFromTheNameAskedFor(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "Song.mp3")
+	// Save keeps empty files where they are.
+	if err := os.WriteFile(target, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, existing, err := Save(&copyOnRead{path: filepath.Join(dir, "Song-1.mp3"), body: strings.NewReader("ID3 audio")}, target)
+	if err != nil || existing || got != filepath.Join(dir, "Song-2.mp3") {
+		t.Fatalf("Save: got %q existing=%v %v", got, existing, err)
+	}
+	for _, name := range []string{"Song.mp3", "Song-1.mp3"} {
+		if b, err := os.ReadFile(filepath.Join(dir, name)); err != nil || len(b) != 0 {
+			t.Errorf("%s holds %q, %v", name, b, err)
+		}
+	}
+
+	dir = t.TempDir()
+	target = filepath.Join(dir, "Song.mp3")
+	if err := os.WriteFile(target, []byte("taken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err = SaveNew(&copyOnRead{path: filepath.Join(dir, "Song-1.mp3"), content: "other", body: strings.NewReader("ID3 audio")}, target)
+	if err != nil || got != filepath.Join(dir, "Song-2.mp3") {
+		t.Fatalf("SaveNew: got %q %v", got, err)
+	}
+}
+
+func TestInstallBesideStepsFromName(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"Song.mp3", "Song-1.mp3"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("taken"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tmp := filepath.Join(dir, ".Song.mp3.part")
+	if err := os.WriteFile(tmp, []byte("ID3 audio"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Song-1.mp3 was free when it was picked, and taken by the time of the
+	// install.
+	got, err := installBeside(tmp, filepath.Join(dir, "Song-1.mp3"), filepath.Join(dir, "Song.mp3"))
+	if err != nil || got != filepath.Join(dir, "Song-2.mp3") {
+		t.Fatalf("got %q %v", got, err)
+	}
+}
+
 func TestSaveReusesAFileThatAppearsAtTheTargetMidDownload(t *testing.T) {
 	target := filepath.Join(t.TempDir(), "Song.mp3")
 	got, existing, err := Save(&copyOnRead{path: target, content: "ID3 audio", body: strings.NewReader("ID3 audio")}, target)

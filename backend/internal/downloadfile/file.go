@@ -50,12 +50,18 @@ func isReadOnlyDestinationError(err error) bool {
 }
 
 func InstallNoOverwrite(tmpPath, target string) (string, error) {
+	return installBeside(tmpPath, target, target)
+}
+
+// installBeside is InstallNoOverwrite stepping, when target is taken, to the
+// next free "-N" name counted from name, which target was derived from.
+func installBeside(tmpPath, target, name string) (string, error) {
 	for i := 0; i < 10000; i++ {
 		if err := os.Link(tmpPath, target); err == nil {
 			_ = os.Remove(tmpPath)
 			return target, nil
 		} else if os.IsExist(err) {
-			target = nextAvailablePath(target)
+			target = nextAvailablePath(name)
 			continue
 		}
 
@@ -63,7 +69,7 @@ func InstallNoOverwrite(tmpPath, target string) (string, error) {
 		// preserving the same no-overwrite guarantee.
 		out, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 		if os.IsExist(err) {
-			target = nextAvailablePath(target)
+			target = nextAvailablePath(name)
 			continue
 		}
 		if err != nil {
@@ -203,14 +209,11 @@ func save(body io.Reader, target string, reuse bool) (filePath string, existing 
 		// name counts from name, where a later walk looks.
 		byName = false
 	}
-	if pathExists(target) {
-		if byName && reusable(target) {
-			return target, true, nil
-		}
-		target = nextAvailablePath(name)
+	if byName && reusable(target) {
+		return target, true, nil
 	}
-	// InstallNoOverwrite also steps past a file created after the check above.
-	target, err = InstallNoOverwrite(tmpPath, target)
+	// A target taken meanwhile sends the body to the next free name.
+	target, err = installBeside(tmpPath, target, name)
 	return target, false, err
 }
 
