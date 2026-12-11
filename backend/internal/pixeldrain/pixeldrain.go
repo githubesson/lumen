@@ -156,7 +156,9 @@ func ListID(raw string) (id string, item int) {
 
 // IsDirect reports whether raw downloads a pixeldrain file itself, from
 // pixeldrain's API or a mirror (/api/file/{id}), rather than showing a page:
-// the file's (/u/{id}) or the bypass site's (a mirror's bare /{id}).
+// pixeldrain's for the file (/u/{id}) or the bypass site's
+// (pixeldrain.eu.cc/{id}). A cdn host's bare /{id} redirects to its
+// /api/file/{id}, which is what a download records.
 func IsDirect(raw string) bool {
 	u, ok := parse(raw)
 	return ok && FileID(raw) != "" && len(pathParts(u.Path)) == 3

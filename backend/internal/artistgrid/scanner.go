@@ -228,7 +228,7 @@ func (s *Scanner) scanPin(ctx context.Context, pin Pin, summary *ScanSummary) er
 				continue
 			}
 			status, resolvedURL, filePath, trackID, ingestInserted, err := s.downloadOne(
-				ctx, pin, destBase, rec, fallback, sourceURL, trackCtx,
+				ctx, pin, destBase, rec, fallback, sourceURL, trackCtx, outdatedFile(history, sourceURL),
 			)
 			if err != nil {
 				var skipErr downloadfile.SkipError
@@ -357,7 +357,7 @@ func (s *Scanner) previousStillPresent(ctx context.Context, history map[string]D
 			return true
 		}
 	case StatusDownloaded, StatusExisting:
-		if prev.TrackID == nil && sourceurl.RecordOutdated(sourceURL, prev.ResolvedURL) {
+		if sourceurl.RecordOutdated(sourceURL, prev.ResolvedURL) {
 			return false
 		}
 		if pinscan.DownloadPresent(ctx, s.Store.db, prev.FilePath, prev.TrackID) {
@@ -383,6 +383,16 @@ func (s *Scanner) previousStillPresent(ctx context.Context, history map[string]D
 	return false
 }
 
+// outdatedFile is the file an outdated record of sourceURL points at
+// (sourceurl.RecordOutdated), which the link's new download must not reuse:
+// it holds the page saved in place of the file.
+func outdatedFile(history map[string]Download, sourceURL string) string {
+	if prev, ok := history[dbtext.Clean(sourceURL)]; ok && sourceurl.RecordOutdated(sourceURL, prev.ResolvedURL) {
+		return prev.FilePath
+	}
+	return ""
+}
+
 func (s *Scanner) downloadOne(
 	ctx context.Context,
 	pin Pin,
@@ -391,6 +401,7 @@ func (s *Scanner) downloadOne(
 	fallbackName string,
 	sourceURL string,
 	trackCtx TrackContext,
+	replaces string,
 ) (status string, resolvedURL string, filePath string, trackID *uuid.UUID, ingestInserted bool, err error) {
 	resolvedURL, err = s.client().ResolveDownloadURL(ctx, sourceURL)
 	if err != nil {
@@ -429,7 +440,7 @@ func (s *Scanner) downloadOne(
 		return "", resolvedURL, target, nil, false, downloadfile.UnsupportedExtension(target)
 	}
 	var existing bool
-	target, existing, err = downloadfile.Save(resp.Body, target)
+	target, existing, err = downloadfile.SaveReplacing(resp.Body, target, replaces)
 	if err != nil {
 		return "", resolvedURL, target, nil, false, err
 	}

@@ -17,6 +17,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/githubesson/lumen/internal/db"
+	"github.com/githubesson/lumen/internal/downloadfile"
 	"github.com/githubesson/lumen/internal/ingest"
 	"github.com/githubesson/lumen/internal/library"
 	"github.com/githubesson/lumen/internal/sourceurl"
@@ -115,9 +116,13 @@ func TestScanPinDownloadsPixeldrainLinks(t *testing.T) {
 		files[id] = filepath.Join(served, name)
 		writeTestFLAC(t, files[id], "pd-"+id+"-"+sfx, tags...)
 	}
-	files["old1"], files["page1"], files["zip1"] = filepath.Join(served, "old.flac"), filepath.Join(served, "page.flac"), filepath.Join(served, "pack.zip")
+	// The real file behind "Old Page.mp3" has the name the page was saved
+	// under.
+	files["old1"], files["zip1"] = filepath.Join(served, "old.flac"), filepath.Join(served, "pack.zip")
+	files["page1"], files["clip1"] = filepath.Join(served, "Old Page.mp3"), filepath.Join(served, "clip.flac")
 	writeTestFLAC(t, files["old1"], "pd-old1-"+sfx, "TITLE=Old Tag")
 	writeTestFLAC(t, files["page1"], "pd-page1-"+sfx, "TITLE=Page Tag")
+	writeTestFLAC(t, files["clip1"], "pd-clip1-"+sfx, "TITLE=Clip Tag")
 	if err := os.WriteFile(files["zip1"], []byte("PK"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -133,7 +138,8 @@ func TestScanPinDownloadsPixeldrainLinks(t *testing.T) {
 		{"name":"Pics Row","urls":["https://pixeldrain.com/l/pics"]},
 		{"name":"Old Song v1.2","urls":["https://pixeldrain.com/u/old1"]},
 		{"name":"Old Zip v1.2","urls":["https://pixeldrain.com/u/zip1"]},
-		{"name":"Old Page.mp3","urls":["https://pixeldrain.com/u/page1"]}]}}}}`, artist+" Tracker", era)
+		{"name":"Old Page.mp3","urls":["https://pixeldrain.com/u/page1"]},
+		{"name":"Old Clip.flac","urls":["https://pixeldrain.com/u/clip1"]}]}}}}`, artist+" Tracker", era)
 	trackerHTTP := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(tracker)), Request: r}, nil
 	})}
@@ -143,10 +149,6 @@ func TestScanPinDownloadsPixeldrainLinks(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { store.DeletePin(context.Background(), pin.ID) })
-	recordPagesFromBeforeSupport(t, root, func(in DownloadInput) error {
-		in.PinID = pin.ID
-		return store.RecordDownload(ctx, in)
-	})
 	scanner := Scanner{
 		Store:        store,
 		Client:       &Client{HTTP: trackerHTTP, TrackerAPI: "https://tracker.test/get/"},
@@ -155,15 +157,24 @@ func TestScanPinDownloadsPixeldrainLinks(t *testing.T) {
 		FileTimeout:  10 * time.Second,
 		downloadHTTP: &http.Client{Transport: pd},
 	}
+	songs := filepath.Join(root, downloadfile.SanitizeName(era), "Songs")
+	pageTrack := recordPagesFromBeforeSupport(t, songs, func(path string) *uuid.UUID {
+		id, _ := scanner.ingestPath(ctx, path, TrackContext{}, false)
+		return id
+	}, func(in DownloadInput) error {
+		in.PinID = pin.ID
+		return store.RecordDownload(ctx, in)
+	})
 
 	summary, err := scanner.ScanPin(ctx, pin)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if summary.Downloaded != 5 || summary.Skipped != 3 || summary.Failed != 0 {
+	if summary.Downloaded != 6 || summary.Skipped != 3 || summary.Failed != 0 {
 		t.Fatalf("first scan: %+v", summary)
 	}
-	rows, err := pool.Query(ctx, `SELECT t.file_path, t.title, a.title FROM tracks t JOIN albums a ON a.id = t.album_id WHERE starts_with(t.file_path,$1)`, root)
+	// The silent track ingest made of the old page is left alone.
+	rows, err := pool.Query(ctx, `SELECT t.file_path, t.title, a.title FROM tracks t JOIN albums a ON a.id = t.album_id WHERE starts_with(t.file_path,$1) AND t.id <> $2`, root, pageTrack)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -177,11 +188,12 @@ func TestScanPinDownloadsPixeldrainLinks(t *testing.T) {
 	}
 	rows.Close()
 	want := map[string]string{
-		"one.flac":  "Song One / " + era,
-		"two.flac":  "Song Two / " + era,
-		"solo.flac": "Solo Row / " + era,
-		"old.flac":  "Old Song v1.2 / " + era,
-		"page.flac": "Old Page.mp3 / " + era,
+		"one.flac":       "Song One / " + era,
+		"two.flac":       "Song Two / " + era,
+		"solo.flac":      "Solo Row / " + era,
+		"old.flac":       "Old Song v1.2 / " + era,
+		"Old Page-1.mp3": "Old Page.mp3 / " + era,
+		"clip.flac":      "Old Clip.flac / " + era,
 	}
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("tracks = %v, want %v", got, want)
@@ -202,7 +214,7 @@ func TestScanPinDownloadsPixeldrainLinks(t *testing.T) {
 	if pd.reads["era"] != 1 || pd.reads["album"] != 1 {
 		t.Fatalf("list reads in one scan = %v", pd.reads)
 	}
-	if d := history["https://pixeldrain.com/u/page1"]; d.Status != StatusDownloaded || filepath.Base(d.FilePath) != "page.flac" {
+	if d := history["https://pixeldrain.com/u/page1"]; d.Status != StatusDownloaded || d.FilePath != filepath.Join(songs, "Old Page-1.mp3") || d.TrackID == nil || *d.TrackID == pageTrack {
 		t.Fatalf("the saved page's link recorded %+v", d)
 	}
 
@@ -212,46 +224,65 @@ func TestScanPinDownloadsPixeldrainLinks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if summary.Existing != 5 || summary.Skipped != 3 || summary.Downloaded != 0 || summary.Failed != 0 {
+	if summary.Existing != 6 || summary.Skipped != 3 || summary.Downloaded != 0 || summary.Failed != 0 {
 		t.Fatalf("second scan: %+v", summary)
 	}
-	checkOldLinksFetchedOnce(t, pd)
+	checkOldLinksFetchedOnce(t, pd, songs)
 }
 
-// recordPagesFromBeforeSupport records, through record, what scans before
-// pixeldrain support left for three file links: the page fetched in place of
-// the file and named after the row, so "Old Song v1.2" and "Old Zip v1.2"
-// were skipped for the "extension" ".2" and "Old Page.mp3" was saved as a
-// file that never became a track.
-func recordPagesFromBeforeSupport(t *testing.T, root string, record func(DownloadInput) error) {
+// recordPagesFromBeforeSupport leaves, through ingest and record, what scans
+// before pixeldrain support left in songs for four file links: each fetched
+// the file's page and named it after the row. "Old Song v1.2" and "Old Zip
+// v1.2" were skipped for the "extension" ".2"; "Old Page.mp3" was saved and
+// ingested into a silent track, whose id it returns; "Old Clip.flac" was
+// saved too, but ingest refused it.
+func recordPagesFromBeforeSupport(t *testing.T, songs string, ingest func(path string) *uuid.UUID, record func(DownloadInput) error) uuid.UUID {
 	t.Helper()
-	stale := filepath.Join(root, "stale")
-	if err := os.MkdirAll(stale, 0o755); err != nil {
+	if err := os.MkdirAll(songs, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	page := filepath.Join(stale, "Old Page.mp3")
-	if err := os.WriteFile(page, []byte("<!doctype html><title>pixeldrain</title>"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	// About the size of pixeldrain's real page, since the tag reader can't
+	// read a much shorter file, and unique to the test: ingest folds files
+	// with the same bytes into one track across the whole database.
+	page := []byte("<!doctype html><title>pixeldrain " + songs + "</title>" + strings.Repeat("<p>file viewer</p>\n", 200))
+	var pageTrack uuid.UUID
 	for _, in := range []DownloadInput{
-		{SourceURL: "https://pixeldrain.com/u/old1", Status: StatusSkipped, Error: `unsupported file extension ".2"`},
-		{SourceURL: "https://pixeldrain.com/u/zip1", Status: StatusSkipped, Error: `unsupported file extension ".2"`},
-		{SourceURL: "https://pixeldrain.com/u/page1", Status: StatusDownloaded, FilePath: page},
+		{SourceURL: "https://pixeldrain.com/u/old1", Status: StatusSkipped, Error: `unsupported file extension ".2"`, FilePath: filepath.Join(songs, "Old Song v1.2")},
+		{SourceURL: "https://pixeldrain.com/u/zip1", Status: StatusSkipped, Error: `unsupported file extension ".2"`, FilePath: filepath.Join(songs, "Old Zip v1.2")},
+		{SourceURL: "https://pixeldrain.com/u/page1", Status: StatusDownloaded, FilePath: filepath.Join(songs, "Old Page.mp3")},
+		{SourceURL: "https://pixeldrain.com/u/clip1", Status: StatusDownloaded, FilePath: filepath.Join(songs, "Old Clip.flac")},
 	} {
+		if in.Status == StatusDownloaded {
+			if err := os.WriteFile(in.FilePath, page, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			in.TrackID = ingest(in.FilePath)
+		}
+		if filepath.Ext(in.FilePath) == ".mp3" {
+			if in.TrackID == nil {
+				t.Fatal("ingest refused a page saved as .mp3, which the old scans relied on")
+			}
+			pageTrack = *in.TrackID
+		}
 		in.ResolvedURL = in.SourceURL
 		if err := record(in); err != nil {
 			t.Fatal(err)
 		}
 	}
+	return pageTrack
 }
 
 // checkOldLinksFetchedOnce checks that the links recordPagesFromBeforeSupport
-// left were each fetched by the first scan only.
-func checkOldLinksFetchedOnce(t *testing.T, pd *fakePixeldrain) {
+// left were each fetched by the first scan only, and that the page it saved
+// is still there: the real file lands beside it.
+func checkOldLinksFetchedOnce(t *testing.T, pd *fakePixeldrain, songs string) {
 	t.Helper()
-	for _, id := range []string{"old1", "zip1", "page1"} {
+	for _, id := range []string{"old1", "zip1", "page1", "clip1"} {
 		if pd.reads[id] != 1 {
 			t.Errorf("%s fetched %d times over two scans, want once", id, pd.reads[id])
 		}
+	}
+	if b, err := os.ReadFile(filepath.Join(songs, "Old Page.mp3")); err != nil || !strings.HasPrefix(string(b), "<!doctype html>") {
+		t.Errorf("the old page file holds %.20q, %v", b, err)
 	}
 }

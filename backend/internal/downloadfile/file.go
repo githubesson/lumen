@@ -157,6 +157,17 @@ func SaveNew(body io.Reader, target string) (string, error) {
 	return path, err
 }
 
+// SaveReplacing is Save for a download that replaces an outdated one saved at
+// replaced, which holds something else: a file there is never reused, and
+// the body goes to a free "-N" name beside it instead.
+func SaveReplacing(body io.Reader, target, replaced string) (filePath string, existing bool, err error) {
+	if replaced != "" && filepath.Clean(target) == filepath.Clean(replaced) {
+		filePath, err = SaveNew(body, target)
+		return filePath, false, err
+	}
+	return Save(body, target)
+}
+
 func save(body io.Reader, target string, reuse bool) (filePath string, existing bool, err error) {
 	if reuse && NonEmpty(target) {
 		return target, true, nil

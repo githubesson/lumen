@@ -58,6 +58,7 @@ func TestDownloadOneSkipsUnsupportedExtensionBeforeWriting(t *testing.T) {
 		"fallback",
 		srv.URL,
 		TrackContext{Album: "era", Genre: "category"},
+		"",
 	)
 	if status != "" {
 		t.Fatalf("expected no download status, got %q", status)
@@ -215,6 +216,7 @@ func TestDownloadOneRejectsLoopbackByDefaultBeforeRequest(t *testing.T) {
 		"fallback.mp3",
 		srv.URL,
 		TrackContext{Album: "era", Genre: "category"},
+		"",
 	)
 	if status != "" || filePath != "" {
 		t.Fatalf("expected no status/path, got status=%q path=%q", status, filePath)
@@ -251,6 +253,7 @@ func TestDownloadOneRedactsNon2xxResponseBody(t *testing.T) {
 		"fallback.mp3",
 		srv.URL,
 		TrackContext{Album: "era", Genre: "category"},
+		"",
 	)
 	if err == nil {
 		t.Fatal("expected non-2xx download to fail")
@@ -274,6 +277,7 @@ func TestDownloadOneFetchesPixeldrainThroughAMirror(t *testing.T) {
 		"fallback",
 		"https://pixeldrain.com/u/AXCPM2gM",
 		TrackContext{Album: "era", Genre: "category"},
+		"",
 	)
 	checkPixeldrainDownload(t, status, resolved, filePath, err)
 }

@@ -178,10 +178,11 @@ func filesOf(rawURL string, urls []string) []Link {
 // scanned before pixeldrain support fetched the file's page, not the file,
 // and named it after the tracker row: a row like "Song (prod. X)" was
 // skipped for the extension ". X)", however final that reads
-// (downloadfile.SkipFinal), and one like "Song.mp3" saved the page as a file
-// that never became a track.
+// (downloadfile.SkipFinal), and one like "Song.mp3" had the page saved under
+// that name, which ingest may even have made a silent track of. Only a
+// record whose download URL is itself a pixeldrain page counts.
 func RecordOutdated(sourceURL, resolvedURL string) bool {
-	return pixeldrain.FileID(sourceURL) != "" && !pixeldrain.IsDirect(resolvedURL)
+	return pixeldrain.FileID(sourceURL) != "" && pixeldrain.FileID(resolvedURL) != "" && !pixeldrain.IsDirect(resolvedURL)
 }
 
 // Do sends a download request for a URL Resolve returned, through the

@@ -138,7 +138,9 @@ func TestRecordOutdated(t *testing.T) {
 	}{
 		// Scanned before pixeldrain support: the page, named after the row.
 		{"https://pixeldrain.com/u/AXCPM2gM", "https://pixeldrain.com/u/AXCPM2gM", true},
-		{"https://pixeldrain.com/u/AXCPM2gM", "", true},
+		// Not a pixeldrain page: nothing says the record describes one.
+		{"https://pixeldrain.com/u/AXCPM2gM", "", false},
+		{"https://pixeldrain.com/u/AXCPM2gM", "https://files.test/song.mp3", false},
 		// Scanned since: the file itself, from a mirror or pixeldrain.
 		{"https://pixeldrain.com/u/AXCPM2gM", "https://pixeldrain.com/api/file/AXCPM2gM", false},
 		{"https://pixeldrain.com/u/AXCPM2gM", "https://cdn20.pixeldrain.eu.cc/api/file/AXCPM2gM", false},
