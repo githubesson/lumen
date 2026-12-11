@@ -135,7 +135,8 @@ func (e *Expander) expandPixeldrainList(ctx context.Context, rawURL string) ([]L
 			}
 			return []Link{{URL: pixeldrain.FileURL(f.ID)}}, nil
 		}
-		return nil, fmt.Errorf("pixeldrain list %s has no item %d", id, item)
+		// The list changed since the link was made; it may change back.
+		return []Link{{URL: rawURL, Skip: fmt.Sprintf("pixeldrain list has no item %d", item)}}, nil
 	}
 	urls := make([]string, 0, len(list.Files))
 	for _, f := range list.Files {
@@ -169,6 +170,16 @@ func filesOf(rawURL string, urls []string) []Link {
 		out[i] = Link{URL: u, OneOfMany: len(urls) > 1}
 	}
 	return out
+}
+
+// SkipOutdated reports whether a skip recorded for sourceURL, whose download
+// then resolved to resolvedURL, predates how the link is resolved now, so it
+// deserves another look however final its reason (downloadfile.SkipFinal).
+// A pixeldrain file link scanned before pixeldrain support fetched the
+// file's page, not the file, and named it after the tracker row, so a row
+// like "Song (prod. X)" was skipped for the extension ". X)".
+func SkipOutdated(sourceURL, resolvedURL string) bool {
+	return pixeldrain.FileID(sourceURL) != "" && !pixeldrain.IsDirect(resolvedURL)
 }
 
 // Do sends a download request for a URL Resolve returned, through the

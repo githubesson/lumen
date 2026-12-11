@@ -352,7 +352,7 @@ func (s *Scanner) previousStillPresent(ctx context.Context, history map[string]D
 	}
 	switch prev.Status {
 	case StatusSkipped:
-		if downloadfile.SkipFinal(prev.Error, ingest.IsSupported) {
+		if downloadfile.SkipFinal(prev.Error, ingest.IsSupported) && !sourceurl.SkipOutdated(sourceURL, prev.ResolvedURL) {
 			summary.Skipped++
 			return true
 		}

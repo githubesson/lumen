@@ -73,7 +73,9 @@ func (f *fakePixeldrain) RoundTrip(r *http.Request) (*http.Response, error) {
 // its audio files, which keep their own titles but join the row's era; a link
 // to one list item takes the row's title; an item that isn't audio and a list
 // without audio are recorded as skips; and one scan reads each list once,
-// however many rows link it.
+// however many rows link it. When the rows move to another era, the next scan
+// moves the files there and they still keep their own titles; when only the
+// list's row is renamed, its files' tags are left alone.
 func TestScanPinDownloadsPixeldrainLinks(t *testing.T) {
 	url := os.Getenv("LUMEN_REVIEW_TEST_DATABASE_URL")
 	if url == "" {
@@ -92,11 +94,11 @@ func TestScanPinDownloadsPixeldrainLinks(t *testing.T) {
 	store := NewStore(pool)
 	root := t.TempDir()
 	sfx := uuid.NewString()[:8]
-	artist, era := "PD Artist "+sfx, "PD Era "+sfx
+	artist, era, era2, mine := "PD Artist "+sfx, "PD Era "+sfx, "PD Era Two "+sfx, "PD Mine "+sfx
 	t.Cleanup(func() {
 		bg := context.Background()
 		pool.Exec(bg, `DELETE FROM tracks WHERE starts_with(file_path,$1)`, root)
-		pool.Exec(bg, `DELETE FROM albums a WHERE title = $1 AND NOT EXISTS(SELECT 1 FROM tracks t WHERE t.album_id=a.id)`, era)
+		pool.Exec(bg, `DELETE FROM albums a WHERE title = ANY($1) AND NOT EXISTS(SELECT 1 FROM tracks t WHERE t.album_id=a.id)`, []string{era, era2, mine})
 		pool.Exec(bg, `DELETE FROM artists WHERE name = $1`, artist)
 	})
 
@@ -116,14 +118,16 @@ func TestScanPinDownloadsPixeldrainLinks(t *testing.T) {
 		"era":   `{"files":[{"id":"x1","name":"solo.flac"},{"id":"x2","name":"art.jpg"}]}`,
 		"pics":  `{"files":[{"id":"p1","name":"front.jpg"}]}`,
 	}}
-	entries := fmt.Sprintf(`{"items":[
-		{"id":1,"tracker_id":7,"name":"Album Row","era":%[1]q,"type":"Unreleased","links":["https://pixeldrain.com/l/album"]},
+	entries := func(era, albumRow string) string {
+		return fmt.Sprintf(`{"items":[
+		{"id":1,"tracker_id":7,"name":%[2]q,"era":%[1]q,"type":"Unreleased","links":["https://pixeldrain.com/l/album"]},
 		{"id":2,"tracker_id":7,"name":"Solo Row","era":%[1]q,"type":"Unreleased","links":["https://pixeldrain.com/l/era#item=0"]},
 		{"id":3,"tracker_id":7,"name":"Art Row","era":%[1]q,"type":"Unreleased","links":["https://pixeldrain.com/l/era#item=1"]},
-		{"id":4,"tracker_id":7,"name":"Pics Row","era":%[1]q,"type":"Unreleased","links":["https://pixeldrain.com/l/pics"]}],"total":4}`, era)
+		{"id":4,"tracker_id":7,"name":"Pics Row","era":%[1]q,"type":"Unreleased","links":["https://pixeldrain.com/l/pics"]}],"total":4}`, era, albumRow)
+	}
 	api := map[string]string{
 		"/api/v1/trackers/7":         fmt.Sprintf(`{"id":7,"tracker_name":%q}`, artist+" Tracker"),
-		"/api/v1/trackers/7/entries": entries,
+		"/api/v1/trackers/7/entries": entries(era, "Album Row"),
 		"/api/v1/trackers/7/eras":    `{"items":[],"total":0}`,
 	}
 	trackerHTTP := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
@@ -155,27 +159,31 @@ func TestScanPinDownloadsPixeldrainLinks(t *testing.T) {
 	if summary.Downloaded != 3 || summary.Skipped != 2 || summary.Failed != 0 {
 		t.Fatalf("first scan: %+v", summary)
 	}
-	rows, err := pool.Query(ctx, `SELECT t.file_path, t.title, a.title FROM tracks t JOIN albums a ON a.id = t.album_id WHERE starts_with(t.file_path,$1)`, root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got := map[string]string{}
-	for rows.Next() {
-		var file, title, album string
-		if err := rows.Scan(&file, &title, &album); err != nil {
+	checkTracks := func(era string) {
+		t.Helper()
+		rows, err := pool.Query(ctx, `SELECT t.file_path, t.title, a.title FROM tracks t JOIN albums a ON a.id = t.album_id WHERE starts_with(t.file_path,$1)`, root)
+		if err != nil {
 			t.Fatal(err)
 		}
-		got[filepath.Base(file)] = title + " / " + album
+		defer rows.Close()
+		got := map[string]string{}
+		for rows.Next() {
+			var file, title, album string
+			if err := rows.Scan(&file, &title, &album); err != nil {
+				t.Fatal(err)
+			}
+			got[filepath.Base(file)] = title + " / " + album
+		}
+		want := map[string]string{
+			"one.flac":  "Song One / " + era,
+			"two.flac":  "Song Two / " + era,
+			"solo.flac": "Solo Row / " + era,
+		}
+		if fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Fatalf("tracks = %v, want %v", got, want)
+		}
 	}
-	rows.Close()
-	want := map[string]string{
-		"one.flac":  "Song One / " + era,
-		"two.flac":  "Song Two / " + era,
-		"solo.flac": "Solo Row / " + era,
-	}
-	if fmt.Sprint(got) != fmt.Sprint(want) {
-		t.Fatalf("tracks = %v, want %v", got, want)
-	}
+	checkTracks(era)
 	history, err := store.downloadsBySource(ctx, pin.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -192,14 +200,36 @@ func TestScanPinDownloadsPixeldrainLinks(t *testing.T) {
 		t.Fatalf("list reads in one scan = %v", pd.reads)
 	}
 
-	// The next scan finds the files in place; the jpg item stays skipped
-	// without a download, and the list without audio is checked again.
+	// The next scan, after the rows moved to another era, finds the files in
+	// place and moves them along; the jpg item stays skipped without a
+	// download, and the list without audio is checked again.
+	api["/api/v1/trackers/7/entries"] = entries(era2, "Album Row")
 	summary, err = scanner.ScanPin(ctx, pin)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if summary.Existing != 3 || summary.Skipped != 2 || summary.Downloaded != 0 || summary.Failed != 0 {
 		t.Fatalf("second scan: %+v", summary)
+	}
+	checkTracks(era2)
+
+	// One of the list's files moved to another album in Lumen. The row's
+	// title, the only thing renaming it changes, was never applied to the
+	// list's files, so the next scan leaves their tags alone.
+	var oneID uuid.UUID
+	if err := pool.QueryRow(ctx, `SELECT id FROM tracks WHERE starts_with(file_path,$1) AND file_path LIKE '%/one.flac'`, root).Scan(&oneID); err != nil {
+		t.Fatal(err)
+	}
+	if err := lib.UpdateTrack(ctx, oneID, library.TrackPatch{AlbumTitle: &mine}); err != nil {
+		t.Fatal(err)
+	}
+	api["/api/v1/trackers/7/entries"] = entries(era2, "Album Row Renamed")
+	if summary, err = scanner.ScanPin(ctx, pin); err != nil || summary.Existing != 3 || summary.Failed != 0 {
+		t.Fatalf("third scan: %+v, %v", summary, err)
+	}
+	var album string
+	if err := pool.QueryRow(ctx, `SELECT a.title FROM tracks t JOIN albums a ON a.id = t.album_id WHERE t.id = $1`, oneID).Scan(&album); err != nil || album != mine {
+		t.Fatalf("one.flac album = %q, %v, want %q", album, err, mine)
 	}
 }
 

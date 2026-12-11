@@ -496,7 +496,7 @@ func (s *Scanner) previousStillPresent(ctx context.Context, run *scanRun, source
 	}
 	switch prev.Status {
 	case StatusSkipped:
-		if downloadfile.SkipFinal(prev.Error, ingest.IsSupported) {
+		if downloadfile.SkipFinal(prev.Error, ingest.IsSupported) && !sourceurl.SkipOutdated(sourceURL, prev.ResolvedURL) {
 			run.summary.Skipped++
 			return true
 		}
@@ -541,7 +541,7 @@ func (s *Scanner) refreshTrackerMetadata(ctx context.Context, run *scanRun, prev
 		return
 	}
 	run.settled[prev.SourceURL] = true
-	tagsChanged, differs := compareEntryMetadata(prev.Metadata, metadata)
+	tagsChanged, differs := compareEntryMetadata(prev.Metadata, metadata, trackCtx.OneOfMany)
 	switch {
 	case tagsChanged:
 		applied, err := s.applyTrackerMetadataForFile(ctx, prev.TrackID, prev.FilePath, trackCtx)
@@ -579,8 +579,9 @@ var appliedMetadataKeys = []string{"title", "era", "primary_artist", "featured",
 // compareEntryMetadata compares the metadata recorded with an earlier download
 // against this scan's. tagsChanged means an applied tag differs; a key the
 // record lacks, written before the key existed, doesn't count. differs means
-// the record is out of date at all.
-func compareEntryMetadata(prev, next json.RawMessage) (tagsChanged, differs bool) {
+// the record is out of date at all. With oneOfMany the title doesn't count:
+// it isn't applied to a file that is one of several its link stood for.
+func compareEntryMetadata(prev, next json.RawMessage, oneOfMany bool) (tagsChanged, differs bool) {
 	var old, cur map[string]any
 	if json.Unmarshal(prev, &old) != nil || old == nil {
 		return true, true
@@ -589,6 +590,9 @@ func compareEntryMetadata(prev, next json.RawMessage) (tagsChanged, differs bool
 		return false, false
 	}
 	for _, key := range appliedMetadataKeys {
+		if oneOfMany && key == "title" {
+			continue
+		}
 		if v, ok := old[key]; ok && !reflect.DeepEqual(v, cur[key]) {
 			return true, true
 		}

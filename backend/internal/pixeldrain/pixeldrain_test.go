@@ -40,6 +40,22 @@ func TestFileID(t *testing.T) {
 	}
 }
 
+func TestIsDirect(t *testing.T) {
+	for raw, want := range map[string]bool{
+		"https://pixeldrain.com/api/file/AXCPM2gM":         true,
+		"https://cdn20.pixeldrain.eu.cc/api/file/AXCPM2gM": true,
+		"https://cdn.pixeldrain.eu.cc/AXCPM2gM":            true,
+		"https://pixeldrain.com/u/AXCPM2gM":                false,
+		"https://pixeldrain.com/l/ezRuCtHM":                false,
+		"https://files.test/api/file/AXCPM2gM":             false,
+		"":                                                 false,
+	} {
+		if got := IsDirect(raw); got != want {
+			t.Errorf("IsDirect(%q) = %v", raw, got)
+		}
+	}
+}
+
 func TestListID(t *testing.T) {
 	for _, tc := range []struct {
 		raw  string
@@ -421,6 +437,10 @@ func TestDoReturnsPixeldrainsErrorWhenEverythingFails(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "pixeldrain.com is down") || len(*asked) != mirrorTries+1 {
 		t.Fatalf("got %v after %v", err, *asked)
 	}
+	// Pixeldrain failing too puts the fault on our side, not the mirrors'.
+	if mirrorsPaused() {
+		t.Fatal("mirrors paused though pixeldrain didn't answer either")
+	}
 }
 
 func TestDoStopsWhenTheContextEndsLaterInTheLoop(t *testing.T) {
@@ -443,6 +463,9 @@ func TestDoStopsWhenTheContextEndsLaterInTheLoop(t *testing.T) {
 
 func TestDoPausesMirrorsWhenNoneAnswers(t *testing.T) {
 	pinStart(t, 0)
+	prev := mirrorPause
+	mirrorPause = 50 * time.Millisecond
+	t.Cleanup(func() { mirrorPause = prev })
 	down := func(r *http.Request) (*http.Response, error) { return nil, errors.New("connection refused") }
 	client, asked := fakeHosts(t, map[string]func(*http.Request) (*http.Response, error){
 		"cdn18.pixeldrain.eu.cc": down,
@@ -461,7 +484,7 @@ func TestDoPausesMirrorsWhenNoneAnswers(t *testing.T) {
 	if len(*asked) != mirrorTries+2 || (*asked)[mirrorTries+1] != "https://pixeldrain.com/api/file/AXCPM2gM" {
 		t.Fatalf("asked %v", *asked)
 	}
-	unpauseMirrors()
+	time.Sleep(2 * mirrorPause)
 	*asked = nil
 	if resp, err := Do(client, get(t, context.Background(), "https://pixeldrain.com/u/AXCPM2gM")); err == nil {
 		resp.Body.Close()

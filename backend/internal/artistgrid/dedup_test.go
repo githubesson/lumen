@@ -326,4 +326,24 @@ func TestRecordedSkipFinality(t *testing.T) {
 			t.Errorf("%q: settled=%v skipped=%d, want final=%v", reason, got, summary.Skipped, final)
 		}
 	}
+	// A skip recorded before pixeldrain support, when the page was fetched
+	// and named after a row like "Song (prod. Metro)", gets another look; one
+	// whose file came from a mirror stays settled.
+	for link, want := range map[[2]string]bool{
+		{"https://pixeldrain.com/u/old1", "https://pixeldrain.com/u/old1"}:                false,
+		{"https://pixeldrain.com/u/new1", "https://cdn20.pixeldrain.eu.cc/api/file/new1"}: true,
+	} {
+		reason := `unsupported file extension ". Metro)"`
+		if err := store.RecordDownload(ctx, DownloadInput{PinID: pin.ID, SourceURL: link[0], ResolvedURL: link[1], Status: StatusSkipped, Error: reason}); err != nil {
+			t.Fatal(err)
+		}
+		history, err := store.downloadsBySource(ctx, pin.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var summary ScanSummary
+		if got := scanner.previousStillPresent(ctx, history, pin.ID, link[0], &summary); got != want {
+			t.Errorf("%s resolved to %s: settled=%v, want %v", link[0], link[1], got, want)
+		}
+	}
 }

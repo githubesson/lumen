@@ -71,9 +71,10 @@ var mirrorHeaderTimeout = 30 * time.Second
 var errMirrorSlow = errors.New("pixeldrain mirror did not answer in time")
 
 // mirrorPause is how long downloads go straight to pixeldrain after none of
-// one download's mirrors answered at all (each stalled or failed to connect).
-// Every mirror fronts the same worker, so until it is back each further file
-// would only wait out the same timeouts first. Tests lower it.
+// one download's mirrors answered at all (each stalled or failed to connect)
+// while pixeldrain did. Every mirror fronts the same worker, so until it is
+// back each further file would only wait out the same timeouts first. Tests
+// lower it.
 var mirrorPause = 10 * time.Minute
 
 var mirrorsDown struct {
@@ -153,6 +154,17 @@ func ListID(raw string) (id string, item int) {
 	return id, item
 }
 
+// IsDirect reports whether raw downloads a pixeldrain file itself, from
+// pixeldrain's API or a mirror, rather than showing the file's page.
+func IsDirect(raw string) bool {
+	u, ok := parse(raw)
+	if !ok || FileID(raw) == "" {
+		return false
+	}
+	parts := pathParts(u.Path)
+	return len(parts) != 2 || parts[0] != "u"
+}
+
 // IsListURL reports whether raw points to a pixeldrain list.
 func IsListURL(raw string) bool {
 	id, _ := ListID(raw)
@@ -194,48 +206,53 @@ func mirrors(n int) []int {
 // that isn't pixeldrain's file response. Any other 4xx is about the file, so
 // it skips straight to pixeldrain. Pixeldrain has the final say: its response
 // comes back with any status, for the caller's usual status check. When no
-// mirror answered at all, the next mirrorPause of downloads skip them. Any
-// other request is client.Do(req).
+// mirror answered at all but pixeldrain did, so the fault is the mirrors' and
+// not our network's, the next mirrorPause of downloads skip them. Any other
+// request is client.Do(req).
 func Do(client *http.Client, req *http.Request) (*http.Response, error) {
 	id := FileID(req.URL.String())
 	if id == "" || (req.Method != "" && req.Method != http.MethodGet) {
 		return client.Do(req)
 	}
+	mirrorsSilent := false
 	if !mirrorsPaused() {
-		if resp, err := fromMirrors(client, req, id); resp != nil || err != nil {
+		resp, answered, err := fromMirrors(client, req, id)
+		if resp != nil || err != nil {
 			return resp, err
 		}
+		mirrorsSilent = !answered
 	}
-	return client.Do(withURL(req, DownloadURL(id)))
+	resp, err := client.Do(withURL(req, DownloadURL(id)))
+	if mirrorsSilent && err == nil {
+		pauseMirrors()
+	}
+	return resp, err
 }
 
 // fromMirrors returns a mirror's file response, or the error once the
-// caller's context ended, or nil, nil to go on to pixeldrain.
-func fromMirrors(client *http.Client, req *http.Request, id string) (*http.Response, error) {
-	answered := false
+// caller's context ended, or no response to go on to pixeldrain. answered
+// reports whether any mirror gave an HTTP response at all.
+func fromMirrors(client *http.Client, req *http.Request, id string) (resp *http.Response, answered bool, err error) {
 	for _, n := range mirrors(mirrorTries) {
 		resp, err := tryMirror(client, withURL(req, mirrorURL(n, id)))
 		if err != nil {
 			if req.Context().Err() != nil {
-				return nil, err
+				return nil, answered, err
 			}
 			continue
 		}
 		answered = true
 		switch code := resp.StatusCode; {
 		case code >= 200 && code < 300 && resp.Header.Get("Content-Disposition") != "":
-			return resp, nil
+			return resp, true, nil
 		case code >= 400 && code < 500 && code != http.StatusForbidden &&
 			code != http.StatusRequestTimeout && code != http.StatusTooManyRequests:
 			discard(resp)
-			return nil, nil
+			return nil, true, nil
 		}
 		discard(resp)
 	}
-	if !answered {
-		pauseMirrors()
-	}
-	return nil, nil
+	return nil, answered, nil
 }
 
 // tryMirror is client.Do(req), giving up on a mirror that hasn't answered
