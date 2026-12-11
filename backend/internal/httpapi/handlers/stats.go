@@ -193,12 +193,8 @@ func (h *Stats) GeneratePlaylist(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	p, err := h.Playlists.Create(r.Context(), u.ID, req.Name, "", playlists.VisibilityPrivate)
+	p, err := h.Playlists.CreateWithTracks(r.Context(), u.ID, req.Name, ids)
 	if err != nil {
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
-	}
-	if err := h.Playlists.AddTracks(r.Context(), p.ID, ids, u.ID); err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}

@@ -7,7 +7,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/githubesson/lumen/internal/dbtext"
@@ -82,16 +81,35 @@ type Store struct{ db *pgxpool.Pool }
 func NewStore(db *pgxpool.Pool) *Store { return &Store{db: db} }
 
 func (s *Store) Create(ctx context.Context, ownerID uuid.UUID, name, description string, visibility Visibility) (*Playlist, error) {
+	return s.create(ctx, ownerID, name, description, visibility, nil)
+}
+
+// CreateWithTracks creates a private playlist and its initial entries
+// atomically. No separate playlist lock or tail lookup is needed.
+func (s *Store) CreateWithTracks(ctx context.Context, ownerID uuid.UUID, name string, ids []uuid.UUID) (*Playlist, error) {
+	return s.create(ctx, ownerID, name, "", VisibilityPrivate, ids)
+}
+
+func (s *Store) create(ctx context.Context, ownerID uuid.UUID, name, description string, visibility Visibility, ids []uuid.UUID) (*Playlist, error) {
 	if visibility == "" {
 		visibility = VisibilityPrivate
 	}
 	p := &Playlist{}
-	err := s.db.QueryRow(ctx, `
+	const insert = `
 		INSERT INTO playlists (owner_id, name, description, visibility)
 		VALUES ($1, $2, NULLIF($3, ''), $4)
-		RETURNING id, owner_id, name, COALESCE(description, ''), visibility, is_smart, tidal_auto_download, COALESCE(cover_art_path, ''), created_at, updated_at`,
-		ownerID, name, description, visibility,
-	).Scan(&p.ID, &p.OwnerID, &p.Name, &p.Description, &p.Visibility, &p.IsSmart, &p.TIDALAutoDownload, &p.CoverArtPath, &p.CreatedAt, &p.UpdatedAt)
+		RETURNING id, owner_id, name, COALESCE(description, ''), visibility, is_smart, tidal_auto_download, COALESCE(cover_art_path, ''), created_at, updated_at`
+	query := insert
+	args := []any{ownerID, name, description, visibility}
+	if len(ids) > 0 {
+		query = `WITH created AS (` + insert + `), entries AS (
+			INSERT INTO playlist_tracks (playlist_id, position, track_id, added_by)
+			SELECT c.id, t.ord - 1, t.id, c.owner_id
+			FROM created c CROSS JOIN unnest($5::uuid[]) WITH ORDINALITY AS t(id, ord)
+		) SELECT * FROM created`
+		args = append(args, ids)
+	}
+	err := s.db.QueryRow(ctx, query, args...).Scan(&p.ID, &p.OwnerID, &p.Name, &p.Description, &p.Visibility, &p.IsSmart, &p.TIDALAutoDownload, &p.CoverArtPath, &p.CreatedAt, &p.UpdatedAt)
 	if err != nil {
 		// Never hand back a half-scanned row alongside an error, matching
 		// library.Store.GetTrack.
@@ -137,14 +155,48 @@ type PlaylistCover struct {
 	CoverURL string // remote art for tracks without a local cover
 }
 
+const effectiveRole = `CASE WHEN p.owner_id = $1 THEN 'owner' ELSE COALESCE(pc.role, '') END`
+const acceptedCollaborator = `
+		LEFT JOIN playlist_collaborators pc
+		  ON pc.playlist_id = p.id
+		 AND pc.user_id = $1
+		 AND pc.status = 'accepted'
+		 AND p.visibility = 'collaborative'`
+
+// GetForUser checks visibility and reads the playlist in the same snapshot.
+func (s *Store) GetForUser(ctx context.Context, id, userID uuid.UUID) (*PlaylistForUser, error) {
+	var p PlaylistForUser
+	err := s.db.QueryRow(ctx, `
+		SELECT p.id, p.owner_id, p.name, COALESCE(p.description, ''), p.visibility,
+		       p.is_smart, p.tidal_auto_download, COALESCE(p.cover_art_path, ''),
+		       p.created_at, p.updated_at, `+effectiveRole+`
+		FROM playlists p `+acceptedCollaborator+`
+		WHERE p.id = $2 AND (p.owner_id = $1 OR pc.user_id IS NOT NULL)`, userID, id,
+	).Scan(&p.ID, &p.OwnerID, &p.Name, &p.Description, &p.Visibility, &p.IsSmart,
+		&p.TIDALAutoDownload, &p.CoverArtPath, &p.CreatedAt, &p.UpdatedAt, &p.EffectiveRole)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &p, nil
+}
+
 // ListForUser returns playlists and roles for the user who owns them or is an accepted collaborator on.
 // Private playlists are owner-only; collaborator access only applies while the
 // playlist is collaborative. With containing set, each row also says whether
 // the playlist holds that track row (ContainsTrack), in the same query.
 func (s *Store) ListForUser(ctx context.Context, userID uuid.UUID, containing *uuid.UUID) ([]PlaylistForUser, error) {
+	// A visible album at position zero always wins. Probe the primary
+	// key first so that common case avoids ranking the entire playlist.
+	const coverCandidate = `
+		SELECT t.id FROM playlist_tracks pt
+		JOIN tracks t ON t.id = pt.track_id AND t.deleted_at IS NULL
+		WHERE pt.playlist_id = p.id AND (t.owner_id IS NULL OR t.owner_id = $1)`
 	rows, err := s.db.Query(ctx, `
 		SELECT p.id, p.owner_id, p.name, COALESCE(p.description, ''), p.visibility, p.is_smart, p.tidal_auto_download, COALESCE(p.cover_art_path, ''), p.created_at, p.updated_at,
-		       CASE WHEN p.owner_id = $1 THEN 'owner' ELSE pc.role END,
+		       `+effectiveRole+`,
 		       COALESCE(owner.username, ''),
 		       cover.id, cover.album_id, cover.cover_url,
 		       $3::uuid IS NOT NULL AND EXISTS (
@@ -153,18 +205,14 @@ func (s *Store) ListForUser(ctx context.Context, userID uuid.UUID, containing *u
 		       )
 		FROM playlists p
 		LEFT JOIN users owner ON owner.id = p.owner_id
-		LEFT JOIN playlist_collaborators pc
-		  ON pc.playlist_id = p.id
-		 AND pc.user_id = $1
-		 AND pc.status = 'accepted'
-		 AND p.visibility = 'collaborative'
+		`+acceptedCollaborator+`
 		LEFT JOIN LATERAL (
-			SELECT t.id, t.album_id, COALESCE(t.external_meta->>'cover_url', '') AS cover_url
-			FROM playlist_tracks pt
-			JOIN tracks t ON t.id = pt.track_id AND t.deleted_at IS NULL
-			WHERE pt.playlist_id = p.id
-			  AND (t.owner_id IS NULL OR t.owner_id = $1)
-			ORDER BY (t.album_id IS NULL), pt.position
+			SELECT c.id, c.album_id, COALESCE(c.external_meta->>'cover_url', '') AS cover_url
+			FROM tracks c
+			WHERE c.id = COALESCE(
+				(`+coverCandidate+` AND pt.position = 0 AND t.album_id IS NOT NULL),
+				(`+coverCandidate+` ORDER BY (t.album_id IS NULL), pt.position LIMIT 1)
+			)
 			LIMIT 1
 		) cover ON TRUE
 		WHERE p.owner_id = $1 OR pc.user_id IS NOT NULL
@@ -422,37 +470,26 @@ func (s *Store) AddEntries(ctx context.Context, id uuid.UUID, trackIDs []uuid.UU
 	if len(trackIDs) == 0 {
 		return nil
 	}
-	if origins == nil {
-		origins = make([]string, len(trackIDs))
-	}
-	if len(origins) != len(trackIDs) {
+	// Parallel unnest pads a missing origins array with NULLs.
+	if origins != nil && len(origins) != len(trackIDs) {
 		return errors.New("origins must match track ids")
 	}
 	return dbutil.WithTx(ctx, s.db, func(tx pgx.Tx) error {
 		if err := lockPlaylist(ctx, tx, id); err != nil {
 			return err
 		}
-		var maxPos int
-		if err := tx.QueryRow(ctx, `
-			SELECT COALESCE(MAX(position), -1) FROM playlist_tracks WHERE playlist_id = $1`, id,
-		).Scan(&maxPos); err != nil {
-			return err
-		}
-		// One statement, not one per track: the playlist row is held under
-		// FOR UPDATE for the whole transaction, so a 1000-id batch issued as
-		// 1000 round-trips blocked every concurrent add/remove/reorder on that
-		// playlist for the duration, and could outlive the request deadline.
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO playlist_tracks (playlist_id, position, track_id, added_by, tidal_origin)
-			SELECT $1, $2 + ord, t.tid, $4, NULLIF(t.origin, '')
-			FROM unnest($3::uuid[], $5::text[]) WITH ORDINALITY AS t(tid, origin, ord)`,
-			id, maxPos, trackIDs, addedBy, origins); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `UPDATE playlists SET updated_at = NOW() WHERE id = $1`, id); err != nil {
-			return err
-		}
-		return nil
+		// Read the tail after acquiring the playlist lock, so a concurrent
+		// append that held the lock first is visible in this snapshot.
+		_, err := tx.Exec(ctx, `
+			WITH tail AS (
+				SELECT COALESCE(MAX(position), -1) AS pos FROM playlist_tracks WHERE playlist_id = $1
+			), appended AS (
+				INSERT INTO playlist_tracks (playlist_id, position, track_id, added_by, tidal_origin)
+				SELECT $1, tail.pos + t.ord, t.tid, $3, NULLIF(t.origin, '')
+				FROM tail CROSS JOIN unnest($2::uuid[], $4::text[]) WITH ORDINALITY AS t(tid, origin, ord)
+			)
+			UPDATE playlists SET updated_at = NOW() WHERE id = $1`, id, trackIDs, addedBy, origins)
+		return err
 	})
 }
 
@@ -500,19 +537,24 @@ func orderedEntries(existing []TrackEntry, trackIDs []uuid.UUID) ([]TrackEntry, 
 		return nil, ErrInvalidOrder
 	}
 
-	byTrack := make(map[uuid.UUID][]TrackEntry, len(existing))
-	for _, entry := range existing {
-		byTrack[entry.TrackID] = append(byTrack[entry.TrackID], entry)
+	// Index occurrences backwards so the head is the oldest occurrence.
+	// One-based indices leave zero for a missing or exhausted track.
+	head := make(map[uuid.UUID]int, len(existing))
+	next := make([]int, len(existing))
+	for i := len(existing) - 1; i >= 0; i-- {
+		id := existing[i].TrackID
+		next[i] = head[id]
+		head[id] = i + 1
 	}
 
-	ordered := make([]TrackEntry, 0, len(trackIDs))
-	for _, trackID := range trackIDs {
-		occurrences := byTrack[trackID]
-		if len(occurrences) == 0 {
+	ordered := make([]TrackEntry, len(trackIDs))
+	for i, id := range trackIDs {
+		n := head[id]
+		if n == 0 {
 			return nil, ErrInvalidOrder
 		}
-		ordered = append(ordered, occurrences[0])
-		byTrack[trackID] = occurrences[1:]
+		ordered[i] = existing[n-1]
+		head[id] = next[n-1]
 	}
 	return ordered, nil
 }
@@ -540,6 +582,8 @@ func mergeVisibleOrder(allEntries []reorderEntry, orderedVisible []TrackEntry) [
 // tracks are pruned because no client can include them in a reorder request.
 func (s *Store) ReplaceOrder(ctx context.Context, id, viewerID uuid.UUID, trackIDs []uuid.UUID) error {
 	return dbutil.WithTx(ctx, s.db, func(tx pgx.Tx) error {
+		// tidal_restore_remote_entries (migration 0020) takes this same lock
+		// so a local soft delete cannot commit between pruning and the snapshot.
 		if err := lockPlaylist(ctx, tx, id); err != nil {
 			return err
 		}
@@ -554,12 +598,10 @@ func (s *Store) ReplaceOrder(ctx context.Context, id, viewerID uuid.UUID, trackI
 
 		// Snapshot all remaining entries. Only the viewer-visible projection is
 		// validated/reordered; hidden personal entries keep their relative slots.
-		var (
-			allEntries     []reorderEntry
-			visibleEntries []TrackEntry
-		)
+		allEntries := make([]reorderEntry, 0, len(trackIDs))
+		visibleEntries := make([]TrackEntry, 0, len(trackIDs))
 		rows, err := tx.Query(ctx, `
-			SELECT pt.position, pt.track_id, pt.added_by, pt.added_at, pt.tidal_origin,
+			SELECT pt.position, pt.track_id,
 			       (t.owner_id IS NULL OR t.owner_id = $2) AS visible
 			FROM playlist_tracks pt
 			JOIN tracks t ON t.id = pt.track_id AND t.deleted_at IS NULL
@@ -570,10 +612,7 @@ func (s *Store) ReplaceOrder(ctx context.Context, id, viewerID uuid.UUID, trackI
 		}
 		for rows.Next() {
 			var entry reorderEntry
-			if err := rows.Scan(
-				&entry.Position, &entry.TrackID, &entry.AddedBy, &entry.AddedAt,
-				&entry.TIDALOrigin, &entry.visible,
-			); err != nil {
+			if err := rows.Scan(&entry.Position, &entry.TrackID, &entry.visible); err != nil {
 				rows.Close()
 				return err
 			}
@@ -594,38 +633,27 @@ func (s *Store) ReplaceOrder(ctx context.Context, id, viewerID uuid.UUID, trackI
 		}
 		allEntries = mergeVisibleOrder(allEntries, orderedVisible)
 
-		if _, err := tx.Exec(ctx, `DELETE FROM playlist_tracks WHERE playlist_id = $1`, id); err != nil {
-			return err
-		}
-		// One statement, not one per entry. Unlike AddTracks the reorder handler
-		// applies no length cap (the payload only has to be a permutation), so a
-		// single drag on a 5000-track playlist issued 5001 statements inside the
-		// locked transaction.
-		trackIDCol := make([]uuid.UUID, len(allEntries))
-		// pgtype.UUID, not *uuid.UUID: uuid.UUID has a value-receiver Value()
-		// method, so pgx routes a []*uuid.UUID through driver.Valuer and panics
-		// on the nil element — and added_by is nullable (ON DELETE SET NULL when
-		// the adding user is removed).
-		addedByCol := make([]pgtype.UUID, len(allEntries))
-		addedAtCol := make([]time.Time, len(allEntries))
-		originCol := make([]pgtype.Text, len(allEntries))
+		// Move only displaced occurrences. The other columns stay on their
+		// original rows, including nullable attribution and TIDAL origins.
+		var from, to []int32
 		for i, entry := range allEntries {
-			if entry.TIDALOrigin != nil {
-				originCol[i] = pgtype.Text{String: *entry.TIDALOrigin, Valid: true}
+			if entry.Position != i {
+				from = append(from, int32(entry.Position))
+				to = append(to, int32(i))
 			}
-			trackIDCol[i] = entry.TrackID
-			if entry.AddedBy != nil {
-				addedByCol[i] = pgtype.UUID{Bytes: *entry.AddedBy, Valid: true}
-			}
-			addedAtCol[i] = entry.AddedAt
 		}
-		if len(allEntries) > 0 {
+		if len(from) > 0 {
+			// As in RemoveTrackAt, use temporary negative positions to avoid
+			// per-row primary key collisions, including swaps with slot zero.
 			if _, err := tx.Exec(ctx, `
-				INSERT INTO playlist_tracks (playlist_id, position, track_id, added_by, added_at, tidal_origin)
-				SELECT $1, t.ord - 1, t.track_id, t.added_by, t.added_at, t.tidal_origin
-				FROM unnest($2::uuid[], $3::uuid[], $4::timestamptz[], $5::text[])
-				     WITH ORDINALITY AS t(track_id, added_by, added_at, tidal_origin, ord)`,
-				id, trackIDCol, addedByCol, addedAtCol, originCol); err != nil {
+				UPDATE playlist_tracks pt SET position = -m.dest - 1
+				FROM unnest($2::int[], $3::int[]) AS m(src, dest)
+				WHERE pt.playlist_id = $1 AND pt.position = m.src`, id, from, to); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `
+				UPDATE playlist_tracks SET position = -position - 1
+				WHERE playlist_id = $1 AND position < 0`, id); err != nil {
 				return err
 			}
 		}
@@ -777,47 +805,34 @@ func (s *Store) PendingInvitesDetailed(ctx context.Context, userID uuid.UUID) ([
 //   - "viewer"  — can view/play only
 //   - ""        — no access
 func (s *Store) EffectiveRole(ctx context.Context, playlistID, userID uuid.UUID) (string, error) {
-	var ownerID uuid.UUID
-	var visibility string
-	err := s.db.QueryRow(ctx, `SELECT owner_id, visibility FROM playlists WHERE id = $1`, playlistID).Scan(&ownerID, &visibility)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return "", ErrNotFound
-		}
-		return "", err
-	}
-	if ownerID == userID {
-		return "owner", nil
-	}
-	if visibility != string(VisibilityCollaborative) {
-		return "", nil
-	}
-	var role, status string
-	err = s.db.QueryRow(ctx, `
-		SELECT role, status FROM playlist_collaborators
-		WHERE playlist_id = $1 AND user_id = $2`, playlistID, userID).Scan(&role, &status)
+	var role string
+	err := s.db.QueryRow(ctx, `
+		SELECT `+effectiveRole+` FROM playlists p `+acceptedCollaborator+`
+		WHERE p.id = $2`, userID, playlistID).Scan(&role)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return "", nil
+		return "", ErrNotFound
 	}
-	if err != nil {
-		return "", err
-	}
-	if status != "accepted" {
-		return "", nil
-	}
-	return role, nil
+	return role, err
 }
 
-// OwnedPlaylists returns id/name pairs for playlists owned by userID.
+// OwnedPlaylist includes the oldest accepted editor, falling back to the
+// oldest accepted viewer. Pending invitations don't count.
 type OwnedPlaylist struct {
-	ID   uuid.UUID
-	Name string
+	ID            uuid.UUID
+	Name          string
+	SuggestedHeir *uuid.UUID
 }
 
 func (s *Store) OwnedPlaylists(ctx context.Context, userID uuid.UUID) ([]OwnedPlaylist, error) {
 	rows, err := s.db.Query(ctx, `
-		SELECT id, name FROM playlists WHERE owner_id = $1
-		ORDER BY created_at ASC LIMIT $2`, userID, maxPlaylistRows)
+		SELECT p.id, p.name, (
+			SELECT pc.user_id FROM playlist_collaborators pc
+			WHERE pc.playlist_id = p.id AND pc.status = 'accepted'
+			ORDER BY CASE pc.role WHEN 'editor' THEN 0 ELSE 1 END, pc.accepted_at
+			LIMIT 1
+		)
+		FROM playlists p WHERE p.owner_id = $1
+		ORDER BY p.created_at ASC LIMIT $2`, userID, maxPlaylistRows)
 	if err != nil {
 		return nil, err
 	}
@@ -825,7 +840,7 @@ func (s *Store) OwnedPlaylists(ctx context.Context, userID uuid.UUID) ([]OwnedPl
 	var out []OwnedPlaylist
 	for rows.Next() {
 		var o OwnedPlaylist
-		if err := rows.Scan(&o.ID, &o.Name); err != nil {
+		if err := rows.Scan(&o.ID, &o.Name, &o.SuggestedHeir); err != nil {
 			return nil, err
 		}
 		out = append(out, o)
@@ -833,32 +848,20 @@ func (s *Store) OwnedPlaylists(ctx context.Context, userID uuid.UUID) ([]OwnedPl
 	return out, rows.Err()
 }
 
-// SuggestedHeir picks the oldest-joined editor on the playlist, then falls
-// back to the oldest-joined viewer. Returns (uuid.Nil, false) if there are
-// no accepted collaborators.
-func (s *Store) SuggestedHeir(ctx context.Context, playlistID uuid.UUID) (uuid.UUID, bool, error) {
-	var uid uuid.UUID
-	err := s.db.QueryRow(ctx, `
-		SELECT user_id FROM playlist_collaborators
-		WHERE playlist_id = $1 AND status = 'accepted'
-		ORDER BY CASE role WHEN 'editor' THEN 0 ELSE 1 END ASC, accepted_at ASC
-		LIMIT 1`, playlistID).Scan(&uid)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return uuid.Nil, false, nil
+// TransferOwnershipTx transfers the locked playlists in the caller's
+// transaction and removes each new owner's own collaborator row.
+func TransferOwnershipTx(ctx context.Context, tx pgx.Tx, playlistIDs, newOwners []uuid.UUID) error {
+	if len(playlistIDs) != len(newOwners) {
+		return errors.New("each playlist requires a new owner")
 	}
-	if err != nil {
-		return uuid.Nil, false, err
-	}
-	return uid, true, nil
-}
-
-// TransferOwnershipTx sets a new owner inside the caller's transaction, for
-// when the handover is one step of something larger (deleting a user). If the
-// new owner is currently a collaborator, their collaborator row is removed.
-func TransferOwnershipTx(ctx context.Context, tx pgx.Tx, playlistID, newOwner uuid.UUID) error {
-	if _, err := tx.Exec(ctx, `UPDATE playlists SET owner_id = $2, updated_at = NOW() WHERE id = $1`, playlistID, newOwner); err != nil {
-		return err
-	}
-	_, err := tx.Exec(ctx, `DELETE FROM playlist_collaborators WHERE playlist_id = $1 AND user_id = $2`, playlistID, newOwner)
+	_, err := tx.Exec(ctx, `
+		WITH moved AS (
+			UPDATE playlists p SET owner_id = m.owner_id, updated_at = NOW()
+			FROM unnest($1::uuid[], $2::uuid[]) AS m(playlist_id, owner_id)
+			WHERE p.id = m.playlist_id
+			RETURNING p.id, p.owner_id
+		)
+		DELETE FROM playlist_collaborators pc USING moved
+		WHERE pc.playlist_id = moved.id AND pc.user_id = moved.owner_id`, playlistIDs, newOwners)
 	return err
 }

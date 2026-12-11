@@ -144,7 +144,13 @@ func TestCachedStreamURLTheMediaHostRefusesIsResolvedAgain(t *testing.T) {
 				if err != nil {
 					t.Fatalf("attempt %d: %v", attempt, err)
 				}
+				// Read to EOF so the segment writer finishes before the next
+				// attempt or the loopback policy is restored.
+				body, err := io.ReadAll(resp.Body)
 				resp.Body.Close()
+				if err != nil || len(body) == 0 {
+					t.Fatalf("attempt %d: body = %q, err = %v", attempt, body, err)
+				}
 				if resp.StatusCode != http.StatusOK {
 					t.Fatalf("attempt %d: status = %d, want 200", attempt, resp.StatusCode)
 				}
