@@ -1,6 +1,7 @@
 package downloadfile
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"os"
@@ -310,6 +311,51 @@ func TestSaveReusesACopyBesideAPageThatAppearsMidDownload(t *testing.T) {
 	}
 	if entries, _ := os.ReadDir(dir); len(entries) != 2 {
 		t.Fatalf("left %d files, want the page and its copy", len(entries))
+	}
+}
+
+func TestSaveBesideAPageKeepsOffAnotherSongThatAppearsMidDownload(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "Song.mp3")
+	if err := os.WriteFile(target, []byte("<!doctype html>"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(dir, "Song-1.mp3")
+	got, existing, err := Save(&copyOnRead{path: other, content: "another song", body: strings.NewReader("ID3 audio")}, target)
+	if err != nil || existing || got != filepath.Join(dir, "Song-2.mp3") {
+		t.Fatalf("got %q existing=%v %v", got, existing, err)
+	}
+	if b, _ := os.ReadFile(other); string(b) != "another song" {
+		t.Fatalf("the other song now holds %q", b)
+	}
+}
+
+func TestSaveBesideAPageComparesWholeFiles(t *testing.T) {
+	audio := bytes.Repeat([]byte("0123456789abcdef"), 12500) // 200,000 bytes, past one 64 KiB chunk
+	late := bytes.Clone(audio)
+	late[150000] ^= 1
+	for _, tc := range []struct {
+		name     string
+		beside   []byte
+		want     string
+		existing bool
+	}{
+		{"the same", audio, "Song-1.mp3", true},
+		{"differs past the first chunk", late, "Song-2.mp3", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "Song.mp3"), []byte("<!doctype html>"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "Song-1.mp3"), tc.beside, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			got, existing, err := Save(bytes.NewReader(audio), filepath.Join(dir, "Song.mp3"))
+			if err != nil || existing != tc.existing || got != filepath.Join(dir, tc.want) {
+				t.Fatalf("got %q existing=%v %v, want %s existing=%v", got, existing, err, tc.want, tc.existing)
+			}
+		})
 	}
 }
 

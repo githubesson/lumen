@@ -193,16 +193,21 @@ func save(body io.Reader, target string, reuse bool) (filePath string, existing 
 	if err := tmp.Close(); err != nil {
 		return target, false, err
 	}
+	byName := reuse
 	if reuse && isPage(name) {
 		if dup, ok := copyBeside(name, tmpPath); ok {
 			return dup, true, nil
 		}
+		// Every "-N" up to the first free one was just compared: one that
+		// appeared at target meanwhile holds something else. The next free
+		// name counts from name, where a later walk looks.
+		byName = false
 	}
 	if pathExists(target) {
-		if reuse && reusable(target) {
+		if byName && reusable(target) {
 			return target, true, nil
 		}
-		target = nextAvailablePath(target)
+		target = nextAvailablePath(name)
 	}
 	// InstallNoOverwrite also steps past a file created after the check above.
 	target, err = InstallNoOverwrite(tmpPath, target)
