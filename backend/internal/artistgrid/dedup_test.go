@@ -221,6 +221,22 @@ func TestIngestPathAppliesTrackerMetadataToAdoptedDownload(t *testing.T) {
 	if got := title(); got != "Tracker title" {
 		t.Fatalf("title after an adopted download = %q", got)
 	}
+
+	// One of several files a tracker link stood for: the row's title isn't
+	// this file's, so the file keeps its own while the era still applies.
+	listed := filepath.Join(root, "dl", "listed.flac")
+	writeTestFLAC(t, listed, "artistgrid-listed-"+sfx, "TITLE=Second Song", "ARTIST="+artist)
+	id, inserted = scanner.ingestPath(ctx, listed, TrackContext{Title: "Album Row", Artist: artist, Album: era, OneOfMany: true}, true)
+	if id == nil || !inserted {
+		t.Fatalf("listed download = %v, %v", id, inserted)
+	}
+	var gotTitle, gotAlbum string
+	if err := pool.QueryRow(ctx, `SELECT t.title, a.title FROM tracks t JOIN albums a ON a.id = t.album_id WHERE t.id=$1`, *id).Scan(&gotTitle, &gotAlbum); err != nil {
+		t.Fatal(err)
+	}
+	if gotTitle != "Second Song" || gotAlbum != era {
+		t.Fatalf("listed download = %q on %q, want its own title on the era", gotTitle, gotAlbum)
+	}
 }
 
 // A pin whose root is missing (an unmounted volume, say) fails the scan with
@@ -310,4 +326,83 @@ func TestRecordedSkipFinality(t *testing.T) {
 			t.Errorf("%q: settled=%v skipped=%d, want final=%v", reason, got, summary.Skipped, final)
 		}
 	}
+	// A skip recorded before pixeldrain support, when the page was fetched
+	// and named after a row like "Song (prod. Metro)", gets another look; one
+	// whose file came from a mirror stays settled.
+	for link, want := range map[[2]string]bool{
+		{"https://pixeldrain.com/u/old1", "https://pixeldrain.com/u/old1"}:                false,
+		{"https://pixeldrain.com/u/new1", "https://cdn20.pixeldrain.eu.cc/api/file/new1"}: true,
+	} {
+		reason := `unsupported file extension ". Metro)"`
+		if err := store.RecordDownload(ctx, DownloadInput{PinID: pin.ID, SourceURL: link[0], ResolvedURL: link[1], Status: StatusSkipped, Error: reason}); err != nil {
+			t.Fatal(err)
+		}
+		history, err := store.downloadsBySource(ctx, pin.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var summary ScanSummary
+		if got := scanner.previousStillPresent(ctx, history, pin.ID, link[0], &summary); got != want {
+			t.Errorf("%s resolved to %s: settled=%v, want %v", link[0], link[1], got, want)
+		}
+	}
+}
+
+// A download record that moves to another file keeps none of the old file's
+// track; a record about the same file keeps it. Both the store and the scan's
+// history follow the rule.
+func TestRecordDownloadDropsTheTrackOfAFileItLeaves(t *testing.T) {
+	url := os.Getenv("LUMEN_REVIEW_TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("set LUMEN_REVIEW_TEST_DATABASE_URL to an isolated PostgreSQL database")
+	}
+	if err := db.Migrate(url); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	pool, err := db.Open(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	store := NewStore(pool)
+	root := t.TempDir()
+	pin, err := store.AddPin(ctx, AddPinInput{TrackerID: "moves-" + uuid.NewString()[:8], RootPath: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.DeletePin(context.Background(), pin.ID) })
+	old := filepath.Join(root, "Song.mp3")
+	trackID := uuid.New()
+	if _, err := pool.Exec(ctx, `INSERT INTO tracks(id,title,duration_ms,file_path,file_size,format,audio_sha256) VALUES($1,'Page',0,$2,5,'mp3',$3)`, trackID, old, trackID[:]); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { pool.Exec(context.Background(), `DELETE FROM tracks WHERE id=$1`, trackID) })
+	const link = "https://pixeldrain.com/u/page1"
+	if err := store.RecordDownload(ctx, DownloadInput{PinID: pin.ID, SourceURL: link, ResolvedURL: link, FilePath: old, Status: StatusDownloaded, TrackID: &trackID}); err != nil {
+		t.Fatal(err)
+	}
+	history, err := store.downloadsBySource(ctx, pin.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scanner := &Scanner{Store: store}
+	check := func(when string, want *uuid.UUID) {
+		t.Helper()
+		stored, err := store.downloadsBySource(ctx, pin.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for where, got := range map[string]*uuid.UUID{"store": stored[link].TrackID, "history": history[link].TrackID} {
+			if (got == nil) != (want == nil) || (got != nil && *got != *want) {
+				t.Errorf("%s: %s has track %v, want %v", when, where, got, want)
+			}
+		}
+	}
+	scanner.record(ctx, history, DownloadInput{PinID: pin.ID, SourceURL: link, FilePath: old, Status: StatusFailed, Error: "download 503"})
+	check("failed on the same file", &trackID)
+	scanner.record(ctx, history, DownloadInput{PinID: pin.ID, SourceURL: link, Status: StatusFailed, Error: "download 503"})
+	check("failed before a file", &trackID)
+	scanner.record(ctx, history, DownloadInput{PinID: pin.ID, SourceURL: link, FilePath: filepath.Join(root, "Song-1.mp3"), Status: StatusDownloaded})
+	check("saved to another file", nil)
 }

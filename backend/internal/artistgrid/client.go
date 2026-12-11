@@ -149,22 +149,6 @@ func (c *Client) ResolveDownloadURL(ctx context.Context, rawURL string) (string,
 	return sourceurl.Resolve(ctx, rawURL, c.resolveImgurGG)
 }
 
-// ExpandSourceURL turns a single tracker source URL into the concrete
-// download URLs it represents. Almost every URL passes through unchanged as a
-// one-element slice; a lastshare share link is fetched and expanded into one
-// direct URL per audio file it contains (non-audio files in the share — cover
-// art, videos — are dropped here so they never enter the download pipeline).
-//
-// resolveClient is the HTTP client used for the lastshare resolution fetch.
-// Callers MUST pass the same SSRF-hardened client used for the eventual
-// download (see Scanner.downloadClient): the resolution issues a server-side
-// GET to a host derived from an untrusted tracker URL, so it needs the same
-// IP-level blocking as the download itself. A nil client falls back to the
-// default hardened client.
-func (c *Client) ExpandSourceURL(ctx context.Context, rawURL string, resolveClient *http.Client) ([]string, error) {
-	return sourceurl.Expand(ctx, rawURL, resolveClient)
-}
-
 func (c *Client) resolveImgurGG(ctx context.Context, id string) (string, error) {
 	if c == nil {
 		c = NewClient()
@@ -335,6 +319,10 @@ type TrackContext struct {
 	Composer    string
 	Comment     string
 	Featured    []string
+	// OneOfMany marks a file that is one of several its tracker link stood
+	// for (a lastshare share or pixeldrain list). The row's title names none
+	// of them in particular, so every tag but the title applies.
+	OneOfMany bool
 }
 
 func GuessPrimaryArtist(trackerName string) string {

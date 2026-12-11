@@ -243,10 +243,6 @@ func (c *Client) ResolveDownloadURL(ctx context.Context, rawURL string) (string,
 	return sourceurl.Resolve(ctx, rawURL, c.resolveImgurGG)
 }
 
-func (c *Client) ExpandSourceURL(ctx context.Context, rawURL string, resolveClient *http.Client) ([]string, error) {
-	return sourceurl.Expand(ctx, rawURL, resolveClient)
-}
-
 func (c *Client) resolveImgurGG(ctx context.Context, id string) (string, error) {
 	return sourceurl.ResolveImgurGG(ctx, id, c.httpClient())
 }
