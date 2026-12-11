@@ -19,6 +19,7 @@ func TestFileID(t *testing.T) {
 		{"https://www.pixeldrain.com/u/AXCPM2gM/", "AXCPM2gM"},
 		{"http://pixeldrain.net/u/AXCPM2gM?embed", "AXCPM2gM"},
 		{" https://pixeldra.in/u/AXCPM2gM ", "AXCPM2gM"},
+		{"https://pixeldrain.dev/u/AXCPM2gM", "AXCPM2gM"},
 		{"https://PIXELDRAIN.COM/u/AXCPM2gM", "AXCPM2gM"},
 		{"https://pixeldrain.com./u/AXCPM2gM", "AXCPM2gM"},
 		{"https://pixeldrain.com/api/file/AXCPM2gM?download", "AXCPM2gM"},
@@ -44,7 +45,9 @@ func TestIsDirect(t *testing.T) {
 	for raw, want := range map[string]bool{
 		"https://pixeldrain.com/api/file/AXCPM2gM":         true,
 		"https://cdn20.pixeldrain.eu.cc/api/file/AXCPM2gM": true,
-		"https://cdn.pixeldrain.eu.cc/AXCPM2gM":            true,
+		"https://cdn.pixeldrain.eu.cc/AXCPM2gM":            false,
+		"https://pixeldrain.eu.cc/AXCPM2gM":                false,
+		"https://pixeldrain.dev/api/file/AXCPM2gM":         true,
 		"https://pixeldrain.com/u/AXCPM2gM":                false,
 		"https://pixeldrain.com/l/ezRuCtHM":                false,
 		"https://files.test/api/file/AXCPM2gM":             false,
@@ -64,6 +67,7 @@ func TestListID(t *testing.T) {
 	}{
 		{"https://pixeldrain.com/l/ezRuCtHM", "ezRuCtHM", -1},
 		{"https://pixeldra.in/l/ezRuCtHM/", "ezRuCtHM", -1},
+		{"https://pixeldrain.dev/l/ezRuCtHM#item=1", "ezRuCtHM", 1},
 		{"https://pixeldrain.com/api/list/ezRuCtHM", "ezRuCtHM", -1},
 		{"https://pixeldrain.com/l/ezRuCtHM#item=2", "ezRuCtHM", 2},
 		{"https://pixeldrain.com/l/ezRuCtHM#item=0", "ezRuCtHM", 0},

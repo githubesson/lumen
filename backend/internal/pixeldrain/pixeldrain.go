@@ -57,7 +57,7 @@ const (
 
 // hosts are pixeldrain's own domains. Detection is deliberately narrow, as for
 // lastshare: look-alike domains are not pixeldrain's and stay plain URLs.
-var hosts = []string{"pixeldrain.com", "pixeldrain.net", "pixeldra.in"}
+var hosts = []string{"pixeldrain.com", "pixeldrain.net", "pixeldrain.dev", "pixeldra.in"}
 
 // randIntN picks the first mirror. Tests replace it.
 var randIntN = rand.IntN
@@ -155,14 +155,11 @@ func ListID(raw string) (id string, item int) {
 }
 
 // IsDirect reports whether raw downloads a pixeldrain file itself, from
-// pixeldrain's API or a mirror, rather than showing the file's page.
+// pixeldrain's API or a mirror (/api/file/{id}), rather than showing a page:
+// the file's (/u/{id}) or the bypass site's (a mirror's bare /{id}).
 func IsDirect(raw string) bool {
 	u, ok := parse(raw)
-	if !ok || FileID(raw) == "" {
-		return false
-	}
-	parts := pathParts(u.Path)
-	return len(parts) != 2 || parts[0] != "u"
+	return ok && FileID(raw) != "" && len(pathParts(u.Path)) == 3
 }
 
 // IsListURL reports whether raw points to a pixeldrain list.

@@ -496,11 +496,14 @@ func (s *Scanner) previousStillPresent(ctx context.Context, run *scanRun, source
 	}
 	switch prev.Status {
 	case StatusSkipped:
-		if downloadfile.SkipFinal(prev.Error, ingest.IsSupported) && !sourceurl.SkipOutdated(sourceURL, prev.ResolvedURL) {
+		if downloadfile.SkipFinal(prev.Error, ingest.IsSupported) && !sourceurl.RecordOutdated(sourceURL, prev.ResolvedURL) {
 			run.summary.Skipped++
 			return true
 		}
 	case StatusDownloaded, StatusExisting:
+		if prev.TrackID == nil && sourceurl.RecordOutdated(sourceURL, prev.ResolvedURL) {
+			return false
+		}
 		if !pinscan.DownloadPresent(ctx, s.Store.db, prev.FilePath, prev.TrackID) {
 			return false
 		}

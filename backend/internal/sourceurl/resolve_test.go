@@ -131,7 +131,7 @@ func TestExpanderExpandsSharesAndLists(t *testing.T) {
 	}
 }
 
-func TestSkipOutdated(t *testing.T) {
+func TestRecordOutdated(t *testing.T) {
 	for _, tc := range []struct {
 		source, resolved string
 		want             bool
@@ -144,9 +144,11 @@ func TestSkipOutdated(t *testing.T) {
 		{"https://pixeldrain.com/u/AXCPM2gM", "https://cdn20.pixeldrain.eu.cc/api/file/AXCPM2gM", false},
 		{"https://files.test/song.mp3", "https://files.test/song.mp3", false},
 		{"https://pixeldrain.com/l/ezRuCtHM#item=1", "", false},
+		// The bypass site's page for a file, not the file.
+		{"https://pixeldrain.eu.cc/AXCPM2gM", "https://pixeldrain.eu.cc/AXCPM2gM", true},
 	} {
-		if got := SkipOutdated(tc.source, tc.resolved); got != tc.want {
-			t.Errorf("SkipOutdated(%q, %q) = %v", tc.source, tc.resolved, got)
+		if got := RecordOutdated(tc.source, tc.resolved); got != tc.want {
+			t.Errorf("RecordOutdated(%q, %q) = %v", tc.source, tc.resolved, got)
 		}
 	}
 }

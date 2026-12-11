@@ -172,13 +172,15 @@ func filesOf(rawURL string, urls []string) []Link {
 	return out
 }
 
-// SkipOutdated reports whether a skip recorded for sourceURL, whose download
+// RecordOutdated reports whether a download recorded for sourceURL, which
 // then resolved to resolvedURL, predates how the link is resolved now, so it
-// deserves another look however final its reason (downloadfile.SkipFinal).
-// A pixeldrain file link scanned before pixeldrain support fetched the
-// file's page, not the file, and named it after the tracker row, so a row
-// like "Song (prod. X)" was skipped for the extension ". X)".
-func SkipOutdated(sourceURL, resolvedURL string) bool {
+// deserves another look however settled it seems. A pixeldrain file link
+// scanned before pixeldrain support fetched the file's page, not the file,
+// and named it after the tracker row: a row like "Song (prod. X)" was
+// skipped for the extension ". X)", however final that reads
+// (downloadfile.SkipFinal), and one like "Song.mp3" saved the page as a file
+// that never became a track.
+func RecordOutdated(sourceURL, resolvedURL string) bool {
 	return pixeldrain.FileID(sourceURL) != "" && !pixeldrain.IsDirect(resolvedURL)
 }
 

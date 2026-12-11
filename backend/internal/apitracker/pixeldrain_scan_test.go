@@ -25,7 +25,7 @@ import (
 )
 
 // fakePixeldrain serves pixeldrain lists from pixeldrain's API and their
-// files from the speed-bypass mirrors, counting list reads.
+// files from the speed-bypass mirrors, counting reads of each list and file.
 type fakePixeldrain struct {
 	t     *testing.T
 	lists map[string]string // list id → API JSON
@@ -54,6 +54,9 @@ func (f *fakePixeldrain) RoundTrip(r *http.Request) (*http.Response, error) {
 		}
 		return respond(http.StatusOK, nil, io.NopCloser(strings.NewReader(body)))
 	case strings.HasSuffix(r.URL.Host, ".pixeldrain.eu.cc") && path.Dir(r.URL.Path) == "/api/file":
+		f.mu.Lock()
+		f.reads[path.Base(r.URL.Path)]++
+		f.mu.Unlock()
 		src, ok := f.files[path.Base(r.URL.Path)]
 		if !ok {
 			return respond(http.StatusNotFound, nil, notFound)
@@ -75,7 +78,9 @@ func (f *fakePixeldrain) RoundTrip(r *http.Request) (*http.Response, error) {
 // without audio are recorded as skips; and one scan reads each list once,
 // however many rows link it. When the rows move to another era, the next scan
 // moves the files there and they still keep their own titles; when only the
-// list's row is renamed, its files' tags are left alone.
+// list's row is renamed, its files' tags are left alone. Links scanned before
+// pixeldrain support, whose records describe the file's page, are fetched
+// once more, after which their new records settle them.
 func TestScanPinDownloadsPixeldrainLinks(t *testing.T) {
 	url := os.Getenv("LUMEN_REVIEW_TEST_DATABASE_URL")
 	if url == "" {
@@ -113,6 +118,12 @@ func TestScanPinDownloadsPixeldrainLinks(t *testing.T) {
 		files[id] = filepath.Join(served, name)
 		writeTestFLAC(t, files[id], "pd-"+id+"-"+sfx, tags...)
 	}
+	files["old1"], files["page1"], files["zip1"] = filepath.Join(served, "old.flac"), filepath.Join(served, "page.flac"), filepath.Join(served, "pack.zip")
+	writeTestFLAC(t, files["old1"], "pd-old1-"+sfx, "TITLE=Old Tag")
+	writeTestFLAC(t, files["page1"], "pd-page1-"+sfx, "TITLE=Page Tag")
+	if err := os.WriteFile(files["zip1"], []byte("PK"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	pd := &fakePixeldrain{t: t, files: files, reads: map[string]int{}, lists: map[string]string{
 		"album": `{"files":[{"id":"a1","name":"one.flac"},{"id":"c3","name":"cover.jpg"},{"id":"b2","name":"two.flac"}]}`,
 		"era":   `{"files":[{"id":"x1","name":"solo.flac"},{"id":"x2","name":"art.jpg"}]}`,
@@ -123,7 +134,10 @@ func TestScanPinDownloadsPixeldrainLinks(t *testing.T) {
 		{"id":1,"tracker_id":7,"name":%[2]q,"era":%[1]q,"type":"Unreleased","links":["https://pixeldrain.com/l/album"]},
 		{"id":2,"tracker_id":7,"name":"Solo Row","era":%[1]q,"type":"Unreleased","links":["https://pixeldrain.com/l/era#item=0"]},
 		{"id":3,"tracker_id":7,"name":"Art Row","era":%[1]q,"type":"Unreleased","links":["https://pixeldrain.com/l/era#item=1"]},
-		{"id":4,"tracker_id":7,"name":"Pics Row","era":%[1]q,"type":"Unreleased","links":["https://pixeldrain.com/l/pics"]}],"total":4}`, era, albumRow)
+		{"id":4,"tracker_id":7,"name":"Pics Row","era":%[1]q,"type":"Unreleased","links":["https://pixeldrain.com/l/pics"]},
+		{"id":5,"tracker_id":7,"name":"Old Song v1.2","era":%[1]q,"type":"Unreleased","links":["https://pixeldrain.com/u/old1"]},
+		{"id":6,"tracker_id":7,"name":"Old Zip v1.2","era":%[1]q,"type":"Unreleased","links":["https://pixeldrain.com/u/zip1"]},
+		{"id":7,"tracker_id":7,"name":"Old Page.mp3","era":%[1]q,"type":"Unreleased","links":["https://pixeldrain.com/u/page1"]}],"total":7}`, era, albumRow)
 	}
 	api := map[string]string{
 		"/api/v1/trackers/7":         fmt.Sprintf(`{"id":7,"tracker_name":%q}`, artist+" Tracker"),
@@ -143,6 +157,10 @@ func TestScanPinDownloadsPixeldrainLinks(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { store.DeletePin(context.Background(), pin.ID) })
+	recordPagesFromBeforeSupport(t, root, func(in DownloadInput) error {
+		in.PinID = pin.ID
+		return store.RecordDownload(ctx, in)
+	})
 	scanner := Scanner{
 		Store:        store,
 		Client:       &Client{HTTP: trackerHTTP},
@@ -156,7 +174,7 @@ func TestScanPinDownloadsPixeldrainLinks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if summary.Downloaded != 3 || summary.Skipped != 2 || summary.Failed != 0 {
+	if summary.Downloaded != 5 || summary.Skipped != 3 || summary.Failed != 0 {
 		t.Fatalf("first scan: %+v", summary)
 	}
 	checkTracks := func(era string) {
@@ -178,6 +196,8 @@ func TestScanPinDownloadsPixeldrainLinks(t *testing.T) {
 			"one.flac":  "Song One / " + era,
 			"two.flac":  "Song Two / " + era,
 			"solo.flac": "Solo Row / " + era,
+			"old.flac":  "Old Song v1.2 / " + era,
+			"page.flac": "Old Page.mp3 / " + era,
 		}
 		if fmt.Sprint(got) != fmt.Sprint(want) {
 			t.Fatalf("tracks = %v, want %v", got, want)
@@ -191,6 +211,7 @@ func TestScanPinDownloadsPixeldrainLinks(t *testing.T) {
 	for link, reason := range map[string]string{
 		"https://pixeldrain.com/l/era#item=1": `unsupported file extension ".jpg"`,
 		"https://pixeldrain.com/l/pics":       sourceurl.NoAudioFiles,
+		"https://pixeldrain.com/u/zip1":       `unsupported file extension ".zip"`,
 	} {
 		if d := history[link]; d.Status != StatusSkipped || d.Error != reason {
 			t.Errorf("%s recorded %q %q, want a skip for %q", link, d.Status, d.Error, reason)
@@ -198,6 +219,9 @@ func TestScanPinDownloadsPixeldrainLinks(t *testing.T) {
 	}
 	if pd.reads["era"] != 1 || pd.reads["album"] != 1 {
 		t.Fatalf("list reads in one scan = %v", pd.reads)
+	}
+	if d := history["https://pixeldrain.com/u/page1"]; d.Status != StatusDownloaded || filepath.Base(d.FilePath) != "page.flac" {
+		t.Fatalf("the saved page's link recorded %+v", d)
 	}
 
 	// The next scan, after the rows moved to another era, finds the files in
@@ -208,10 +232,11 @@ func TestScanPinDownloadsPixeldrainLinks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if summary.Existing != 3 || summary.Skipped != 2 || summary.Downloaded != 0 || summary.Failed != 0 {
+	if summary.Existing != 5 || summary.Skipped != 3 || summary.Downloaded != 0 || summary.Failed != 0 {
 		t.Fatalf("second scan: %+v", summary)
 	}
 	checkTracks(era2)
+	checkOldLinksFetchedOnce(t, pd)
 
 	// One of the list's files moved to another album in Lumen. The row's
 	// title, the only thing renaming it changes, was never applied to the
@@ -224,12 +249,50 @@ func TestScanPinDownloadsPixeldrainLinks(t *testing.T) {
 		t.Fatal(err)
 	}
 	api["/api/v1/trackers/7/entries"] = entries(era2, "Album Row Renamed")
-	if summary, err = scanner.ScanPin(ctx, pin); err != nil || summary.Existing != 3 || summary.Failed != 0 {
+	if summary, err = scanner.ScanPin(ctx, pin); err != nil || summary.Existing != 5 || summary.Failed != 0 {
 		t.Fatalf("third scan: %+v, %v", summary, err)
 	}
 	var album string
 	if err := pool.QueryRow(ctx, `SELECT a.title FROM tracks t JOIN albums a ON a.id = t.album_id WHERE t.id = $1`, oneID).Scan(&album); err != nil || album != mine {
 		t.Fatalf("one.flac album = %q, %v, want %q", album, err, mine)
+	}
+}
+
+// recordPagesFromBeforeSupport records, through record, what scans before
+// pixeldrain support left for three file links: the page fetched in place of
+// the file and named after the row, so "Old Song v1.2" and "Old Zip v1.2"
+// were skipped for the "extension" ".2" and "Old Page.mp3" was saved as a
+// file that never became a track.
+func recordPagesFromBeforeSupport(t *testing.T, root string, record func(DownloadInput) error) {
+	t.Helper()
+	stale := filepath.Join(root, "stale")
+	if err := os.MkdirAll(stale, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	page := filepath.Join(stale, "Old Page.mp3")
+	if err := os.WriteFile(page, []byte("<!doctype html><title>pixeldrain</title>"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, in := range []DownloadInput{
+		{SourceURL: "https://pixeldrain.com/u/old1", Status: StatusSkipped, Error: `unsupported file extension ".2"`},
+		{SourceURL: "https://pixeldrain.com/u/zip1", Status: StatusSkipped, Error: `unsupported file extension ".2"`},
+		{SourceURL: "https://pixeldrain.com/u/page1", Status: StatusDownloaded, FilePath: page},
+	} {
+		in.ResolvedURL = in.SourceURL
+		if err := record(in); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// checkOldLinksFetchedOnce checks that the links recordPagesFromBeforeSupport
+// left were each fetched by the first scan only.
+func checkOldLinksFetchedOnce(t *testing.T, pd *fakePixeldrain) {
+	t.Helper()
+	for _, id := range []string{"old1", "zip1", "page1"} {
+		if pd.reads[id] != 1 {
+			t.Errorf("%s fetched %d times over two scans, want once", id, pd.reads[id])
+		}
 	}
 }
 
