@@ -347,3 +347,60 @@ func TestRecordedSkipFinality(t *testing.T) {
 		}
 	}
 }
+
+// A download record that moves to another file keeps none of the old file's
+// track; a record about the same file keeps it. Both the store and the scan's
+// history follow the rule.
+func TestRecordDownloadDropsTheTrackOfAFileItLeaves(t *testing.T) {
+	url := os.Getenv("LUMEN_REVIEW_TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("set LUMEN_REVIEW_TEST_DATABASE_URL to an isolated PostgreSQL database")
+	}
+	if err := db.Migrate(url); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	pool, err := db.Open(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	store := NewStore(pool)
+	root := t.TempDir()
+	pin, err := store.AddPin(ctx, AddPinInput{TrackerID: "moves-" + uuid.NewString()[:8], RootPath: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.DeletePin(context.Background(), pin.ID) })
+	old := filepath.Join(root, "Song.mp3")
+	trackID := uuid.New()
+	if _, err := pool.Exec(ctx, `INSERT INTO tracks(id,title,duration_ms,file_path,file_size,format,audio_sha256) VALUES($1,'Page',0,$2,5,'mp3',$3)`, trackID, old, trackID[:]); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { pool.Exec(context.Background(), `DELETE FROM tracks WHERE id=$1`, trackID) })
+	const link = "https://pixeldrain.com/u/page1"
+	if err := store.RecordDownload(ctx, DownloadInput{PinID: pin.ID, SourceURL: link, ResolvedURL: link, FilePath: old, Status: StatusDownloaded, TrackID: &trackID}); err != nil {
+		t.Fatal(err)
+	}
+	history, err := store.downloadsBySource(ctx, pin.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scanner := &Scanner{Store: store}
+	check := func(when string, want *uuid.UUID) {
+		t.Helper()
+		stored, err := store.downloadsBySource(ctx, pin.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for where, got := range map[string]*uuid.UUID{"store": stored[link].TrackID, "history": history[link].TrackID} {
+			if (got == nil) != (want == nil) || (got != nil && *got != *want) {
+				t.Errorf("%s: %s has track %v, want %v", when, where, got, want)
+			}
+		}
+	}
+	scanner.record(ctx, history, DownloadInput{PinID: pin.ID, SourceURL: link, FilePath: old, Status: StatusFailed, Error: "download 503"})
+	check("failed on the same file", &trackID)
+	scanner.record(ctx, history, DownloadInput{PinID: pin.ID, SourceURL: link, FilePath: filepath.Join(root, "Song-1.mp3"), Status: StatusDownloaded})
+	check("saved to another file", nil)
+}

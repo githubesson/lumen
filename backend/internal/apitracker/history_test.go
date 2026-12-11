@@ -370,3 +370,32 @@ func checkOutdatedPixeldrainSkips(t *testing.T, record func(link, resolved, reas
 		t.Error("a mirror's unsupported file got another look")
 	}
 }
+
+// A download record that moves to another file, as a repair landing beside a
+// saved page does, keeps none of the old file's track, whether or not ingest
+// gave the new file one yet; a record about the same file keeps it. Both the
+// store and the scan's history follow the rule.
+func TestRecordDownloadDropsTheTrackOfAFileItLeaves(t *testing.T) {
+	f := newRescanFixture(t, 6)
+	scanner := Scanner{Store: f.store}
+	var summary ScanSummary
+	run := loadRun(t, f.store, f.pin, &summary)
+	check := func(when string, want *uuid.UUID) {
+		t.Helper()
+		stored, err := f.store.downloadsBySource(f.ctx, f.pin.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for where, got := range map[string]*uuid.UUID{"store": stored[f.sourceURL].TrackID, "history": run.history[f.sourceURL].TrackID} {
+			if (got == nil) != (want == nil) || (got != nil && *got != *want) {
+				t.Errorf("%s: %s has track %v, want %v", when, where, got, want)
+			}
+		}
+	}
+	scanner.record(f.ctx, run, DownloadInput{PinID: f.pin.ID, SourceURL: f.sourceURL, FilePath: filepath.Join(f.root, "song.flac"), Status: StatusFailed, Error: "download 503"})
+	check("failed on the same file", &f.trackID)
+	scanner.record(f.ctx, run, DownloadInput{PinID: f.pin.ID, SourceURL: f.sourceURL, Status: StatusFailed, Error: "download 503"})
+	check("failed before a file", &f.trackID)
+	scanner.record(f.ctx, run, DownloadInput{PinID: f.pin.ID, SourceURL: f.sourceURL, FilePath: filepath.Join(f.root, "song-1.flac"), Status: StatusDownloaded})
+	check("saved to another file", nil)
+}

@@ -340,8 +340,9 @@ func (s *Scanner) record(ctx context.Context, run *scanRun, in DownloadInput) {
 	if in.EntryID != 0 {
 		d.EntryID = in.EntryID
 	}
-	if in.FilePath != "" {
-		d.FilePath = in.FilePath
+	if in.FilePath != "" && in.FilePath != d.FilePath {
+		// As in the store: the old file's track isn't the new one's.
+		d.FilePath, d.TrackID = in.FilePath, nil
 	}
 	if in.TrackID != nil {
 		d.TrackID = in.TrackID

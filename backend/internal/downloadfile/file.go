@@ -163,8 +163,10 @@ func SaveNew(body io.Reader, target string) (string, error) {
 }
 
 func save(body io.Reader, target string, reuse bool) (filePath string, existing bool, err error) {
-	if reuse && reusable(target) {
-		return target, true, nil
+	if reuse {
+		if path, ok := reusableFor(target); ok {
+			return path, true, nil
+		}
 	}
 	if pathExists(target) {
 		target = nextAvailablePath(target)
@@ -191,8 +193,10 @@ func save(body io.Reader, target string, reuse bool) (filePath string, existing 
 		return target, false, err
 	}
 	if pathExists(target) {
-		if reuse && reusable(target) {
-			return target, true, nil
+		if reuse {
+			if path, ok := reusableFor(target); ok {
+				return path, true, nil
+			}
 		}
 		target = nextAvailablePath(target)
 	}
@@ -201,12 +205,34 @@ func save(body io.Reader, target string, reuse bool) (filePath string, existing 
 	return target, false, err
 }
 
-// reusable reports whether the file at path can stand for a download of the
-// same name: it has content, and that content isn't a web page.
-func reusable(path string) bool {
-	if !NonEmpty(path) {
-		return false
+// reusableFor finds the file that can stand for a download saved as target:
+// target itself, unless it is empty or a web page. Past a page, it is the
+// first "-N" copy beside it, where an earlier download of the name went, so
+// fetching the name again doesn't pile up copies.
+func reusableFor(target string) (string, bool) {
+	if NonEmpty(target) && !isPage(target) {
+		return target, true
 	}
+	if !isPage(target) {
+		return "", false
+	}
+	ext := filepath.Ext(target)
+	base := strings.TrimSuffix(target, ext)
+	for i := 1; i < 10000; i++ {
+		cand := fmt.Sprintf("%s-%d%s", base, i, ext)
+		if !pathExists(cand) {
+			return "", false
+		}
+		if NonEmpty(cand) && !isPage(cand) {
+			return cand, true
+		}
+	}
+	return "", false
+}
+
+// isPage reports whether the file at path is a web page. One that can't be
+// read isn't known to be.
+func isPage(path string) bool {
 	f, err := os.Open(path)
 	if err != nil {
 		return false
@@ -214,7 +240,7 @@ func reusable(path string) bool {
 	defer f.Close()
 	head := make([]byte, 512)
 	n, _ := io.ReadFull(f, head)
-	return !strings.HasPrefix(http.DetectContentType(head[:n]), "text/html")
+	return strings.HasPrefix(http.DetectContentType(head[:n]), "text/html")
 }
 
 func destinationError(err error) error {

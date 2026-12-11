@@ -188,8 +188,50 @@ func TestSaveNeverReusesAPage(t *testing.T) {
 			t.Errorf("%s holds %q, %v, want %q", path, b, err, want)
 		}
 	}
-	// The audio saved beside it is reused as usual.
-	if again, existing, err := Save(strings.NewReader("ID3 audio"), got); err != nil || !existing || again != got {
-		t.Fatalf("over audio: %q existing=%v %v", again, existing, err)
+	// The audio saved beside it is reused as usual, also when the download
+	// asks for the page's name again.
+	for _, target := range []string{got, page} {
+		if again, existing, err := Save(strings.NewReader("ID3 audio"), target); err != nil || !existing || again != got {
+			t.Fatalf("saving %s again: %q existing=%v %v", target, again, existing, err)
+		}
+	}
+}
+
+// pageOnRead writes a page at path when first read, as if another download
+// put it there while this one was in flight.
+type pageOnRead struct {
+	path string
+	body io.Reader
+	done bool
+}
+
+func (r *pageOnRead) Read(p []byte) (int, error) {
+	if !r.done {
+		r.done = true
+		if err := os.WriteFile(r.path, []byte("<html><body>busy</body></html>"), 0o600); err != nil {
+			return 0, err
+		}
+	}
+	return r.body.Read(p)
+}
+
+func TestSaveDoesNotReuseAPageThatAppearsMidDownload(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "Song.mp3")
+	got, existing, err := Save(&pageOnRead{path: target, body: strings.NewReader("ID3 audio")}, target)
+	if err != nil || existing || filepath.Base(got) != "Song-1.mp3" {
+		t.Fatalf("got %q existing=%v %v", got, existing, err)
+	}
+}
+
+func TestSaveReusesAFileItCannotRead(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads any file")
+	}
+	target := filepath.Join(t.TempDir(), "Song.mp3")
+	if err := os.WriteFile(target, []byte("ID3 audio"), 0o000); err != nil {
+		t.Fatal(err)
+	}
+	if got, existing, err := Save(strings.NewReader("ID3 audio"), target); err != nil || !existing || got != target {
+		t.Fatalf("got %q existing=%v %v", got, existing, err)
 	}
 }

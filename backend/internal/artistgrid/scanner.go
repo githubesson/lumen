@@ -332,8 +332,9 @@ func (s *Scanner) record(ctx context.Context, history map[string]Download, in Do
 	d := history[key]
 	d.PinID, d.SourceURL, d.ResolvedURL = in.PinID, key, in.ResolvedURL
 	d.Status, d.Error, d.Metadata = in.Status, in.Error, in.Metadata
-	if in.FilePath != "" {
-		d.FilePath = in.FilePath
+	if in.FilePath != "" && in.FilePath != d.FilePath {
+		// As in the store: the old file's track isn't the new one's.
+		d.FilePath, d.TrackID = in.FilePath, nil
 	}
 	if in.TrackID != nil {
 		d.TrackID = in.TrackID
