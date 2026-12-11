@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use rune::{El, col, text};
 
-use crate::api::TrackListItem;
+use crate::api::{SearchAlbum, SearchArtist, TrackListItem};
 use crate::app::App;
 use crate::theme::Theme;
 use crate::ui::kit::{empty_state, error_banner, loading_state};
@@ -16,12 +16,37 @@ use crate::ui::track_list::TrackList;
 
 use super::browse::refreshable;
 use super::cards;
-use crate::api::search::merge_search_warnings;
-use super::paging::{self, PageResult, Paged};
+use super::paging::{self, PageResult, Paged, Rows};
 use crate::api::search::{self, SearchParams, SearchResult as SearchItem, SearchType};
 use crate::api::PageParams;
 
-fn slot(app: &mut App) -> &mut Paged<SearchItem> {
+/// Retain the original mixed-list positions for the cards' stable keys.
+/// Songs live only in their contiguous track list, including across pages.
+#[derive(Default)]
+pub struct Results {
+    artists: Vec<(usize, SearchArtist)>,
+    albums: Vec<(usize, SearchAlbum)>,
+    tracks: Vec<TrackListItem>,
+}
+
+impl Rows<SearchItem> for Results {
+    fn len(&self) -> usize {
+        self.artists.len() + self.albums.len() + self.tracks.len()
+    }
+
+    fn append_page(&mut self, items: Vec<SearchItem>) {
+        let start = self.len();
+        for (i, item) in items.into_iter().enumerate() {
+            match item {
+                SearchItem::Artist(a) => self.artists.push((start + i, a)),
+                SearchItem::Album(a) => self.albums.push((start + i, a)),
+                SearchItem::Track(t) => self.tracks.push(t),
+            }
+        }
+    }
+}
+
+fn slot(app: &mut App) -> &mut Paged<SearchItem, Results> {
     &mut app.pages.library.search
 }
 
@@ -29,22 +54,12 @@ fn search_key(q: &str, ty: SearchType) -> String {
     format!("{}\u{0}{}", ty.as_str(), q.trim())
 }
 
-/// Tag each page's warnings with the search it came from, so an old
-/// warning never reads as the new search's.
-fn on_page(app: &mut App, page: &PageResult<SearchItem>, reset: bool) {
-    let s = &mut app.pages.library;
-    let key = s.search.key.clone();
-    let previous = if reset || s.search_warnings.0 != key { Vec::new() } else { std::mem::take(&mut s.search_warnings.1) };
-    s.search_warnings = (key, merge_search_warnings(&previous, &page.warnings));
-    s.search_tracks = s.search.items.iter().flatten().filter_map(|i| if let SearchItem::Track(t) = i { Some(t.clone()) } else { None }).collect();
-}
-
 /// The track list's key.
 pub const TRACKS_LIST: &str = "search-tracks";
 
 /// The results' songs (the list's rows and its queue).
 fn tracks_source(app: &App) -> &[TrackListItem] {
-    &app.pages.library.search_tracks
+    app.pages.library.search.items.as_ref().map_or(&[], |items| &items.tracks)
 }
 
 /// Start the search for `q` (kept up while the next query loads).
@@ -61,7 +76,7 @@ pub fn load(app: &mut App, q: &str, ty: SearchType) {
         };
         search::search_page(c, &SearchParams { page, kind: Some(ty), sources: None })
     });
-    paging::reload(app, slot, search_key(q, ty), fetch, true, Some(on_page));
+    paging::reload(app, slot, search_key(q, ty), fetch, true);
 }
 
 /// A section heading (`<h2>`, which the base styles leave at body size).
@@ -72,13 +87,13 @@ fn heading(t: &Theme, s: &str) -> El {
 /// The results under the browse page's `head`: the whole page, whose songs
 /// are a virtualised track list when there are any.
 pub fn view(app: &App, t: &Theme, head: El, query: &str, ty: SearchType, width: f32) -> El {
-    let s = &app.pages.library;
-    let p = &s.search;
+    let p = &app.pages.library.search;
     let key = search_key(query, ty);
-    let warning = (s.search_warnings.0 == key && !s.search_warnings.1.is_empty()).then(|| s.search_warnings.1.join(" "));
-    let items = p.items.as_deref().unwrap_or(&[]);
+    let warning = (p.loaded_key.as_ref() == Some(&key) && !p.warnings.is_empty()).then(|| p.warnings.join(" "));
+    let empty = Results::default();
+    let items = p.items.as_ref().unwrap_or(&empty);
     // A blank debounced query and a stale empty page both read as loading.
-    let searching = p.items.is_none() || query.trim().is_empty() || (p.stale() && items.is_empty());
+    let searching = p.items.is_none() || query.trim().is_empty() || (p.stale() && items.len() == 0);
     let mut v = refreshable("lib-search", p.stale() && !searching).mt(18.0).gap(18.0);
     if let Some(e) = &p.error {
         v = v.child(error_banner(t, e));
@@ -92,30 +107,20 @@ pub fn view(app: &App, t: &Theme, head: El, query: &str, ty: SearchType, width: 
     }
     if searching {
         v = v.child(loading_state(t, "Searching…"));
-    } else if items.is_empty() && p.error.is_none() && warning.is_none() {
+    } else if items.len() == 0 && p.error.is_none() && warning.is_none() {
         v = v.child(empty_state(t, None, "No matching results.", Some("Try another search or type."), None));
     }
-    let has_tracks = items.iter().any(|i| matches!(i, SearchItem::Track(_)));
-    let artist_cards: Vec<Box<dyn FnOnce(f32) -> El + '_>> = items
+    let artist_cards: Vec<Box<dyn FnOnce(f32) -> El + '_>> = items.artists
         .iter()
-        .enumerate()
-        .filter_map(|(n, i)| match i {
-            SearchItem::Artist(a) => Some(Box::new(move |w| {
-                cards::artist_card(app, t, &format!("search-artist-{n}"), &a.artist, Some(a.source), Some(a), w)
-            }) as Box<dyn FnOnce(f32) -> El + '_>),
-            _ => None,
-        })
+        .map(|(n, a)| Box::new(move |w| {
+            cards::artist_card(app, t, &format!("search-artist-{n}"), &a.artist, Some(a.source), Some(a), w)
+        }) as Box<dyn FnOnce(f32) -> El + '_>)
         .collect();
-    let album_cards: Vec<Box<dyn FnOnce(f32) -> El + '_>> = items
+    let album_cards: Vec<Box<dyn FnOnce(f32) -> El + '_>> = items.albums
         .iter()
-        .enumerate()
-        .filter_map(|(n, i)| match i {
-            SearchItem::Album(a) => {
-                Some(Box::new(move |w| cards::search_album_card(app, t, &format!("search-album-{n}"), a, w))
-                    as Box<dyn FnOnce(f32) -> El + '_>)
-            }
-            _ => None,
-        })
+        .map(|(n, a)| Box::new(move |w| {
+            cards::search_album_card(app, t, &format!("search-album-{n}"), a, w)
+        }) as Box<dyn FnOnce(f32) -> El + '_>)
         .collect();
     if !artist_cards.is_empty() {
         v = v.child(col().w_full().label("Artists").child(heading(t, "Artists")).child(cards::grid(t, "search-artists", width, artist_cards)));
@@ -124,7 +129,7 @@ pub fn view(app: &App, t: &Theme, head: El, query: &str, ty: SearchType, width: 
         v = v.child(col().w_full().label("Albums").child(heading(t, "Albums")).child(cards::grid(t, "search-albums", width, album_cards)));
     }
     let stale = p.stale() && !searching;
-    if has_tracks {
+    if !items.tracks.is_empty() {
         v = v.child(rune::row().child(crate::ui::blocks::shuffle_list_button(t, "search-shuffle", tracks_source, stale)
             .help("Shuffle the loaded song results")));
         // `<section aria-label="Songs">`: its heading ends the list's head.
@@ -133,4 +138,39 @@ pub fn view(app: &App, t: &Theme, head: El, query: &str, ty: SearchType, width: 
         return TrackList::new(TRACKS_LIST, tracks_source).stale(stale).head_gap(0.0).page(app, t, head.child(v), Some(tail));
     }
     super::browse::padded(t, head.child(v.children(paging::sentinel(t, "lib-search", p, slot))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::testing::{MockServer, Res};
+
+    #[test]
+    fn pages_keep_mixed_offsets_card_keys_and_track_order_without_duplicate_warnings() {
+        let server = MockServer::start(vec![
+            Res::json(r#"{"artists":[{"id":"a","name":"A"}],"tracks":[{"id":"first","title":"1"}],"warnings":["w"],"next_offsets":{"local":5}}"#),
+            Res::json(r#"{"albums":[{"id":"b","title":"B"}],"tracks":[{"id":"second","title":"2"}],"warnings":["w","x"]}"#),
+            Res::json(r#"{"tracks":[{"id":"third","title":"3"}]}"#),
+        ]);
+        let mut app = App::for_tests(Some(server.client()));
+        load(&mut app, "q", SearchType::All);
+        app.settle_sync();
+        paging::load_more(&mut app, slot);
+        app.settle_sync();
+        let p = slot(&mut app);
+        assert_eq!(p.len(), Some(4));
+        assert!(!p.has_more);
+        assert_eq!(p.warnings, ["w", "x"]);
+        let items = p.items.as_ref().unwrap();
+        assert_eq!((items.artists[0].0, items.albums[0].0), (0, 2));
+        assert_eq!(tracks_source(&app).iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["first", "second"]);
+        assert!(server.requests()[1].path.contains("offset=2"));
+        assert!(server.requests()[1].path.contains("local_offset=5"));
+        load(&mut app, "new", SearchType::Track);
+        assert!(slot(&mut app).stale());
+        app.settle_sync();
+        assert_eq!(slot(&mut app).len(), Some(1));
+        assert!(slot(&mut app).warnings.is_empty());
+        assert_eq!(tracks_source(&app)[0].id, "third");
+    }
 }

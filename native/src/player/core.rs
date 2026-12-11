@@ -76,30 +76,6 @@ pub fn random_below(n: usize) -> usize {
     if n <= 1 { 0 } else { fastrand::usize(..n) }
 }
 
-/// `fisherYatesWithAnchor`: a shuffled copy with the track whose id is
-/// `anchor` pinned first, so it stays playing when shuffle turns on.
-pub fn fisher_yates_with_anchor(items: &[TrackListItem], anchor: Option<&str>) -> Vec<TrackListItem> {
-    fisher_yates_with_anchor_by(items, anchor, random_below)
-}
-
-/// [`fisher_yates_with_anchor`] with the random source given.
-pub fn fisher_yates_with_anchor_by(
-    items: &[TrackListItem],
-    anchor: Option<&str>,
-    mut below: impl FnMut(usize) -> usize,
-) -> Vec<TrackListItem> {
-    let mut rest = items.to_vec();
-    let pinned = anchor.and_then(|id| rest.iter().position(|t| t.id == id)).map(|i| rest.remove(i));
-    for i in (1..rest.len()).rev() {
-        let j = below(i + 1).min(i);
-        rest.swap(i, j);
-    }
-    match pinned {
-        Some(first) => std::iter::once(first).chain(rest).collect(),
-        None => rest,
-    }
-}
-
 /// `shouldReportPlay`: the backend's "played" rule, 30 s in or half done.
 pub fn should_report_play(current_time: f64, duration: f64) -> bool {
     current_time >= 30.0 || (duration > 0.0 && current_time / duration >= 0.5)
@@ -138,7 +114,7 @@ pub fn clamp_volume(v: f64) -> f64 {
 
 /// `firstPlayableIndex`: the first index from `from` to `to` (inclusive,
 /// stepping towards `to`) whose track can start.
-pub fn first_playable_index(queue: &[TrackListItem], from: usize, to: usize) -> Option<usize> {
+pub fn first_playable_index(queue: &super::queue::Queue, from: usize, to: usize) -> Option<usize> {
     let ok = |i: usize| queue.get(i).is_some_and(can_start_track);
     if from <= to { (from..=to).find(|&i| ok(i)) } else { (to..=from).rev().find(|&i| ok(i)) }
 }
@@ -195,10 +171,6 @@ mod tests {
     use super::*;
     use crate::api::TrackSource;
 
-    fn ids(list: &[TrackListItem]) -> Vec<&str> {
-        list.iter().map(|t| t.id.as_str()).collect()
-    }
-
     fn tracks(names: &[&str]) -> Vec<TrackListItem> {
         names.iter().map(|n| track(n)).collect()
     }
@@ -221,23 +193,6 @@ mod tests {
         assert_eq!(quantize_time(-3.0, 10.0), 0.0);
         assert_eq!(quantize_time(99.9, 0.0), 100.0);
         assert_eq!(quantize_time(f64::NAN, 0.0), 0.0);
-    }
-
-    #[test]
-    fn shuffle_pins_the_anchor_and_keeps_every_track() {
-        let list = tracks(&["a", "b", "c", "d", "e"]);
-        for _ in 0..20 {
-            let out = fisher_yates_with_anchor(&list, Some("c"));
-            assert_eq!(out[0].id, "c");
-            let mut sorted = ids(&out);
-            sorted.sort();
-            assert_eq!(sorted, ["a", "b", "c", "d", "e"]);
-        }
-        // Without an anchor (or with one that isn't there) nothing is pinned.
-        let out = fisher_yates_with_anchor_by(&list, Some("zz"), |n| n - 1);
-        assert_eq!(ids(&out), ["a", "b", "c", "d", "e"]);
-        let out = fisher_yates_with_anchor_by(&list, None, |_| 0);
-        assert_eq!(ids(&out), ["b", "c", "d", "e", "a"]);
     }
 
     #[test]
@@ -283,6 +238,7 @@ mod tests {
         let mut list = tracks(&["a", "b", "c", "d"]);
         list[1].unavailable = Some(true);
         list[2].unavailable = Some(true);
+        let list = crate::player::Queue::from(list);
         assert_eq!(first_playable_index(&list, 1, 3), Some(3));
         assert_eq!(first_playable_index(&list, 2, 0), Some(0));
         assert_eq!(first_playable_index(&list, 1, 2), None);

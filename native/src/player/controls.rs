@@ -3,6 +3,7 @@
 //! (`use-remote-playback-controller.ts`) and the output device
 //! (`audioOutput.ts`).
 
+use std::rc::Rc;
 use std::time::Instant;
 
 use serde_json::{Value, json};
@@ -12,63 +13,53 @@ use super::*;
 impl Player {
     // ---- controls: the local player, or the device being controlled ----
 
-    /// `play`: start `track` with `queue` (just the track when empty). False
-    /// when the track can't be played.
-    pub fn play(&mut self, track: &TrackListItem, queue: &[TrackListItem], options: PlayOptions) -> bool {
+    /// Play a track with a list that may already be shared with a page.
+    pub fn play(&mut self, track: &TrackListItem, queue: Rc<Vec<TrackListItem>>, options: PlayOptions) -> bool {
         if track.unavailable == Some(true) {
             return false;
         }
         let ok = if self.controlling() {
-            // The device gets a window: shuffle the whole list first.
-            let shuffled;
-            let source = if options.shuffle == Some(true) && !queue.is_empty() {
-                shuffled = self::core::fisher_yates_with_anchor(queue, Some(&track.id));
-                &shuffled[..]
-            } else {
-                queue
-            };
-            let id = self.command("play_track", remote::play_track_args(track, source));
+            // Shuffle the whole list before limiting it to the device's window.
+            let args = remote::play_track_args(track, &queue, options.shuffle == Some(true));
+            let id = self.command("play_track", args);
             if let (Some(id), Some(shuffle)) = (id, options.shuffle) {
                 self.remote.follow_ups.insert(id, ("set_shuffle".into(), json!({ "shuffle": shuffle })));
             }
             true
         } else {
-            self.local.play(track, queue, options)
+            self.local.play_queue(track, Queue::new(queue), options)
         };
         self.refresh();
         ok
     }
 
     /// Replace the queue with `tracks` and start at `start`.
-    pub fn play_list(&mut self, tracks: Vec<TrackListItem>, start: usize) {
-        if let Some(track) = tracks.get(start).cloned() {
-            self.play(&track, &tracks, PlayOptions::default());
+    pub fn play_list(&mut self, tracks: impl Into<Rc<Vec<TrackListItem>>>, start: usize) {
+        let tracks = tracks.into();
+        if let Some(track) = tracks.get(start) {
+            self.play(track, tracks.clone(), PlayOptions::default());
         }
     }
 
-    /// `startListPlayback`: the list from its first playable track, or a
-    /// random one when `shuffle` (callers pass the player's own setting, or
-    /// false for a list that always starts at the top). The shuffle mode
-    /// stays as it is. False when nothing in it can play.
+    /// Start a list that has already been filtered to playable tracks. A
+    /// random starting track and enabling shuffle are independent choices.
+    pub fn start_playable(&mut self, tracks: Rc<Vec<TrackListItem>>, random: bool, options: PlayOptions) -> bool {
+        if tracks.is_empty() {
+            return false;
+        }
+        let start = if random { self::core::random_below(tracks.len()) } else { 0 };
+        self.play(&tracks[start], tracks.clone(), options)
+    }
+
+    /// `startListPlayback`: preserve the current shuffle mode.
     pub fn start_list(&mut self, tracks: &[TrackListItem], shuffle: bool) -> bool {
-        let queue = playable_tracks(tracks);
-        if queue.is_empty() {
-            return false;
-        }
-        let start = if shuffle { queue[self::core::random_below(queue.len())].clone() } else { queue[0].clone() };
-        self.play(&start, &queue, PlayOptions::default())
+        self.start_playable(playable_tracks(tracks).into(), shuffle, PlayOptions::default())
     }
 
-    /// `startShuffledListPlayback` (core's, which the mobile app uses): shuffle
-    /// goes on and the list starts from a random playable track in a fresh
-    /// shuffled order. False, changing nothing, when nothing in it can play.
+    /// `startShuffledListPlayback`: pick a random track and enable shuffle
+    /// only when playback is accepted.
     pub fn start_shuffled_list(&mut self, tracks: &[TrackListItem]) -> bool {
-        let queue = playable_tracks(tracks);
-        if queue.is_empty() {
-            return false;
-        }
-        let start = queue[self::core::random_below(queue.len())].clone();
-        self.play(&start, &queue, PlayOptions { shuffle: Some(true), ..Default::default() })
+        self.start_playable(playable_tracks(tracks).into(), true, PlayOptions { shuffle: Some(true) })
     }
 
     pub fn toggle_play(&mut self) {

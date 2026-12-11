@@ -23,7 +23,7 @@ pub mod search;
 pub mod sleeve;
 pub mod toolbar;
 
-use std::collections::HashMap;
+use std::rc::Rc;
 
 use rune::{Cx, El, KeyEvent, TextEdit};
 
@@ -148,14 +148,13 @@ pub struct Detail {
     pub id: String,
     /// The page's track search (`useDetailTrackSearch`).
     pub search: TextEdit,
-    pub album: Option<Album>,
-    pub artist: Option<Artist>,
-    pub tracks: Option<Vec<TrackListItem>>,
-    /// The page's tracks matching its search (`useDetailTrackSearch`), the
-    /// rows its track list shows: kept by [`refilter`].
-    pub rows: Vec<TrackListItem>,
-    pub tidal_album: Option<TidalAlbum>,
-    pub tidal_artist: Option<TidalArtist>,
+    pub album: Option<Rc<Album>>,
+    pub artist: Option<Rc<Artist>>,
+    pub tracks: Option<Rc<Vec<TrackListItem>>>,
+    /// Only allocate a separate list for a search that hides rows.
+    filtered: Option<Vec<TrackListItem>>,
+    pub tidal_album: Option<Rc<TidalAlbum>>,
+    pub tidal_artist: Option<Rc<TidalArtist>>,
     /// Worked out by [`landed`] when the data lands rather than each frame:
     /// the artist's releases (grouped from the library's tracks, or TIDAL's
     /// folded into their versions), and the album's credits and facts.
@@ -186,17 +185,6 @@ pub struct Detail {
     pub refresh_gen: u64,
 }
 
-/// `resourceCache`: the last load of each page, so a revisit shows it at once.
-#[derive(Default)]
-pub struct Caches {
-    pub albums: HashMap<String, (Album, Vec<TrackListItem>)>,
-    pub artists: HashMap<String, (Artist, Vec<TrackListItem>)>,
-    pub tidal_albums: HashMap<String, TidalAlbum>,
-    pub tidal_artists: HashMap<String, TidalArtist>,
-    /// TIDAL artists being fetched for an album's version picker.
-    pub fetching: std::collections::HashSet<String>,
-}
-
 /// What this page keeps between visits.
 pub struct State {
     pub display: Display,
@@ -204,18 +192,15 @@ pub struct State {
     pub tracks: Paged<TrackListItem>,
     pub albums: Paged<Album>,
     pub artists: Paged<Artist>,
-    pub search: Paged<SearchItem>,
-    /// The search results' songs, the rows of their track list.
-    pub search_tracks: Vec<TrackListItem>,
-    /// The search the warnings came from (`type\0query`), and them.
-    pub search_warnings: (String, Vec<String>),
+    pub search: Paged<SearchItem, search::Results>,
     /// The search box's draft (`LibrarySearchInput`).
     pub query_edit: TextEdit,
     pub query_gen: u64,
     /// The URL's query the draft last took.
     pub query_value: String,
     pub detail: Detail,
-    pub cache: Caches,
+    /// TIDAL artists being fetched for an album's version picker.
+    fetching: std::collections::HashSet<String>,
 }
 
 impl Default for State {
@@ -227,13 +212,11 @@ impl Default for State {
             albums: Paged::new(60),
             artists: Paged::new(60),
             search: Paged::new(25),
-            search_tracks: Vec::new(),
-            search_warnings: Default::default(),
             query_edit: TextEdit::new(""),
             query_gen: 0,
             query_value: String::new(),
             detail: Detail::default(),
-            cache: Caches::default(),
+            fetching: Default::default(),
         }
     }
 }
@@ -378,7 +361,9 @@ pub fn enter(app: &mut App, loc: &Location) {
                     s.query_edit.replace_text(query.clone());
                 }
             }
-            s.detail.key.clear();
+            // Release the previous page and its filtered rows. Preserve
+            // request generations so a late reply cannot reach a revisit.
+            mount(app, String::new(), "");
             if query.trim().is_empty() {
                 browse::load(app, view);
             } else {
@@ -560,9 +545,9 @@ pub fn detail_tracks(app: &App) -> &[TrackListItem] {
     }
 }
 
-/// The rows the page's search leaves ([`Detail::rows`]).
+/// An unfiltered list borrows the same tracks as the page and cache.
 pub fn detail_rows(app: &App) -> &[TrackListItem] {
-    &app.pages.library.detail.rows
+    app.pages.library.detail.filtered.as_deref().unwrap_or_else(|| detail_tracks(app))
 }
 
 /// The page's search query, if it has one.
@@ -580,7 +565,7 @@ fn landed(app: &mut App) {
         (None, Some(_), Some(tracks)) => logic::library_artist_releases(tracks),
         _ => Vec::new(),
     };
-    (d.credits, d.facts) = match (&d.album, &d.tracks, &d.tidal_album) {
+    (d.credits, d.facts) = match (d.album.as_deref(), &d.tracks, d.tidal_album.as_deref()) {
         (Some(a), Some(tracks), _) => {
             (logic::album_credits(CreditFields::from(a)), crate::core::entity_labels::library_album_facts(a, &logic::durations(tracks)))
         }
@@ -633,15 +618,17 @@ fn load_detail<T: Send + 'static>(
     );
 }
 
-/// Recompute [`Detail::rows`]: after the tracks load and on each edit of the search.
+/// Recompute the visible subset after a load or an edit of the search.
 pub fn refilter(app: &mut App) {
     let needle = app.pages.library.detail.search.text.trim().to_lowercase();
-    let rows: Vec<TrackListItem> = detail_tracks(app)
-        .iter()
-        .filter(|t| needle.is_empty() || logic::track_search_key(t).contains(&needle))
-        .cloned()
-        .collect();
-    app.pages.library.detail.rows = rows;
+    let tracks = detail_tracks(app);
+    let filtered = if needle.is_empty() {
+        None
+    } else {
+        let matches: Vec<_> = tracks.iter().filter(|t| logic::track_search_key(t).contains(&needle)).collect();
+        (matches.len() < tracks.len()).then(|| matches.into_iter().cloned().collect())
+    };
+    app.pages.library.detail.filtered = filtered;
 }
 
 /// The drill-down pages' track lists (their selections reset with the page).

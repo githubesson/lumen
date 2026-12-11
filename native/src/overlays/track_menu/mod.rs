@@ -50,7 +50,7 @@ pub struct MenuSelection {
 #[derive(Clone, Default)]
 pub struct MenuContext {
     /// Play's queue: the row's list (empty plays the track alone).
-    pub queue: Vec<TrackListItem>,
+    pub queue: crate::player::Queue,
     /// `onEdit` / `onMoveToAlbum` / `onInfo` / `onShare` are wired.
     pub edit: bool,
     pub move_to_album: bool,
@@ -62,8 +62,8 @@ pub struct MenuContext {
 impl MenuContext {
     /// `bind(track, { queue })`: Play from `queue`, Song info, and Share
     /// when the track can be shared (the hook's default wiring).
-    pub fn bind(track: &TrackListItem, queue: Vec<TrackListItem>) -> MenuContext {
-        MenuContext { queue, info: true, share: crate::ui::track_row::can_share(track), ..MenuContext::default() }
+    pub fn bind(track: &TrackListItem, queue: impl Into<crate::player::Queue>) -> MenuContext {
+        MenuContext { queue: queue.into(), info: true, share: crate::ui::track_row::can_share(track), ..MenuContext::default() }
     }
 }
 

@@ -3,12 +3,16 @@
 //! track edits and the page's actions live here; the header, panels and
 //! dialogs in their own modules.
 
+use std::cell::OnceCell;
 use std::collections::HashSet;
+use std::rc::Rc;
+use std::sync::Arc;
 
 use rune::{Cx, El, Key, KeyEvent, Tx, col};
 
 use crate::api::{ApiResult, Playlist, PlaylistCover, PlaylistTrackEntry, TrackListItem, Visibility, media};
 use crate::app::App;
+use crate::pages::cache::Resource;
 use crate::theme::Theme;
 use crate::ui::kit::{error_banner, loading_state};
 use crate::ui::icons as i;
@@ -23,7 +27,7 @@ use super::{add_tracks, collaborators, header, settings, tracks, update_playlist
 #[derive(Clone)]
 pub struct Cached {
     pub playlist: Playlist,
-    pub tracks: Vec<PlaylistTrackEntry>,
+    pub tracks: Arc<[PlaylistTrackEntry]>,
     pub collabs: Vec<Collaborator>,
 }
 
@@ -51,17 +55,17 @@ pub struct Detail {
     pub loaded: Option<Playlist>,
     /// The rows; set through [`Detail::set_tracks`], which keeps what's
     /// worked out from them.
-    pub tracks: Option<Vec<PlaylistTrackEntry>>,
-    /// Bumped by each [`Detail::set_tracks`]: [`sync`] compares it rather
-    /// than the rows.
+    pub tracks: Option<Arc<[PlaylistTrackEntry]>>,
+    /// [`Detail::derive`] compares this revision to detect replacement rows.
     tracks_rev: u64,
     /// From the rows: their total length, the header art's track (the
     /// saved order's, so re-sorting doesn't swap the cover), who added them
-    /// (each once) and their track ids (Add tracks greys those out).
+    /// (each once).
     pub total_ms: u64,
     pub first_cover: Option<TrackListItem>,
     pub adders: Vec<String>,
-    pub ids: HashSet<String>,
+    /// The Add tracks dialog alone needs a membership index.
+    ids: OnceCell<HashSet<String>>,
     /// None until the server has answered, so cached rows don't count as queued.
     pub download: Option<Download>,
     pub collabs: Vec<Collaborator>,
@@ -79,15 +83,16 @@ pub struct Detail {
     /// The auto-download poll's current timer.
     poll: u64,
     pub table: tracks::State,
-    /// What the table shows, kept by [`Detail::derive`] (on every
-    /// [`Detail::set_tracks`] and from [`sync`]): `tracks` sorted for display
-    /// (`order`, the play queue's order) then filtered by the search, as
-    /// indices into `tracks` and as queue items (the selection's rows), and
-    /// the whole sorted play queue.
+    /// Rows in play order, and the subset matching the current search.
     order: Vec<usize>,
     pub shown_idx: Vec<usize>,
-    pub shown_items: Vec<TrackListItem>,
-    pub queue_items: Vec<TrackListItem>,
+    /// The table draws entries directly. Only playing, opening a menu or
+    /// selecting needs the converted tracks. A search never changes playback.
+    queue_items: OnceCell<Rc<Vec<TrackListItem>>>,
+    filtered_items: OnceCell<Vec<TrackListItem>>,
+    /// Indexed by saved position, independent of the display order.
+    search_keys: Vec<String>,
+    search_input: String,
     /// Bumped when `shown_idx` changes (the virtual rows' version).
     pub shown_rev: u64,
     /// The rows' revision and sort `order` was made from, and the search
@@ -100,7 +105,7 @@ pub struct Detail {
 }
 
 impl Detail {
-    fn new(id: &str, mount: u64, cached: Option<Cached>, listed: Option<&Playlist>) -> Detail {
+    fn new(id: &str, mount: u64, cached: Option<Rc<Cached>>, listed: Option<&Playlist>) -> Detail {
         let shown = cached.as_ref().map(|c| &c.playlist).or(listed);
         let settings = settings::State::new(shown);
         let rows = cached.as_ref().map(|c| c.tracks.clone());
@@ -114,9 +119,9 @@ impl Detail {
             total_ms: 0,
             first_cover: None,
             adders: Vec::new(),
-            ids: HashSet::new(),
+            ids: OnceCell::new(),
             download: None,
-            collabs: cached.map(|c| c.collabs).unwrap_or_default(),
+            collabs: cached.map(|c| c.collabs.clone()).unwrap_or_default(),
             error: None,
             tab: Tab::Tracks,
             sort: SortKey::Custom,
@@ -130,8 +135,10 @@ impl Detail {
             table: tracks::State::default(),
             order: Vec::new(),
             shown_idx: Vec::new(),
-            shown_items: Vec::new(),
-            queue_items: Vec::new(),
+            queue_items: OnceCell::new(),
+            filtered_items: OnceCell::new(),
+            search_keys: Vec::new(),
+            search_input: String::new(),
             shown_rev: 0,
             sorted_of: None,
             shown_query: String::new(),
@@ -145,7 +152,7 @@ impl Detail {
 
     /// The rows from now on (None: not known yet), and what's worked out
     /// from them once rather than each frame.
-    pub(super) fn set_tracks(&mut self, rows: Option<Vec<PlaylistTrackEntry>>) {
+    pub(super) fn set_tracks(&mut self, rows: Option<Arc<[PlaylistTrackEntry]>>) {
         let list = rows.as_deref().unwrap_or(&[]);
         self.total_ms = list.iter().map(|r| r.duration_ms).sum();
         self.first_cover = list.iter().find(|t| t.album_id.is_some()).or(list.first()).map(|e| e.as_track());
@@ -155,7 +162,8 @@ impl Detail {
                 self.adders.push(by.to_string());
             }
         }
-        self.ids = list.iter().map(|e| e.track_id.clone()).collect();
+        self.ids.take();
+        self.search_keys.clear();
         self.tracks = rows;
         self.tracks_rev += 1;
         // The table's indices point into the rows, so redo them now: a view
@@ -189,17 +197,45 @@ impl Detail {
         let rows = self.tracks.as_deref().unwrap_or(&[]);
         if self.sorted_of != Some(sorted) {
             self.order = logic::sort_for_display(rows, self.sort, self.sort_asc);
-            self.queue_items = self.order.iter().map(|&i| rows[i].as_track()).collect();
+            self.queue_items.take();
             self.sorted_of = Some(sorted);
         } else if self.shown_query == q {
             return false;
         }
-        // The rows as the table shows them: sorted, then filtered by the search.
-        self.shown_idx = if q.is_empty() { self.order.clone() } else { self.order.iter().copied().filter(|&i| logic::search_key(&rows[i]).contains(&q)).collect() };
-        self.shown_items = self.shown_idx.iter().map(|&i| rows[i].as_track()).collect();
+        self.filtered_items.take();
+        self.shown_idx.clear();
+        if q.is_empty() {
+            self.shown_idx.extend_from_slice(&self.order);
+        } else {
+            if self.search_keys.is_empty() {
+                self.search_keys.extend(rows.iter().map(logic::search_key));
+            }
+            self.shown_idx.extend(self.order.iter().copied().filter(|&i| self.search_keys[i].contains(&q)));
+        }
         self.shown_rev += 1;
         self.shown_query = q;
         true
+    }
+
+    pub(super) fn ids(&self) -> &HashSet<String> {
+        self.ids.get_or_init(|| self.tracks.as_deref().unwrap_or(&[]).iter().map(|e| e.track_id.clone()).collect())
+    }
+
+    fn queue(&self) -> &Rc<Vec<TrackListItem>> {
+        self.queue_items.get_or_init(|| {
+            let rows = self.tracks.as_deref().unwrap_or(&[]);
+            Rc::new(self.order.iter().map(|&i| rows[i].as_track()).collect())
+        })
+    }
+
+    fn shown_items(&self) -> &[TrackListItem] {
+        if self.shown_query.is_empty() {
+            return self.queue();
+        }
+        self.filtered_items.get_or_init(|| {
+            let rows = self.tracks.as_deref().unwrap_or(&[]);
+            self.shown_idx.iter().map(|&i| rows[i].as_track()).collect()
+        })
     }
 }
 
@@ -208,20 +244,25 @@ pub const TRACKS_LIST: &str = "playlist-tracks";
 
 /// The rows the table shows, as queue items (the selection's `Source`).
 pub fn shown_source(app: &App) -> &[TrackListItem] {
-    detail(app).map_or(&[], |d| &d.shown_items)
+    detail(app).map_or(&[], Detail::shown_items)
 }
 
 /// The whole play queue, sorted as the table is.
-pub fn queue_source(app: &App) -> &[TrackListItem] {
-    detail(app).map_or(&[], |d| &d.queue_items)
+pub fn queue_source(app: &App) -> Rc<Vec<TrackListItem>> {
+    detail(app).map(|d| d.queue().clone()).unwrap_or_default()
 }
 
-/// Before each frame: when the rows, the sort or the search changed,
-/// work out again what the table shows (sorting only when the rows or the
-/// sort did). Returns whether it did.
+/// Only a change to the input needs a new lowercase query. Row and sort
+/// changes have already refreshed the table in their setters.
 pub fn sync(app: &mut App) -> bool {
-    let q = app.pages.playlists.fields.search.text.trim().to_lowercase();
-    app.pages.playlists.detail.as_mut().is_some_and(|d| d.derive(q))
+    let pages = &mut app.pages.playlists;
+    let Some(d) = &mut pages.detail else { return false };
+    let input = pages.fields.search.text.trim();
+    if input == d.search_input {
+        return false;
+    }
+    input.clone_into(&mut d.search_input);
+    d.derive(input.to_lowercase())
 }
 
 type Then = Box<dyn FnOnce(&mut App) + Send>;
@@ -292,8 +333,7 @@ pub(super) fn write_cache(app: &mut App) {
     let Some(d) = detail(app) else { return };
     if let (Some(p), Some(t)) = (&d.loaded, &d.tracks) {
         let entry = Cached { playlist: p.clone(), tracks: t.clone(), collabs: d.collabs.clone() };
-        let id = d.id.clone();
-        app.pages.playlists.cache.insert(id, entry);
+        app.pages.cache.insert(format!("playlist:{}", d.id), Resource::Playlist(Rc::new(entry)));
     }
 }
 
@@ -312,7 +352,10 @@ pub fn enter(app: &mut App, id: &str) {
     let pages = &mut app.pages.playlists;
     pages.mounts += 1;
     let mount = pages.mounts;
-    let cached = pages.cache.get(id).cloned();
+    let cached = match app.pages.cache.get(&format!("playlist:{id}")) {
+        Some(Resource::Playlist(p)) => Some(p),
+        _ => None,
+    };
     let listed = app.playlists.data.as_ref().and_then(|l| l.iter().find(|p| p.id == id));
     let d = Detail::new(id, mount, cached, listed);
     let fields = &mut app.pages.playlists.fields;
@@ -384,12 +427,14 @@ fn loaded(
         Ok((p, t)) => {
             d.full_load_done = true;
             d.loaded = Some(p.clone());
+            let cover = cover_for(t.data.as_ref().map_or(&[][..], |x| &x.tracks));
             if !busy {
-                d.etag = t.etag.clone();
-                d.set_tracks(Some(t.data.as_ref().map(|x| x.tracks.clone()).unwrap_or_default()));
-                if let Some(x) = &t.data {
-                    d.download = Some(Download { queued: x.tidal_queued, retry_at: x.tidal_retry_at.clone() });
-                }
+                d.etag = t.etag;
+                let rows = t.data.map(|x| {
+                    d.download = Some(Download { queued: x.tidal_queued, retry_at: x.tidal_retry_at });
+                    x.tracks
+                }).unwrap_or_default();
+                d.set_tracks(Some(rows.into()));
             }
             if let Some(c) = collabs {
                 d.collabs = c;
@@ -397,7 +442,6 @@ fn loaded(
             d.error = None;
             settings::sync(d, &mut pages.fields);
             // Keep the sidebar's row in step without refetching the list.
-            let cover = cover_for(t.data.as_ref().map_or(&[][..], |x| &x.tracks));
             let d = detail(app).unwrap();
             if let Some(row) = listed(app, d)
                 && !same_listing(row, &p, &cover)
@@ -423,7 +467,7 @@ fn loaded(
             d.loaded = None;
             d.set_tracks(None);
             d.error = Some("This playlist was deleted, or you no longer have access to it.".into());
-            app.pages.playlists.cache.remove(&id);
+            app.pages.cache.remove(&format!("playlist:{id}"));
             // Take it out of the sidebar too.
             app.load_playlists();
         }
@@ -497,7 +541,7 @@ fn refresh(app: &mut App, mount: u64, token: u64) {
                 d.etag = r.etag;
                 if let Some(x) = r.data {
                     d.download = Some(Download { queued: x.tidal_queued, retry_at: x.tidal_retry_at });
-                    d.set_tracks(Some(x.tracks));
+                    d.set_tracks(Some(x.tracks.into()));
                 }
                 write_cache(app);
             }
@@ -654,7 +698,7 @@ pub fn open_settings_on_name(app: &mut App) {
 pub fn leave_playlist(app: &mut App) {
     invalidate_loads(app);
     let Some(id) = detail(app).map(|d| d.id.clone()) else { return };
-    app.pages.playlists.cache.remove(&id);
+    app.pages.cache.remove(&format!("playlist:{id}"));
     update_playlists(app, |rows| rows.retain(|p| p.id != id));
     app.navigate_replace(crate::route::Location::parse("/playlists"));
 }
@@ -780,57 +824,7 @@ pub fn view(app: &App, t: &Theme, cx: &mut Cx<App>) -> El {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::logic::entry;
-    use super::*;
+mod tests;
 
-    /// Rows titled by their ids, at positions 0..n.
-    fn rows(ids: &[&str]) -> Vec<PlaylistTrackEntry> {
-        ids.iter().enumerate().map(|(n, id)| entry(n as u32, id)).collect()
-    }
-
-    /// Every index the table holds points at a row, and its queue items are
-    /// those rows.
-    fn assert_in_step(d: &Detail) {
-        let rows = d.tracks.as_deref().unwrap_or(&[]);
-        assert_eq!((d.order.len(), d.queue_items.len()), (rows.len(), rows.len()));
-        assert!(d.order.iter().chain(&d.shown_idx).all(|&i| i < rows.len()));
-        let shown: Vec<&str> = d.shown_idx.iter().map(|&i| rows[i].track_id.as_str()).collect();
-        let items: Vec<&str> = d.shown_items.iter().map(|t| t.id.as_str()).collect();
-        assert_eq!(shown, items);
-    }
-
-    #[test]
-    fn removing_a_row_redoes_the_tables_indices_before_the_next_view() {
-        let mut d = Detail::new("p", 1, None, None);
-        d.set_tracks(Some(rows(&["a1", "b2", "a3", "b4", "a5"])));
-        d.derive("a".into());
-        assert_eq!(d.shown_idx, [0, 2, 4]);
-        // The view right after the handler: no `sync` has run, and index 4
-        // would now be past the rows.
-        d.set_tracks(Some(logic::remove_entry(d.tracks.as_deref().unwrap(), 4)));
-        assert_in_step(&d);
-        assert_eq!(d.shown_idx, [0, 2]);
-        // Still filtered by the search the table showed.
-        assert_eq!(d.shown_query, "a");
-    }
-
-    #[test]
-    fn a_new_sort_shows_in_the_next_view() {
-        let mut d = Detail::new("p", 1, None, None);
-        d.set_tracks(Some(rows(&["c", "a", "b"])));
-        d.set_sort(SortKey::Title, true);
-        assert_eq!(d.shown_idx, [1, 2, 0]);
-        d.set_sort(SortKey::Title, false);
-        assert_eq!(d.shown_idx, [0, 2, 1]);
-        d.set_tracks(Some(logic::remove_entry(d.tracks.as_deref().unwrap(), 0)));
-        assert_in_step(&d);
-        assert_eq!(d.shown_idx, [1, 0]);
-        // The Select fires on re-picking its current value: under a search,
-        // that must not filter again or re-version the virtual rows.
-        d.derive("a".into());
-        let (rev, shown) = (d.shown_rev, d.shown_idx.clone());
-        d.set_sort(SortKey::Title, false);
-        assert_eq!((d.shown_rev, &d.shown_idx), (rev, &shown));
-    }
-}
+#[cfg(test)]
+mod bench;

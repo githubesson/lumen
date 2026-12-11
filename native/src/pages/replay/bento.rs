@@ -227,7 +227,7 @@ fn peak_label(start: &str, bucket: ReplayBucket, spans_years: bool) -> (String, 
 /// Share where the track can be.
 fn open_menu(app: &mut App, track: &TrackListItem, at: [f32; 2]) {
     let ctx = MenuContext {
-        queue: track_row::playable(&app.pages.replay.queue),
+        queue: track_row::playable(&app.pages.replay.queue).into(),
         edit: false,
         move_to_album: false,
         info: true,
@@ -240,7 +240,7 @@ fn open_menu(app: &mut App, track: &TrackListItem, at: [f32; 2]) {
 /// `play(track, queue)`.
 fn play(app: &mut App, track: &TrackListItem) {
     let queue = app.pages.replay.queue.clone();
-    app.player.play(track, &queue, crate::player::local::PlayOptions::default());
+    app.player.play(track, queue.into(), crate::player::local::PlayOptions::default());
 }
 
 fn queue_source(app: &App) -> &[TrackListItem] {

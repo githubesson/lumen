@@ -86,12 +86,12 @@ pub const SORT_OPTIONS: [(SortKey, &str); 4] =
 /// `sortForDisplay`, as indices into `items`: the saved order for
 /// `custom`, else sorted (titles collated), reversed when descending.
 pub fn sort_for_display(items: &[PlaylistTrackEntry], key: SortKey, asc: bool) -> Vec<usize> {
-    use crate::core::track_sort::{compare_with_title_keys, sort_title_key};
+    use crate::core::track_sort::{compare_with_title_keys, folded_title};
     let mut order: Vec<usize> = (0..items.len()).collect();
     if key == SortKey::Custom {
         return order;
     }
-    let keys: Vec<String> = items.iter().map(|t| sort_title_key(&t.title)).collect();
+    let keys: Vec<_> = items.iter().map(|t| folded_title(&t.title)).collect();
     order.sort_by(|&i, &j| compare_with_title_keys(&items[i], &items[j], key, &keys[i], &keys[j]));
     if !asc {
         order.reverse();

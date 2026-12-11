@@ -2,12 +2,14 @@
 //! `TidalAlbumDetailView`, `NotFound`), `ReleaseVersionPicker.tsx`,
 //! `useReleaseVersions.ts` and `AlbumDownloadControl.tsx`.
 
+use std::rc::Rc;
 use std::time::Duration;
 
 use rune::{Cursor, Cx, El, col, el, row, text};
 
 use crate::api::TrackListItem;
 use crate::app::App;
+use crate::pages::cache::Resource;
 use crate::theme::Theme;
 use crate::ui::forms::{SelectOption, SelectVariant, select};
 use crate::ui::kit::{empty_state, error_banner};
@@ -33,7 +35,7 @@ fn is_admin(app: &App) -> bool {
 pub fn enter_library(app: &mut App, id: &str) {
     if super::mount(app, format!("album:{id}"), id) {
         let s = &mut app.pages.library;
-        if let Some((a, t)) = s.cache.albums.get(id).cloned() {
+        if let Some(Resource::Album(a, t)) = app.pages.cache.get(&s.detail.key) {
             s.detail.album = Some(a);
             s.detail.tracks = Some(t);
         }
@@ -56,9 +58,11 @@ fn load_library(app: &mut App, quiet: bool) {
             Ok((album?, tracks?))
         },
         "Failed to load album.",
-        |app, (album, tracks)| {
+        |app, (album, mut tracks)| {
             let s = &mut app.pages.library;
-            s.cache.albums.insert(s.detail.id.clone(), (album.clone(), tracks.clone()));
+            tracks.shrink_to_fit();
+            let (album, tracks) = (Rc::new(album), Rc::new(tracks));
+            app.pages.cache.insert(s.detail.key.clone(), Resource::Album(album.clone(), tracks.clone()));
             let queued = album.queued_count.unwrap_or(0);
             s.detail.album = Some(album);
             s.detail.tracks = Some(tracks);
@@ -69,7 +73,7 @@ fn load_library(app: &mut App, quiet: bool) {
         },
         |app| {
             let s = &mut app.pages.library;
-            s.cache.albums.remove(&s.detail.id);
+            app.pages.cache.remove(&s.detail.key);
             s.detail.not_found = true;
             false
         },
@@ -80,7 +84,9 @@ fn load_library(app: &mut App, quiet: bool) {
 pub fn enter_tidal(app: &mut App, id: &str, artist: Option<&str>) {
     if super::mount(app, format!("tidal-album:{id}"), id) {
         let s = &mut app.pages.library;
-        s.detail.tidal_album = s.cache.tidal_albums.get(id).cloned();
+        if let Some(Resource::TidalAlbum(data)) = app.pages.cache.get(&s.detail.key) {
+            s.detail.tidal_album = Some(data);
+        }
         super::landed(app);
     }
     load_tidal(app, false);
@@ -99,7 +105,8 @@ fn load_tidal(app: &mut App, quiet: bool) {
         "Failed to load TIDAL album.",
         |app, album| {
             let s = &mut app.pages.library;
-            s.cache.tidal_albums.insert(s.detail.id.clone(), album.clone());
+            let album = Rc::new(album);
+            app.pages.cache.insert(s.detail.key.clone(), Resource::TidalAlbum(album.clone()));
             let queued = album.queued_count.unwrap_or(0);
             let artist = album.artist_id.clone();
             s.detail.tidal_album = Some(album);
@@ -116,7 +123,7 @@ fn load_tidal(app: &mut App, quiet: bool) {
         |app| {
             // Gone from TIDAL: don't keep showing (or caching) the old copy.
             let s = &mut app.pages.library;
-            s.cache.tidal_albums.remove(&s.detail.id);
+            app.pages.cache.remove(&s.detail.key);
             s.detail.tidal_album = None;
             super::landed(app);
             sync_versions(app, versions_artist(app));
@@ -128,11 +135,11 @@ fn load_tidal(app: &mut App, quiet: bool) {
 /// `useReleaseVersions`: the TIDAL artist whose releases list the album's
 /// versions, from the cache or fetched once. Failures only lose the picker.
 fn ensure_versions(app: &mut App, artist_id: &str) {
-    let s = &mut app.pages.library;
-    if s.cache.tidal_artists.contains_key(artist_id) || !s.cache.fetching.insert(artist_id.to_string()) {
+    let Some(client) = app.client.clone() else { return };
+    let key = format!("tidal-artist:{artist_id}");
+    if app.pages.cache.get(&key).is_some() || !app.pages.library.fetching.insert(artist_id.to_string()) {
         return;
     }
-    let Some(client) = app.client.clone() else { return };
     let id = artist_id.to_string();
     app.net.run(
         {
@@ -140,13 +147,15 @@ fn ensure_versions(app: &mut App, artist_id: &str) {
             move || api::tidal::get_tidal_artist(&client, &id)
         },
         move |app, result| {
-            let c = &mut app.pages.library.cache;
-            c.fetching.remove(&id);
+            app.pages.library.fetching.remove(&id);
             if let Ok(artist) = result {
-                c.tidal_artists.insert(id, artist);
-                if app.pages.library.detail.key.starts_with("tidal-album:") {
-                    sync_versions(app, versions_artist(app));
+                // Even an artist too large to cache can supply this picker.
+                if app.pages.library.detail.key.starts_with("tidal-album:") && versions_artist(app).as_ref() == Some(&id) {
+                    let d = &mut app.pages.library.detail;
+                    let versions = logic::release_versions_of(&logic::tidal_artist_releases(&artist.albums), &d.id);
+                    d.versions = Some((id, versions));
                 }
+                app.pages.cache.insert(key, Resource::TidalArtist(Rc::new(artist)));
             }
         },
     );
@@ -161,13 +170,21 @@ fn versions_artist(app: &App) -> Option<String> {
 
 /// The album's versions among `artist_id`'s releases, if they're loaded.
 fn versions(app: &App, artist_id: &str, id: &str) -> Option<Vec<ArtistRelease>> {
-    let artist = app.pages.library.cache.tidal_artists.get(artist_id)?;
+    let Resource::TidalArtist(artist) = app.pages.cache.peek(&format!("tidal-artist:{artist_id}"))? else { return None };
     logic::release_versions_of(&logic::tidal_artist_releases(&artist.albums), id)
 }
 
 /// Work out the picker's versions for `artist` once, when the album or
 /// the artist's releases land, rather than each frame.
 fn sync_versions(app: &mut App, artist: Option<String>) {
+    // A refresh of this album may have evicted its artist. The computed
+    // picker remains valid until a new artist reply or a different album.
+    if let Some((id, _)) = &app.pages.library.detail.versions
+        && Some(id) == artist.as_ref()
+        && app.pages.cache.peek(&format!("tidal-artist:{id}")).is_none()
+    {
+        return;
+    }
     let versions = artist.map(|a| {
         let v = versions(app, &a, &app.pages.library.detail.id);
         (a, v)
@@ -290,7 +307,7 @@ pub fn view_library(app: &App, t: &Theme, cx: &mut Cx<App>) -> El {
             loading_facts: LOADING_FACTS,
             details_link: None,
             on_edit,
-            matches: (d.rows.len(), tracks.len()),
+            matches: (super::detail_rows(app).len(), tracks.len()),
             list,
             track_list,
         },
@@ -404,7 +421,7 @@ pub fn view_tidal(app: &App, t: &Theme, cx: &mut Cx<App>, id: &str, artist_param
             loading_facts: TIDAL_LOADING_FACTS,
             details_link,
             on_edit: None,
-            matches: (d.rows.len(), tracks.len()),
+            matches: (super::detail_rows(app).len(), tracks.len()),
             list,
             track_list,
         },

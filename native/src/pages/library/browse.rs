@@ -41,21 +41,21 @@ pub fn load(app: &mut App, view: View) {
                 let (items, total) = api::library::list_tracks(c, &params)?;
                 Ok(PageResult { items, total, next_offsets: None, warnings: Vec::new() })
             });
-            paging::reload(app, tracks_slot, sort.param().to_string(), fetch, true, None);
+            paging::reload(app, tracks_slot, sort.param().to_string(), fetch, true);
         }
         View::Albums => {
             let fetch: paging::Fetch<Album> = Arc::new(|c, limit, offset, _| {
                 let (items, total) = api::library::list_albums(c, &PageParams::new(limit as u32, offset as u64))?;
                 Ok(PageResult { items, total, next_offsets: None, warnings: Vec::new() })
             });
-            paging::reload(app, albums_slot, String::new(), fetch, false, None);
+            paging::reload(app, albums_slot, String::new(), fetch, false);
         }
         View::Artists => {
             let fetch: paging::Fetch<Artist> = Arc::new(|c, limit, offset, _| {
                 let (items, total) = api::library::list_artists(c, &PageParams::new(limit as u32, offset as u64))?;
                 Ok(PageResult { items, total, next_offsets: None, warnings: Vec::new() })
             });
-            paging::reload(app, artists_slot, String::new(), fetch, false, None);
+            paging::reload(app, artists_slot, String::new(), fetch, false);
         }
     }
 }

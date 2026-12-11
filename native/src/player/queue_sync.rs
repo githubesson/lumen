@@ -7,6 +7,7 @@ use serde_json::{Map, Value, json};
 use crate::api::{TrackListItem, TrackSource};
 
 use super::core::Repeat;
+use super::queue::Queue;
 
 /// Must match `playbackSocketReadLimit` in the backend's `activity.go`.
 pub const PLAYBACK_SOCKET_MAX_BYTES: usize = 64 * 1024;
@@ -91,19 +92,22 @@ pub fn compact_track(t: &TrackListItem) -> Value {
     Value::Object(m)
 }
 
+pub(super) const WINDOW_LEN: usize = 50;
+pub(super) const WINDOW_BEFORE: usize = 24;
+
 /// The tracks a device shares of its play order (the queue snapshot, or the
 /// queue a `play_track` command sends): at most 50 around entry `index` of
 /// `len`, 24 before it where there are enough after.
 pub fn queue_window(index: usize, len: usize) -> std::ops::Range<usize> {
-    let start = (index as i64 - 24).min(len as i64 - 50).max(0) as usize;
-    start..(start + 50).min(len)
+    let start = index.saturating_sub(WINDOW_BEFORE).min(len.saturating_sub(WINDOW_LEN));
+    start..(start + WINDOW_LEN).min(len)
 }
 
 /// `buildPlaybackQueueSnapshot`: a contiguous window of at most 50 tracks
 /// holding the current one, trimmed from its farther edge to fit
 /// `max_bytes`. None when even the current track alone can't fit.
 pub fn build_snapshot(
-    queue: &[TrackListItem],
+    queue: &Queue,
     index: usize,
     shuffle: bool,
     repeat: Repeat,
@@ -113,7 +117,7 @@ pub fn build_snapshot(
     let len = queue.len();
     let window = queue_window(index, len);
     let mut offset = window.start;
-    let mut tracks: Vec<Value> = queue[window].iter().map(compact_track).collect();
+    let mut tracks: Vec<Value> = window.map(|i| compact_track(&queue[i])).collect();
     let mut rel = if len > 0 { index - offset } else { 0 };
     let mut sizes: Vec<usize> = tracks.iter().map(|t| t.to_string().len()).collect();
     let envelope = |tracks: usize, offset: usize, rel: usize| {
@@ -151,8 +155,8 @@ mod tests {
     use super::*;
     use crate::player::core::track;
 
-    fn queue(n: usize) -> Vec<TrackListItem> {
-        (0..n).map(|i| track(&format!("t{i}"))).collect()
+    fn queue(n: usize) -> Queue {
+        (0..n).map(|i| track(&format!("t{i}"))).collect::<Vec<_>>().into()
     }
 
     #[test]
@@ -169,8 +173,19 @@ mod tests {
         assert_eq!((s["offset"].as_u64(), s["index"].as_u64()), (Some(0), Some(3)));
         let s = build_snapshot(&q, 199, false, Repeat::Off, "r1", 60 * 1024).unwrap();
         assert_eq!((s["offset"].as_u64(), s["index"].as_u64()), (Some(150), Some(49)));
-        let empty = build_snapshot(&[], 0, false, Repeat::Off, "r", 1024).unwrap();
+        let empty = build_snapshot(&queue(0), 0, false, Repeat::Off, "r", 1024).unwrap();
         assert_eq!(empty["tracks"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn a_shuffled_snapshot_uses_the_play_order_at_the_absolute_offset() {
+        let q = queue(200).shuffled(Some("t123"));
+        let s = build_snapshot(&q, 129, true, Repeat::All, "r", 60 * 1024).unwrap();
+        let offset = s["offset"].as_u64().unwrap() as usize;
+        assert_eq!(offset + s["index"].as_u64().unwrap() as usize, 129);
+        for (i, row) in s["tracks"].as_array().unwrap().iter().enumerate() {
+            assert_eq!(row["id"], q[offset + i].id);
+        }
     }
 
     #[test]
@@ -185,7 +200,7 @@ mod tests {
         // A lone track with heavy metadata is cut down to its essentials.
         let mut big = track("big");
         big.album_title = Some("x".repeat(5000));
-        let s = build_snapshot(&[big], 0, false, Repeat::Off, "r", 600).unwrap();
+        let s = build_snapshot(&Queue::from(vec![big]), 0, false, Repeat::Off, "r", 600).unwrap();
         assert_eq!(s["tracks"][0].as_object().unwrap().len(), 3);
         assert!(build_snapshot(&queue(1), 0, false, Repeat::Off, "r", 10).is_none());
     }

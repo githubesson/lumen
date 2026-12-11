@@ -112,14 +112,8 @@ pub fn parse_plain_lyrics(text: Option<&str>) -> Vec<PlainLine> {
 
 /// `activeLineIndex`: the last line whose time has come; -1 before the first.
 pub fn active_line_index(lines: &[SyncedLine], current_time: f64) -> isize {
-    let mut active = -1;
-    for (i, l) in lines.iter().enumerate() {
-        if l.time > current_time {
-            break;
-        }
-        active = i as isize;
-    }
-    active
+    // Parsing sorts the finite timestamps, including ties.
+    lines.partition_point(|l| l.time <= current_time) as isize - 1
 }
 
 /// `activeWordIndexForLine`: which word of `line` is sung at
@@ -131,37 +125,36 @@ pub fn active_word_index_for_line(
     current_time: f64,
     duration: f64,
 ) -> Option<usize> {
-    let words: Vec<&str> = line.text.split_whitespace().collect();
-    if words.is_empty() {
+    // Keep the web's UTF-16 weights without allocating the word list,
+    // a stripped copy of each word, or an array of weights.
+    let weights = line.text.split_whitespace().map(|word| {
+        let n: usize = word.chars().filter(|c| c.is_alphanumeric()).map(char::len_utf16).sum();
+        if n == 0 { utf16_len(word) } else { n }
+    });
+    let (count, total) = weights.clone().fold((0usize, 0usize), |(n, sum), w| (n + 1, sum + w));
+    if count == 0 {
         return None;
     }
-    let letters: String = line.text.chars().filter(|c| !c.is_whitespace()).collect();
-    let estimated_tail = (utf16_len(&letters) as f64 * 0.085).max(1.2).min(8.0);
     let end = match next {
         Some(n) => n.time.max(line.time + 0.2),
-        None => duration.min(line.time + estimated_tail).max(line.time + 0.2),
+        None => {
+            let letters: usize = line.text.split_whitespace().map(utf16_len).sum();
+            let estimated_tail = (letters as f64 * 0.085).clamp(1.2, 8.0);
+            duration.min(line.time + estimated_tail).max(line.time + 0.2)
+        }
     };
     let line_duration = (end - line.time).max(0.2);
     let elapsed = line_duration.min((current_time - line.time).max(0.0));
-    let weights: Vec<f64> = words
-        .iter()
-        .map(|w| {
-            let core: String = w.chars().filter(|c| c.is_alphanumeric()).collect();
-            let n = utf16_len(&core);
-            (if n == 0 { utf16_len(w) } else { n }).max(1) as f64
-        })
-        .collect();
-    let total: f64 = weights.iter().sum::<f64>().max(1.0);
-    let min_slice = 0.14f64.min(line_duration / words.len() as f64);
-    let distributable = (line_duration - min_slice * words.len() as f64).max(0.0);
+    let min_slice = 0.14f64.min(line_duration / count as f64);
+    let distributable = (line_duration - min_slice * count as f64).max(0.0);
     let mut cumulative = 0.0;
-    for (i, w) in weights.iter().enumerate() {
-        cumulative += min_slice + w / total * distributable;
-        if elapsed <= cumulative || i == words.len() - 1 {
+    for (i, w) in weights.enumerate() {
+        cumulative += min_slice + w as f64 / total as f64 * distributable;
+        if elapsed <= cumulative {
             return Some(i);
         }
     }
-    Some(words.len() - 1)
+    Some(count - 1)
 }
 
 /// `lyricsRequest`: the track's metadata, with its duration in whole

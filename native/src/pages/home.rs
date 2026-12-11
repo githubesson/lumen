@@ -226,32 +226,14 @@ pub fn enter(app: &mut App, loc: &Location) {
     sources::load_favorites(app);
     // `useRefreshOnHome`: the shared lists revalidate on each return.
     sources::load_playlists(app);
-    let ids: Vec<String> = app.pages.home.replay.keys().cloned().collect();
-    for key in ids {
-        if let Some(p) = Period::parse(&key) {
-            sources::load_replay(app, p);
-        }
-    }
-    let ids: Vec<String> = app.pages.home.playlist_tracks.keys().cloned().collect();
-    for id in ids {
-        sources::load_playlist(app, &id);
-    }
-    // What the board needs before its first frame (the rest follows its view).
+    // Refresh only sources still used by the board. The layout requests
+    // additional sources as they become known (e.g. once playlists land).
     let m = model(app);
-    let needs = sources::Needs {
-        periods: m.periods.clone(),
-        pinned: m.pinned.clone(),
-        ..Default::default()
-    };
-    for p in needs.periods {
-        if !app.pages.home.replay.contains_key(&p.key()) {
-            sources::load_replay(app, p);
-        }
+    for period in m.periods {
+        sources::load_replay(app, period);
     }
-    for id in needs.pinned {
-        if !app.pages.home.playlist_tracks.contains_key(&id) {
-            sources::load_playlist(app, &id);
-        }
+    for id in m.pinned {
+        sources::load_playlist(app, &id);
     }
 }
 

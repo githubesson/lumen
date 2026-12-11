@@ -12,7 +12,7 @@ use crate::theme::Theme;
 #[derive(Clone, Debug, Default)]
 pub struct MenuContext {
     /// The list the row came from, for "Play" from it.
-    pub queue: Option<Vec<TrackListItem>>,
+    pub queue: Option<crate::player::Queue>,
 }
 
 /// Open the track context menu for `track` at the pointer.

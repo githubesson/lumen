@@ -11,8 +11,7 @@ use std::rc::Rc;
 
 use rune::{Color, Cx, El, Span, Tx, col, el, row, text};
 
-use crate::api::lyrics::LyricsResult;
-use crate::api::TrackListItem;
+use crate::api::lyrics::{LyricsQuery, LyricsResult};
 use crate::app::App;
 use crate::ui::tooltip::TipExt;
 use crate::core::lyrics::{
@@ -44,6 +43,10 @@ impl PartialEq for SharedCache {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Lyrics {
     cache: SharedCache,
+    /// Queue metadata is immutable within a revision.
+    entry: Option<(u64, usize)>,
+    /// Clock sample at which `shown` was computed, reset with the lyrics.
+    sample: Option<(f64, f64)>,
     /// The track the state is for (`lyricsCacheKey`); None while no lyrics
     /// view is open.
     pub key: Option<String>,
@@ -60,12 +63,24 @@ pub struct Lyrics {
 
 impl Default for Lyrics {
     fn default() -> Self {
-        Lyrics { cache: SharedCache::default(), key: None, loading: false, error: None, result: None, parsed: LyricsContent::None, scrolled: -1, shown: (-1, None) }
+        Lyrics {
+            cache: SharedCache::default(),
+            entry: None,
+            sample: None,
+            key: None,
+            loading: false,
+            error: None,
+            result: None,
+            parsed: LyricsContent::None,
+            scrolled: -1,
+            shown: (-1, None),
+        }
     }
 }
 
 impl Lyrics {
     fn set_result(&mut self, r: LyricsResult) {
+        self.sample = None;
         self.parsed = lyrics_content(Some(&r));
         self.result = Some(r);
     }
@@ -87,12 +102,18 @@ pub fn set_open(app: &mut App, open: bool) {
 /// Load the lyrics of the current track while a lyrics view is open, through
 /// the cache; reset the state while none is. True when the state changed.
 pub fn sync(app: &mut App) -> bool {
-    let track = if enabled(app) { app.player.current().cloned() } else { None };
-    let key = track.as_ref().map(lyrics_cache_key_for);
-    if key == app.ui.player.lyrics.key {
+    let entry = if enabled(app) { app.player.index.map(|i| (app.player.queue_rev(), i)) } else { None };
+    let l = &mut app.ui.player.lyrics;
+    if l.entry == entry {
         return false;
     }
-    let l = &mut app.ui.player.lyrics;
+    l.entry = entry;
+    let track = entry.and_then(|_| app.player.current());
+    let key = track.map(lyrics_cache_key_for);
+    if key == l.key {
+        return false;
+    }
+    l.sample = None;
     l.key = key.clone();
     l.scrolled = -1;
     l.result = None;
@@ -109,16 +130,15 @@ pub fn sync(app: &mut App) -> bool {
             l.loading = true;
             // A request for this track already in flight answers it below.
             if l.cache.0.borrow_mut().begin(&key) {
-                fetch(app, &track, key);
+                fetch(app, lyrics_request_for(track), key);
             }
         }
     }
     true
 }
 
-fn fetch(app: &mut App, track: &TrackListItem, key: String) {
+fn fetch(app: &mut App, query: LyricsQuery, key: String) {
     let Some(client) = app.client.clone() else { return };
-    let query = lyrics_request_for(track);
     app.net.run(
         move || crate::api::lyrics::get_lyrics(&client, &query),
         move |app, result| {
@@ -147,12 +167,19 @@ struct Synced<'a> {
     word: Option<usize>,
 }
 
-fn synced(app: &App) -> Option<Synced<'_>> {
-    let LyricsContent::Synced(lines) = &app.ui.player.lyrics.parsed else { return None };
+fn sample(app: &App) -> (f64, f64) {
     let p = &app.player;
-    let time = p.position;
+    (p.position, lyrics_timing_duration(p.current().map(|t| t.duration_ms), p.duration.unwrap_or(0.0)))
+}
+
+fn synced(app: &App, (time, duration): (f64, f64)) -> Option<Synced<'_>> {
+    let lyrics = &app.ui.player.lyrics;
+    let LyricsContent::Synced(lines) = &lyrics.parsed else { return None };
+    if lyrics.sample == Some((time, duration)) {
+        let (active, word) = lyrics.shown;
+        return Some(Synced { lines, active, word });
+    }
     let active = active_line_index(lines, time);
-    let duration = lyrics_timing_duration(p.current().map(|t| t.duration_ms), p.duration.unwrap_or(0.0)).max(1.0);
     let word = (active >= 0)
         .then(|| &lines[active as usize])
         .filter(|line| !line.section)
@@ -168,8 +195,13 @@ pub fn follow(app: &mut App, tx: &mut Tx) -> bool {
     if app.ui.player.lyrics.key.is_none() {
         return false;
     }
-    let Some(now) = synced(app).map(|s| (s.active, s.word)) else { return false };
+    let clock = sample(app);
+    if app.ui.player.lyrics.sample == Some(clock) {
+        return false;
+    }
+    let Some(now) = synced(app, clock).map(|s| (s.active, s.word)) else { return false };
     let changed = now != app.ui.player.lyrics.shown;
+    app.ui.player.lyrics.sample = Some(clock);
     app.ui.player.lyrics.shown = now;
     let active = now.0;
     if active >= 0 && active != app.ui.player.lyrics.scrolled {
@@ -325,7 +357,7 @@ pub fn content(app: &App, t: &Theme, cx: &mut Cx<App>, scope: &str) -> El {
     match &l.parsed {
         LyricsContent::Instrumental => status(t, "Instrumental"),
         LyricsContent::Synced(_) => {
-            let s = synced(app).expect("synced lyrics");
+            let s = synced(app, sample(app)).expect("synced lyrics");
             let wrap_w = text_width(cx, scope);
             // `padding: clamp(48px, 10vh, 120px) 18px 24vh`.
             let top = (window_h * 0.1).clamp(48.0, 120.0);
@@ -471,6 +503,36 @@ fn scroller(cx: &mut Cx<App>, scope: &str, lines: El) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_clock_and_track_metadata_invalidate_lyrics_independently() {
+        use crate::player::core::track;
+        let mut app = App::for_tests(None);
+        let mut tx = Tx::default();
+        app.player.play_list(vec![track("a"), track("b")], 0);
+        set_open(&mut app, true);
+        assert!(!sync(&mut app));
+        let key = app.ui.player.lyrics.key.clone();
+        let result = LyricsResult { synced_lyrics: Some("[00:01]1\n[00:02]2".into()), ..Default::default() };
+        app.ui.player.lyrics.set_result(result);
+        app.player.position = 2.0;
+        assert!(follow(&mut app, &mut tx));
+        assert_eq!(app.ui.player.lyrics.shown, (1, Some(0)));
+        assert!(!follow(&mut app, &mut tx));
+        app.player.position = 1.0;
+        assert!(follow(&mut app, &mut tx));
+        assert_eq!(app.ui.player.lyrics.shown, (0, Some(0)));
+        app.player.set_shuffle(true);
+        assert!(!sync(&mut app), "shuffling keeps the track and result");
+        let mut edited = track("a");
+        edited.title.push('!');
+        app.player.play_list(vec![edited], 0);
+        assert!(sync(&mut app));
+        assert_ne!(app.ui.player.lyrics.key, key);
+        assert!(app.ui.player.lyrics.sample.is_none());
+        set_open(&mut app, false);
+        assert!(app.ui.player.lyrics.key.is_none());
+    }
 
     #[test]
     fn words_are_the_non_blank_runs() {

@@ -370,11 +370,14 @@ impl TrackList {
 /// the row is part of one of two or more.
 pub fn menu_selection(app: &App, list: &str, source: Source, tr: &TrackListItem) -> Option<crate::overlays::track_menu::MenuSelection> {
     let sel = app.widgets.lists.selection(list);
-    let items = source(app);
-    if !(sel.mode && sel.count(items) > 1 && sel.ids.contains(&tr.id)) {
+    if !sel.mode || !sel.ids.contains(&tr.id) {
         return None;
     }
-    let tracks: Vec<TrackListItem> = sel.selected(items).into_iter().cloned().collect();
+    let selected = sel.selected(source(app));
+    if selected.len() < 2 {
+        return None;
+    }
+    let tracks: Vec<TrackListItem> = selected.into_iter().cloned().collect();
     let local = tracks.iter().any(track_row::is_local);
     Some(crate::overlays::track_menu::MenuSelection {
         tracks,
@@ -443,7 +446,7 @@ pub fn open_menu(app: &mut App, list: &str, source: Source, queue: Source, tr: &
     let is_admin = app.me().is_some_and(|m| m.is_admin());
     let acts = track_row::actions(tr, is_admin);
     let ctx = MenuContext {
-        queue: track_row::playable(queue(app)),
+        queue: track_row::playable(queue(app)).into(),
         edit: acts.edit_metadata,
         move_to_album: acts.move_to_album,
         info: true,

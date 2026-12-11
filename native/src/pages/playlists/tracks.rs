@@ -51,8 +51,8 @@ pub fn is_selecting(app: &App) -> bool {
 }
 
 /// Play `track_id` with the table's queue.
-fn play(app: &mut App, track_id: &str) {
-    let queue = queue_source(app).to_vec();
+pub(super) fn play(app: &mut App, track_id: &str) {
+    let queue = queue_source(app);
     let Some(start) = queue.iter().position(|t| t.id == track_id) else { return };
     app.player.play_list(queue, start);
 }
@@ -88,8 +88,8 @@ fn header(app: &App, t: &Theme, c: &Cols, selecting: bool) -> El {
     let th = |s: &str| text(s.to_string()).font(font(12.0, 500.0)).color(t.c.muted_foreground);
     let mut h = row().key("playlist-thead").w_full().h(40.0).pb(1.0).fill(t.c.background);
     if selecting {
-        let items = shown_source(app);
-        let (all, some) = app.widgets.lists.selection(TRACKS_LIST).all_some(items);
+        let selection = app.widgets.lists.selection(TRACKS_LIST);
+        let (all, some) = if selection.ids.is_empty() { (false, false) } else { selection.all_some(shown_source(app)) };
         h = h.child(
             row().w(c.select).h_full().px(4.0).items_center().justify_center().child(
                 track_select::checkbox(
@@ -257,7 +257,7 @@ fn track_row(app: &App, t: &Theme, e: &PlaylistTrackEntry, r: RowCtx) -> El {
             let selection = crate::ui::track_list::menu_selection(app, TRACKS_LIST, shown_source, &menu_track);
             let ctx = crate::overlays::track_menu::MenuContext {
                 selection,
-                ..crate::overlays::track_menu::MenuContext::bind(&menu_track, queue_source(app).to_vec())
+                ..crate::overlays::track_menu::MenuContext::bind(&menu_track, crate::player::Queue::new(queue_source(app)))
             };
             crate::overlays::track_menu::open(app, menu_track.clone(), [at.x, at.y], ctx);
         })
@@ -337,8 +337,8 @@ fn shown_entry(d: &Detail, n: usize) -> Option<&PlaylistTrackEntry> {
 /// the viewport are built), or the empty state.
 pub fn page(app: &App, t: &Theme, cx: &mut Cx<App>, d: &Detail, p: &Playlist, perms: &Permissions, head: El) -> El {
     let rows = d.tracks.as_deref().unwrap_or(&[]);
-    let raw = app.pages.playlists.fields.search.text.clone();
-    let q = raw.trim().to_lowercase();
+    let raw = &app.pages.playlists.fields.search.text;
+    let q = raw.trim();
     let padded = |head: El, e: El| col().key("playlist-view").w_full().padding(t.pad()).child(head.child(e));
     if rows.is_empty() {
         let hint = perms.can_edit_tracks.then_some("Choose \"Add tracks\" to pull songs in from your library.");

@@ -18,7 +18,7 @@ mod settings;
 mod toolbar;
 mod tracks;
 
-use std::collections::HashMap;
+pub(super) use detail::Cached;
 
 use rune::{Cx, El, KeyEvent, TextEdit, Tx};
 
@@ -34,8 +34,6 @@ pub struct State {
     pub(super) new: new::State,
     /// The open playlist (`PlaylistDetailView`, remounted per visit).
     pub(super) detail: Option<detail::Detail>,
-    /// `resourceCache`'s `playlist:<id>` entries: a revisit starts from them.
-    pub(super) cache: HashMap<String, detail::Cached>,
     /// Track edits in flight, which outlive the page that made them.
     pub(super) mutations: edits::Mutations,
     /// The page's text fields, outside the visit so a field's binding never

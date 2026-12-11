@@ -3,6 +3,7 @@
 //! rows the edit before it left.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
 use crate::api::{ApiResult, Client, PlaylistTrackEntry};
 use crate::app::App;
@@ -29,7 +30,7 @@ struct Job {
     id: String,
     epoch: u64,
     fallback: &'static str,
-    next: Vec<PlaylistTrackEntry>,
+    next: Arc<[PlaylistTrackEntry]>,
     run: Request,
 }
 
@@ -60,6 +61,7 @@ fn commit_tracks(
 ) {
     invalidate_loads(app);
     let Some(d) = detail_mut(app) else { return };
+    let next: Arc<[_]> = next.into();
     d.set_tracks(Some(next.clone()));
     let (mount, id, seq) = (d.mount, d.id.clone(), d.load_gen);
     let m = &mut app.pages.playlists.mutations;
@@ -102,7 +104,7 @@ fn pump(app: &mut App) {
     );
 }
 
-fn finish(app: &mut App, mount: u64, id: String, next: Vec<PlaylistTrackEntry>) {
+fn finish(app: &mut App, mount: u64, id: String, next: Arc<[PlaylistTrackEntry]>) {
     let m = &mut app.pages.playlists.mutations;
     let c = m.by_mount.entry(mount).or_default();
     c.pending = c.pending.saturating_sub(1);
@@ -116,7 +118,7 @@ fn finish(app: &mut App, mount: u64, id: String, next: Vec<PlaylistTrackEntry>) 
         // Left the page: its cache holds the optimistic rows. After a
         // failure, drop it so a revisit doesn't paint an edit that failed.
         if failure.is_some() {
-            app.pages.playlists.cache.remove(&id);
+            app.pages.cache.remove(&format!("playlist:{id}"));
         }
         app.pages.playlists.mutations.by_mount.remove(&mount);
         pump(app);
@@ -159,13 +161,13 @@ fn finish(app: &mut App, mount: u64, id: String, next: Vec<PlaylistTrackEntry>) 
                     return;
                 }
                 d.etag = fresh.etag;
-                let rows = fresh.data.as_ref().map_or(next, |x| x.tracks.clone());
-                if let Some(x) = &fresh.data {
-                    d.download = Some(Download { queued: x.tidal_queued, retry_at: x.tidal_retry_at.clone() });
-                }
-                d.set_tracks(Some(rows.clone()));
-                d.error = None;
+                let rows = fresh.data.map_or(next, |x| {
+                    d.download = Some(Download { queued: x.tidal_queued, retry_at: x.tidal_retry_at });
+                    x.tracks.into()
+                });
                 let cover = cover_for(&rows);
+                d.set_tracks(Some(rows));
+                d.error = None;
                 update_playlists(app, |list| {
                     if let Some(r) = list.iter_mut().find(|r| r.id == id) {
                         r.cover = cover;

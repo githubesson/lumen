@@ -13,6 +13,7 @@ use crate::api::TrackListItem;
 
 use super::adapter::{AdapterEvent, AudioAdapter};
 use super::core::*;
+use super::queue::Queue;
 use super::error::{PlaybackError, PlaybackErrorDetails, ServerAnswer, StreamProbe, detail_line, failed_source};
 
 /// The player's sense of time: a monotonic clock for listening time and
@@ -88,10 +89,7 @@ pub struct LocalPlayer {
     ended_track: Option<String>,
     /// Bumped when `current` becomes another object (React's identity).
     current_rev: u64,
-    /// `queue` is the play order; `source_queue` the list order, for when
-    /// shuffle goes off.
-    queue: Vec<TrackListItem>,
-    source_queue: Vec<TrackListItem>,
+    queue: Queue,
     /// Bumped whenever the queue is replaced (its identity, for the activity
     /// snapshot's revision).
     pub queue_rev: u64,
@@ -138,8 +136,7 @@ impl LocalPlayer {
             current: None,
             ended_track: None,
             current_rev: 0,
-            queue: Vec::new(),
-            source_queue: Vec::new(),
+            queue: Queue::default(),
             queue_rev: 0,
             index: 0,
             is_playing: false,
@@ -184,7 +181,7 @@ impl LocalPlayer {
     pub fn current(&self) -> Option<&TrackListItem> {
         self.current.as_ref()
     }
-    pub fn queue(&self) -> &[TrackListItem] {
+    pub fn queue(&self) -> &Queue {
         &self.queue
     }
     pub fn index(&self) -> usize {
@@ -256,7 +253,7 @@ impl LocalPlayer {
         self.current = Some(track);
     }
 
-    fn set_queue(&mut self, queue: Vec<TrackListItem>) {
+    fn set_queue(&mut self, queue: Queue) {
         self.queue = queue;
         self.queue_rev += 1;
     }
@@ -462,17 +459,17 @@ impl LocalPlayer {
     /// `play`: start `track` with `queue` (just the track when empty). False
     /// when the track can't start.
     pub fn play(&mut self, track: &TrackListItem, queue: &[TrackListItem], options: PlayOptions) -> bool {
+        self.play_queue(track, queue.to_vec().into(), options)
+    }
+
+    pub(super) fn play_queue(&mut self, track: &TrackListItem, queue: Queue, options: PlayOptions) -> bool {
         if !can_start_track(track) {
             return false;
         }
-        let base: Vec<TrackListItem> = if queue.is_empty() { vec![track.clone()] } else { queue.to_vec() };
-        let shuffled = options.shuffle.unwrap_or(self.shuffle);
-        self.shuffle = shuffled;
-        // Shuffled, the started track is pinned first and the rest shuffled.
-        let next_queue = if shuffled { fisher_yates_with_anchor(&base, Some(&track.id)) } else { base.clone() };
-        let next_index = if shuffled { 0 } else { base.iter().position(|t| t.id == track.id).unwrap_or(0) };
-        self.source_queue = base;
-        self.set_queue(next_queue);
+        let base = if queue.is_empty() { vec![track.clone()].into() } else { queue };
+        self.shuffle = options.shuffle.unwrap_or(self.shuffle);
+        let next_index = if self.shuffle { 0 } else { base.iter().position(|t| t.id == track.id).unwrap_or(0) };
+        self.set_queue(if self.shuffle { base.shuffled(Some(&track.id)) } else { base });
         self.select(next_index, track.clone(), false);
         self.commit();
         true
@@ -515,18 +512,18 @@ impl LocalPlayer {
         }
         let len = self.queue.len();
         let mut next_index = if self.index + 1 < len { first_playable_index(&self.queue, self.index + 1, len - 1) } else { None };
-        let mut next_queue: Option<Vec<TrackListItem>> = None;
+        let mut next_queue = None;
         if next_index.is_none() {
             if self.repeat != Repeat::All {
                 return self.stop_at_end(crossfade);
             }
             // Wrap. Shuffled, reshuffle for a fresh pass (never crossfaded into:
             // nothing was prepared from it).
-            if self.shuffle && self.source_queue.len() > 1 {
+            if self.shuffle && len > 1 {
                 if crossfade {
                     return false;
                 }
-                let reshuffled = fisher_yates_with_anchor(&self.source_queue, None);
+                let reshuffled = self.queue.shuffled(None);
                 next_index = first_playable_index(&reshuffled, 0, reshuffled.len().saturating_sub(1));
                 if next_index.is_some() {
                     next_queue = Some(reshuffled);
@@ -665,11 +662,10 @@ impl LocalPlayer {
         }
         self.shuffle = value;
         if !self.queue.is_empty() {
-            let source = if self.source_queue.is_empty() { self.queue.clone() } else { self.source_queue.clone() };
-            let current_id = self.current.as_ref().map(|t| t.id.clone());
-            let next_queue = if value { fisher_yates_with_anchor(&source, current_id.as_deref()) } else { source.clone() };
-            let next_index = match (&current_id, value) {
-                (Some(id), false) => source.iter().position(|t| t.id == *id).unwrap_or(0),
+            let current_id = self.current.as_ref().map(|t| t.id.as_str());
+            let next_queue = if value { self.queue.shuffled(current_id) } else { self.queue.original() };
+            let next_index = match (current_id, value) {
+                (Some(id), false) => next_queue.iter().position(|t| t.id == id).unwrap_or(0),
                 _ => 0,
             };
             self.set_queue(next_queue);
@@ -693,8 +689,7 @@ impl LocalPlayer {
         }
         self.current = None;
         self.current_rev += 1;
-        self.set_queue(Vec::new());
-        self.source_queue.clear();
+        self.set_queue(Queue::default());
         self.index = 0;
         self.is_playing = false;
         self.current_time = 0.0;

@@ -268,7 +268,7 @@ pub fn view(app: &App, t: &Theme, cx: &mut rune::Cx<App>, window: [f32; 2]) -> O
                 }
                 let Some(d) = detail(app) else { return el() };
                 let Some(tr) = d.add.tracks.get(i - 1) else { return el() };
-                track_row(app, &t, tr, &d.ids, d.add.selected.contains(&tr.id))
+                track_row(app, &t, tr, d.ids(), d.add.selected.contains(&tr.id))
             },
         )
         .virtual_rows_version(ver);

@@ -88,21 +88,19 @@ pub fn list(app: &App, t: &Theme, cx: &mut Cx<App>, scope: &str, close_on_jump: 
     if let Some(cur) = current {
         parts.push(now_playing_band(app, t, scope, cur, index, menus));
     }
-    let upcoming = p.queue.get(index + 1..).unwrap_or(&[]);
-    let rows = if upcoming.is_empty() {
+    let upcoming = p.queue.len().saturating_sub(index + 1);
+    let rows = if upcoming == 0 {
         col().w_full().px(4.0).pb(4.0).child(
             el().px(8.0).pt(8.0).pb(4.0).child(el().h(17.4).child(text("Nothing queued after this.").font(font(12.0, 400.0)).color(t.c.muted_foreground))),
         )
     } else {
-        let count = 1 + upcoming.len();
+        let count = 1 + upcoming;
         let scope_key = scope.to_string();
         let scope_build = scope.to_string();
         let ver = (
             p.queue_rev(),
             index,
-            upcoming.len(),
-            upcoming.first().map(|t| t.id.as_str()),
-            upcoming.last().map(|t| t.id.as_str()),
+            upcoming,
             menus,
             close_on_jump,
         );

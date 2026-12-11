@@ -40,6 +40,7 @@ impl Selection {
     }
     /// How many of `items` are selected (ids no longer listed don't count).
     pub fn count(&self, items: &[TrackListItem]) -> usize {
+        if self.ids.is_empty() { return 0; }
         items.iter().filter(|t| self.ids.contains(&t.id)).count()
     }
     /// Whether every one of `items` is selected, and whether any is (the
@@ -109,10 +110,12 @@ pub fn clear(app: &mut App, key: &str) {
 
 /// `selectAll`: everything, or nothing when everything already is.
 pub fn select_all(app: &mut App, key: &str, source: Source) {
-    let ids: Vec<String> = source(app).iter().map(|t| t.id.clone()).collect();
+    let items = source(app);
+    let selected = &app.widgets.lists.selection(key).ids;
+    let all = !items.is_empty() && selected.len() == items.len() && items.iter().all(|t| selected.contains(&t.id));
+    let ids = if all { HashSet::new() } else { items.iter().map(|t| t.id.clone()).collect() };
     let s = app.widgets.lists.entry(key);
-    let all = !ids.is_empty() && ids.iter().all(|id| s.ids.contains(id)) && s.ids.len() == ids.len();
-    s.ids = if all { HashSet::new() } else { ids.into_iter().collect() };
+    s.ids = ids;
     if s.ids.is_empty() {
         s.last_index = None;
     }
@@ -123,17 +126,27 @@ pub fn select_all(app: &mut App, key: &str, source: Source) {
 /// `toggleSelection`: one row, or with `range` every row from the last one
 /// toggled to this one.
 pub fn toggle_row(app: &mut App, key: &str, source: Source, id: &str, index: usize, range: bool) {
-    let items: Vec<String> = source(app).iter().map(|t| t.id.clone()).collect();
-    let s = app.widgets.lists.entry(key);
+    // Take the selection out while borrowing the rows through Source.
+    // Copy only IDs that enter the selection, even for a very long list.
+    let mut s = std::mem::take(app.widgets.lists.entry(key));
+    let items = source(app);
     s.mode = true;
     s.notice = None;
-    // Drop ids that left the list (the hook's effect does this on change).
-    s.ids.retain(|id| items.contains(id));
+    // Drop stale IDs after filtering or removing tracks. A handful of
+    // short-circuiting scans is cheaper than indexing the entire list.
+    if s.ids.len() <= 4 {
+        s.ids.retain(|id| items.iter().any(|t| t.id == *id));
+    } else {
+        let visible: HashSet<_> = items.iter().map(|t| t.id.as_str()).collect();
+        s.ids.retain(|id| visible.contains(id.as_str()));
+    }
     match s.last_index {
         Some(last) if range => {
             let (from, to) = (last.min(index), last.max(index));
-            for id in items.iter().take(to + 1).skip(from) {
-                s.ids.insert(id.clone());
+            for t in items.iter().take(to.saturating_add(1)).skip(from) {
+                if !s.ids.contains(&t.id) {
+                    s.ids.insert(t.id.clone());
+                }
             }
         }
         _ => {
@@ -143,6 +156,7 @@ pub fn toggle_row(app: &mut App, key: &str, source: Source, id: &str, index: usi
         }
     }
     s.last_index = if s.ids.is_empty() { None } else { Some(index) };
+    *app.widgets.lists.entry(key) = s;
 }
 
 /// `exportSelected` (`exportTracksAsFiles`): name each selected library
@@ -270,13 +284,16 @@ pub enum BarPlace {
 /// `TrackSelectionToolbar`: the count and Select, or while selecting the
 /// count, Select all / Deselect all, Export files and the clear button.
 pub fn selection_bar(app: &App, t: &Theme, key: &str, source: Source, place: BarPlace) -> El {
-    let items = source(app);
     let s = app.widgets.lists.selection(key);
-    // One pass: how many are selected, and whether any is a library file.
+    // Outside selection mode only an inline bar shows a count. In
+    // particular, avoid materializing a playlist's rows just to show Select.
+    let items = if (s.mode && !s.ids.is_empty()) || (!s.mode && place == BarPlace::Inline) { source(app) } else { &[] };
     let (mut count, mut local) = (0, false);
-    for t in items.iter().filter(|t| s.ids.contains(&t.id)) {
-        count += 1;
-        local |= crate::ui::track_row::is_local(t);
+    if s.mode && !s.ids.is_empty() {
+        for t in items.iter().filter(|t| s.ids.contains(&t.id)) {
+            count += 1;
+            local |= crate::ui::track_row::is_local(t);
+        }
     }
     let all = count > 0 && count == items.len();
     let some = count > 0;
@@ -396,4 +413,35 @@ fn bar_btn(t: &Theme, key: &str, label: &str, glyph: Option<&'static rune::Icon>
 /// `.toolbar-group .iconbtn`: a 26 px square in the group's muted ink.
 fn toolbar_look(t: &Theme, b: El) -> El {
     b.size(26.0, 26.0).radius(t.radius_md()).hover(color_mix(t.c.foreground, 0.07, Color::TRANSPARENT))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::player::core::track;
+
+    fn items(app: &App) -> &[TrackListItem] {
+        &app.pages.favorites.tracks
+    }
+
+    #[test]
+    fn ranges_and_toggles_prune_ids_after_the_source_changes() {
+        let mut app = App::for_tests(None);
+        app.pages.favorites.tracks = ["a", "b", "c", "d", "e", "f", "g"].map(track).into();
+        select_all(&mut app, "list", items);
+        app.pages.favorites.tracks.truncate(4);
+        toggle_row(&mut app, "list", items, "b", 1, false);
+        let s = app.widgets.lists.selection("list");
+        assert_eq!(s.ids.len(), 3);
+        assert!(["a", "c", "d"].iter().all(|id| s.ids.contains(*id)));
+        assert_eq!(s.last_index, Some(1));
+        app.pages.favorites.tracks.remove(0);
+        toggle_row(&mut app, "list", items, "b", 0, true);
+        let s = app.widgets.lists.selection("list");
+        assert!(!s.ids.contains("a"));
+        assert_eq!(s.all_some(items(&app)), (true, true));
+        select_all(&mut app, "list", items);
+        let s = app.widgets.lists.selection("list");
+        assert!(s.mode && s.ids.is_empty() && s.last_index.is_none());
+    }
 }

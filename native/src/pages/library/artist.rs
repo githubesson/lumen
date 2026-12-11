@@ -2,10 +2,13 @@
 //! and shuffle, track search, discography, songs) and a TIDAL artist's
 //! (popular tracks, folded discography, retry on failure).
 
+use std::rc::Rc;
+
 use rune::{Cursor, Cx, El, col, el, row, text};
 
 use crate::api::TrackListItem;
 use crate::app::App;
+use crate::pages::cache::Resource;
 use crate::format::display_text;
 use crate::shell::{Bp, window_size};
 use crate::theme::Theme;
@@ -30,7 +33,7 @@ const SHELF_LIMIT: usize = 6;
 pub fn enter_library(app: &mut App, id: &str) {
     if super::mount(app, format!("artist:{id}"), id) {
         let s = &mut app.pages.library;
-        if let Some((a, t)) = s.cache.artists.get(id).cloned() {
+        if let Some(Resource::Artist(a, t)) = app.pages.cache.get(&s.detail.key) {
             s.detail.artist = Some(a);
             s.detail.tracks = Some(t);
         }
@@ -48,16 +51,18 @@ pub fn enter_library(app: &mut App, id: &str) {
             Ok((artist?, tracks?))
         },
         "Failed to load artist.",
-        |app, (artist, tracks)| {
+        |app, (artist, mut tracks)| {
             let s = &mut app.pages.library;
-            s.cache.artists.insert(s.detail.id.clone(), (artist.clone(), tracks.clone()));
+            tracks.shrink_to_fit();
+            let (artist, tracks) = (Rc::new(artist), Rc::new(tracks));
+            app.pages.cache.insert(s.detail.key.clone(), Resource::Artist(artist.clone(), tracks.clone()));
             s.detail.artist = Some(artist);
             s.detail.tracks = Some(tracks);
             super::landed(app);
         },
         |app| {
             let s = &mut app.pages.library;
-            s.cache.artists.remove(&s.detail.id);
+            app.pages.cache.remove(&s.detail.key);
             s.detail.not_found = true;
             false
         },
@@ -67,7 +72,9 @@ pub fn enter_library(app: &mut App, id: &str) {
 pub fn enter_tidal(app: &mut App, id: &str) {
     if super::mount(app, format!("tidal-artist:{id}"), id) {
         let s = &mut app.pages.library;
-        s.detail.tidal_artist = s.cache.tidal_artists.get(id).cloned();
+        if let Some(Resource::TidalArtist(data)) = app.pages.cache.get(&s.detail.key) {
+            s.detail.tidal_artist = Some(data);
+        }
         super::landed(app);
     }
     load_tidal(app);
@@ -81,13 +88,14 @@ fn load_tidal(app: &mut App) {
         "Couldn't load artist.",
         |app, artist| {
             let s = &mut app.pages.library;
-            s.cache.tidal_artists.insert(s.detail.id.clone(), artist.clone());
+            let artist = Rc::new(artist);
+            app.pages.cache.insert(s.detail.key.clone(), Resource::TidalArtist(artist.clone()));
             s.detail.tidal_artist = Some(artist);
             super::landed(app);
         },
         |app| {
             let s = &mut app.pages.library;
-            s.cache.tidal_artists.remove(&s.detail.id);
+            app.pages.cache.remove(&s.detail.key);
             s.detail.tidal_artist = None;
             super::landed(app);
             true
@@ -201,8 +209,7 @@ fn actions(app: &App, t: &Theme, name: &str, tracks: &[TrackListItem], end: Opti
                 if here {
                     app.player.toggle_play();
                 } else {
-                    let queue = super::detail_tracks(app).to_vec();
-                    crate::ui::track_row::start_list(app, &queue, app.player.shuffle);
+                    crate::ui::track_row::start_source(app, super::detail_tracks, app.player.shuffle);
                 }
             });
     } else {
@@ -348,7 +355,7 @@ pub fn view_library(app: &App, t: &Theme, cx: &mut Cx<App>) -> El {
             .child(actions(app, t, "", &[], None, false));
     };
     let wrap = Bp::of(window_size(cx)[0]) != Bp::Wide && window_size(cx)[0] <= 900.0;
-    let (rows, query) = (&d.rows, super::detail_query(app));
+    let (rows, query) = (super::detail_rows(app), super::detail_query(app));
     let image = api::media::artist_image(None, tracks, None);
     let meta = logic::artist_meta_parts(artist.track_count, artist.album_count, None);
     // Everything above the songs is the head of their (virtualised) list.

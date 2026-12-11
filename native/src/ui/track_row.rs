@@ -4,7 +4,7 @@
 //! button and playing bars, the favourite heart with its pop, the select
 //! checkbox cell.
 
-
+use std::rc::Rc;
 
 use rune::{Color, Cursor, El, el, row, text};
 use rune_motion::{Beat, Sequence};
@@ -23,27 +23,33 @@ pub use crate::core::track::{
     playable_tracks as playable, track_actions as actions,
 };
 
-/// `usePlayFromList().playTrack`: play `track` with the list's playable rows
-/// as the queue; an unavailable row does nothing.
-pub fn play_from(app: &mut App, track: &TrackListItem, list: &[TrackListItem]) {
-    if track.unavailable == Some(true) {
-        return;
+/// `usePlayFromList().playTrack`: read the source on press, copying only
+/// playable tracks. A row that disappeared plays on its own.
+pub fn play_row(app: &mut App, track: &TrackListItem, source: Source) {
+    if track.unavailable != Some(true) {
+        let queue = playable(source(app));
+        play_from_queue(app, track, queue.into());
     }
-    let mut queue = playable(list);
-    let start = match queue.iter().position(|t| t.id == track.id) {
-        Some(i) => i,
-        None => {
-            queue = vec![track.clone()];
-            0
-        }
-    };
-    app.player.play_list(queue, start);
+}
+
+pub fn play_from_queue(app: &mut App, track: &TrackListItem, queue: Rc<Vec<TrackListItem>>) {
+    if let Some(start) = queue.iter().position(|t| t.id == track.id) {
+        app.player.play_list(queue, start);
+    } else {
+        app.player.play_list(vec![track.clone()], 0);
+    }
 }
 
 /// `startListPlayback`: the list from its first playable row, or from a
 /// random one when `shuffle`. False when nothing can play.
 pub fn start_list(app: &mut App, tracks: &[TrackListItem], shuffle: bool) -> bool {
     app.player.start_list(tracks, shuffle)
+}
+
+/// Materialize the source just once before mutating the player.
+pub fn start_source(app: &mut App, source: Source, shuffle: bool) {
+    let tracks = playable(source(app));
+    app.player.start_playable(tracks.into(), shuffle, crate::player::PlayOptions::default());
 }
 
 /// The cover's placeholder letter source: the album, else the title.
@@ -183,7 +189,7 @@ pub fn track_row(app: &App, t: &Theme, spec: RowSpec) -> El {
     let title = display_text(Some(&tr.title), "");
     let (list, source, queue, index) = (spec.list.to_string(), spec.source, spec.queue, spec.index);
     // One copy of the track for the row's handlers to share.
-    let shared = std::rc::Rc::new(tr.clone());
+    let shared = Rc::new(tr.clone());
 
     let mut r = row()
         .key(key.clone())
@@ -225,8 +231,7 @@ pub fn track_row(app: &App, t: &Theme, spec: RowSpec) -> El {
         let (tr2, q) = (shared.clone(), queue);
         idx_play(t, &format!("{key}-play"), &format!("Play {}", tr.title))
             .on_press(move |app: &mut App| {
-                let list = q(app).to_vec();
-                play_from(app, &tr2, &list)
+                play_row(app, &tr2, q)
             })
     };
     r = r.child(
@@ -283,8 +288,7 @@ pub fn track_row(app: &App, t: &Theme, spec: RowSpec) -> El {
             if app.widgets.lists.is_selecting(&l) {
                 track_select::toggle_row(app, &l, source, &id, index, tx.mods().shift);
             } else {
-                let list = queue(app).to_vec();
-                play_from(app, &tr2, &list);
+                play_row(app, &tr2, queue);
             }
         });
     }
@@ -343,8 +347,7 @@ pub fn track_row(app: &App, t: &Theme, spec: RowSpec) -> El {
         let (l, tr2) = (list.clone(), shared.clone());
         r = r.on_double_press(move |app: &mut App| {
             if !app.widgets.lists.is_selecting(&l) {
-                let list = queue(app).to_vec();
-                play_from(app, &tr2, &list);
+                play_row(app, &tr2, queue);
             }
         });
     }

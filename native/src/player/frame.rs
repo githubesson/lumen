@@ -345,7 +345,7 @@ impl Player {
                 // Copied once per snapshot, not every frame.
                 let (queue, index) = remote::remote_queue(d);
                 changed |= set(&mut self.index, (!queue.is_empty()).then(|| index.min(queue.len() - 1)));
-                if set(&mut self.queue, queue) {
+                if set(&mut self.queue, queue.into()) {
                     self.queue_version += 1;
                     changed = true;
                 }
@@ -367,7 +367,7 @@ impl Player {
             return changed;
         }
         if self.shown_queue_rev != Some(self.local.queue_rev) {
-            self.queue = self.local.queue().to_vec();
+            self.queue = self.local.queue().clone();
             self.shown_queue_rev = Some(self.local.queue_rev);
             self.queue_version += 1;
             changed = true;

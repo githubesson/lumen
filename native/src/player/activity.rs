@@ -55,7 +55,7 @@ pub struct Published<'a> {
     pub muted: bool,
     /// The engine's clock: (position, duration) in seconds.
     pub time: (f64, f64),
-    pub queue: &'a [TrackListItem],
+    pub queue: &'a super::queue::Queue,
     pub queue_rev: u64,
     pub index: usize,
     pub shuffle: bool,

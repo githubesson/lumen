@@ -184,9 +184,8 @@ pub fn track_card(app: &App, t: &Theme, key: &str, tr: &TrackListItem, queue: cr
         &format!("{key}-play"),
         &format!("Play {}", tr.title),
         Rc::new(move |app: &mut App| {
-            let q = queue(app).to_vec();
-            if let Some(tr) = q.iter().find(|t| t.id == id).cloned() {
-                crate::ui::track_row::play_from(app, &tr, &q)
+            if let Some(tr) = queue(app).iter().find(|t| t.id == id).cloned() {
+                crate::ui::track_row::play_row(app, &tr, queue)
             }
         }),
     );

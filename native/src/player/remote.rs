@@ -101,12 +101,32 @@ pub fn optimistic_controlled_state(state: ControlledState, action: &str, args: &
 }
 
 /// `buildRemoteQueue`: at most 50 playable tracks around the started one.
-pub fn build_remote_queue(track: &TrackListItem, queue: &[TrackListItem]) -> Vec<TrackListItem> {
-    let playable: Vec<TrackListItem> = queue.iter().filter(|t| t.unavailable != Some(true)).cloned().collect();
-    let source = if playable.is_empty() { vec![track.clone()] } else { playable };
-    let selected = source.iter().position(|t| t.id == track.id).unwrap_or(0);
-    let window = source[super::queue_sync::queue_window(selected, source.len())].to_vec();
-    if window.iter().any(|t| t.id == track.id) { window } else { vec![track.clone()] }
+pub fn build_remote_queue<'a>(
+    track: &'a TrackListItem,
+    queue: impl IntoIterator<Item = &'a TrackListItem>,
+) -> Vec<&'a TrackListItem> {
+    use super::queue_sync::{WINDOW_BEFORE, WINDOW_LEN};
+    // Keep at most one window of references. At the end of the list
+    // earlier entries fill the space left by missing successors.
+    let mut window = std::collections::VecDeque::with_capacity(WINDOW_LEN);
+    let mut playable = queue.into_iter().filter(|t| t.unavailable != Some(true));
+    for item in playable.by_ref() {
+        if window.len() == WINDOW_LEN {
+            window.pop_front();
+        }
+        window.push_back(item);
+        if item.id == track.id {
+            let before = (window.len() - 1).min(WINDOW_BEFORE);
+            for next in playable.take(WINDOW_LEN - 1 - before) {
+                if window.len() == WINDOW_LEN {
+                    window.pop_front();
+                }
+                window.push_back(next);
+            }
+            return window.into();
+        }
+    }
+    vec![track]
 }
 
 /// `remoteActivityTime`: the target's position, extrapolated from its
@@ -213,11 +233,16 @@ pub fn remote_queue(device: &PlaybackDevice) -> (Vec<TrackListItem>, usize) {
 }
 
 /// The args of `play_track` (`useRoutedPlayerControls.play`).
-pub fn play_track_args(track: &TrackListItem, queue: &[TrackListItem]) -> Value {
-    let queue = build_remote_queue(track, queue);
+pub fn play_track_args(track: &TrackListItem, queue: &[TrackListItem], shuffle: bool) -> Value {
+    let tracks = if shuffle {
+        let order = super::queue::shuffle_order(queue, Some(&track.id), super::core::random_below);
+        build_remote_queue(track, order.into_iter().map(|i| &queue[i]))
+    } else {
+        build_remote_queue(track, queue)
+    };
     json!({
         "track": super::queue_sync::compact_track(track),
-        "queue": queue.iter().map(super::queue_sync::compact_track).collect::<Vec<_>>(),
+        "queue": tracks.into_iter().map(super::queue_sync::compact_track).collect::<Vec<_>>(),
     })
 }
 
@@ -312,9 +337,30 @@ mod tests {
         assert_eq!(w.len(), 50);
         assert_eq!(w[0].id, "t70");
         assert!(w.iter().any(|t| t.id == "t100"));
-        let w = build_remote_queue(&track("x"), &list);
+        let missing = track("x");
+        let w = build_remote_queue(&missing, &list);
         assert_eq!(w.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["x"]);
         assert_eq!(build_remote_queue(&track("x"), &[]).len(), 1);
+    }
+
+    #[test]
+    fn bounded_windows_match_the_full_filtered_list_at_every_position() {
+        use super::super::queue_sync::queue_window;
+        let mut list: Vec<_> = (0..160).map(|i| track(&format!("t{i}"))).collect();
+        for row in list.iter_mut().step_by(5) {
+            row.unavailable = Some(true);
+        }
+        for len in [1, 25, 50, 62, 63, 64, 80, 160] {
+            let list = &list[..len];
+            let playable: Vec<_> = list.iter().filter(|t| t.unavailable != Some(true)).collect();
+            for (index, selected) in playable.iter().enumerate() {
+                let actual = build_remote_queue(selected, list);
+                assert_eq!(actual, playable[queue_window(index, playable.len())]);
+            }
+        }
+        let args = play_track_args(&list[88], &list, true);
+        assert_eq!(args["queue"][0]["id"], "t88");
+        assert_eq!(args["queue"].as_array().unwrap().len(), 50);
     }
 
     #[test]

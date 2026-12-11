@@ -19,6 +19,7 @@ pub mod error;
 mod frame;
 pub mod local;
 pub mod media_session;
+mod queue;
 pub mod queue_sync;
 pub mod remote;
 mod store;
@@ -53,6 +54,7 @@ use self::activity::{Published, Rest, SessionWork};
 use self::adapter::{AudioAdapter, NullAdapter};
 use self::local::{Effect, LocalPlayer, SystemClock};
 use self::media_session::{Button, MediaSession, Shown};
+pub use self::queue::Queue;
 use self::remote::{ControlledState, VolumeThrottle};
 use self::store::Store;
 
@@ -98,7 +100,7 @@ struct PublishKey {
 
 pub struct Player {
     // ---- what the views show: the local player, or the controlled device ----
-    pub queue: Vec<TrackListItem>,
+    pub queue: Queue,
     /// The current track's place in `queue`; None with nothing loaded.
     pub index: Option<usize>,
     pub playing: bool,
@@ -196,7 +198,7 @@ impl Player {
         let local = LocalPlayer::new(adapter, Box::new(SystemClock::default()), store.volume);
         let (msgs_tx, msgs) = channel();
         let mut p = Player {
-            queue: Vec::new(),
+            queue: Queue::default(),
             index: None,
             playing: false,
             position: 0.0,

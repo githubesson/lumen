@@ -359,23 +359,14 @@ pub fn format_count(n: f64) -> String {
 /// `PlayListButton`: the primary button that plays a whole list, from its
 /// first playable track or, with shuffle on, a random one.
 pub fn play_list_button(t: &Theme, key: &str, label: &str, source: Source, disabled: bool) -> El {
-    play_button(t, key, label, source, disabled, true)
+    play_button(t, key, label, disabled).on_press(move |app: &mut App| {
+        crate::ui::track_row::start_source(app, source, app.player.shuffle);
+    })
 }
 
-/// The primary Play button; `follow_shuffle` false always starts the list at
-/// its first playable track (`startListPlayback(play, tracks, false)`).
-fn play_button(t: &Theme, key: &str, label: &str, source: Source, disabled: bool, follow_shuffle: bool) -> El {
-    Btn::new(key, label)
-        .primary()
-        .icon(&i::PLAY_FILLED)
-        .icon_size(16.0)
-        .disabled(disabled)
-        .build(t)
-        .on_press(move |app: &mut App| {
-            let tracks = source(app).to_vec();
-            let shuffle = follow_shuffle && app.player.shuffle;
-            crate::ui::track_row::start_list(app, &tracks, shuffle);
-        })
+/// The primary Play button, also used with an already shared playlist.
+pub fn play_button(t: &Theme, key: &str, label: &str, disabled: bool) -> El {
+    Btn::new(key, label).primary().icon(&i::PLAY_FILLED).icon_size(16.0).disabled(disabled).build(t)
 }
 
 /// The original sleeve's compact secondary button, shared by new collection actions.
@@ -389,8 +380,8 @@ pub fn shuffle_button(t: &Theme, key: &str, disabled: bool) -> El {
 pub fn shuffle_list_button(t: &Theme, key: &str, source: Source, disabled: bool) -> El {
     shuffle_button(t, key, disabled)
         .on_press(move |app: &mut App| {
-            let tracks = source(app).to_vec();
-            app.player.start_shuffled_list(&tracks);
+            let tracks = crate::player::playable_tracks(source(app));
+            app.player.start_playable(tracks.into(), true, crate::player::PlayOptions { shuffle: Some(true) });
         })
 }
 
@@ -398,6 +389,7 @@ pub fn shuffle_list_button(t: &Theme, key: &str, source: Source, disabled: bool)
 /// the top whatever the shuffle mode, and the native Shuffle play beside it.
 pub fn list_play_actions(t: &Theme, key: &str, source: Source, disabled: bool) -> El {
     row().gap(8.0).flex_wrap().items_center()
-        .child(play_button(t, &format!("{key}-play"), "Play all", source, disabled, false))
+        .child(play_button(t, &format!("{key}-play"), "Play all", disabled)
+            .on_press(move |app: &mut App| crate::ui::track_row::start_source(app, source, false)))
         .child(shuffle_list_button(t, &format!("{key}-shuffle"), source, disabled))
 }

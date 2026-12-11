@@ -311,8 +311,8 @@ pub fn track_row(app: &App, t: &Theme, key: String, track: &TrackListItem, o: Tr
         .cursor(Cursor::Pointer)
         .focusable(true)
         .on_press(move |app: &mut App| {
-            let list = queue.read(app).to_vec();
-            rows::play_from(app, &tr, &list);
+            let list = rows::playable(queue.read(app));
+            rows::play_from_queue(app, &tr, list.into());
         })
 }
 

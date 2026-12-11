@@ -15,13 +15,33 @@ use crate::theme::Theme;
 pub type Fetch<T> = Arc<dyn Fn(&Client, usize, usize, Option<&SearchOffsets>) -> ApiResult<PageResult<T>> + Send + Sync>;
 
 /// Where a list's state lives in the app.
-pub type Slot<T> = fn(&mut App) -> &mut Paged<T>;
+pub type Slot<T, R = Vec<T>> = fn(&mut App) -> &mut Paged<T, R>;
 
-/// Called with each page that commits (`reset` for a first page).
-pub type OnPage<T> = fn(&mut App, &PageResult<T>, bool);
+/// Most pages use the response vector directly. Mixed searches move each
+/// result into the list where it will be displayed.
+pub trait Rows<T>: Default {
+    fn len(&self) -> usize;
+    fn append_page(&mut self, items: Vec<T>);
+}
 
-pub struct Paged<T> {
-    pub items: Option<Vec<T>>,
+impl<T> Rows<T> for Vec<T> {
+    fn len(&self) -> usize {
+        self.len()
+    }
+
+    fn append_page(&mut self, items: Vec<T>) {
+        if self.is_empty() {
+            *self = items;
+        } else {
+            self.extend(items);
+        }
+    }
+}
+
+pub struct Paged<T, R = Vec<T>> {
+    pub items: Option<R>,
+    /// Warnings belong to the loaded query, including during a stale view.
+    pub warnings: Vec<String>,
     pub total: Option<u64>,
     pub has_more: bool,
     pub loading_more: bool,
@@ -35,15 +55,14 @@ pub struct Paged<T> {
     loading: bool,
     next_offsets: Option<SearchOffsets>,
     fetch: Option<Fetch<T>>,
-    on_page: Option<OnPage<T>>,
     /// The bottom sentinel is within reach of the window.
     pub near_end: bool,
     /// When the shown rows were last read from the server.
     pub loaded_at: Option<std::time::Instant>,
 }
 
-impl<T> Paged<T> {
-    pub fn new(page_size: usize) -> Paged<T> {
+impl<T, R: Rows<T>> Paged<T, R> {
+    pub fn new(page_size: usize) -> Self {
         Paged {
             items: None,
             total: None,
@@ -57,7 +76,7 @@ impl<T> Paged<T> {
             loading: false,
             next_offsets: None,
             fetch: None,
-            on_page: None,
+            warnings: Vec::new(),
             near_end: false,
             loaded_at: None,
         }
@@ -69,20 +88,40 @@ impl<T> Paged<T> {
     }
 
     pub fn len(&self) -> Option<usize> {
-        self.items.as_ref().map(Vec::len)
+        self.items.as_ref().map(Rows::len)
+    }
+
+    /// Commit only after the whole request has succeeded. Keep the existing
+    /// list on errors and move the response buffers on success.
+    fn commit(&mut self, page: PageResult<T>, last: usize, reset: bool) {
+        let start = if reset { 0 } else { self.len().unwrap_or(0) };
+        let more = more_after(&page, last, start + page.items.len());
+        self.has_more = more;
+        self.total = if page.next_offsets.is_some() && more { None } else { Some(page.total) };
+        self.next_offsets = page.next_offsets;
+        if reset {
+            self.items = None;
+            self.warnings.clear();
+            self.loaded_at = Some(std::time::Instant::now());
+        }
+        self.items.get_or_insert_with(R::default).append_page(page.items);
+        if !page.warnings.is_empty() {
+            self.warnings = crate::api::search::merge_search_warnings(&self.warnings, &page.warnings);
+        }
+        self.loaded_key = Some(self.key.clone());
+        self.error = None;
     }
 }
 
 /// Start over for `key` with `fetch` (a new sort or query, or a revisit).
 /// With `keep_previous` the current rows stay up (stale) until the first
 /// page lands; otherwise a changed key drops back to loading.
-pub fn reload<T: Clone + Send + 'static>(
+pub fn reload<T: Send + 'static, R: Rows<T> + 'static>(
     app: &mut App,
-    slot: Slot<T>,
+    slot: Slot<T, R>,
     key: String,
     fetch: Fetch<T>,
     keep_previous: bool,
-    on_page: Option<OnPage<T>>,
 ) {
     let p = slot(app);
     p.error = None;
@@ -92,7 +131,6 @@ pub fn reload<T: Clone + Send + 'static>(
     }
     p.key = key;
     p.fetch = Some(fetch);
-    p.on_page = on_page;
     p.seq += 1;
     p.loading_more = false;
     p.has_more = false;
@@ -101,7 +139,7 @@ pub fn reload<T: Clone + Send + 'static>(
 }
 
 /// The next page, when there is one and nothing is loading.
-pub fn load_more<T: Clone + Send + 'static>(app: &mut App, slot: Slot<T>) {
+pub fn load_more<T: Send + 'static, R: Rows<T> + 'static>(app: &mut App, slot: Slot<T, R>) {
     let p = slot(app);
     if p.loading || !p.has_more || p.stale() {
         return;
@@ -111,13 +149,12 @@ pub fn load_more<T: Clone + Send + 'static>(app: &mut App, slot: Slot<T>) {
     run(app, slot, offset, false);
 }
 
-fn run<T: Clone + Send + 'static>(app: &mut App, slot: Slot<T>, offset: usize, reset: bool) {
+fn run<T: Send + 'static, R: Rows<T> + 'static>(app: &mut App, slot: Slot<T, R>, offset: usize, reset: bool) {
     let Some(client) = app.client.clone() else { return };
     let p = slot(app);
     let Some(fetch) = p.fetch.clone() else { return };
     p.loading = true;
     let seq = p.seq;
-    let key = p.key.clone();
     let limit = p.page_size;
     let offsets = if reset { None } else { p.next_offsets.clone() };
     app.net.run(
@@ -131,30 +168,17 @@ fn run<T: Clone + Send + 'static>(app: &mut App, slot: Slot<T>, offset: usize, r
             p.loading_more = false;
             match result {
                 Ok(page) => {
-                    let more = more_after(&page, page.items.len(), offset + page.items.len());
-                    p.has_more = more;
-                    p.total = if page.next_offsets.is_some() && more { None } else { Some(page.total) };
-                    p.next_offsets = page.next_offsets.clone();
-                    if reset || p.items.is_none() {
-                        p.items = Some(page.items.clone());
-                    } else if let Some(items) = &mut p.items {
-                        items.extend(page.items.iter().cloned());
-                    }
-                    p.loaded_key = Some(key);
-                    p.error = None;
-                    if reset {
-                        p.loaded_at = Some(std::time::Instant::now());
-                    }
-                    let on_page = p.on_page;
-                    if let Some(f) = on_page {
-                        f(app, &page, reset);
-                    }
+                    let last = page.items.len();
+                    p.commit(page, last, reset);
                 }
                 Err(e) => {
                     p.error = Some(error_message(&e, "Failed to load."));
-                    if reset && p.items.as_ref().is_none_or(Vec::is_empty) {
-                        p.items = Some(Vec::new());
-                        p.loaded_key = Some(key);
+                    if reset && p.len().unwrap_or(0) == 0 {
+                        p.items = Some(R::default());
+                        if p.stale() {
+                            p.warnings.clear();
+                        }
+                        p.loaded_key = Some(p.key.clone());
                     }
                 }
             }
@@ -181,7 +205,7 @@ fn more_after<T>(page: &PageResult<T>, last: usize, loaded: usize) -> bool {
 /// and what was loaded past the first page. Failures keep what's there.
 /// False when a load already running (a reload, a page more) kept it from
 /// starting, for a caller that must have it to try again; true otherwise.
-pub fn revalidate<T: Clone + Send + 'static>(app: &mut App, slot: Slot<T>) -> bool {
+pub fn revalidate<T: Send + 'static, R: Rows<T> + 'static>(app: &mut App, slot: Slot<T, R>) -> bool {
     let Some(client) = app.client.clone() else { return true };
     let p = slot(app);
     let Some(fetch) = p.fetch.clone() else { return true };
@@ -203,6 +227,11 @@ pub fn revalidate<T: Clone + Send + 'static>(app: &mut App, slot: Slot<T>) -> bo
             // failed on the first page isn't asked again on the next.
             let mut warnings = std::mem::take(&mut page.warnings);
             let mut last = items.len();
+            if items.len() < shown && more_after(&page, last, items.len()) {
+                // The old rows remain on screen, so avoid growing the new
+                // backing array geometrically past the known visible count.
+                items.reserve_exact(shown - items.len());
+            }
             while items.len() < shown && more_after(&page, last, items.len()) {
                 page = fetch(&client, limit, items.len(), page.next_offsets.as_ref())?;
                 last = page.items.len();
@@ -220,21 +249,10 @@ pub fn revalidate<T: Clone + Send + 'static>(app: &mut App, slot: Slot<T>) -> bo
             }
             p.loading = false;
             let Ok((page, last)) = result else { return };
-            let more = more_after(&page, last, page.items.len());
-            p.has_more = more;
-            p.total = if page.next_offsets.is_some() && more { None } else { Some(page.total) };
-            p.next_offsets = page.next_offsets.clone();
-            p.items = Some(page.items.clone());
-            p.loaded_at = Some(std::time::Instant::now());
-            p.error = None;
-            let on_page = p.on_page;
-            if let Some(f) = on_page {
-                f(app, &page, true);
-            }
+            p.commit(page, last, true);
             // A scroll to the end while this was out found the list busy
             // (`load_more` waits for no one), and the sentinel only speaks
             // up again when it leaves and comes back: load the page now.
-            let p = slot(app);
             if p.near_end && p.has_more {
                 load_more(app, slot);
             }
@@ -247,7 +265,7 @@ pub fn revalidate<T: Clone + Send + 'static>(app: &mut App, slot: Slot<T>) -> bo
 /// "on screen" (half showing) once the list's end is within 600 px of the
 /// window's bottom, as the web's 600 px root margin. Mount it last, in a
 /// container with the list. Plus the "Loading more…" line.
-pub fn sentinel<T: Clone + Send + 'static>(t: &Theme, key: &str, p: &Paged<T>, slot: Slot<T>) -> Vec<El> {
+pub fn sentinel<T: Send + 'static, R: Rows<T> + 'static>(t: &Theme, key: &str, p: &Paged<T, R>, slot: Slot<T, R>) -> Vec<El> {
     let mut out = Vec::new();
     if p.has_more {
         out.push(
@@ -294,7 +312,7 @@ mod tests {
         let mut app = App::for_tests(Some(Client::new("http://127.0.0.1:9", None)));
         let slot: Slot<TrackListItem> = |a| &mut a.pages.library.tracks;
         let log = Arc::new(Mutex::new(Vec::new()));
-        reload(&mut app, slot, "q".into(), search_like(log.clone()), true, None);
+        reload(&mut app, slot, "q".into(), search_like(log.clone()), true);
         while crate::net::Net::drain(&mut app) {}
         load_more(&mut app, slot);
         while crate::net::Net::drain(&mut app) {}
@@ -313,7 +331,7 @@ mod tests {
     fn a_quiet_refresh_says_when_a_running_load_kept_it_out() {
         let mut app = App::for_tests(Some(Client::new("http://127.0.0.1:9", None)));
         let slot: Slot<TrackListItem> = |a| &mut a.pages.library.tracks;
-        reload(&mut app, slot, "q".into(), search_like(Arc::new(Mutex::new(Vec::new()))), true, None);
+        reload(&mut app, slot, "q".into(), search_like(Arc::new(Mutex::new(Vec::new()))), true);
         assert!(!revalidate(&mut app, slot), "started over a load still out");
         while crate::net::Net::drain(&mut app) {}
         assert!(revalidate(&mut app, slot));
@@ -323,7 +341,7 @@ mod tests {
     fn a_quiet_refresh_loads_the_next_page_a_scroll_asked_for_meanwhile() {
         let mut app = App::for_tests(Some(Client::new("http://127.0.0.1:9", None)));
         let slot: Slot<TrackListItem> = |a| &mut a.pages.library.tracks;
-        reload(&mut app, slot, "q".into(), search_like(Arc::new(Mutex::new(Vec::new()))), true, None);
+        reload(&mut app, slot, "q".into(), search_like(Arc::new(Mutex::new(Vec::new()))), true);
         while crate::net::Net::drain(&mut app) {}
         assert_eq!(slot(&mut app).len(), Some(80));
         // The sentinel came into view while the refresh was out.

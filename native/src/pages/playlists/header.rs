@@ -10,7 +10,7 @@ use crate::theme::Theme;
 use crate::ui::tooltip::TipExt;
 use crate::ui::{Btn, font, ico, icons as i, motion};
 
-use crate::ui::blocks::{ListHeader, list_page_header, list_title_style, meta_line, play_list_button};
+use crate::ui::blocks::{ListHeader, list_page_header, list_title_style, meta_line, play_button, shuffle_button};
 
 use super::detail;
 use super::logic::{self, Permissions, pluralize};
@@ -129,14 +129,16 @@ pub fn view(app: &App, t: &Theme, cx: &mut Cx<App>, h: Props) -> El {
     } else {
         el().child(title_text)
     };
-    let mut actions = row().gap(8.0).items_center().flex_wrap().child(play_list_button(
-        t,
-        "playlist-play-all",
-        "Play all",
-        detail::queue_source,
-        h.tracks.is_none_or(|r| r.is_empty()),
-    ));
-    actions = actions.child(crate::ui::blocks::shuffle_list_button(t, "playlist-shuffle", detail::queue_source, !detail::queue_source(app).iter().any(|t| t.unavailable != Some(true))));
+    // Playlist entries have no unavailable flag. The sorted queue can
+    // be handed directly to the player, even under a search.
+    let disabled = h.tracks.is_none_or(|r| r.is_empty());
+    let play = play_button(t, "playlist-play-all", "Play all", disabled).on_press(|app: &mut App| {
+        app.player.start_playable(detail::queue_source(app), app.player.shuffle, Default::default());
+    });
+    let shuffle = shuffle_button(t, "playlist-shuffle", disabled).on_press(|app: &mut App| {
+        app.player.start_playable(detail::queue_source(app), true, crate::player::PlayOptions { shuffle: Some(true) });
+    });
+    let mut actions = row().gap(8.0).items_center().flex_wrap().child(play).child(shuffle);
     if h.perms.can_edit_tracks {
         let add = Btn::new("playlist-add-tracks", "Add tracks").icon(&i::PLUS).icon_size(16.0).disabled(h.tracks.is_none()).build(t);
         actions = actions.child(if h.tracks.is_none() { add } else { add.on_press(super::add_tracks::open) });

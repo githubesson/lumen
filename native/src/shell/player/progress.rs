@@ -38,6 +38,9 @@ pub struct Progress {
     last_position: Option<f64>,
     last_duration: Option<f64>,
     last_playing: Option<bool>,
+    /// Displayed whole seconds and whether the label has a minus sign.
+    /// The countdown can change on a different tick than elapsed time.
+    labels: [(u64, bool); 3],
 }
 
 impl Default for Progress {
@@ -54,6 +57,7 @@ impl Default for Progress {
             last_position: None,
             last_duration: None,
             last_playing: None,
+            labels: [(0, false); 3],
         }
     }
 }
@@ -76,12 +80,6 @@ fn clock(app: &App) -> (f64, f64, f32) {
     let duration = p.duration.unwrap_or(0.0);
     let v = if duration > 0.0 { (p.position / duration).clamp(0.0, 1.0) as f32 } else { 0.0 };
     (p.position, duration, v)
-}
-
-/// The three labels for the clock.
-fn labels(position: f64, duration: f64) -> [String; 3] {
-    let remaining = if duration > 0.0 { format!("-{}", fmt_duration_sec((duration - position).max(0.0))) } else { fmt_duration_sec(duration) };
-    [fmt_duration_sec(position), fmt_duration_sec(duration), remaining]
 }
 
 impl Progress {
@@ -110,12 +108,14 @@ impl Progress {
 pub fn publish(app: &mut App, _now: f64, _tx: &mut Tx) -> bool {
     let (position, duration, v) = clock(app);
     let p = &mut app.ui.player.progress;
-    let track = app.player.current().map(|t| t.id.clone());
-    let state_changed = p.last_track != track
+    let track = app.player.current().map(|t| t.id.as_str());
+    let track_changed = p.last_track.as_deref() != track;
+    let state_changed = track_changed
         || p.last_duration != app.player.duration
         || p.last_playing != Some(app.player.playing);
     let position_changed = p.last_position.is_none_or(|last| {
-        !app.player.playing || position.floor() != last.floor() || (position - last).abs() >= 0.75
+        (!app.player.playing && (position != last || p.shown != v))
+            || position.floor() != last.floor() || (position - last).abs() >= 0.75
     });
     let clock_changed = state_changed || position_changed;
     if clock_changed && app.ui.seek_drag.as_ref().is_none_or(|(k, _)| k != "seek") {
@@ -125,17 +125,28 @@ pub fn publish(app: &mut App, _now: f64, _tx: &mut Tx) -> bool {
         p.snap(v);
     }
     if clock_changed {
-        p.last_track = track;
+        if track_changed {
+            p.last_track = track.map(str::to_owned);
+        }
         p.last_position = Some(position);
         p.last_duration = app.player.duration;
         p.last_playing = Some(app.player.playing);
     }
     let mut relayout = false;
-    for (live, s) in [&p.elapsed, &p.total, &p.remaining].into_iter().zip(labels(position, duration)) {
-        if live.get().chars().count() != s.chars().count() {
-            relayout = true;
+    let remaining = if duration > 0.0 { (duration - position).max(0.0) } else { 0.0 };
+    let times = [(position, false), (duration, false), (remaining, duration > 0.0)];
+    for ((live, last), (seconds, negative)) in [&p.elapsed, &p.total, &p.remaining].into_iter().zip(&mut p.labels).zip(times) {
+        let next = (if seconds.is_finite() { seconds as u64 } else { 0 }, negative);
+        if *last == next {
+            continue;
         }
-        live.set(s);
+        *last = next;
+        let mut label = fmt_duration_sec(seconds);
+        if negative {
+            label.insert(0, '-');
+        }
+        relayout |= live.get().len() != label.len();
+        live.set(label);
     }
     relayout
 }
@@ -175,4 +186,52 @@ pub fn thumb(app: &App, t: &Theme, h: f32, dragging: bool) -> El {
 pub fn time_text(t: &Theme, live: &LiveText) -> (El, String) {
     let s = live.get().to_string();
     (text(s.clone()).font(tnum(font(12.0, 400.0))).color(t.c.muted_foreground).live_text(live), s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clock_labels_change_independently_and_relayout_only_on_width_changes() {
+        let mut app = App::for_tests(None);
+        let mut tx = Tx::default();
+        assert!(!publish(&mut app, 0.0, &mut tx));
+        app.player.playing = true;
+        app.player.duration = Some(620.0);
+        app.player.position = 599.0;
+        assert!(publish(&mut app, 0.0, &mut tx));
+        assert_eq!(&*app.ui.player.progress.total.get(), "10:20");
+        assert_eq!(&*app.ui.player.progress.remaining.get(), "-0:21");
+        app.player.position = 599.25;
+        assert!(!publish(&mut app, 0.0, &mut tx));
+        assert_eq!(&*app.ui.player.progress.elapsed.get(), "9:59");
+        assert_eq!(&*app.ui.player.progress.remaining.get(), "-0:20");
+        app.player.position = 600.0;
+        assert!(publish(&mut app, 0.0, &mut tx));
+        assert_eq!(&*app.ui.player.progress.elapsed.get(), "10:00");
+        assert!(!publish(&mut app, 0.0, &mut tx));
+        app.player.duration = None;
+        assert!(publish(&mut app, 0.0, &mut tx));
+        assert_eq!(&*app.ui.player.progress.remaining.get(), "0:00");
+    }
+
+    #[test]
+    fn a_paused_clock_respects_a_drag_and_recovers_on_release() {
+        let mut app = App::for_tests(None);
+        app.player.duration = Some(100.0);
+        app.player.position = 25.0;
+        let mut tx = Tx::default();
+        publish(&mut app, 0.0, &mut tx);
+        app.ui.seek_drag = Some(("seek".into(), 0.75));
+        resized(&mut app, 200.0, 4.0);
+        publish(&mut app, 0.0, &mut tx);
+        assert_eq!(app.ui.player.progress.thumb.get(), [150.0, 0.0]);
+        app.ui.seek_drag = None;
+        publish(&mut app, 0.0, &mut tx);
+        assert_eq!(app.ui.player.progress.thumb.get(), [50.0, 0.0]);
+        app.player.position = 25.25;
+        publish(&mut app, 0.0, &mut tx);
+        assert_eq!(app.ui.player.progress.thumb.get(), [50.5, 0.0]);
+    }
 }

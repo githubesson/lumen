@@ -2,11 +2,14 @@
 //! [`Pages`] and an `enter` hook that loads what it shows.
 pub mod admin;
 pub mod auth;
+mod cache;
 pub mod favorites;
 pub mod home;
 pub mod invites;
 pub mod library;
 pub mod library_drill;
+#[cfg(test)]
+mod memory;
 pub mod playlists;
 pub mod recent;
 pub mod replay;
@@ -22,6 +25,7 @@ use crate::ui::font;
 /// Per-page state that outlives a visit (the web app's resource cache).
 #[derive(Default)]
 pub struct Pages {
+    cache: cache::Cache,
     pub favorite_ids: std::collections::HashSet<String>,
     pub home: home::State,
     pub library: library::State,

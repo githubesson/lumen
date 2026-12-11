@@ -108,7 +108,7 @@ fn publishing_without_a_socket_falls_back_to_rest() {
     let mut s = Session::new("me".into(), LateWaker::default());
     s.server = Some("http://h".into());
     let t = track("a");
-    let queue = vec![t.clone()];
+    let queue = crate::player::Queue::from(vec![t.clone()]);
     let published = Published { track: Some(&t), playing: true, volume: 0.8, muted: false, time: (12.7, 199.6), queue: &queue, queue_rev: 1, index: 0, shuffle: false, repeat: Repeat::Off };
     s.publish(&published);
     let [Rest::Upsert(activity)] = &s.rest[..] else { panic!("{:?}", s.rest) };

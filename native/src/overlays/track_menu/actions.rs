@@ -75,8 +75,7 @@ fn play(app: &mut App, m: Menu) {
             track_row::start_list(app, tracks, shuffle);
         }
         None if m.track.unavailable != Some(true) => {
-            let queue = if m.ctx.queue.is_empty() { std::slice::from_ref(&m.track) } else { &m.ctx.queue[..] };
-            track_row::play_from(app, &m.track, queue);
+            track_row::play_from_queue(app, &m.track, m.ctx.queue.into_playable());
         }
         None => {}
     }

@@ -1,5 +1,5 @@
 //! `core/src/track-sort.ts`: display-only sorting for playlist track lists
-//! (never the saved order), and [`collate`], the stand-in for
+//! (never the saved order), and [`compare_folded`], the stand-in for
 //! `Intl.Collator(undefined, { sensitivity: "base", numeric: true })`.
 
 use std::cmp::Ordering;
@@ -31,9 +31,21 @@ fn is_emoji(c: char) -> bool {
 /// `sortTitleKey`: emoji stripped and whitespace collapsed, so "🔥 Song"
 /// sorts under S; the original when nothing would be left.
 pub fn sort_title_key(title: &str) -> String {
-    let stripped: String = title.chars().filter(|c| !is_emoji(*c)).collect();
-    let collapsed = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.is_empty() { title.to_string() } else { collapsed }
+    let mut key = String::with_capacity(title.len());
+    let mut space = false;
+    for c in title.chars().filter(|c| !is_emoji(*c)) {
+        if c.is_whitespace() {
+            space = !key.is_empty();
+        } else {
+            if space {
+                key.push(' ');
+                space = false;
+            }
+            key.push(c);
+        }
+    }
+    if key.is_empty() { key.push_str(title); }
+    key
 }
 
 /// The track fields the comparator needs, whatever row type wraps them.
@@ -59,16 +71,16 @@ impl SortableTrack for TrackListItem {
     }
 }
 
-/// `compareSortableTracks`, with title keys (`sort_title_key`) the caller
+/// `compareSortableTracks`, with folded title keys the caller
 /// computed once.
 pub fn compare_with_title_keys<A: SortableTrack, B: SortableTrack>(
     a: &A,
     b: &B,
     key: SortKey,
-    title_a: &str,
-    title_b: &str,
+    title_a: &[char],
+    title_b: &[char],
 ) -> Ordering {
-    let by_title = || collate(title_a, title_b);
+    let by_title = || compare_folded(title_a, title_b);
     match key {
         SortKey::Title => by_title(),
         SortKey::Duration => a.sort_duration_ms().cmp(&b.sort_duration_ms()).then_with(by_title),
@@ -107,6 +119,12 @@ fn fold(s: &str) -> Vec<char> {
     s.chars().flat_map(char::to_lowercase).map(base_letter).collect()
 }
 
+/// Normalize once per track, including its case and accents. Comparing
+/// two keys never needs a temporary string, even for long digit runs.
+pub fn folded_title(title: &str) -> Vec<char> {
+    fold(&sort_title_key(title))
+}
+
 /// Root-collation class: whitespace and punctuation, then digits, then letters.
 fn class(c: char) -> u8 {
     if c.is_alphabetic() {
@@ -121,8 +139,16 @@ fn class(c: char) -> u8 {
 /// `Intl.Collator(undefined, { sensitivity: "base", numeric: true })`,
 /// near enough for titles: case and accents ignored, digit runs compared by
 /// value, punctuation before digits before letters.
+#[cfg(test)]
 pub fn collate(a: &str, b: &str) -> Ordering {
-    let (a, b) = (fold(a), fold(b));
+    compare_folded(&fold(a), &fold(b))
+}
+
+fn significant(digits: &[char]) -> &[char] {
+    &digits[digits.iter().take_while(|&&d| d == '0').count()..]
+}
+
+fn compare_folded(a: &[char], b: &[char]) -> Ordering {
     let (mut i, mut j) = (0, 0);
     while i < a.len() && j < b.len() {
         let (ca, cb) = (a[i], b[j]);
@@ -135,9 +161,9 @@ pub fn collate(a: &str, b: &str) -> Ordering {
             while j < b.len() && b[j].is_ascii_digit() {
                 j += 1;
             }
-            let na: String = a[si..i].iter().collect::<String>().trim_start_matches('0').to_string();
-            let nb: String = b[sj..j].iter().collect::<String>().trim_start_matches('0').to_string();
-            let ord = na.len().cmp(&nb.len()).then_with(|| na.cmp(&nb));
+            let na = significant(&a[si..i]);
+            let nb = significant(&b[sj..j]);
+            let ord = na.len().cmp(&nb.len()).then_with(|| na.cmp(nb));
             if ord != Ordering::Equal {
                 return ord;
             }
@@ -182,7 +208,7 @@ mod tests {
 
     #[test]
     fn breaks_ties_on_title() {
-        let cmp = |a: &T, b: &T, key| compare_with_title_keys(a, b, key, &sort_title_key(a.0), &sort_title_key(b.0));
+        let cmp = |a: &T, b: &T, key| compare_with_title_keys(a, b, key, &folded_title(a.0), &folded_title(b.0));
         let (a, b) = (T("B", 100, Some(5)), T("A", 100, Some(5)));
         assert_eq!(cmp(&a, &b, SortKey::Duration), Ordering::Greater);
         assert_eq!(cmp(&a, &b, SortKey::Plays), Ordering::Greater);
@@ -200,6 +226,10 @@ mod tests {
         assert_eq!(collate("(Intro)", "Alpha"), Ordering::Less);
         assert_eq!(collate("9 Lives", "Alpha"), Ordering::Less);
         assert_eq!(collate("Song", "Song 2"), Ordering::Less);
+        assert_eq!(collate("A000 B02", "a0 b2"), Ordering::Equal);
+        assert_eq!(collate("X1", "X999999999999999999999999"), Ordering::Less);
+        assert_eq!(collate("X02a", "x2b"), Ordering::Less);
+        assert_eq!(folded_title("   🎵É  🎵  12 "), folded_title("e 12"));
     }
 
     #[test]
@@ -208,7 +238,7 @@ mod tests {
         let sorted = |key: SortKey, asc: bool| {
             let mut v = items.clone();
             v.sort_by(|a, b| {
-                let ord = compare_with_title_keys(a, b, key, &sort_title_key(a.0), &sort_title_key(b.0));
+                let ord = compare_with_title_keys(a, b, key, &folded_title(a.0), &folded_title(b.0));
                 if asc { ord } else { ord.reverse() }
             });
             v.into_iter().map(|t| t.0).collect::<Vec<_>>()
