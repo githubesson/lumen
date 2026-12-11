@@ -26,7 +26,7 @@ import {
   type Album,
   type TrackListItem,
 } from "@music-library/core";
-import { ALBUM_TRACK_LIST_PERFORMANCE_PROPS } from "../../../../components/list-performance";
+import { TRACK_FLASH_LIST_PERFORMANCE_PROPS } from "../../../../components/list-performance";
 import {
   useBottomDockInset,
   useDockScrollHandler,
@@ -328,7 +328,7 @@ export default function AlbumDetailScreen() {
         }}
       />
       <FlashList
-        {...ALBUM_TRACK_LIST_PERFORMANCE_PROPS}
+        {...TRACK_FLASH_LIST_PERFORMANCE_PROPS}
         onScroll={hero.onScroll}
         scrollEventThrottle={hero.scrollEventThrottle}
         onLayout={hero.onListLayout}

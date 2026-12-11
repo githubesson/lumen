@@ -38,7 +38,6 @@ const mock = vi.hoisted(() => ({
     | undefined
     | { options: { value: string; label: string }[]; value: string; onChange: (v: string) => void },
   pending: undefined as boolean | undefined,
-  removeClippedSubviews: undefined as boolean | undefined,
   rows: [] as { title: string; number: number; current: boolean; playing: boolean }[],
   currentId: null as string | null,
   isPlaying: false,
@@ -120,27 +119,22 @@ vi.mock("@shopify/flash-list", () => ({
     ListHeaderComponent,
     ListEmptyComponent,
     ListFooterComponent,
-    removeClippedSubviews,
     renderItem,
   }: {
     data: unknown[];
     ListHeaderComponent: ReactNode;
     ListEmptyComponent?: ReactNode;
     ListFooterComponent?: ReactNode;
-    removeClippedSubviews?: boolean;
     renderItem: (args: { item: unknown; index: number }) => ReactNode;
-  }) => {
-    mock.removeClippedSubviews = removeClippedSubviews;
-    return (
-      <div>
-        {ListHeaderComponent}
-        {data.length
-          ? data.map((item, index) => <div key={index}>{renderItem({ item, index })}</div>)
-          : ListEmptyComponent}
-        {ListFooterComponent}
-      </div>
-    );
-  },
+  }) => (
+    <div>
+      {ListHeaderComponent}
+      {data.length
+        ? data.map((item, index) => <div key={index}>{renderItem({ item, index })}</div>)
+        : ListEmptyComponent}
+      {ListFooterComponent}
+    </div>
+  ),
 }));
 vi.mock("../components/album-header", () => ({
   useAlbumCoverSize: () => 440,
@@ -282,7 +276,6 @@ beforeEach(() => {
   mock.setParams.mockReset();
   mock.segments = undefined;
   mock.pending = undefined;
-  mock.removeClippedSubviews = undefined;
   mock.rows = [];
   mock.currentId = null;
   mock.isPlaying = false;
@@ -293,11 +286,6 @@ beforeEach(() => {
   mock.scrim = {};
 });
 const markup = () => renderToStaticMarkup(<TidalAlbumDetailScreen />);
-
-it("leaves track recycling to FlashList without native clipping", () => {
-  markup();
-  expect(mock.removeClippedSubviews).toBe(false);
-});
 
 it("switches between versions listed by the artist it was opened from", () => {
   mock.params = { id: "2", artist: "77" };

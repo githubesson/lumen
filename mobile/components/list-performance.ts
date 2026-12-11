@@ -37,12 +37,7 @@ export const TRACK_FLASH_LIST_PERFORMANCE_PROPS = {
   maintainVisibleContentPosition: { disabled: true },
   maxItemsInRecyclePool: 36,
   overrideProps: { initialDrawBatchSize: 14 },
-  removeClippedSubviews: true,
-} as const satisfies FlashListPerformanceProps;
-
-// Native clipping can leave rows detached as the album cover scrolls away.
-// FlashList already limits the mounted rows and recycles them as we scroll.
-export const ALBUM_TRACK_LIST_PERFORMANCE_PROPS = {
-  ...TRACK_FLASH_LIST_PERFORMANCE_PROPS,
+  // Native clipping can leave a row detached after FlashList recycles it
+  // into view. See https://github.com/Shopify/flash-list/pull/2202.
   removeClippedSubviews: false,
 } as const satisfies FlashListPerformanceProps;
