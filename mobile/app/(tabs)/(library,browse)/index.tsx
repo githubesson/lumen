@@ -304,21 +304,16 @@ export default function HomeScreen() {
               />
             )}
 
-            {lastPlayed && (
-              <View style={{ gap: theme.space.lg }}>
-                <ResumeCard
-                  track={lastPlayed}
-                  onPress={onRecentPress}
-                  style={{ marginHorizontal: theme.space.lg }}
-                />
-                {recentShelf.length > 0 && (
-                  <HorizontalShelf>
-                    {recentShelf.map((t) => (
-                      <TrackTile key={t.id} track={t} onPress={onRecentPress} />
-                    ))}
-                  </HorizontalShelf>
-                )}
-              </View>
+            {lastPlayed && <ResumeCard track={lastPlayed} onPress={onRecentPress} />}
+
+            {recentShelf.length > 0 && (
+              <Section title="Recently played">
+                <HorizontalShelf>
+                  {recentShelf.map((t) => (
+                    <TrackTile key={t.id} track={t} onPress={onRecentPress} />
+                  ))}
+                </HorizontalShelf>
+              </Section>
             )}
 
             {hasReplay && topTracks.length > 0 && (
