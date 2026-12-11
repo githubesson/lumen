@@ -26,7 +26,7 @@ import {
   type TidalAlbum,
   type TrackListItem,
 } from "@music-library/core";
-import { TRACK_FLASH_LIST_PERFORMANCE_PROPS } from "../../../../components/list-performance";
+import { ALBUM_TRACK_LIST_PROPS } from "../../../../components/album-track-list";
 import {
   useBottomDockInset,
   useDockScrollHandler,
@@ -175,7 +175,6 @@ export default function TidalAlbumDetailScreen() {
     [onTrackPress, numbers, switching, creditNames, currentId, isPlaying, coverInset],
   );
 
-  const keyExtractor = useCallback((track: TrackListItem) => track.id, []);
   const rowState = useMemo(
     () => ({ switching, currentId, isPlaying }),
     [switching, currentId, isPlaying],
@@ -343,13 +342,12 @@ export default function TidalAlbumDetailScreen() {
         }}
       />
       <FlashList
-        {...TRACK_FLASH_LIST_PERFORMANCE_PROPS}
+        {...ALBUM_TRACK_LIST_PROPS}
         onScroll={hero.onScroll}
         scrollEventThrottle={hero.scrollEventThrottle}
         onLayout={hero.onListLayout}
         data={failed ? [] : tracks}
         renderItem={renderItem}
-        keyExtractor={keyExtractor}
         extraData={rowState}
         ListHeaderComponent={
           failed ? (

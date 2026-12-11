@@ -2,6 +2,7 @@ import React, { type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, expect, it, vi } from "vitest";
 import TidalAlbumDetailScreen from "../app/(tabs)/(library,browse)/tidal-albums/[id]";
+import { ALBUM_TRACK_LIST_PROPS } from "../components/album-track-list";
 
 type Album = {
   id: string;
@@ -39,6 +40,7 @@ const mock = vi.hoisted(() => ({
     | { options: { value: string; label: string }[]; value: string; onChange: (v: string) => void },
   pending: undefined as boolean | undefined,
   rows: [] as { title: string; number: number; current: boolean; playing: boolean }[],
+  list: {} as Record<string, unknown>,
   currentId: null as string | null,
   isPlaying: false,
   coverFailed: false,
@@ -120,21 +122,25 @@ vi.mock("@shopify/flash-list", () => ({
     ListEmptyComponent,
     ListFooterComponent,
     renderItem,
+    ...list
   }: {
     data: unknown[];
     ListHeaderComponent: ReactNode;
     ListEmptyComponent?: ReactNode;
     ListFooterComponent?: ReactNode;
     renderItem: (args: { item: unknown; index: number }) => ReactNode;
-  }) => (
-    <div>
-      {ListHeaderComponent}
-      {data.length
-        ? data.map((item, index) => <div key={index}>{renderItem({ item, index })}</div>)
-        : ListEmptyComponent}
-      {ListFooterComponent}
-    </div>
-  ),
+  }) => {
+    mock.list = list;
+    return (
+      <div>
+        {ListHeaderComponent}
+        {data.length
+          ? data.map((item, index) => <div key={index}>{renderItem({ item, index })}</div>)
+          : ListEmptyComponent}
+        {ListFooterComponent}
+      </div>
+    );
+  },
 }));
 vi.mock("../components/album-header", () => ({
   useAlbumCoverSize: () => 440,
@@ -277,6 +283,7 @@ beforeEach(() => {
   mock.segments = undefined;
   mock.pending = undefined;
   mock.rows = [];
+  mock.list = {};
   mock.currentId = null;
   mock.isPlaying = false;
   mock.coverFailed = false;
@@ -415,6 +422,7 @@ it("numbers rows by their place on the album and moves only the current row's ba
   mock.currentId = "t3";
   mock.isPlaying = true;
   markup();
+  expect(mock.list).toMatchObject(ALBUM_TRACK_LIST_PROPS);
   expect(mock.rows).toEqual([
     { title: "One", number: 1, current: false, playing: false },
     { title: "Gone", number: 2, current: false, playing: false },
