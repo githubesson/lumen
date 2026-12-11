@@ -235,3 +235,98 @@ func TestSaveReusesAFileItCannotRead(t *testing.T) {
 		t.Fatalf("got %q existing=%v %v", got, existing, err)
 	}
 }
+
+func TestSaveBesideAPageReusesOnlyTheSameBytes(t *testing.T) {
+	const page, audio = "<!doctype html><title>pixeldrain</title>", "ID3 audio"
+	for _, tc := range []struct {
+		name     string
+		beside   map[string]string // "-N" name → content; "" is an empty file
+		want     string
+		existing bool
+	}{
+		// Pages, empty files and other songs are passed over, up to the
+		// first free name.
+		{"copy past others", map[string]string{"Song-1.mp3": page, "Song-2.mp3": "", "Song-3.mp3": "other song", "Song-4.mp3": audio}, "Song-4.mp3", true},
+		{"none the same", map[string]string{"Song-1.mp3": page, "Song-2.mp3": "", "Song-3.mp3": "other song"}, "Song-4.mp3", false},
+		{"copy past a gap", map[string]string{"Song-2.mp3": audio}, "Song-1.mp3", false},
+		// A song that only has a copy's name isn't taken for one.
+		{"lookalike", map[string]string{"Song-1.mp3": "leak with its own -1 name"}, "Song-2.mp3", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			files := map[string]string{"Song.mp3": page}
+			for name, content := range tc.beside {
+				files[name] = content
+			}
+			for name, content := range files {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got, existing, err := Save(strings.NewReader(audio), filepath.Join(dir, "Song.mp3"))
+			if err != nil || existing != tc.existing || got != filepath.Join(dir, tc.want) {
+				t.Fatalf("got %q existing=%v %v, want %s existing=%v", got, existing, err, tc.want, tc.existing)
+			}
+			for name, content := range files {
+				if b, _ := os.ReadFile(filepath.Join(dir, name)); string(b) != content {
+					t.Errorf("%s now holds %q", name, b)
+				}
+			}
+			if b, _ := os.ReadFile(got); string(b) != audio {
+				t.Errorf("%s holds %q", got, b)
+			}
+		})
+	}
+}
+
+// copyOnRead writes content at path when first read, as if another download
+// of the same file finished while this one was in flight.
+type copyOnRead struct {
+	path, content string
+	body          io.Reader
+	done          bool
+}
+
+func (r *copyOnRead) Read(p []byte) (int, error) {
+	if !r.done {
+		r.done = true
+		if err := os.WriteFile(r.path, []byte(r.content), 0o600); err != nil {
+			return 0, err
+		}
+	}
+	return r.body.Read(p)
+}
+
+func TestSaveReusesACopyBesideAPageThatAppearsMidDownload(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "Song.mp3")
+	if err := os.WriteFile(target, []byte("<!doctype html>"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dup := filepath.Join(dir, "Song-1.mp3")
+	got, existing, err := Save(&copyOnRead{path: dup, content: "ID3 audio", body: strings.NewReader("ID3 audio")}, target)
+	if err != nil || !existing || got != dup {
+		t.Fatalf("got %q existing=%v %v", got, existing, err)
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 2 {
+		t.Fatalf("left %d files, want the page and its copy", len(entries))
+	}
+}
+
+func TestSaveReusesAFileThatAppearsAtTheTargetMidDownload(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "Song.mp3")
+	got, existing, err := Save(&copyOnRead{path: target, content: "ID3 audio", body: strings.NewReader("ID3 audio")}, target)
+	if err != nil || !existing || got != target {
+		t.Fatalf("got %q existing=%v %v", got, existing, err)
+	}
+}
+
+func TestSaveSeesAPageBehindAByteOrderMark(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "Song.mp3")
+	if err := os.WriteFile(target, []byte("\xef\xbb\xbf<!DOCTYPE html><html></html>"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, existing, err := Save(strings.NewReader("ID3 audio"), target); err != nil || existing || filepath.Base(got) != "Song-1.mp3" {
+		t.Fatalf("got %q existing=%v %v", got, existing, err)
+	}
+}

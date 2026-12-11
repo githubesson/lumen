@@ -401,6 +401,8 @@ func TestRecordDownloadDropsTheTrackOfAFileItLeaves(t *testing.T) {
 	}
 	scanner.record(ctx, history, DownloadInput{PinID: pin.ID, SourceURL: link, FilePath: old, Status: StatusFailed, Error: "download 503"})
 	check("failed on the same file", &trackID)
+	scanner.record(ctx, history, DownloadInput{PinID: pin.ID, SourceURL: link, Status: StatusFailed, Error: "download 503"})
+	check("failed before a file", &trackID)
 	scanner.record(ctx, history, DownloadInput{PinID: pin.ID, SourceURL: link, FilePath: filepath.Join(root, "Song-1.mp3"), Status: StatusDownloaded})
 	check("saved to another file", nil)
 }

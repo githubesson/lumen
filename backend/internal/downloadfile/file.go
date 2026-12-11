@@ -2,6 +2,7 @@
 package downloadfile
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -143,12 +144,13 @@ func SkipFinal(reason string, supported func(name string) bool) bool {
 	return err == nil && ext != "" && !supported(ext)
 }
 
-// Save installs a downloaded body without overwriting another file. Existing
-// non-empty files are reused, unless one is a web page, which no download
-// meant to save: a host's page saved under a song's name by an older scan
-// (a pixeldrain link before pixeldrain support) is left alone and the body
-// goes to a free "-N" name beside it. Empty targets are preserved under
-// their name.
+// Save installs a downloaded body without overwriting another file. An
+// existing non-empty file at target is reused, unless it is a web page, which
+// no download meant to save: a host's page saved under a song's name by an
+// older scan (a pixeldrain link before pixeldrain support) is left alone and
+// the body goes to a "-N" name beside it. Past such a page, a "-N" copy
+// holding exactly the body's bytes is reused, so fetching the name again
+// doesn't pile up copies. Empty targets are preserved under their name.
 // The returned path is also meaningful on failure for download history.
 func Save(body io.Reader, target string) (filePath string, existing bool, err error) {
 	return save(body, target, true)
@@ -163,11 +165,10 @@ func SaveNew(body io.Reader, target string) (string, error) {
 }
 
 func save(body io.Reader, target string, reuse bool) (filePath string, existing bool, err error) {
-	if reuse {
-		if path, ok := reusableFor(target); ok {
-			return path, true, nil
-		}
+	if reuse && reusable(target) {
+		return target, true, nil
 	}
+	name := target
 	if pathExists(target) {
 		target = nextAvailablePath(target)
 	}
@@ -192,11 +193,14 @@ func save(body io.Reader, target string, reuse bool) (filePath string, existing 
 	if err := tmp.Close(); err != nil {
 		return target, false, err
 	}
+	if reuse && isPage(name) {
+		if dup, ok := copyBeside(name, tmpPath); ok {
+			return dup, true, nil
+		}
+	}
 	if pathExists(target) {
-		if reuse {
-			if path, ok := reusableFor(target); ok {
-				return path, true, nil
-			}
+		if reuse && reusable(target) {
+			return target, true, nil
 		}
 		target = nextAvailablePath(target)
 	}
@@ -205,29 +209,67 @@ func save(body io.Reader, target string, reuse bool) (filePath string, existing 
 	return target, false, err
 }
 
-// reusableFor finds the file that can stand for a download saved as target:
-// target itself, unless it is empty or a web page. Past a page, it is the
-// first "-N" copy beside it, where an earlier download of the name went, so
-// fetching the name again doesn't pile up copies.
-func reusableFor(target string) (string, bool) {
-	if NonEmpty(target) && !isPage(target) {
-		return target, true
-	}
-	if !isPage(target) {
-		return "", false
-	}
-	ext := filepath.Ext(target)
-	base := strings.TrimSuffix(target, ext)
+// reusable reports whether the file at path can stand for a download of the
+// same name: it has content, and that content isn't a web page.
+func reusable(path string) bool {
+	return NonEmpty(path) && !isPage(path)
+}
+
+// copyBeside finds the "-N" copy beside name that holds the same bytes as the
+// file at downloaded, looking up to the first free "-N" name, which is where
+// the download would go otherwise.
+func copyBeside(name, downloaded string) (string, bool) {
+	ext := filepath.Ext(name)
+	base := strings.TrimSuffix(name, ext)
 	for i := 1; i < 10000; i++ {
 		cand := fmt.Sprintf("%s-%d%s", base, i, ext)
 		if !pathExists(cand) {
 			return "", false
 		}
-		if NonEmpty(cand) && !isPage(cand) {
+		if sameContent(cand, downloaded) {
 			return cand, true
 		}
 	}
 	return "", false
+}
+
+// sameContent reports whether the regular files at a and b hold the same
+// bytes.
+func sameContent(a, b string) bool {
+	ia, err := os.Stat(a)
+	if err != nil || !ia.Mode().IsRegular() {
+		return false
+	}
+	ib, err := os.Stat(b)
+	if err != nil || ia.Size() != ib.Size() {
+		return false
+	}
+	fa, err := os.Open(a)
+	if err != nil {
+		return false
+	}
+	defer fa.Close()
+	fb, err := os.Open(b)
+	if err != nil {
+		return false
+	}
+	defer fb.Close()
+	bufA, bufB := make([]byte, 64<<10), make([]byte, 64<<10)
+	for {
+		na, errA := io.ReadFull(fa, bufA)
+		nb, errB := io.ReadFull(fb, bufB)
+		if na != nb || !bytes.Equal(bufA[:na], bufB[:nb]) {
+			return false
+		}
+		doneA := errA == io.EOF || errA == io.ErrUnexpectedEOF
+		doneB := errB == io.EOF || errB == io.ErrUnexpectedEOF
+		if doneA || doneB {
+			return doneA && doneB
+		}
+		if errA != nil || errB != nil {
+			return false
+		}
+	}
 }
 
 // isPage reports whether the file at path is a web page. One that can't be
@@ -240,7 +282,7 @@ func isPage(path string) bool {
 	defer f.Close()
 	head := make([]byte, 512)
 	n, _ := io.ReadFull(f, head)
-	return strings.HasPrefix(http.DetectContentType(head[:n]), "text/html")
+	return strings.HasPrefix(http.DetectContentType(bytes.TrimPrefix(head[:n], []byte("\xef\xbb\xbf"))), "text/html")
 }
 
 func destinationError(err error) error {
