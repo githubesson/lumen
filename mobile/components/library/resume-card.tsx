@@ -8,6 +8,10 @@ import { useTrackRowPresentation } from "../../lib/use-track-row-presentation";
 import { useTheme } from "../../theme/theme";
 import { CoverArt } from "../cover-art";
 
+// Keep the cover URL stable during split-view resizing. At 2x and 3x this
+// matches the server's 512px and 768px thumbnails.
+const MAX_SLEEVE = 256;
+
 /** The sleeve and the backdrop share a cover, including when downloaded. */
 export function ResumeCard({
   track,
@@ -19,7 +23,7 @@ export function ResumeCard({
   const { space, radius } = useTheme();
   const { width } = useWindowDimensions();
   const song = useTrackRowPresentation(track, { menu: false });
-  const sleeve = Math.round(Math.min(width - 2 * space.lg, 500) * 0.53);
+  const sleeve = Math.min(Math.round((width - 2 * space.lg) * 0.53), MAX_SLEEVE);
   const record = sleeve - 4;
   const textTop = sleeve + 2 * space.xl;
 
@@ -46,7 +50,7 @@ export function ResumeCard({
         opacity: song.dimmed ? 0.5 : pressed ? 0.8 : 1,
       })}
     >
-      <CoverArt track={track} size={sleeve} radius={0} fill blurRadius={44} />
+      <CoverArt track={track} size={MAX_SLEEVE} radius={0} fill blurRadius={44} />
       {/* The fade reaches the same contrast when the title grows to two lines. */}
       <View
         style={[
@@ -71,11 +75,12 @@ export function ResumeCard({
         <View
           style={{
             width: sleeve,
+            height: sleeve,
             borderRadius: radius.sm,
             boxShadow: "0 6px 16px rgba(0,0,0,0.44)",
           }}
         >
-          <CoverArt track={track} size={sleeve} priority="high" />
+          <CoverArt track={track} size={MAX_SLEEVE} fill priority="high" />
         </View>
       </View>
       <View style={{ flexDirection: "row", alignItems: "center", gap: space.md }}>

@@ -5,6 +5,8 @@ import { ResumeCard } from "../components/library/resume-card";
 
 const mock = vi.hoisted(() => ({
   local: null as string | null,
+  unavailableOffline: false,
+  width: 390,
   press: vi.fn(),
   play: vi.fn(),
 }));
@@ -17,17 +19,26 @@ vi.mock("react-native", () => ({
     onPress: () => void;
     disabled: boolean;
     accessibilityLabel: string;
+    accessibilityHint?: string;
+    accessibilityState: { disabled: boolean };
+    style: (state: { pressed: boolean }) => { opacity: number };
   }) => {
     mock.press.mockImplementation(props.onPress);
     return (
-      <button disabled={props.disabled} aria-label={props.accessibilityLabel}>
+      <button
+        disabled={props.disabled}
+        aria-label={props.accessibilityLabel}
+        aria-disabled={props.accessibilityState.disabled}
+        title={props.accessibilityHint}
+        style={{ opacity: props.style({ pressed: false }).opacity }}
+      >
         {props.children}
       </button>
     );
   },
   PixelRatio: { get: () => 3 },
   StyleSheet: { create: (styles: unknown) => styles, absoluteFill: {} },
-  useWindowDimensions: () => ({ width: 390 }),
+  useWindowDimensions: () => ({ width: mock.width }),
 }));
 vi.mock("expo-haptics", () => ({ selectionAsync: vi.fn() }));
 vi.mock("expo-symbols", () => ({ SymbolView: () => null }));
@@ -35,7 +46,9 @@ vi.mock("expo-image", () => ({
   Image: ({ source, blurRadius }: { source: { uri?: string }; blurRadius?: number }) =>
     source.uri ? <img src={source.uri} alt={blurRadius ? "blurred" : "sleeve"} /> : null,
 }));
-vi.mock("../lib/offline-mode", () => ({ useTrackUnavailableOffline: () => false }));
+vi.mock("../lib/offline-mode", () => ({
+  useTrackUnavailableOffline: () => mock.unavailableOffline,
+}));
 vi.mock("../lib/downloads", () => ({
   downloadStore: { subscribe: () => () => {}, coverUriFor: () => mock.local },
 }));
@@ -51,17 +64,24 @@ const track = { id: "latest", title: "Intro", artist: "Lights", duration_ms: 100
 
 beforeEach(() => {
   mock.local = null;
+  mock.unavailableOffline = false;
+  mock.width = 390;
   mock.play.mockClear();
 });
 
 it("resumes the latest track and requests one cover size for both layers", () => {
   const html = renderToStaticMarkup(<ResumeCard track={track} onPress={mock.play} />);
   expect(html).toContain('aria-label="Resume Intro by Lights"');
+  expect(html).not.toContain(' disabled=""');
+  expect(html).toContain('aria-disabled="false"');
   expect(html).toContain('alt="blurred"');
   expect(html).toContain('alt="sleeve"');
   const covers = html.match(/src="[^"]*\/api\/tracks\/latest\/cover\?size=\d+/g);
   expect(covers).toHaveLength(2);
   expect(covers?.[0]).toBe(covers?.[1]);
+  mock.width = 800;
+  const resized = renderToStaticMarkup(<ResumeCard track={track} onPress={mock.play} />);
+  expect(resized.match(/src="[^"]*\/api\/tracks\/latest\/cover\?size=\d+/g)).toEqual(covers);
   mock.press();
   expect(mock.play).toHaveBeenCalledWith(track);
 });
@@ -73,10 +93,22 @@ it("uses the download for both layers when offline", () => {
   expect(html).not.toContain("/api/");
 });
 
+it("dims an undownloaded track offline but keeps the explanation accessible on tap", () => {
+  mock.unavailableOffline = true;
+  const html = renderToStaticMarkup(<ResumeCard track={track} onPress={mock.play} />);
+  expect(html).toContain("opacity:0.5");
+  expect(html).toContain('title="Not downloaded');
+  expect(html).not.toContain(' disabled=""');
+  expect(html).toContain('aria-disabled="false"');
+  mock.press();
+  expect(mock.play).toHaveBeenCalledWith(track);
+});
+
 it("disables playback for a removed TIDAL track", () => {
   const html = renderToStaticMarkup(
     <ResumeCard track={{ ...track, unavailable: true }} onPress={mock.play} />,
   );
   expect(html).toContain("Removed from TIDAL");
-  expect(html).toContain("disabled");
+  expect(html).toContain('<button disabled=""');
+  expect(html).toContain('aria-disabled="true"');
 });
