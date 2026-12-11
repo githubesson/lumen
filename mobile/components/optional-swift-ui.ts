@@ -1,3 +1,4 @@
+import type { HostProps } from "@expo/ui/swift-ui";
 import type { ComponentType, ReactNode } from "react";
 import { requireOptionalNativeModule } from "expo-modules-core";
 
@@ -15,7 +16,7 @@ export type SwiftUIComponents = {
   ContextMenu: SwiftContextMenu;
   Divider: ComponentType<any>;
   Group: ComponentType<any>;
-  Host: ComponentType<any>;
+  Host: ComponentType<HostProps>;
   Menu: ComponentType<any>;
   RNHostView: ComponentType<any>;
   Section: ComponentType<any>;
