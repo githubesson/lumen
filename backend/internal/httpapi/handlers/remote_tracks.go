@@ -87,6 +87,10 @@ func materializeTIDALTrack(ctx context.Context, lib *library.Store, tidalClient 
 	} else if !errors.Is(err, library.ErrNotFound) {
 		return uuid.Nil, err
 	}
+	return fetchTIDALTrack(ctx, lib, tidalClient, tidalID)
+}
+
+func fetchTIDALTrack(ctx context.Context, lib *library.Store, tidalClient *tidal.Client, tidalID string) (uuid.UUID, error) {
 	t, err := tidalClient.Track(ctx, tidalID)
 	if err != nil {
 		return uuid.Nil, fmt.Errorf("%w: %w", errTIDALLookup, err)
@@ -109,21 +113,15 @@ func materializeTIDALTrack(ctx context.Context, lib *library.Store, tidalClient 
 	})
 }
 
-// resolveTrackEntries batches existing rows and then walks the request in
-// order. This preserves duplicates and the first error, and only materializes
-// a missing TIDAL track when an add actually reaches it.
-func resolveTrackEntries(ctx context.Context, lib *library.Store, client *tidal.Client, viewer uuid.UUID, raw []string, createRemote bool) ([]library.TrackRow, error) {
-	refs := make([]trackref.Ref, 0, min(len(raw), maxPlaylistTrackAddBatch))
+type trackBatch struct {
+	local  map[uuid.UUID]library.TrackRow
+	remote map[string]library.TrackRow
+}
+
+func lookupTrackBatch(ctx context.Context, lib *library.Store, viewer uuid.UUID, refs []trackref.Ref) (trackBatch, error) {
 	var localIDs []uuid.UUID
 	var tidalIDs []string
-	var parseErr error
-	for _, value := range raw {
-		ref, err := trackref.Parse(value)
-		if err != nil {
-			parseErr = fmt.Errorf("%w: %w", errBadTrackRef, err)
-			break
-		}
-		refs = append(refs, ref)
+	for _, ref := range refs {
 		if ref.Source == trackref.SourceLocal {
 			localIDs = append(localIDs, ref.LocalID)
 		} else {
@@ -131,12 +129,9 @@ func resolveTrackEntries(ctx context.Context, lib *library.Store, client *tidal.
 		}
 	}
 
-	if len(refs) == 0 {
-		return nil, parseErr
-	}
 	local, err := lib.VisibleTrackRows(ctx, viewer, localIDs)
 	if err != nil {
-		return nil, err
+		return trackBatch{}, err
 	}
 	// Clients may send the UUID of a TIDAL row from before auto-download.
 	for _, row := range local {
@@ -145,18 +140,70 @@ func resolveTrackEntries(ctx context.Context, lib *library.Store, client *tidal.
 		}
 	}
 	remote, err := lib.TIDALTrackRows(ctx, tidalIDs)
-	if err != nil {
-		return nil, err
+	return trackBatch{local: local, remote: remote}, err
+}
+
+// After a network fetch, refresh through the next likely miss. This avoids
+// repeatedly querying the entire suffix when importing many new tracks.
+// The old rows are only a sizing hint, never used to resolve the next batch.
+func refreshBatchSize(refs []trackref.Ref, known map[string]library.TrackRow) int {
+	if known == nil {
+		return 1 // A failed batch forced single-item lookups.
 	}
+	for i, ref := range refs {
+		if ref.Source == trackref.SourceTIDAL {
+			if _, ok := known[dbtext.Clean(ref.ID)]; !ok {
+				return i + 1
+			}
+		}
+	}
+	return len(refs)
+}
+
+// resolveTrackEntries batches existing rows and then walks the request in
+// order. This preserves duplicates and the first error, and only materializes
+// a missing TIDAL track when an add actually reaches it.
+func resolveTrackEntries(ctx context.Context, lib *library.Store, client *tidal.Client, viewer uuid.UUID, raw []string, createRemote bool) ([]library.TrackRow, error) {
+	refs := make([]trackref.Ref, 0, min(len(raw), maxPlaylistTrackAddBatch))
+	var parseErr error
+	for _, value := range raw {
+		ref, err := trackref.Parse(value)
+		if err != nil {
+			parseErr = fmt.Errorf("%w: %w", errBadTrackRef, err)
+			break
+		}
+		refs = append(refs, ref)
+	}
+	if len(refs) == 0 {
+		return nil, parseErr
+	}
+
 	out := make([]library.TrackRow, 0, len(refs))
-	for _, ref := range refs {
+	batch, err := lookupTrackBatch(ctx, lib, viewer, refs)
+	known := batch.remote
+	end := len(refs)
+	for i, ref := range refs {
+		if i == end {
+			end = i + refreshBatchSize(refs[i:], known)
+			batch, err = lookupTrackBatch(ctx, lib, viewer, refs[i:end])
+		}
+		if err != nil && end > i+1 {
+			// A failed batch may include later references. Resolve in order
+			// so their failures cannot mask an earlier missing track.
+			known = nil
+			end = i + 1
+			batch, err = lookupTrackBatch(ctx, lib, viewer, refs[i:end])
+		}
+		if err != nil {
+			return nil, err
+		}
 		if ref.Source == trackref.SourceLocal {
-			row, ok := local[ref.LocalID]
+			row, ok := batch.local[ref.LocalID]
 			if !ok {
 				return nil, library.ErrNotFound
 			}
 			if row.TIDALID != "" {
-				if saved := remote[strings.TrimSpace(row.TIDALID)]; saved.Saved {
+				if saved := batch.remote[strings.TrimSpace(row.TIDALID)]; saved.Saved {
 					row.ID, row.ShownID = saved.ID, saved.ShownID
 				}
 			}
@@ -164,7 +211,7 @@ func resolveTrackEntries(ctx context.Context, lib *library.Store, client *tidal.
 			continue
 		}
 		key := dbtext.Clean(ref.ID)
-		row, ok := remote[key]
+		row, ok := batch.remote[key]
 		if createRemote && client == nil && !row.Saved {
 			return nil, tidal.ErrNotConfigured
 		}
@@ -172,7 +219,7 @@ func resolveTrackEntries(ctx context.Context, lib *library.Store, client *tidal.
 			if !createRemote {
 				return nil, library.ErrNotFound
 			}
-			id, err := materializeTIDALTrack(ctx, lib, client, ref.ID)
+			id, err := fetchTIDALTrack(ctx, lib, client, ref.ID)
 			if err != nil {
 				return nil, err
 			}
@@ -181,7 +228,11 @@ func resolveTrackEntries(ctx context.Context, lib *library.Store, client *tidal.
 				return nil, err
 			}
 			row = library.TrackRow{ID: id, ShownID: shown}
-			remote[key] = row
+			if known != nil {
+				known[key] = row
+			}
+			// Visibility and saved copies may have changed during the fetch.
+			end = i + 1
 		}
 		row.TIDALID = ref.ID
 		out = append(out, row)

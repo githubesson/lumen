@@ -582,6 +582,8 @@ func mergeVisibleOrder(allEntries []reorderEntry, orderedVisible []TrackEntry) [
 // tracks are pruned because no client can include them in a reorder request.
 func (s *Store) ReplaceOrder(ctx context.Context, id, viewerID uuid.UUID, trackIDs []uuid.UUID) error {
 	return dbutil.WithTx(ctx, s.db, func(tx pgx.Tx) error {
+		// tidal_restore_remote_entries (migration 0020) takes this same lock
+		// so a local soft delete cannot commit between pruning and the snapshot.
 		if err := lockPlaylist(ctx, tx, id); err != nil {
 			return err
 		}

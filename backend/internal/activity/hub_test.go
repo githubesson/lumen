@@ -376,6 +376,37 @@ func TestHubDeviceSnapshotIsolationAndOrdering(t *testing.T) {
 	}
 }
 
+func TestHubDevicesDuringUpdates(t *testing.T) {
+	h := NewHub()
+	user := uuid.New()
+	sub, cancel := h.Register(user, "desktop")
+	defer cancel()
+	publish := func(name string) {
+		h.Announce(sub, name, []string{"queue", name}, true)
+		h.UpdateQueue(sub, json.RawMessage(`["`+name+`"]`))
+	}
+	publish("a")
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 250 {
+			publish("b")
+			publish("a")
+		}
+	}()
+	defer func() { <-done }()
+	for range 500 {
+		d := h.Devices(user)[0]
+		if !slices.Equal(d.Capabilities, []string{d.DeviceName, "queue"}) {
+			t.Fatalf("inconsistent announcement: %+v", d)
+		}
+		// Queue updates are independent of announcements.
+		if q := string(d.Queue); q != `["a"]` && q != `["b"]` {
+			t.Fatalf("partial queue: %s", q)
+		}
+	}
+}
+
 func TestHubDisconnectFailsOnlyThisUsersPendingCommands(t *testing.T) {
 	h := NewHub()
 	setup := func() (*Subscription, *Subscription, func()) {

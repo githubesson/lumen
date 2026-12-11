@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/githubesson/lumen/internal/auth"
@@ -24,9 +25,16 @@ import (
 	"github.com/githubesson/lumen/internal/users"
 )
 
+type countedRequest func(method, path string, body any, status int, budget int64) []byte
+
 // Count the entire request, including authentication and transaction control.
 // Fixture setup and assertions use the original pool.
-func countedAPI(t *testing.T, pool *pgxpool.Pool, user uuid.UUID) (*library.Store, func(method, path string, body any, status int, budget int64) []byte) {
+func countedAPI(t *testing.T, pool *pgxpool.Pool, user uuid.UUID) (*library.Store, countedRequest) {
+	t.Helper()
+	return countedAPIWithTIDAL(t, pool, user, tidal.NewClient(tidal.Config{}))
+}
+
+func countedAPIWithTIDAL(t *testing.T, pool *pgxpool.Pool, user uuid.UUID, client *tidal.Client) (*library.Store, countedRequest) {
 	t.Helper()
 	counter := &readQueryCounter{}
 	cfg := pool.Config().Copy()
@@ -44,7 +52,7 @@ func countedAPI(t *testing.T, pool *pgxpool.Pool, user uuid.UUID) (*library.Stor
 	lib := library.NewStore(traced)
 	router := httpapi.NewRouter(httpapi.Deps{
 		DB: traced, Sessions: sessions, Library: lib, Users: users.NewStore(traced),
-		Playlists: playlists.NewStore(traced), TIDAL: tidal.NewClient(tidal.Config{}), CoverSignKey: []byte("test"),
+		Playlists: playlists.NewStore(traced), TIDAL: client, CoverSignKey: []byte("test"),
 	})
 	return lib, func(method, path string, body any, status int, budget int64) []byte {
 		t.Helper()
@@ -167,6 +175,115 @@ func TestPlaylistBatchRequests(t *testing.T) {
 	mustExec(t, pool, `UPDATE playlists SET visibility='private' WHERE id=$1`, p.ID)
 	request("GET", base, nil, 404, 2)
 	request("POST", base+"/tracks", body(shown.String()), 404, 2)
+}
+
+func privatePlaylist(t *testing.T, pool *pgxpool.Pool, user uuid.UUID) uuid.UUID {
+	t.Helper()
+	pl := playlists.NewStore(pool)
+	p, err := pl.Create(t.Context(), user, t.Name(), "", playlists.VisibilityPrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { pl.Delete(context.Background(), p.ID) })
+	return p.ID
+}
+
+func TestPlaylistLookupFailureOrder(t *testing.T) {
+	ctx, pool := openRedteamDB(t)
+	user := redteamUser(t, ctx, pool)
+	pid := privatePlaylist(t, pool, user)
+
+	// Break TIDAL lookups only on the request connections. A later database
+	// error must not mask a missing track earlier in the request.
+	cfg := pool.Config()
+	cfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
+		_, err := conn.Exec(ctx, "CREATE TEMP TABLE tidal_downloads (tidal_id text)")
+		return err
+	}
+	broken, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(broken.Close)
+	_, request := countedAPI(t, broken, user)
+	path := "/playlists/" + pid.String() + "/tracks"
+	missing := uuid.NewString()
+	request("POST", path, map[string][]string{"track_ids": {"tidal:1", missing}}, 500, 0)
+	request("POST", path, map[string][]string{"track_ids": {missing, "tidal:1"}}, 404, 0)
+}
+
+func TestPlaylistRefreshAfterTIDALFetch(t *testing.T) {
+	ctx, pool := openRedteamDB(t)
+	user := redteamUser(t, ctx, pool)
+	pid := privatePlaylist(t, pool, user)
+	local := redteamTrack(t, ctx, pool, nil, nil)
+	remote := redteamTrack(t, ctx, pool, nil, nil)
+	saved := redteamTrack(t, ctx, pool, nil, nil)
+	tid := uuid.NewString()
+	mustExec(t, pool, `UPDATE tracks SET source='tidal', external_id=$2 WHERE id=$1`, remote, tid)
+	base := time.Now().UnixMicro()
+	first, second := fmt.Sprint(base), fmt.Sprint(base+1)
+	t.Cleanup(func() {
+		pool.Exec(ctx, `DELETE FROM tidal_downloads WHERE tidal_id=$1`, tid)
+		pool.Exec(ctx, `DELETE FROM tracks WHERE source='tidal' AND external_id IN ($1,$2)`, first, second)
+	})
+	// Change the next reference while the handler is waiting for the proxy.
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := r.URL.Query().Get("id")
+		var err error
+		switch id {
+		case second:
+			_, err = pool.Exec(ctx, `UPDATE tracks SET deleted_at=now() WHERE id=$1`, local)
+		case first:
+			_, err = pool.Exec(ctx, `INSERT INTO tidal_downloads(tidal_id,status,local_track_id) VALUES($1,'existing',$2)`, tid, saved)
+		default:
+			err = fmt.Errorf("unexpected fetch of %q", id)
+		}
+		if err != nil {
+			t.Error(err)
+			http.Error(w, "fixture failed", 500)
+			return
+		}
+		fmt.Fprintf(w, `{"data":{"id":%s,"title":"Fetched track"}}`, id)
+	}))
+	defer proxy.Close()
+	_, request := countedAPIWithTIDAL(t, pool, user, tidal.NewClient(tidal.Config{HifiAPIURL: proxy.URL}))
+	path := "/playlists/" + pid.String() + "/tracks"
+	request("POST", path, map[string][]string{"track_ids": {"tidal:" + first, "tidal:" + first, "tidal:" + tid, remote.String()}}, 204, 14)
+	var ids []uuid.UUID
+	if err := pool.QueryRow(ctx, `SELECT array_agg(track_id ORDER BY position) FROM playlist_tracks WHERE playlist_id=$1`, pid).Scan(&ids); err != nil {
+		t.Fatal(err)
+	}
+	if len(ids) != 4 || ids[0] != ids[1] || ids[2] != saved || ids[3] != saved {
+		t.Errorf("got %v, want the fetched track twice followed by two copies of %s", ids, saved)
+	}
+	request("POST", path, map[string][]string{"track_ids": {"tidal:" + second, local.String()}}, 404, 9)
+}
+
+func TestLocalSoftDeleteLocksPlaylistForReorder(t *testing.T) {
+	ctx, pool := openRedteamDB(t)
+	user := redteamUser(t, ctx, pool)
+	track := redteamTrack(t, ctx, pool, nil, nil)
+	pid := privatePlaylist(t, pool, user)
+	if err := playlists.NewStore(pool).AddTracks(ctx, pid, []uuid.UUID{track}, user); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `UPDATE tracks SET deleted_at=now() WHERE id=$1`, track); err != nil {
+		t.Fatal(err)
+	}
+	// Probe the same playlist lock as ReplaceOrder without a timing race.
+	var unlocked bool
+	if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM playlists WHERE id=$1 FOR UPDATE SKIP LOCKED)`, pid).Scan(&unlocked); err != nil {
+		t.Fatal(err)
+	}
+	if unlocked {
+		t.Fatal("local soft delete can commit between reorder pruning and its snapshot")
+	}
 }
 
 func TestPlaylistLocalRequestCost(t *testing.T) {
