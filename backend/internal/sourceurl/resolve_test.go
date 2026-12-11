@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -63,49 +64,57 @@ func TestResolveRefusesAnUnexpandedPixeldrainList(t *testing.T) {
 	}
 }
 
-func TestExpandPixeldrainList(t *testing.T) {
-	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		if r.URL.String() == "https://pixeldrain.com/api/list/missing" {
-			return &http.Response{StatusCode: 404, Status: "404 Not Found", Body: io.NopCloser(strings.NewReader(`{}`)), Header: make(http.Header)}, nil
-		}
-		if r.URL.String() != "https://pixeldrain.com/api/list/ezRuCtHM" {
-			t.Fatalf("unexpected request: %s", r.URL)
-		}
+func TestExpanderExpandsPixeldrainLists(t *testing.T) {
+	lists := map[string]string{
 		// The bad id is dropped, but "#item=N" still counts pixeldrain's
 		// positions, so b2 stays item 3.
-		body := `{"success":true,"files":[
-			{"id":"a1","name":"one.mp3"},{"id":"c3","name":"cover.jpg"},{"id":"../x","name":"bad.mp3"},{"id":"b2","name":"two.flac"}]}`
+		"/api/list/ezRuCtHM": `{"success":true,"files":[
+			{"id":"a1","name":"one.mp3"},{"id":"c3","name":"cover.jpg"},{"id":"../x","name":"bad.mp3"},{"id":"b2","name":"two.flac"}]}`,
+		"/api/list/solo": `{"files":[{"id":"s1","name":"only.mp3"},{"id":"s2","name":"notes.txt"}]}`,
+		"/api/list/pics": `{"files":[{"id":"p1","name":"front.jpg"},{"id":"p2","name":"back.png"}]}`,
+	}
+	fetches := map[string]int{}
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		fetches[r.URL.Path]++
+		body, ok := lists[r.URL.Path]
+		if r.URL.Host != "pixeldrain.com" || !ok {
+			return &http.Response{StatusCode: 404, Status: "404 Not Found", Body: io.NopCloser(strings.NewReader(`{}`)), Header: make(http.Header)}, nil
+		}
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
 	})}
-	for _, tc := range []struct{ source, want, err string }{
-		{"https://pixeldrain.com/l/ezRuCtHM", "https://pixeldrain.com/u/a1 https://pixeldrain.com/u/b2", ""},
-		{"https://pixeldrain.com/l/ezRuCtHM#item=3", "https://pixeldrain.com/u/b2", ""},
-		{"https://pixeldrain.com/api/list/ezRuCtHM#item=0", "https://pixeldrain.com/u/a1", ""},
-		{"https://pixeldrain.com/l/ezRuCtHM#item=1", "", "item 1 is not an audio file"},
-		{"https://pixeldrain.com/l/ezRuCtHM#item=2", "", "has no item 2"},
-		{"https://pixeldrain.com/l/ezRuCtHM#item=4", "", "has no item 4"},
-		{"https://pixeldrain.com/l/missing", "", "pixeldrain list missing not found"},
+	expander := &Expander{HTTP: client}
+	const list = "https://pixeldrain.com/l/ezRuCtHM"
+	for _, tc := range []struct {
+		source string
+		want   []Link
+		err    string
+	}{
+		{list, []Link{{URL: "https://pixeldrain.com/u/a1", OneOfMany: true}, {URL: "https://pixeldrain.com/u/b2", OneOfMany: true}}, ""},
+		{list + "#item=3", []Link{{URL: "https://pixeldrain.com/u/b2"}}, ""},
+		{"https://pixeldrain.com/api/list/ezRuCtHM#item=0", []Link{{URL: "https://pixeldrain.com/u/a1"}}, ""},
+		{list + "#item=1", []Link{{URL: list + "#item=1", Skip: `unsupported file extension ".jpg"`}}, ""},
+		{list + "#item=2", nil, "has no item 2"},
+		{list + "#item=4", nil, "has no item 4"},
+		{"https://pixeldrain.com/l/solo", []Link{{URL: "https://pixeldrain.com/u/s1"}}, ""},
+		{"https://pixeldrain.com/l/pics", []Link{{URL: "https://pixeldrain.com/l/pics", Skip: NoAudioFiles}}, ""},
+		{"https://pixeldrain.com/l/missing", nil, "pixeldrain list missing not found"},
+		{"https://pixeldrain.com/l/missing#item=0", nil, "pixeldrain list missing not found"},
+		{"https://pixeldrain.com/u/AXCPM2gM", []Link{{URL: "https://pixeldrain.com/u/AXCPM2gM"}}, ""},
+		{"https://files.test/song.mp3", []Link{{URL: "https://files.test/song.mp3"}}, ""},
 	} {
-		got, err := Expand(context.Background(), tc.source, client)
+		got, err := expander.Expand(context.Background(), tc.source)
 		if tc.err != "" {
 			if err == nil || !strings.Contains(err.Error(), tc.err) {
 				t.Errorf("%s: got %v, %v, want error %q", tc.source, got, err, tc.err)
 			}
 			continue
 		}
-		if err != nil || strings.Join(got, " ") != tc.want {
-			t.Errorf("%s: got %v, %v, want %s", tc.source, got, err, tc.want)
+		if err != nil || !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%s: got %+v, %v, want %+v", tc.source, got, err, tc.want)
 		}
 	}
-}
-
-func TestExpandPassesPixeldrainFilesThrough(t *testing.T) {
-	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		t.Fatalf("unexpected request: %s", r.URL)
-		return nil, nil
-	})}
-	got, err := Expand(context.Background(), "https://pixeldrain.com/u/AXCPM2gM", client)
-	if err != nil || len(got) != 1 || got[0] != "https://pixeldrain.com/u/AXCPM2gM" {
-		t.Fatalf("got %v, %v", got, err)
+	// One scan's expander reads each list once, however many links name it.
+	if fetches["/api/list/ezRuCtHM"] != 1 || fetches["/api/list/missing"] != 1 {
+		t.Fatalf("list fetches = %v", fetches)
 	}
 }

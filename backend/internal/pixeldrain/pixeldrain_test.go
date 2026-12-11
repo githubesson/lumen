@@ -53,6 +53,9 @@ func TestListID(t *testing.T) {
 		{"https://pixeldrain.com/l/ezRuCtHM#item=0", "ezRuCtHM", 0},
 		{"https://pixeldrain.com/l/ezRuCtHM#item=-1", "ezRuCtHM", -1},
 		{"https://pixeldrain.com/l/ezRuCtHM#item=x", "ezRuCtHM", -1},
+		{"https://pixeldrain.com/l/ezRuCtHM#item=+2", "ezRuCtHM", -1},
+		{"https://pixeldrain.com/l/ezRuCtHM#item=2abc", "ezRuCtHM", 2},
+		{"https://pixeldrain.com/l/ezRuCtHM#view&item=3", "ezRuCtHM", 3},
 		{"https://pixeldrain.com/u/ezRuCtHM", "", -1},
 		{"https://cdn18.pixeldrain.eu.cc/api/list/ezRuCtHM", "", -1},
 		{"https://example.com/l/ezRuCtHM", "", -1},
@@ -83,11 +86,23 @@ func respond(status int, body string, header http.Header) *http.Response {
 	return &http.Response{StatusCode: status, Status: http.StatusText(status), Header: header, Body: io.NopCloser(strings.NewReader(body))}
 }
 
+// pinStart fixes the first mirror tried and starts the test with the mirrors
+// not paused.
 func pinStart(t *testing.T, start int) {
 	t.Helper()
 	prev := randIntN
 	randIntN = func(int) int { return start }
-	t.Cleanup(func() { randIntN = prev })
+	unpauseMirrors()
+	t.Cleanup(func() {
+		randIntN = prev
+		unpauseMirrors()
+	})
+}
+
+func unpauseMirrors() {
+	mirrorsDown.Lock()
+	mirrorsDown.until = time.Time{}
+	mirrorsDown.Unlock()
 }
 
 // fakeHosts answers each request by its host and records the URLs asked.
@@ -226,7 +241,7 @@ func TestGetList(t *testing.T) {
 			if r.URL.Path == "/api/list/missing" {
 				return status(http.StatusNotFound)(r)
 			}
-			return respond(http.StatusOK, `{"success":true,"id":"ezRuCtHM","title":" Demos ","files":[
+			return respond(http.StatusOK, `{"success":true,"id":"ezRuCtHM","title":"Demos","files":[
 				{"id":"a1","name":"one.mp3","size":3},
 				{"id":"../x","name":"bad.mp3"},
 				{"id":"b2","name":" two.flac ","size":4}]}`, nil), nil
@@ -239,7 +254,7 @@ func TestGetList(t *testing.T) {
 	if (*asked)[0] != "https://pixeldrain.com/api/list/ezRuCtHM" {
 		t.Fatalf("asked %v", *asked)
 	}
-	if list.Title != "Demos" || len(list.Files) != 2 || list.Files[1] != (File{Index: 2, ID: "b2", Name: "two.flac", Size: 4}) {
+	if len(list.Files) != 2 || list.Files[1] != (File{Index: 2, ID: "b2", Name: "two.flac"}) {
 		t.Fatalf("list = %+v", list)
 	}
 	if _, err := GetList(context.Background(), client, "missing"); err == nil || !strings.Contains(err.Error(), "not found") {
@@ -423,5 +438,88 @@ func TestDoStopsWhenTheContextEndsLaterInTheLoop(t *testing.T) {
 	}
 	if len(*asked) != 2 {
 		t.Fatalf("asked %v after the context ended", *asked)
+	}
+}
+
+func TestDoPausesMirrorsWhenNoneAnswers(t *testing.T) {
+	pinStart(t, 0)
+	down := func(r *http.Request) (*http.Response, error) { return nil, errors.New("connection refused") }
+	client, asked := fakeHosts(t, map[string]func(*http.Request) (*http.Response, error){
+		"cdn18.pixeldrain.eu.cc": down,
+		"cdn19.pixeldrain.eu.cc": down,
+		"cdn20.pixeldrain.eu.cc": down,
+		"pixeldrain.com":         file,
+	})
+	for i := 0; i < 2; i++ {
+		resp, err := Do(client, get(t, context.Background(), "https://pixeldrain.com/u/AXCPM2gM"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+	}
+	// The second download skips the mirrors that just failed to answer.
+	if len(*asked) != mirrorTries+2 || (*asked)[mirrorTries+1] != "https://pixeldrain.com/api/file/AXCPM2gM" {
+		t.Fatalf("asked %v", *asked)
+	}
+	unpauseMirrors()
+	*asked = nil
+	if resp, err := Do(client, get(t, context.Background(), "https://pixeldrain.com/u/AXCPM2gM")); err == nil {
+		resp.Body.Close()
+	}
+	if len(*asked) == 0 || !strings.HasPrefix((*asked)[0], "https://cdn18.") {
+		t.Fatalf("after the pause: asked %v", *asked)
+	}
+}
+
+func TestDoKeepsMirrorsThatAnswerWithRefusals(t *testing.T) {
+	pinStart(t, 0)
+	client, asked := fakeHosts(t, map[string]func(*http.Request) (*http.Response, error){
+		"cdn18.pixeldrain.eu.cc": status(http.StatusServiceUnavailable),
+		"cdn19.pixeldrain.eu.cc": status(http.StatusTooManyRequests),
+		"cdn20.pixeldrain.eu.cc": func(*http.Request) (*http.Response, error) { return nil, errors.New("connection reset") },
+		"pixeldrain.com":         file,
+	})
+	for i := 0; i < 2; i++ {
+		resp, err := Do(client, get(t, context.Background(), "https://pixeldrain.com/u/AXCPM2gM"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+	}
+	if len(*asked) != 2*(mirrorTries+1) {
+		t.Fatalf("asked %v, want the mirrors tried for both downloads", *asked)
+	}
+}
+
+type closeRecorder struct {
+	io.Reader
+	closed bool
+}
+
+func (c *closeRecorder) Close() error { c.closed = true; return nil }
+
+// A mirror whose headers arrive only as its deadline fires counts as too
+// slow: its body would be cut off mid-read by the cancelled context.
+func TestDoDropsAMirrorAnswerThatArrivesAsItsDeadlineFires(t *testing.T) {
+	pinStart(t, 0)
+	prev := mirrorHeaderTimeout
+	mirrorHeaderTimeout = 10 * time.Millisecond
+	t.Cleanup(func() { mirrorHeaderTimeout = prev })
+	late := &closeRecorder{Reader: strings.NewReader("cut off")}
+	client, asked := fakeHosts(t, map[string]func(*http.Request) (*http.Response, error){
+		"cdn18.pixeldrain.eu.cc": func(r *http.Request) (*http.Response, error) {
+			<-r.Context().Done()
+			h := http.Header{"Content-Disposition": {`inline; filename="song.flac"`}}
+			return &http.Response{StatusCode: http.StatusOK, Header: h, Body: late}, nil
+		},
+		"cdn19.pixeldrain.eu.cc": file,
+	})
+	resp, err := Do(client, get(t, context.Background(), "https://pixeldrain.com/u/AXCPM2gM"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if len(*asked) != 2 || !late.closed {
+		t.Fatalf("asked %v, late body closed %v", *asked, late.closed)
 	}
 }

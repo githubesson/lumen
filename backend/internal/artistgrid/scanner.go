@@ -177,6 +177,9 @@ func (s *Scanner) scanPin(ctx context.Context, pin Pin, summary *ScanSummary) er
 		return fmt.Errorf("load artistgrid download history: %w", err)
 	}
 
+	// Share and list lookups go through the same SSRF-hardened client as the
+	// downloads: they hit hosts named by untrusted tracker URLs.
+	expander := &sourceurl.Expander{HTTP: s.downloadClient()}
 	records := data.Records()
 	for _, rec := range records {
 		if len(rec.URLs) == 0 {
@@ -184,7 +187,7 @@ func (s *Scanner) scanPin(ctx context.Context, pin Pin, summary *ScanSummary) er
 			continue
 		}
 		ctxMeta := BuildContext(data, pin, tab, rec)
-		links := s.expandRecordURLs(ctx, rec.URLs)
+		links := s.expandRecordURLs(ctx, expander, rec.URLs)
 		for i, link := range links {
 			sourceURL := strings.TrimSpace(link.URL)
 			if sourceURL == "" {
@@ -211,6 +214,17 @@ func (s *Scanner) scanPin(ctx context.Context, pin Pin, summary *ScanSummary) er
 				continue
 			}
 			if s.previousStillPresent(ctx, history, pin.ID, sourceURL, summary) {
+				continue
+			}
+			if link.Skip != "" {
+				summary.Skipped++
+				s.record(ctx, history, DownloadInput{
+					PinID:     pin.ID,
+					SourceURL: sourceURL,
+					Status:    StatusSkipped,
+					Error:     link.Skip,
+					Metadata:  metadata,
+				})
 				continue
 			}
 			status, resolvedURL, filePath, trackID, ingestInserted, err := s.downloadOne(
@@ -287,17 +301,14 @@ func (s *Scanner) scanPin(ctx context.Context, pin Pin, summary *ScanSummary) er
 // URL passes through unchanged. A link whose expansion fails is kept as-is so
 // the normal download path records it as a failure (with the underlying
 // reason logged here, since it can quote the host's response body).
-func (s *Scanner) expandRecordURLs(ctx context.Context, urls []string) []sourceurl.Link {
+func (s *Scanner) expandRecordURLs(ctx context.Context, expander *sourceurl.Expander, urls []string) []sourceurl.Link {
 	out := make([]sourceurl.Link, 0, len(urls))
 	for _, raw := range urls {
 		raw = strings.TrimSpace(raw)
 		if raw == "" {
 			continue
 		}
-		// Resolve share and list links through the same SSRF-hardened client the
-		// download uses — the resolution fetch hits a host derived from an
-		// untrusted tracker URL and must get the same IP-level blocking.
-		expanded, err := s.client().ExpandSourceURL(ctx, raw, s.downloadClient())
+		links, err := expander.Expand(ctx, raw)
 		if err != nil {
 			if s.Logger != nil {
 				s.Logger.Warn("artistgrid source url expansion failed", "url", raw, "err", err)
@@ -305,9 +316,7 @@ func (s *Scanner) expandRecordURLs(ctx context.Context, urls []string) []sourceu
 			out = append(out, sourceurl.Link{URL: raw})
 			continue
 		}
-		for _, u := range expanded {
-			out = append(out, sourceurl.Link{URL: u, OneOfMany: len(expanded) > 1})
-		}
+		out = append(out, links...)
 	}
 	return out
 }

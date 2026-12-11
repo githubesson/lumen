@@ -192,6 +192,9 @@ func (s *Scanner) scanPin(ctx context.Context, pin Pin, summary *ScanSummary) er
 		},
 		summary: summary,
 	}
+	// Share and list lookups go through the same SSRF-hardened client as the
+	// downloads: they hit hosts named by untrusted tracker URLs.
+	expander := &sourceurl.Expander{HTTP: s.downloadClient()}
 	for _, entry := range entries {
 		if !pinMatchesEntryTab(pin, entry) {
 			continue
@@ -201,7 +204,7 @@ func (s *Scanner) scanPin(ctx context.Context, pin Pin, summary *ScanSummary) er
 			continue
 		}
 		entryCtx := BuildContext(tracker, pin, entry)
-		links := s.expandRecordURLs(ctx, client, entry.Links)
+		links := s.expandRecordURLs(ctx, expander, entry.Links)
 		for i, link := range links {
 			sourceURL := strings.TrimSpace(link.URL)
 			if sourceURL == "" {
@@ -232,6 +235,18 @@ func (s *Scanner) scanPin(ctx context.Context, pin Pin, summary *ScanSummary) er
 				continue
 			}
 			if s.previousStillPresent(ctx, run, sourceURL, metadata, trackCtx) {
+				continue
+			}
+			if link.Skip != "" {
+				summary.Skipped++
+				s.record(ctx, run, DownloadInput{
+					PinID:     pin.ID,
+					EntryID:   entry.ID,
+					SourceURL: sourceURL,
+					Status:    StatusSkipped,
+					Error:     link.Skip,
+					Metadata:  metadata,
+				})
 				continue
 			}
 			status, resolvedURL, filePath, trackID, ingestInserted, err := s.downloadOne(
@@ -450,14 +465,14 @@ func (s *Scanner) clientFor(pin Pin) *Client {
 // expandRecordURLs resolves each tracker URL into the files it stands for
 // (see the artistgrid scanner's twin). A link whose expansion fails is kept
 // as-is so the download path records it as a failure.
-func (s *Scanner) expandRecordURLs(ctx context.Context, client *Client, urls []string) []sourceurl.Link {
+func (s *Scanner) expandRecordURLs(ctx context.Context, expander *sourceurl.Expander, urls []string) []sourceurl.Link {
 	out := make([]sourceurl.Link, 0, len(urls))
 	for _, raw := range urls {
 		raw = strings.TrimSpace(raw)
 		if raw == "" {
 			continue
 		}
-		expanded, err := client.ExpandSourceURL(ctx, raw, s.downloadClient())
+		links, err := expander.Expand(ctx, raw)
 		if err != nil {
 			if s.Logger != nil {
 				s.Logger.Warn("api tracker source url expansion failed", "url", raw, "err", err)
@@ -465,9 +480,7 @@ func (s *Scanner) expandRecordURLs(ctx context.Context, client *Client, urls []s
 			out = append(out, sourceurl.Link{URL: raw})
 			continue
 		}
-		for _, u := range expanded {
-			out = append(out, sourceurl.Link{URL: u, OneOfMany: len(expanded) > 1})
-		}
+		out = append(out, links...)
 	}
 	return out
 }

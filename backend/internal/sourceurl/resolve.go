@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/githubesson/lumen/internal/downloadfile"
 	"github.com/githubesson/lumen/internal/httpx"
 	"github.com/githubesson/lumen/internal/ingest"
 	"github.com/githubesson/lumen/internal/lastshare"
@@ -50,31 +51,60 @@ func Resolve(ctx context.Context, rawURL string, resolveImgur func(context.Conte
 	return rawURL, nil
 }
 
-// Link is one file a tracker link stands for, after Expand.
+// NoAudioFiles is the skip reason for a share or list without audio files.
+// It isn't final (downloadfile.SkipFinal): files can be added later.
+const NoAudioFiles = "no audio files"
+
+// Link is one file a tracker link stands for, as an Expander yields it.
 type Link struct {
 	URL string
 	// OneOfMany is set when the tracker link stood for several files (a
 	// lastshare share or pixeldrain list), so the tracker row's title names
 	// none of them in particular.
 	OneOfMany bool
+	// Skip, when set, is why URL, the tracker link itself, has nothing to
+	// download, to record as a skip: a share or list without audio files, or
+	// a list item that isn't audio.
+	Skip string
 }
 
-// Expand resolves Lastshare pages and pixeldrain lists to audio file URLs.
-// The supplied client must enforce the same URL/IP policy as the eventual
-// downloader; nil uses the default hardened download client. Other URLs pass
-// through unchanged.
-func Expand(ctx context.Context, rawURL string, resolveClient *http.Client) ([]string, error) {
-	isShare, isList := lastshare.IsShareURL(rawURL), pixeldrain.IsListURL(rawURL)
-	if !isShare && !isList {
-		return []string{rawURL}, nil
+// Expander expands tracker links during one scan. HTTP must enforce the same
+// URL/IP policy as the eventual downloader; nil uses the default hardened
+// download client. It fetches each pixeldrain list once, however many rows
+// link items of it, so use a new Expander per scan.
+type Expander struct {
+	HTTP  *http.Client
+	lists map[string]listResult
+}
+
+type listResult struct {
+	list pixeldrain.List
+	err  error
+}
+
+// Expand returns the files rawURL stands for: one Link per audio file of a
+// lastshare share or pixeldrain list, and rawURL itself for anything else.
+// An error means the share or list couldn't be read. It can quote the host's
+// response body, so it belongs in logs, not in download history.
+func (e *Expander) Expand(ctx context.Context, rawURL string) ([]Link, error) {
+	switch {
+	case lastshare.IsShareURL(rawURL):
+		return e.expandLastshare(ctx, rawURL)
+	case pixeldrain.IsListURL(rawURL):
+		return e.expandPixeldrainList(ctx, rawURL)
 	}
-	if resolveClient == nil {
-		resolveClient = httpx.DefaultDownloadClient()
+	return []Link{{URL: rawURL}}, nil
+}
+
+func (e *Expander) client() *http.Client {
+	if e.HTTP != nil {
+		return e.HTTP
 	}
-	if isList {
-		return expandPixeldrainList(ctx, rawURL, resolveClient)
-	}
-	share, err := (&lastshare.Client{HTTP: resolveClient}).Resolve(ctx, rawURL)
+	return httpx.DefaultDownloadClient()
+}
+
+func (e *Expander) expandLastshare(ctx context.Context, rawURL string) ([]Link, error) {
+	share, err := (&lastshare.Client{HTTP: e.client()}).Resolve(ctx, rawURL)
 	if err != nil {
 		return nil, err
 	}
@@ -84,30 +114,26 @@ func Expand(ctx context.Context, rawURL string, resolveClient *http.Client) ([]s
 			urls = append(urls, f.DownloadURL)
 		}
 	}
-	if len(urls) == 0 {
-		return nil, fmt.Errorf("lastshare share %s contains no audio files", share.ID)
-	}
-	return urls, nil
+	return filesOf(rawURL, urls), nil
 }
 
 // expandPixeldrainList turns a pixeldrain list into its audio files' pages,
-// or into the one file its "#item=N" fragment opens.
-func expandPixeldrainList(ctx context.Context, rawURL string, client *http.Client) ([]string, error) {
+// or into the one file its "#item=N" fragment opens, as pixeldrain does.
+func (e *Expander) expandPixeldrainList(ctx context.Context, rawURL string) ([]Link, error) {
 	id, item := pixeldrain.ListID(rawURL)
-	list, err := pixeldrain.GetList(ctx, client, id)
+	list, err := e.pixeldrainList(ctx, id)
 	if err != nil {
 		return nil, err
 	}
 	if item >= 0 {
-		// Pixeldrain opens a list link that names an item on that one file.
 		for _, f := range list.Files {
 			if f.Index != item {
 				continue
 			}
 			if !ingest.IsSupported(f.Name) {
-				return nil, fmt.Errorf("pixeldrain list %s item %d is not an audio file", id, item)
+				return []Link{{URL: rawURL, Skip: downloadfile.UnsupportedExtension(f.Name).Reason}}, nil
 			}
-			return []string{pixeldrain.FileURL(f.ID)}, nil
+			return []Link{{URL: pixeldrain.FileURL(f.ID)}}, nil
 		}
 		return nil, fmt.Errorf("pixeldrain list %s has no item %d", id, item)
 	}
@@ -117,10 +143,32 @@ func expandPixeldrainList(ctx context.Context, rawURL string, client *http.Clien
 			urls = append(urls, pixeldrain.FileURL(f.ID))
 		}
 	}
-	if len(urls) == 0 {
-		return nil, fmt.Errorf("pixeldrain list %s contains no audio files", id)
+	return filesOf(rawURL, urls), nil
+}
+
+func (e *Expander) pixeldrainList(ctx context.Context, id string) (pixeldrain.List, error) {
+	if r, ok := e.lists[id]; ok {
+		return r.list, r.err
 	}
-	return urls, nil
+	list, err := pixeldrain.GetList(ctx, e.client(), id)
+	if e.lists == nil {
+		e.lists = map[string]listResult{}
+	}
+	e.lists[id] = listResult{list, err}
+	return list, err
+}
+
+// filesOf is the links for the audio files rawURL stood for, or a skip when
+// it had none.
+func filesOf(rawURL string, urls []string) []Link {
+	if len(urls) == 0 {
+		return []Link{{URL: rawURL, Skip: NoAudioFiles}}
+	}
+	out := make([]Link, len(urls))
+	for i, u := range urls {
+		out[i] = Link{URL: u, OneOfMany: len(urls) > 1}
+	}
+	return out
 }
 
 // Do sends a download request for a URL Resolve returned, through the

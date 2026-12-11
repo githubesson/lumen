@@ -8,14 +8,12 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/githubesson/lumen/internal/downloadfile"
 	"github.com/githubesson/lumen/internal/httpx"
-	"github.com/githubesson/lumen/internal/sourceurl"
 )
 
 func TestDownloadOneSkipsUnsupportedExtensionBeforeWriting(t *testing.T) {
@@ -198,38 +196,5 @@ func checkPixeldrainDownload(t *testing.T, status, resolved, filePath string, er
 	}
 	if data, readErr := os.ReadFile(filePath); readErr != nil || string(data) != "audio" || filepath.Base(filePath) != "song.mp3" {
 		t.Fatalf("file %q: %q, %v", filePath, data, readErr)
-	}
-}
-
-func TestExpandRecordURLsMarksFilesOfALinkThatStoodForSeveral(t *testing.T) {
-	lists := map[string]string{
-		"/api/list/album": `{"files":[{"id":"a1","name":"one.mp3"},{"id":"c3","name":"cover.jpg"},{"id":"b2","name":"two.flac"}]}`,
-		"/api/list/solo":  `{"files":[{"id":"s1","name":"only.mp3"},{"id":"s2","name":"notes.txt"}]}`,
-	}
-	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		body, ok := lists[r.URL.Path]
-		if r.URL.Host != "pixeldrain.com" || !ok {
-			return &http.Response{StatusCode: 404, Status: "404 Not Found", Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{}`)), Request: r}, nil
-		}
-		return &http.Response{StatusCode: 200, Status: "200 OK", Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
-	})}
-	scanner := Scanner{Client: NewClient(), downloadHTTP: client}
-	got := scanner.expandRecordURLs(context.Background(), []string{
-		"https://pixeldrain.com/l/album",
-		"https://pixeldrain.com/l/album#item=2",
-		"https://pixeldrain.com/l/solo",
-		"https://pixeldrain.com/l/missing",
-		"https://files.test/song.mp3",
-	})
-	want := []sourceurl.Link{
-		{URL: "https://pixeldrain.com/u/a1", OneOfMany: true},
-		{URL: "https://pixeldrain.com/u/b2", OneOfMany: true},
-		{URL: "https://pixeldrain.com/u/b2"},
-		{URL: "https://pixeldrain.com/u/s1"},
-		{URL: "https://pixeldrain.com/l/missing"},
-		{URL: "https://files.test/song.mp3"},
-	}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("links = %+v\nwant %+v", got, want)
 	}
 }

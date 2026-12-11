@@ -149,23 +149,6 @@ func (c *Client) ResolveDownloadURL(ctx context.Context, rawURL string) (string,
 	return sourceurl.Resolve(ctx, rawURL, c.resolveImgurGG)
 }
 
-// ExpandSourceURL turns a single tracker source URL into the concrete
-// download URLs it represents. Almost every URL passes through unchanged as a
-// one-element slice; a lastshare share or pixeldrain list link is fetched and
-// expanded into one URL per audio file it contains (non-audio files in it —
-// cover art, videos — are dropped here so they never enter the download
-// pipeline).
-//
-// resolveClient is the HTTP client used for the resolution fetch.
-// Callers MUST pass the same SSRF-hardened client used for the eventual
-// download (see Scanner.downloadClient): the resolution issues a server-side
-// GET to a host derived from an untrusted tracker URL, so it needs the same
-// IP-level blocking as the download itself. A nil client falls back to the
-// default hardened client.
-func (c *Client) ExpandSourceURL(ctx context.Context, rawURL string, resolveClient *http.Client) ([]string, error) {
-	return sourceurl.Expand(ctx, rawURL, resolveClient)
-}
-
 func (c *Client) resolveImgurGG(ctx context.Context, id string) (string, error) {
 	if c == nil {
 		c = NewClient()
