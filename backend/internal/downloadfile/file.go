@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -143,7 +144,11 @@ func SkipFinal(reason string, supported func(name string) bool) bool {
 }
 
 // Save installs a downloaded body without overwriting another file. Existing
-// non-empty files are reused; empty targets are preserved under their name.
+// non-empty files are reused, unless one is a web page, which no download
+// meant to save: a host's page saved under a song's name by an older scan
+// (a pixeldrain link before pixeldrain support) is left alone and the body
+// goes to a free "-N" name beside it. Empty targets are preserved under
+// their name.
 // The returned path is also meaningful on failure for download history.
 func Save(body io.Reader, target string) (filePath string, existing bool, err error) {
 	return save(body, target, true)
@@ -157,19 +162,8 @@ func SaveNew(body io.Reader, target string) (string, error) {
 	return path, err
 }
 
-// SaveReplacing is Save for a download that replaces an outdated one saved at
-// replaced, which holds something else: a file there is never reused, and
-// the body goes to a free "-N" name beside it instead.
-func SaveReplacing(body io.Reader, target, replaced string) (filePath string, existing bool, err error) {
-	if replaced != "" && filepath.Clean(target) == filepath.Clean(replaced) {
-		filePath, err = SaveNew(body, target)
-		return filePath, false, err
-	}
-	return Save(body, target)
-}
-
 func save(body io.Reader, target string, reuse bool) (filePath string, existing bool, err error) {
-	if reuse && NonEmpty(target) {
+	if reuse && reusable(target) {
 		return target, true, nil
 	}
 	if pathExists(target) {
@@ -197,7 +191,7 @@ func save(body io.Reader, target string, reuse bool) (filePath string, existing 
 		return target, false, err
 	}
 	if pathExists(target) {
-		if reuse && NonEmpty(target) {
+		if reuse && reusable(target) {
 			return target, true, nil
 		}
 		target = nextAvailablePath(target)
@@ -205,6 +199,22 @@ func save(body io.Reader, target string, reuse bool) (filePath string, existing 
 	// InstallNoOverwrite also steps past a file created after the check above.
 	target, err = InstallNoOverwrite(tmpPath, target)
 	return target, false, err
+}
+
+// reusable reports whether the file at path can stand for a download of the
+// same name: it has content, and that content isn't a web page.
+func reusable(path string) bool {
+	if !NonEmpty(path) {
+		return false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	head := make([]byte, 512)
+	n, _ := io.ReadFull(f, head)
+	return !strings.HasPrefix(http.DetectContentType(head[:n]), "text/html")
 }
 
 func destinationError(err error) error {

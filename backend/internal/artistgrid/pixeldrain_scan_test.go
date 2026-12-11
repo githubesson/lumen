@@ -228,6 +228,22 @@ func TestScanPinDownloadsPixeldrainLinks(t *testing.T) {
 		t.Fatalf("second scan: %+v", summary)
 	}
 	checkOldLinksFetchedOnce(t, pd, songs)
+
+	// Should the real copy go missing, its new download still won't take the
+	// page left under its name for itself, though the link's record no
+	// longer says anything about a page.
+	if err := os.Remove(filepath.Join(songs, "Old Page-1.mp3")); err != nil {
+		t.Fatal(err)
+	}
+	if summary, err = scanner.ScanPin(ctx, pin); err != nil || summary.Downloaded != 1 || summary.Existing != 5 || summary.Failed != 0 {
+		t.Fatalf("third scan: %+v, %v", summary, err)
+	}
+	if history, err = store.downloadsBySource(ctx, pin.ID); err != nil {
+		t.Fatal(err)
+	}
+	if d := history["https://pixeldrain.com/u/page1"]; d.FilePath != filepath.Join(songs, "Old Page-1.mp3") || d.TrackID == nil || *d.TrackID == pageTrack {
+		t.Fatalf("after the real copy went missing, the link recorded %+v", d)
+	}
 }
 
 // recordPagesFromBeforeSupport leaves, through ingest and record, what scans

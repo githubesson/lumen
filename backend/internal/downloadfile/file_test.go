@@ -172,30 +172,24 @@ func TestSkipFinal(t *testing.T) {
 	}
 }
 
-func TestSaveReplacingNeverReusesTheReplacedFile(t *testing.T) {
+func TestSaveNeverReusesAPage(t *testing.T) {
 	dir := t.TempDir()
-	stale := filepath.Join(dir, "Song.mp3")
-	if err := os.WriteFile(stale, []byte("<!doctype html>"), 0o600); err != nil {
+	page := filepath.Join(dir, "Song.mp3")
+	html := "\n  <!DOCTYPE html><html><title>pixeldrain</title>"
+	if err := os.WriteFile(page, []byte(html), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// Any other download of that name reuses the file there, as Save does.
-	got, existing, err := SaveReplacing(strings.NewReader("other"), stale, filepath.Join(dir, "Else.mp3"))
-	if err != nil || !existing || got != stale {
-		t.Fatalf("other download: %q existing=%v %v", got, existing, err)
-	}
-	// The download replacing it lands beside it and leaves it alone.
-	got, existing, err = SaveReplacing(strings.NewReader("audio"), stale, stale)
+	got, existing, err := Save(strings.NewReader("ID3 audio"), page)
 	if err != nil || existing || got != filepath.Join(dir, "Song-1.mp3") {
-		t.Fatalf("replacing download: %q existing=%v %v", got, existing, err)
+		t.Fatalf("over a page: %q existing=%v %v", got, existing, err)
 	}
-	for path, want := range map[string]string{stale: "<!doctype html>", got: "audio"} {
+	for path, want := range map[string]string{page: html, got: "ID3 audio"} {
 		if b, err := os.ReadFile(path); err != nil || string(b) != want {
 			t.Errorf("%s holds %q, %v, want %q", path, b, err, want)
 		}
 	}
-	// With nothing in the way, it takes the name itself.
-	fresh := filepath.Join(dir, "New.mp3")
-	if got, existing, err := SaveReplacing(strings.NewReader("audio"), fresh, fresh); err != nil || existing || got != fresh {
-		t.Fatalf("nothing to replace: %q existing=%v %v", got, existing, err)
+	// The audio saved beside it is reused as usual.
+	if again, existing, err := Save(strings.NewReader("ID3 audio"), got); err != nil || !existing || again != got {
+		t.Fatalf("over audio: %q existing=%v %v", again, existing, err)
 	}
 }

@@ -250,7 +250,7 @@ func (s *Scanner) scanPin(ctx context.Context, pin Pin, summary *ScanSummary) er
 				continue
 			}
 			status, resolvedURL, filePath, trackID, ingestInserted, err := s.downloadOne(
-				ctx, client, pin, destBase, entry, fallback, sourceURL, trackCtx, outdatedFile(run.history, sourceURL),
+				ctx, client, pin, destBase, entry, fallback, sourceURL, trackCtx,
 			)
 			if err != nil {
 				var skipErr downloadfile.SkipError
@@ -603,16 +603,6 @@ func compareEntryMetadata(prev, next json.RawMessage, oneOfMany bool) (tagsChang
 	return false, !reflect.DeepEqual(old, cur)
 }
 
-// outdatedFile is the file an outdated record of sourceURL points at
-// (sourceurl.RecordOutdated), which the link's new download must not reuse:
-// it holds the page saved in place of the file.
-func outdatedFile(history map[string]Download, sourceURL string) string {
-	if prev, ok := history[dbtext.Clean(sourceURL)]; ok && sourceurl.RecordOutdated(sourceURL, prev.ResolvedURL) {
-		return prev.FilePath
-	}
-	return ""
-}
-
 func (s *Scanner) downloadOne(
 	ctx context.Context,
 	client *Client,
@@ -622,7 +612,6 @@ func (s *Scanner) downloadOne(
 	fallbackName string,
 	sourceURL string,
 	trackCtx TrackContext,
-	replaces string,
 ) (status string, resolvedURL string, filePath string, trackID *uuid.UUID, ingestInserted bool, err error) {
 	resolvedURL, err = client.ResolveDownloadURL(ctx, sourceURL)
 	if err != nil {
@@ -663,7 +652,7 @@ func (s *Scanner) downloadOne(
 		return "", resolvedURL, target, nil, false, downloadfile.UnsupportedExtension(target)
 	}
 	var existing bool
-	target, existing, err = downloadfile.SaveReplacing(resp.Body, target, replaces)
+	target, existing, err = downloadfile.Save(resp.Body, target)
 	if err != nil {
 		return "", resolvedURL, target, nil, false, err
 	}
