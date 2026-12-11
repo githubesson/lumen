@@ -314,20 +314,21 @@ def render_scene(name: str) -> np.ndarray:
     return np.asarray(img.resize((W, H), Image.LANCZOS))
 
 
-def render_badge(size: int = 108) -> np.ndarray:
-    """The label's record, front on, small enough to sit inside the headline."""
-    s = size * 4
+def render_disc(size: int, *, badge: bool = False) -> Image.Image:
+    """Front-on disc for Home, or the smaller welcome headline badge."""
+    s = size * (4 if badge else 2)
     ys, xs = np.mgrid[0:s, 0:s].astype(float)
     u, v = (xs - s / 2) / (s / 2) * 0.92, (ys - s / 2) / (s / 2) * 0.92
     col, mask, _ = record(u, v, 0.0, 1.0, 41)
-    # Larger label than the real proportion: at 30pt this has to read as amber.
-    r = np.hypot(u, v) / 0.92
-    th = np.arctan2(v, u)
-    amber = mix(rgb("#ff9a2e"), rgb("#c6410b"), smooth(0.02, 0.52, r))
-    amber = mix(amber, rgb("#ffd98a"), np.power(np.abs(np.cos(th + 1.05)), 8) * 0.62)
-    label = 1 - smooth(0.5, 0.515, r)
-    col = mix(col, amber, label)
-    col = mix(col, rgb("#120a05"), 1 - smooth(0.07, 0.085, r))
+    if badge:
+        # Larger label than the real proportion: at 30pt this has to read as amber.
+        r = np.hypot(u, v) / 0.92
+        th = np.arctan2(v, u)
+        amber = mix(rgb("#ff9a2e"), rgb("#c6410b"), smooth(0.02, 0.52, r))
+        amber = mix(amber, rgb("#ffd98a"), np.power(np.abs(np.cos(th + 1.05)), 8) * 0.62)
+        label = 1 - smooth(0.5, 0.515, r)
+        col = mix(col, amber, label)
+        col = mix(col, rgb("#120a05"), 1 - smooth(0.07, 0.085, r))
     rgba = np.dstack([np.clip(col, 0, 1), mask])
     img = Image.fromarray((rgba * 255 + 0.5).astype(np.uint8), "RGBA")
     return img.resize((size, size), Image.LANCZOS)
@@ -338,7 +339,8 @@ def main() -> None:
     out.mkdir(parents=True, exist_ok=True)
     for name in ("night", "morning"):
         Image.fromarray(render_scene(name)).save(out / f"welcome-{name}.jpg", quality=92, subsampling=0)
-    render_badge().save(out / "welcome-record.png", optimize=True)
+    render_disc(108, badge=True).save(out / "welcome-record.png", optimize=True)
+    render_disc(660).save(out / "vinyl-record.webp", quality=94)
 
 
 if __name__ == "__main__":

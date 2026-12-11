@@ -14,8 +14,12 @@ interface Props {
   transitionMs?: number;
   priority?: ImageProps["priority"];
   recyclingKey?: string;
+  /** Fill the parent while requesting the same resolution as a square cover. */
+  fill?: boolean;
   /** Corner radius override; defaults to the theme's small radius. Use 0 when a parent surface does the clipping. */
   radius?: number;
+  /** Blurs the artwork (expo-image `blurRadius`), for a cover used as a colour wash. */
+  blurRadius?: number;
 }
 
 /**
@@ -31,7 +35,9 @@ function CoverArtImpl({
   transitionMs = 120,
   priority,
   recyclingKey,
+  fill,
   radius,
+  blurRadius,
 }: Props) {
   const theme = useTheme();
   const requestSize = Math.max(1, Math.round(size * PixelRatio.get()));
@@ -50,13 +56,13 @@ function CoverArtImpl({
       : album
         ? albumArtUrl(album, requestSize)
         : null);
+  const frameSize = fill ? StyleSheet.absoluteFill : { width: size, height: size };
   return (
     <View
       style={[
         styles.frame,
+        frameSize,
         {
-          width: size,
-          height: size,
           borderRadius: radius ?? theme.radius.sm,
           backgroundColor: theme.color.bgElev2,
         },
@@ -65,13 +71,14 @@ function CoverArtImpl({
       {uri ? (
         <Image
           source={{ uri }}
-          style={{ width: size, height: size }}
+          style={frameSize}
           contentFit="cover"
           transition={transitionMs}
           cachePolicy="memory-disk"
           priority={priority}
           allowDownscaling
           decodeFormat="rgb"
+          blurRadius={blurRadius}
           recyclingKey={
             recyclingKey ??
             `${track ? (track.album_id ?? track.id) : album?.id}:${requestSize}${localCover ? ":local" : ""}`

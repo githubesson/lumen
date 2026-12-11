@@ -1,86 +1,120 @@
-import {
-  Pressable,
-  Text,
-  View,
-  type StyleProp,
-  type ViewStyle,
-} from "react-native";
+import { Pressable, StyleSheet, Text, View, useWindowDimensions } from "react-native";
 import * as Haptics from "expo-haptics";
+import { Image } from "expo-image";
 import { SymbolView } from "expo-symbols";
-import { displayText, type TrackListItem } from "@music-library/core";
-import { AdaptiveGlass } from "../adaptive-glass";
-import { CoverArt } from "../cover-art";
+import type { TrackListItem } from "@music-library/core";
+import vinylRecord from "../../assets/images/vinyl-record.webp";
+import { useTrackRowPresentation } from "../../lib/use-track-row-presentation";
 import { useTheme } from "../../theme/theme";
-import { Eyebrow } from "../eyebrow";
+import { CoverArt } from "../cover-art";
 
-/**
- * Big "pick up where you left off" card for the most recent play. Liquid
- * Glass surface with the artwork flush to the card's left edge so it lines up
- * exactly with the shelf tiles below.
- */
+/** The sleeve and the backdrop share a cover, including when downloaded. */
 export function ResumeCard({
   track,
   onPress,
-  style,
 }: {
   track: TrackListItem;
-  onPress: (t: TrackListItem) => void;
-  style?: StyleProp<ViewStyle>;
+  onPress: (track: TrackListItem) => void;
 }) {
-  const theme = useTheme();
-  const title = displayText(track.title);
-  const artist = displayText(track.artist);
+  const { space, radius } = useTheme();
+  const { width } = useWindowDimensions();
+  const song = useTrackRowPresentation(track, { menu: false });
+  const sleeve = Math.round(Math.min(width - 2 * space.lg, 500) * 0.53);
+  const record = sleeve - 4;
+  const textTop = sleeve + 2 * space.xl;
+
   return (
     <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={`Resume ${song.accessibilityLabel}`}
+      accessibilityHint={song.accessibilityHint}
+      accessibilityState={{ disabled: song.removed }}
+      disabled={song.removed}
       onPress={() => {
         void Haptics.selectionAsync();
         onPress(track);
       }}
-      accessibilityRole="button"
-      accessibilityLabel={`Resume ${title}${artist ? ` by ${artist}` : ""}`}
-      style={({ pressed }) => [{ opacity: pressed ? 0.8 : 1 }, style]}
+      style={({ pressed }) => ({
+        marginHorizontal: space.lg,
+        borderRadius: radius.lg + space.xs,
+        borderCurve: "continuous",
+        backgroundColor: "#25252B",
+        overflow: "hidden",
+        padding: space.lg + space.xs,
+        paddingTop: space.xl,
+        gap: space.xl,
+        opacity: song.dimmed ? 0.5 : pressed ? 0.8 : 1,
+      })}
     >
-      <AdaptiveGlass
-        interactive
-        style={{
-          borderRadius: theme.radius.lg,
-          borderCurve: "continuous",
-          overflow: "hidden",
-        }}
-      >
+      <CoverArt track={track} size={sleeve} radius={0} fill blurRadius={44} />
+      {/* The fade reaches the same contrast when the title grows to two lines. */}
+      <View
+        style={[
+          StyleSheet.absoluteFill,
+          {
+            experimental_backgroundImage:
+              `linear-gradient(to bottom, rgba(0,0,0,0.12) 0%, rgba(0,0,0,0.34) ${sleeve * 0.8}px, rgba(0,0,0,0.65) ${textTop}px, rgba(0,0,0,0.85) 100%)`,
+          },
+        ]}
+      />
+      <View style={{ alignSelf: "center", width: Math.round(sleeve * 1.56) }}>
+        <Image
+          source={vinylRecord}
+          style={{
+            position: "absolute",
+            alignSelf: "flex-end",
+            top: 2,
+            width: record,
+            height: record,
+          }}
+        />
         <View
           style={{
-            flexDirection: "row",
-            alignItems: "center",
-            gap: theme.space.md,
+            width: sleeve,
+            borderRadius: radius.sm,
+            boxShadow: "0 6px 16px rgba(0,0,0,0.44)",
           }}
         >
-          <CoverArt track={track} size={84} priority="high" radius={0} />
-          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-            <Eyebrow>Jump back in</Eyebrow>
-            <Text
-              numberOfLines={1}
-              style={{ color: theme.color.fg, fontSize: 17, fontWeight: "600" }}
-            >
-              {title}
+          <CoverArt track={track} size={sleeve} priority="high" />
+        </View>
+      </View>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: space.md }}>
+        <View style={{ flex: 1, gap: 2 }}>
+          <Text
+            style={{ color: "#FFFFFFCC", fontSize: 11, fontWeight: "700", letterSpacing: 1.2 }}
+          >
+            JUMP BACK IN
+          </Text>
+          <Text
+            numberOfLines={2}
+            style={{ color: "#FFFFFF", fontSize: 24, fontWeight: "700", letterSpacing: -0.5 }}
+          >
+            {song.title}
+          </Text>
+          {song.subtitle ? (
+            <Text numberOfLines={1} style={{ color: "#FFFFFFD9", fontSize: 15 }}>
+              {song.subtitle}
             </Text>
-            {artist ? (
-              <Text
-                numberOfLines={1}
-                style={{ color: theme.color.fgMuted, fontSize: 14 }}
-              >
-                {artist}
-              </Text>
-            ) : null}
-          </View>
+          ) : null}
+        </View>
+        <View
+          style={{
+            backgroundColor: "#FFFFFF",
+            width: 50,
+            height: 50,
+            borderRadius: 25,
+            justifyContent: "center",
+            alignItems: "center",
+            paddingLeft: 3,
+          }}
+        >
           <SymbolView
-            name="play.circle.fill"
-            size={36}
-            tintColor={theme.color.accent}
-            style={{ marginRight: theme.space.md }}
+            name={{ ios: "play.fill", android: "play_arrow", web: "play_arrow" }}
+            size={23}
+            tintColor="#111111"
           />
         </View>
-      </AdaptiveGlass>
+      </View>
     </Pressable>
   );
 }
