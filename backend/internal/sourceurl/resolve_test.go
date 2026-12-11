@@ -16,6 +16,10 @@ func TestResolveHostRouting(t *testing.T) {
 		{"https://imgur.gg/f/abc", "https://cdn.test/song.mp3", "abc"},
 		{"https://imgur.gg/abc", "https://cdn.test/song.mp3", "abc"},
 		{"https://imgur.gg/", "https://imgur.gg/", ""},
+		{"https://pixeldrain.com/u/AXCPM2gM", "https://pixeldrain.com/api/file/AXCPM2gM", ""},
+		{"https://pixeldra.in/u/AXCPM2gM", "https://pixeldrain.com/api/file/AXCPM2gM", ""},
+		{"https://cdn40.pixeldrain.eu.cc/api/file/AXCPM2gM", "https://pixeldrain.com/api/file/AXCPM2gM", ""},
+		{"https://pixeldrain.com/d/folder", "https://pixeldrain.com/d/folder", ""},
 	} {
 		t.Run(tc.source, func(t *testing.T) {
 			var called string
@@ -49,5 +53,51 @@ func TestImgurUsesInjectedClientAndContext(t *testing.T) {
 	got, err := ResolveImgurGG(ctx, "abc", client)
 	if err != nil || got != "https://cdn.test/song.mp3" {
 		t.Fatalf("got %q %v", got, err)
+	}
+}
+
+func TestResolveRefusesAnUnexpandedPixeldrainList(t *testing.T) {
+	_, err := Resolve(context.Background(), "https://pixeldrain.com/l/ezRuCtHM", nil)
+	if err == nil || !strings.Contains(err.Error(), "pixeldrain list") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestExpandPixeldrainList(t *testing.T) {
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.String() != "https://pixeldrain.com/api/list/ezRuCtHM" {
+			t.Fatalf("unexpected request: %s", r.URL)
+		}
+		body := `{"success":true,"files":[
+			{"id":"a1","name":"one.mp3"},{"id":"c3","name":"cover.jpg"},{"id":"b2","name":"two.flac"}]}`
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
+	})}
+	for _, tc := range []struct{ source, want, err string }{
+		{"https://pixeldrain.com/l/ezRuCtHM", "https://pixeldrain.com/u/a1 https://pixeldrain.com/u/b2", ""},
+		{"https://pixeldrain.com/l/ezRuCtHM#item=2", "https://pixeldrain.com/u/b2", ""},
+		{"https://pixeldrain.com/l/ezRuCtHM#item=1", "", "contains no audio files"},
+		{"https://pixeldrain.com/l/ezRuCtHM#item=3", "", "has no item 3"},
+	} {
+		got, err := Expand(context.Background(), tc.source, client)
+		if tc.err != "" {
+			if err == nil || !strings.Contains(err.Error(), tc.err) {
+				t.Errorf("%s: got %v, %v, want error %q", tc.source, got, err, tc.err)
+			}
+			continue
+		}
+		if err != nil || strings.Join(got, " ") != tc.want {
+			t.Errorf("%s: got %v, %v, want %s", tc.source, got, err, tc.want)
+		}
+	}
+}
+
+func TestExpandPassesPixeldrainFilesThrough(t *testing.T) {
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		t.Fatalf("unexpected request: %s", r.URL)
+		return nil, nil
+	})}
+	got, err := Expand(context.Background(), "https://pixeldrain.com/u/AXCPM2gM", client)
+	if err != nil || len(got) != 1 || got[0] != "https://pixeldrain.com/u/AXCPM2gM" {
+		t.Fatalf("got %v, %v", got, err)
 	}
 }

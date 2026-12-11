@@ -280,10 +280,10 @@ func (s *Scanner) scanPin(ctx context.Context, pin Pin, summary *ScanSummary) er
 }
 
 // expandRecordURLs resolves each tracker URL into the concrete download URLs
-// it represents. A lastshare share link fans out into one URL per audio file;
-// every other URL passes through unchanged. A lastshare link whose expansion
-// fails is kept as-is so the normal download path records it as a failure
-// (with the underlying reason logged here).
+// it represents. A lastshare share or pixeldrain list link fans out into one
+// URL per audio file; every other URL passes through unchanged. A link whose
+// expansion fails is kept as-is so the normal download path records it as a
+// failure (with the underlying reason logged here).
 func (s *Scanner) expandRecordURLs(ctx context.Context, urls []string) []string {
 	out := make([]string, 0, len(urls))
 	for _, raw := range urls {
@@ -291,7 +291,7 @@ func (s *Scanner) expandRecordURLs(ctx context.Context, urls []string) []string 
 		if raw == "" {
 			continue
 		}
-		// Resolve lastshare links through the same SSRF-hardened client the
+		// Resolve share and list links through the same SSRF-hardened client the
 		// download uses — the resolution fetch hits a host derived from an
 		// untrusted tracker URL and must get the same IP-level blocking.
 		expanded, err := s.client().ExpandSourceURL(ctx, raw, s.downloadClient())
@@ -391,7 +391,7 @@ func (s *Scanner) downloadOne(
 	for k, v := range artistGridHeaders() {
 		req.Header.Set(k, v)
 	}
-	resp, err := s.downloadClient().Do(req)
+	resp, err := sourceurl.Do(s.downloadClient(), req)
 	if err != nil {
 		return "", resolvedURL, "", nil, false, err
 	}

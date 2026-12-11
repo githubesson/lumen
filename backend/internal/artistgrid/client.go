@@ -151,11 +151,12 @@ func (c *Client) ResolveDownloadURL(ctx context.Context, rawURL string) (string,
 
 // ExpandSourceURL turns a single tracker source URL into the concrete
 // download URLs it represents. Almost every URL passes through unchanged as a
-// one-element slice; a lastshare share link is fetched and expanded into one
-// direct URL per audio file it contains (non-audio files in the share — cover
-// art, videos — are dropped here so they never enter the download pipeline).
+// one-element slice; a lastshare share or pixeldrain list link is fetched and
+// expanded into one URL per audio file it contains (non-audio files in it —
+// cover art, videos — are dropped here so they never enter the download
+// pipeline).
 //
-// resolveClient is the HTTP client used for the lastshare resolution fetch.
+// resolveClient is the HTTP client used for the resolution fetch.
 // Callers MUST pass the same SSRF-hardened client used for the eventual
 // download (see Scanner.downloadClient): the resolution issues a server-side
 // GET to a host derived from an untrusted tracker URL, so it needs the same

@@ -13,12 +13,14 @@ import (
 	"github.com/githubesson/lumen/internal/httpx"
 	"github.com/githubesson/lumen/internal/ingest"
 	"github.com/githubesson/lumen/internal/lastshare"
+	"github.com/githubesson/lumen/internal/pixeldrain"
 )
 
 const skipHost = "music.froste.lol"
 
-// Resolve rewrites supported file-host URLs. The callback preserves the
-// integration's client configuration and is only invoked for imgur.gg files.
+// Resolve rewrites supported file-host URLs: a pillows.su or pixeldrain file
+// page becomes its direct download. The callback preserves the integration's
+// client configuration and is only invoked for imgur.gg files.
 func Resolve(ctx context.Context, rawURL string, resolveImgur func(context.Context, string) (string, error)) (string, error) {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
@@ -28,6 +30,10 @@ func Resolve(ctx context.Context, rawURL string, resolveImgur func(context.Conte
 	switch {
 	case lastshare.IsShareURL(rawURL):
 		return "", fmt.Errorf("lastshare share could not be resolved to a file")
+	case pixeldrain.IsListURL(rawURL):
+		return "", fmt.Errorf("pixeldrain list could not be resolved to files")
+	case pixeldrain.FileID(rawURL) != "":
+		return pixeldrain.DownloadURL(pixeldrain.FileID(rawURL)), nil
 	case host == "pillows.su" || strings.HasSuffix(host, ".pillows.su"):
 		parts := PathParts(u.Path)
 		if len(parts) >= 2 && parts[0] == "f" {
@@ -43,15 +49,20 @@ func Resolve(ctx context.Context, rawURL string, resolveImgur func(context.Conte
 	return rawURL, nil
 }
 
-// Expand resolves Lastshare pages to audio file URLs. The supplied client must
-// enforce the same URL/IP policy as the eventual downloader; nil uses the
-// default hardened download client. Other hosts pass through unchanged.
+// Expand resolves Lastshare pages and pixeldrain lists to audio file URLs.
+// The supplied client must enforce the same URL/IP policy as the eventual
+// downloader; nil uses the default hardened download client. Other URLs pass
+// through unchanged.
 func Expand(ctx context.Context, rawURL string, resolveClient *http.Client) ([]string, error) {
-	if !lastshare.IsShareURL(rawURL) {
+	isShare, isList := lastshare.IsShareURL(rawURL), pixeldrain.IsListURL(rawURL)
+	if !isShare && !isList {
 		return []string{rawURL}, nil
 	}
 	if resolveClient == nil {
 		resolveClient = httpx.DefaultDownloadClient()
+	}
+	if isList {
+		return expandPixeldrainList(ctx, rawURL, resolveClient)
 	}
 	share, err := (&lastshare.Client{HTTP: resolveClient}).Resolve(ctx, rawURL)
 	if err != nil {
@@ -67,6 +78,41 @@ func Expand(ctx context.Context, rawURL string, resolveClient *http.Client) ([]s
 		return nil, fmt.Errorf("lastshare share %s contains no audio files", share.ID)
 	}
 	return urls, nil
+}
+
+// expandPixeldrainList turns a pixeldrain list into its audio files' pages,
+// or into the one file its "#item=N" fragment opens.
+func expandPixeldrainList(ctx context.Context, rawURL string, client *http.Client) ([]string, error) {
+	id, item := pixeldrain.ListID(rawURL)
+	list, err := pixeldrain.GetList(ctx, client, id)
+	if err != nil {
+		return nil, err
+	}
+	files := list.Files
+	if item >= 0 {
+		if item >= len(files) {
+			return nil, fmt.Errorf("pixeldrain list %s has no item %d", id, item)
+		}
+		files = files[item : item+1]
+	}
+	urls := make([]string, 0, len(files))
+	for _, f := range files {
+		if ingest.IsSupported(f.Name) {
+			urls = append(urls, pixeldrain.FileURL(f.ID))
+		}
+	}
+	if len(urls) == 0 {
+		return nil, fmt.Errorf("pixeldrain list %s contains no audio files", id)
+	}
+	return urls, nil
+}
+
+// Do sends a download request for a URL Resolve returned, through the
+// caller's SSRF-hardened download client. It is client.Do(req), except that a
+// pixeldrain file comes through pixeldrain's speed-bypass mirrors first
+// (pixeldrain.Do). The response may carry any status, as from client.Do.
+func Do(client *http.Client, req *http.Request) (*http.Response, error) {
+	return pixeldrain.Do(client, req)
 }
 
 // ResolveImgurGG uses the integration's initialized HTTP client.

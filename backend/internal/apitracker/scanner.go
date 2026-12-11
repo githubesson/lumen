@@ -596,7 +596,7 @@ func (s *Scanner) downloadOne(
 		return "", resolvedURL, "", nil, false, err
 	}
 	req.Header.Set("User-Agent", "Lumen API tracker downloader")
-	resp, err := s.downloadClient().Do(req)
+	resp, err := sourceurl.Do(s.downloadClient(), req)
 	if err != nil {
 		return "", resolvedURL, "", nil, false, err
 	}
