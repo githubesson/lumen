@@ -7,17 +7,23 @@ join. The host can close the dialog and use the normal player to choose songs,
 seek, pause and resume. Each guest can set their own volume, pause locally and
 use **Catch up** to rejoin the host's current position.
 
-A room lasts until the host leaves or loses their connection for 45 seconds.
-A guest can leave and rejoin with the same code while the room is active.
-Anyone signed in with the code can join, up to 64 connected devices including
-the host. To retire a code, end the room and start a new one.
+When the server detects a host disconnect, it pauses playback at the
+estimated playhead position. The host has 45 seconds to reconnect before
+the room closes. Leaving intentionally as host ends the room immediately.
+Guests can leave and rejoin with the same code while the room is active.
+
+Each room has space for one host and 63 guests. The host's place stays
+reserved while they reconnect. An account can host up to three rooms,
+including rooms waiting for the host to reconnect. The server can hold
+up to 1,024 rooms at once.
 
 ## Running the server
 
 Proxy WebSocket upgrades for `/api/rooms/ws` as well as `/api/activity/ws`.
 Both endpoints use session cookies. The room code and host reconnect secret
 travel inside the WebSocket, so keep frame contents out of logs. Run rooms on
-a single backend instance. A server restart clears active rooms.
+a single backend instance. A server restart clears active rooms. The server
+rechecks each connection's session every 25 seconds.
 
 Each guest streams the current track from Lumen under their own account.
 The room shares a track ID and playback position. Personal uploads stay
@@ -45,7 +51,16 @@ playback changes. Only the host also receives the reconnect `secret`.
 
 The host sends `{"type":"update","trackId":"tidal:123456","position":42.25,"playing":true}`
 on a track change, pause, resume or seek and every three seconds. Positions
-are in seconds. An empty track ID means there is no shared track. Both roles
-send `{"type":"leave"}` to leave intentionally. A host leaving ends the room
-for everyone. The server reports `ended`, `unavailable` or `unauthorized` in
-the final frame's `type` when the room closes, entry fails or a session expires.
+are in seconds. The server disconnects a host who sends more than 20
+updates in a one-second window.
+
+Local tracks use a bare UUID. TIDAL tracks use `tidal:` followed by the
+decimal track number. An empty track ID means there is no shared track.
+The server caches a local track's visibility for at most 15 seconds and
+discards the decision when the track changes. The cache only governs
+which IDs the room shares. Playback still requires the guest's own access.
+
+Both roles send `{"type":"leave"}` to leave intentionally. A host leaving
+ends the room for everyone. The server reports `ended`, `unavailable` or
+`unauthorized` in the final frame's `type` when the room closes, entry
+fails or a session expires.

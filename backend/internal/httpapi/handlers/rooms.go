@@ -32,14 +32,15 @@ type Rooms struct {
 }
 
 type room struct {
-	code    string
-	owner   uuid.UUID
-	secret  string
-	host    *listener
-	members map[*listener]struct{}
-	last    roomPlayback
-	at      time.Time
-	expiry  *time.Timer
+	code         string
+	owner        uuid.UUID
+	secret       string
+	host         *listener
+	members      map[*listener]struct{}
+	last         roomPlayback
+	at           time.Time
+	visibleUntil time.Time
+	expiry       *time.Timer
 }
 
 // A slow listener only needs the latest snapshot. Never block another
@@ -48,8 +49,9 @@ type listener struct {
 	changed chan struct{}
 
 	// Only the socket's reader accesses the visibility cache.
-	checked uuid.UUID
-	public  bool
+	checked      uuid.UUID
+	checkedUntil time.Time
+	public       bool
 }
 
 type roomPlayback struct {
@@ -75,10 +77,13 @@ type roomSnapshot struct {
 }
 
 const (
-	roomGrace    = 45 * time.Second
-	roomTimeout  = 8 * time.Second
-	maxListeners = 64
-	maxRooms     = 1024
+	roomGrace         = 45 * time.Second
+	roomTimeout       = 8 * time.Second
+	roomVisibilityTTL = 15 * time.Second
+	maxOwnerRooms     = 3
+	maxRoomUpdates    = 20
+	maxListeners      = 64
+	maxRooms          = 1024
 )
 
 func (r *room) notify() {
@@ -100,6 +105,17 @@ func (h *Rooms) enter(user uuid.UUID, msg roomMessage, p *listener) *room {
 	case "create":
 		if len(h.rooms) >= maxRooms {
 			return nil
+		}
+		// Count rooms in the reconnect grace period too. This scan only
+		// runs on creation and is bounded by the server-wide limit.
+		owned := 0
+		for _, active := range h.rooms {
+			if active.owner == user {
+				owned++
+				if owned >= maxOwnerRooms {
+					return nil
+				}
+			}
 		}
 		if h.rooms == nil {
 			h.rooms = make(map[string]*room)
@@ -130,7 +146,14 @@ func (h *Rooms) enter(user uuid.UUID, msg roomMessage, p *listener) *room {
 		}
 		r.host = p
 	case "join":
-		if r == nil || len(r.members) >= maxListeners {
+		if r == nil {
+			return nil
+		}
+		seats := maxListeners
+		if r.host == nil {
+			seats-- // The host can always reclaim their seat.
+		}
+		if len(r.members) >= seats {
 			return nil
 		}
 	default:
@@ -162,6 +185,7 @@ func (h *Rooms) exit(r *room, p *listener, explicit bool) {
 			return
 		}
 		r.host = nil
+		r.last = r.playbackNow()
 		r.last.Playing = false
 		// A temporary outage pauses guests. End an abandoned room even
 		// when there are no other connections to drive cleanup.
@@ -178,45 +202,72 @@ func (h *Rooms) exit(r *room, p *listener, explicit bool) {
 	r.notify()
 }
 
+// Caller holds the room lock. Never send an expired local reference to
+// a late joiner, even if the host stops sending updates.
+func (r *room) playbackNow() roomPlayback {
+	now := time.Now()
+	if !r.visibleUntil.IsZero() && !now.Before(r.visibleUntil) {
+		return roomPlayback{}
+	}
+	v := r.last
+	if v.Playing {
+		v.Position += now.Sub(r.at).Seconds()
+	}
+	return v
+}
+
 func (h *Rooms) update(ctx context.Context, r *room, p *listener, playback roomPlayback) bool {
 	if playback.Position < 0 || playback.Position > 7*24*60*60 || len(playback.TrackID) > 80 {
 		return false
 	}
+	var local uuid.UUID
 	if playback.TrackID != "" {
 		ref, err := trackref.Parse(playback.TrackID)
 		if err != nil {
 			return false
 		}
 		if ref.Source == trackref.SourceTIDAL {
-			if _, err := strconv.ParseUint(ref.ID, 10, 64); err != nil {
+			id, err := strconv.ParseUint(ref.ID, 10, 64)
+			if err != nil || id == 0 {
 				return false
 			}
+			playback.TrackID = trackref.Remote(ref.Source, strconv.FormatUint(id, 10))
 		} else {
-			// A playlist entry can omit the personal-upload flag. Check
-			// before publishing even its ID. Never hold the room lock
-			// during a query or repeat a lookup on every heartbeat.
-			if p.checked != ref.LocalID {
-				call, done := context.WithTimeout(ctx, roomTimeout)
-				public, err := h.Library.TrackIsPublic(call, ref.LocalID)
-				done()
-				if err != nil {
-					return false
-				}
-				p.checked, p.public = ref.LocalID, public
+			local = ref.LocalID
+			if local == uuid.Nil {
+				return false
 			}
-			if !p.public {
-				playback = roomPlayback{}
-			}
+			playback.TrackID = local.String()
 		}
 	} else {
 		playback = roomPlayback{}
+	}
+
+	// A playlist entry can omit the personal-upload flag. Check before
+	// publishing even its ID. Cache only the current uninterrupted track,
+	// outside the room lock, to avoid a query on every heartbeat.
+	if local == uuid.Nil {
+		p.checked, p.checkedUntil = uuid.Nil, time.Time{}
+	} else {
+		if p.checked != local || !time.Now().Before(p.checkedUntil) {
+			call, done := context.WithTimeout(ctx, roomTimeout)
+			public, err := h.Library.TrackIsPublic(call, local)
+			done()
+			if err != nil {
+				return false
+			}
+			p.checked, p.public, p.checkedUntil = local, public, time.Now().Add(roomVisibilityTTL)
+		}
+		if !p.public {
+			playback = roomPlayback{}
+		}
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if r.host != p || h.rooms[r.code] != r {
 		return false
 	}
-	r.last, r.at = playback, time.Now()
+	r.last, r.at, r.visibleUntil = playback, time.Now(), p.checkedUntil
 	r.notify()
 	return true
 }
@@ -229,18 +280,21 @@ func (h *Rooms) snapshot(r *room, p *listener) roomSnapshot {
 	}
 	out := roomSnapshot{
 		Type: "state", Code: r.code, Count: len(r.members), HostOnline: r.host != nil,
-		roomPlayback: r.last,
+		roomPlayback: r.playbackNow(),
 	}
 	if p == r.host {
 		out.Secret = r.secret
-	}
-	if out.Playing {
-		out.Position += time.Since(r.at).Seconds()
 	}
 	return out
 }
 
 func (h *Rooms) Socket(w http.ResponseWriter, req *http.Request) {
+	ticker := time.NewTicker(playbackSocketPingInterval)
+	defer ticker.Stop()
+	h.socket(w, req, ticker.C)
+}
+
+func (h *Rooms) socket(w http.ResponseWriter, req *http.Request, ticks <-chan time.Time) {
 	u, ok := requireUser(w, req)
 	if !ok {
 		return
@@ -299,13 +353,11 @@ func (h *Rooms) Socket(w http.ResponseWriter, req *http.Request) {
 				window, n = time.Now(), 0
 			}
 			n++
-			if n > 20 || hello.Type == "join" || msg.Type != "update" || !h.update(ctx, r, p, msg.roomPlayback) {
+			if n > maxRoomUpdates || hello.Type == "join" || msg.Type != "update" || !h.update(ctx, r, p, msg.roomPlayback) {
 				return
 			}
 		}
 	})
-	ticker := time.NewTicker(playbackSocketPingInterval)
-	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -315,7 +367,7 @@ func (h *Rooms) Socket(w http.ResponseWriter, req *http.Request) {
 			if write(msg) != nil || msg.Type == "ended" {
 				return
 			}
-		case <-ticker.C:
+		case <-ticks:
 			call, done := context.WithTimeout(ctx, roomTimeout)
 			_, current, err := h.Sessions.LookupUser(call, token)
 			done()

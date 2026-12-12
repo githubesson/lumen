@@ -4,26 +4,34 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 	"github.com/google/uuid"
 
+	"github.com/githubesson/lumen/internal/auth"
 	"github.com/githubesson/lumen/internal/httpapi/middleware"
 	"github.com/githubesson/lumen/internal/models"
 )
 
-type roomCatalog struct{ shared uuid.UUID }
+type roomCatalog struct {
+	shared  uuid.UUID
+	lookups int
+}
 
-func (lib roomCatalog) TrackIsPublic(_ context.Context, id uuid.UUID) (bool, error) {
+func (lib *roomCatalog) TrackIsPublic(_ context.Context, id uuid.UUID) (bool, error) {
+	lib.lookups++
 	return id == lib.shared, nil
 }
 
 func TestRoomsSocketPlaybackAndReconnect(t *testing.T) {
 	sessions := &activitySocketSessions{cookieName: "session", user: &models.User{ID: uuid.New()}}
-	catalog := roomCatalog{shared: uuid.New()}
+	catalog := &roomCatalog{shared: uuid.New()}
 	h := &Rooms{Sessions: sessions, Background: t.Context(), Library: catalog}
 	server := httptest.NewServer(middleware.Authenticate(sessions)(middleware.RequireUser(http.HandlerFunc(h.Socket))))
 	defer server.Close()
@@ -96,11 +104,12 @@ func TestRoomsSocketPlaybackAndReconnect(t *testing.T) {
 	}
 }
 
+func roomPeer() *listener { return &listener{changed: make(chan struct{}, 1)} }
+
 func TestRoomsOwnershipAndIsolation(t *testing.T) {
 	h := &Rooms{}
 	owner, other := uuid.New(), uuid.New()
-	peer := func() *listener { return &listener{changed: make(chan struct{}, 1)} }
-	host, guest, replacement := peer(), peer(), peer()
+	host, guest, replacement := roomPeer(), roomPeer(), roomPeer()
 	r := h.enter(owner, roomMessage{Type: "create"}, host)
 	if h.enter(other, roomMessage{Type: "join", Code: r.code}, guest) != r {
 		t.Fatal("signed-in guest with a valid code could not join")
@@ -109,11 +118,11 @@ func TestRoomsOwnershipAndIsolation(t *testing.T) {
 	if h.update(t.Context(), r, guest, state) || h.update(t.Context(), r, host, roomPlayback{TrackID: "https://example.com/song"}) {
 		t.Fatal("accepted guest controls or a non-track reference")
 	}
-	if h.enter(owner, roomMessage{Type: "restore", Code: r.code}, peer()) != nil {
+	if h.enter(owner, roomMessage{Type: "restore", Code: r.code}, roomPeer()) != nil {
 		t.Fatal("an invite alone granted host control")
 	}
 	restore := roomMessage{Type: "restore", Code: r.code, Secret: r.secret}
-	if h.enter(other, restore, peer()) != nil {
+	if h.enter(other, restore, roomPeer()) != nil {
 		t.Fatal("a different account reclaimed the host")
 	}
 	if h.enter(owner, restore, replacement) != r || h.update(t.Context(), r, host, state) {
@@ -128,4 +137,195 @@ func TestRoomsOwnershipAndIsolation(t *testing.T) {
 		t.Fatalf("listeners after leave = %d", got)
 	}
 	h.exit(r, replacement, true)
+}
+
+func TestRoomsGraceExpiryAndOwnerLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := &Rooms{}
+		owner, other := uuid.New(), uuid.New()
+		host, guest := roomPeer(), roomPeer()
+		create := roomMessage{Type: "create"}
+		r := h.enter(owner, create, host)
+		join := roomMessage{Type: "join", Code: r.code}
+		h.enter(other, join, guest)
+		for i := 1; i < maxOwnerRooms; i++ {
+			if h.enter(owner, create, roomPeer()) == nil {
+				t.Fatalf("rejected room %d", i+1)
+			}
+		}
+		if h.enter(owner, create, roomPeer()) != nil || h.enter(other, create, roomPeer()) == nil {
+			t.Fatal("creation limit should apply per owner")
+		}
+		song := roomPlayback{TrackID: "tidal:1", Position: 14.5, Playing: true}
+		if !h.update(t.Context(), r, host, song) {
+			t.Fatal("host update failed")
+		}
+		time.Sleep(2250 * time.Millisecond)
+		h.exit(r, host, false)
+		if h.enter(owner, create, roomPeer()) != nil {
+			t.Fatal("disconnect bypassed the owner's room limit")
+		}
+		time.Sleep(roomGrace - time.Second)
+		if got := h.snapshot(r, guest); got.HostOnline || got.Playing || got.TrackID != song.TrackID || got.Position != 16.75 {
+			t.Fatalf("playhead should freeze exactly at disconnect: %+v", got)
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if got := h.snapshot(r, guest); got.Type != "ended" {
+			t.Fatalf("guest in expired room: %+v", got)
+		}
+		restore := roomMessage{Type: "restore", Code: r.code, Secret: r.secret}
+		if h.enter(owner, restore, roomPeer()) != nil || h.enter(other, join, roomPeer()) != nil {
+			t.Fatal("expired room still accepts connections")
+		}
+		if h.enter(owner, create, roomPeer()) == nil {
+			t.Fatal("expired room retained owner's slot")
+		}
+	})
+}
+
+func TestRoomsLimitsAndHostSeat(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := &Rooms{}
+		owner := uuid.New()
+		host := roomPeer()
+		r := h.enter(owner, roomMessage{Type: "create"}, host)
+		join := roomMessage{Type: "join", Code: r.code}
+		for i := 1; i < maxListeners; i++ {
+			if h.enter(uuid.New(), join, roomPeer()) != r {
+				t.Fatalf("rejected guest %d", i)
+			}
+		}
+		if h.enter(uuid.New(), join, roomPeer()) != nil {
+			t.Fatal("overfilled active room")
+		}
+		h.exit(r, host, false)
+		if h.enter(uuid.New(), join, roomPeer()) != nil {
+			t.Fatal("guest took the host's seat")
+		}
+		for i := 1; i < maxRooms; i++ {
+			h.rooms[strconv.Itoa(i)] = &room{}
+		}
+		if h.enter(uuid.New(), roomMessage{Type: "create"}, roomPeer()) != nil {
+			t.Fatal("exceeded server room limit")
+		}
+		replacement := roomPeer()
+		if h.enter(owner, roomMessage{Type: "restore", Code: r.code, Secret: r.secret}, replacement) != r {
+			t.Fatal("host could not return to a full room")
+		}
+		time.Sleep(roomGrace)
+		synctest.Wait()
+		if got := h.snapshot(r, replacement); !got.HostOnline || got.Count != maxListeners {
+			t.Fatalf("restored room after original expiry: %+v", got)
+		}
+	})
+}
+
+func TestRoomsCanonicalTrackAndVisibility(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		id := uuid.New()
+		lib := &roomCatalog{shared: id}
+		h := &Rooms{Library: lib}
+		host, guest := roomPeer(), roomPeer()
+		r := h.enter(uuid.New(), roomMessage{Type: "create"}, host)
+		h.enter(uuid.New(), roomMessage{Type: "join", Code: r.code}, guest)
+		check := func(raw, want string) {
+			t.Helper()
+			if !h.update(t.Context(), r, host, roomPlayback{TrackID: raw, Playing: true, Position: 1}) {
+				t.Fatalf("rejected %q", raw)
+			}
+			got := h.snapshot(r, guest).roomPlayback
+			if got.TrackID != want || (want == "" && got != (roomPlayback{})) {
+				t.Fatalf("published %+v for %q, want %q", got, raw, want)
+			}
+		}
+		check("  LOCAL%3A"+strings.ToUpper(id.String()), id.String())
+		time.Sleep(3 * time.Second)
+		check(id.String(), id.String())
+		if lib.lookups != 1 {
+			t.Fatalf("repeated visibility lookup on heartbeat: %d calls", lib.lookups)
+		}
+		lib.shared = uuid.Nil
+		time.Sleep(roomVisibilityTTL - 3*time.Second)
+		if got := h.snapshot(r, guest).roomPlayback; got != (roomPlayback{}) {
+			t.Fatalf("expired visibility still sent to listeners: %+v", got)
+		}
+		check(id.String(), "")
+		lib.shared = id
+		time.Sleep(roomVisibilityTTL)
+		check(id.String(), id.String())
+		lib.shared = uuid.Nil
+		check(" TiDaL%3A000123 ", "tidal:123")
+		check(id.String(), "")
+		lib.shared = id
+		check("", "")
+		check(id.String(), id.String())
+		for _, invalid := range []string{"tidal:foo", "tidal:0", uuid.Nil.String()} {
+			if h.update(t.Context(), r, host, roomPlayback{TrackID: invalid}) {
+				t.Fatalf("accepted invalid track %q", invalid)
+			}
+		}
+	})
+}
+
+type revokedRoomSessions struct{}
+
+func (revokedRoomSessions) LookupUser(context.Context, string) (auth.SessionInfo, *models.User, error) {
+	return auth.SessionInfo{}, nil, auth.ErrSessionNotFound
+}
+
+func TestRoomsSocketCutoff(t *testing.T) {
+	for _, test := range []string{"revoked session", "excessive updates"} {
+		t.Run(test, func(t *testing.T) {
+			sessions := &activitySocketSessions{cookieName: "session", user: &models.User{ID: uuid.New()}}
+			h := &Rooms{Sessions: revokedRoomSessions{}, Background: t.Context()}
+			ticks := make(chan time.Time, 1)
+			handler := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				h.socket(w, req, ticks)
+			})
+			server := httptest.NewServer(middleware.Authenticate(sessions)(middleware.RequireUser(handler)))
+			defer server.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			host := dialActivitySocket(t, ctx, server.URL, sessions.cookieName, "test")
+			defer host.CloseNow()
+			send := func(msg roomMessage) {
+				t.Helper()
+				if err := wsjson.Write(ctx, host, msg); err != nil {
+					t.Fatal(err)
+				}
+			}
+			read := func(want string) roomSnapshot {
+				t.Helper()
+				var msg roomSnapshot
+				if err := wsjson.Read(ctx, host, &msg); err != nil || msg.Type != want {
+					t.Fatalf("want %q, got %+v, error %v", want, msg, err)
+				}
+				return msg
+			}
+			send(roomMessage{Type: "create"})
+			start := read("state")
+			if test == "revoked session" {
+				ticks <- time.Now()
+				read("unauthorized")
+			} else {
+				update := roomMessage{Type: "update", roomPlayback: roomPlayback{TrackID: "tidal:1"}}
+				for range maxRoomUpdates {
+					send(update)
+					read("state")
+				}
+				send(update)
+			}
+			var msg roomSnapshot
+			if err := wsjson.Read(ctx, host, &msg); err == nil || ctx.Err() != nil {
+				t.Fatalf("expected server to disconnect, got %+v, error %v", msg, err)
+			}
+			// Stop the grace timer for this disconnected test host.
+			replacement := roomPeer()
+			restore := roomMessage{Type: "restore", Code: start.Code, Secret: start.Secret}
+			if r := h.enter(sessions.user.ID, restore, replacement); r != nil {
+				h.exit(r, replacement, true)
+			}
+		})
+	}
 }

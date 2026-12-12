@@ -147,7 +147,7 @@ function paged<T>(items: T[], url: URL): Reply {
 const notFound: Reply = { status: 404, text: "not found" };
 const noContent: Reply = { status: 204 };
 
-function apiRoutes(signedIn: boolean): [string, RegExp, Handler][] {
+export function apiRoutes(signedIn: boolean): [string, RegExp, Handler][] {
   const analysis = {
     ffmpeg: true, mode: "off", total: 22000, completed: 0, failed: 0,
     sample_limit: 16, sample_left: 0, estimate_seconds: 0,

@@ -144,6 +144,21 @@ it("joins paused, follows host seeks and skips, and respects a local interruptio
   expect(result.current.room.status).toBe("idle");
 });
 
+it.each([true, false])("aligns a song already loaded in a longer queue without a new metadata event (playing=%s)", async (playing) => {
+  const { result, adapter } = await setup();
+  const song = detail("a");
+  act(() => result.current.controls.play(song, [song, detail("b")]));
+  act(() => result.current.controls.seek(90));
+  act(() => result.current.room.join("MUSIC234"));
+  const ws = Socket.instances[0];
+  act(() => ws.open());
+  await act(async () => ws.receive({ trackId: "a", position: 37.5, playing }));
+  expect(adapter.load).toHaveBeenCalledOnce();
+  expect(result.current.state.queue.map((track) => track.id)).toEqual(["a"]);
+  expect(adapter.currentTime()).toBe(37.5);
+  expect(result.current.state.isPlaying).toBe(playing);
+});
+
 it("discards slow lookups, handles inaccessible tracks and rejoins as a guest after an outage", async () => {
   const { result, getTrack } = await setup();
   act(() => result.current.room.join("invalid"));

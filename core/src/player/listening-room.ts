@@ -228,17 +228,23 @@ class Session {
     const msg = this.snapshot;
     const { controls, state, adapter } = this.player();
     if (!msg || this.view.pausedLocally || !this.loaded) return;
-    if (state.current?.id !== this.loaded.id || state.queue.length !== 1) {
+    const sameTrack = state.current?.id === this.loaded.id;
+    const replaceQueue = !sameTrack || state.queue.length !== 1;
+    if (replaceQueue) {
       // Replace the guest's old queue, even when it contains the same song.
       if (controls.play(this.loaded, undefined, { paused: !msg.playing }) === false) {
         this.show({ error: "This track cannot be played here." });
+        return;
       }
-      return;
+      // A new source aligns when its metadata arrives. The player reuses
+      // an already loaded source, so no event will follow a queue-only change.
+      if (!sameTrack) return;
     }
     const position = msg.position + (msg.playing ? (Date.now() - this.receivedAt) / 1000 : 0);
     if (force || Math.abs(adapter.currentTime() - position) > (msg.playing ? 0.6 : 0.1)) {
       controls.seek(Math.max(0, position));
     }
+    if (replaceQueue) return; // play() already set the requested transport state.
     if (!msg.playing && state.isPlaying) controls.pause();
     if (msg.playing && !state.isPlaying) {
       if (state.playbackError && !force) {
