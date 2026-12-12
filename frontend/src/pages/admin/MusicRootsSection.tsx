@@ -13,8 +13,6 @@ import {
   RefreshCw as ArrowPathIcon,
   TriangleAlert as ExclamationTriangleIcon,
   FolderPlus as FolderPlusIcon,
-  Pause as PauseIcon,
-  Play as PlayIcon,
   Trash2 as TrashIcon,
 } from "lucide-react";
 import {
@@ -26,7 +24,6 @@ import {
   type RescanStatus,
 } from "../../api";
 import { Button } from "../../components/Button";
-import ErrorBanner from "../../components/ErrorBanner";
 import { Field, TextInput } from "../../components/Field";
 import { libraryChanged } from "../../lib/events";
 import { fmtBytes } from "../../lib/format";
@@ -48,22 +45,16 @@ function Stat({
   title?: string;
 }) {
   return (
-    <div>
-      <div
-        className="mono"
-        style={{ fontSize: 12, color: "var(--muted-foreground)", marginBottom: 2 }}
-      >
-        {label}
-      </div>
-      <div style={{ fontSize: 18, fontWeight: 600, color: "var(--foreground)" }}>
+    <div className="admin-stat">
+      <span>{label}</span>
+      <strong>
         {onClick ? (
-          <button type="button" className="stat-link" onClick={onClick} title={title}>
-            {value}
+          <button type="button" className="stat-link" onClick={onClick} title={title}
+            aria-label={`${value} failed. Show files that failed to import`}>
+            {value.toLocaleString()}
           </button>
-        ) : (
-          value
-        )}
-      </div>
+        ) : value.toLocaleString()}
+      </strong>
     </div>
   );
 }
@@ -88,16 +79,15 @@ function Measuring() {
 export function MusicRootsSection({
   roots,
   reloadRoots,
-  error,
   onError,
 }: {
   roots: MusicRoot[] | null;
   reloadRoots: () => Promise<void>;
-  error: string | null;
   onError: (message: string) => void;
 }) {
   const [path, setPath] = useState("");
   const [label, setLabel] = useState("");
+  const [showForm, setShowForm] = useState(false);
   const [adding, setAdding] = useState(false);
   const [rescan, setRescan] = useState<RescanStatus | null>(null);
   // Whether a running scan is being followed. Polling gives up after a few
@@ -203,13 +193,14 @@ export function MusicRootsSection({
   const addInput = addMusicRootInput(path, label);
   const add = async (e: FormEvent) => {
     e.preventDefault();
-    if (!addInput) return;
+    if (!addInput || adding) return;
     onError("");
     setAdding(true);
     try {
       await api.addMusicRoot(addInput);
       setPath("");
       setLabel("");
+      setShowForm(false);
       await reloadRoots();
       void reloadUsage();
       // Import errors are listed for the folders being scanned, which just changed.
@@ -265,48 +256,49 @@ export function MusicRootsSection({
 
   return (
     <>
-      <p
-        style={{
-          color: "var(--muted-foreground)",
-          fontSize: 14,
-          margin: 0,
-          maxWidth: "70ch",
-        }}
-      >
-        The primary music directory is set via <code>MUSIC_PATH</code> and
-        receives uploads. Add extra folders here to have them scanned and
-        watched live alongside the primary root.
-      </p>
-
-      <section
-        aria-labelledby="add-root"
-        className="surface"
-        style={{ padding: 20 }}
-      >
-        <AdminSectionTitle id="add-root" style={{ margin: "0 0 14px" }}>
-          Add folder
-        </AdminSectionTitle>
-        <form
-          onSubmit={add}
-          style={{
-            display: "flex",
-            flexWrap: "wrap",
-            gap: 12,
-            alignItems: "end",
-          }}
-        >
-          <div style={{ flex: "1 1 320px", minWidth: 240 }}>
-            <Field label="Path">
+      <section className="admin-folders" aria-labelledby="folder-title">
+        <div className="admin-tools">
+          <AdminSectionTitle id="folder-title">Music folders</AdminSectionTitle>
+          <div className="admin-tools">
+            <Button
+              onClick={startRescan}
+              disabled={progress !== null}
+              leadingIcon={<ArrowPathIcon className="size-4" />}
+            >
+              {progress ? `Scanning ${progress.count}` : "Rescan all folders"}
+            </Button>
+            <Button
+              variant={showForm ? "secondary" : "primary"}
+              leadingIcon={showForm ? undefined : <FolderPlusIcon className="size-4" />}
+              aria-expanded={showForm}
+              aria-controls="add-root"
+              disabled={adding}
+              onClick={() => {
+                if (showForm) {
+                  setPath("");
+                  setLabel("");
+                }
+                setShowForm(!showForm);
+              }}
+            >
+              {showForm ? "Cancel" : "Add folder"}
+            </Button>
+          </div>
+        </div>
+        <p className="admin-hint">
+          Lumen watches these folders for new music. Uploads go to the primary folder set by <code>MUSIC_PATH</code>.
+        </p>
+        <div id="add-root" hidden={!showForm}>
+          <form onSubmit={add} className="surface admin-add-folder">
+            <Field label="Server path">
               <TextInput
                 name="path"
                 value={path}
                 onChange={(e) => setPath(e.target.value)}
-                placeholder="Absolute path on the server, e.g. /mnt/external/flac"
+                placeholder="Absolute path, e.g. /mnt/external/flac"
                 required
               />
             </Field>
-          </div>
-          <div style={{ width: 240 }}>
             <Field label="Label">
               <TextInput
                 name="label"
@@ -315,43 +307,16 @@ export function MusicRootsSection({
                 placeholder="Optional"
               />
             </Field>
-          </div>
-          <Button
-            type="submit"
-            variant="primary"
-            leadingIcon={<FolderPlusIcon className="size-4" />}
-            disabled={adding || !addInput}
-          >
-            {adding ? "Adding…" : "Add"}
-          </Button>
-        </form>
-      </section>
-
-      {error && <ErrorBanner message={error} />}
-
-      <section>
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            margin: "0 0 12px",
-          }}
-        >
-          <AdminSectionTitle>Configured folders</AdminSectionTitle>
-          <Button
-            size="sm"
-            onClick={startRescan}
-            disabled={progress !== null}
-            leadingIcon={<ArrowPathIcon className="size-3.5" />}
-          >
-            {progress ? `Scanning ${progress.count}` : "Rescan all folders"}
-          </Button>
+            <Button type="submit" variant="primary" disabled={adding || !addInput}>
+              {adding ? "Adding…" : "Add folder"}
+            </Button>
+          </form>
         </div>
         <table className="table table-static">
           <thead>
             <tr>
               <th>Folder</th>
+              <th>Status</th>
               <th className="col-num">Files</th>
               <th className="col-num">Size</th>
               <th className="col-acts" />
@@ -360,15 +325,15 @@ export function MusicRootsSection({
           <tbody>
             {roots === null && (
               <tr>
-                <td colSpan={4} className="mono" style={{ color: "var(--muted-foreground)" }}>
+                <td colSpan={5} className="mono" style={{ color: "var(--muted-foreground)" }}>
                   Loading…
                 </td>
               </tr>
             )}
             {roots?.length === 0 && (
               <tr>
-                <td colSpan={4} style={{ color: "var(--muted-foreground)" }}>
-                  No folders yet. Add one above.
+                <td colSpan={5} style={{ color: "var(--muted-foreground)" }}>
+                  No folders yet. Choose Add folder to start watching one.
                 </td>
               </tr>
             )}
@@ -378,49 +343,42 @@ export function MusicRootsSection({
               return (
                 <tr key={musicRootKey(r)}>
                   <td>
-                    <div className="row-name">
-                      <span className="track-title">
-                        {musicRootName(r)}
-                      </span>
-                      {!r.primary && !r.enabled && (
-                        <span className="badge">paused</span>
-                      )}
-                      {!r.exists && (
-                        <span
-                          className="row-warning"
-                          title="This directory does not exist on the server"
-                        >
-                          <ExclamationTriangleIcon className="size-3" aria-hidden="true" />
-                          missing
-                        </span>
-                      )}
-                    </div>
+                    <div className="track-title">{musicRootName(r)}</div>
                     <div className="track-sub font-mono" style={{ wordBreak: "break-all" }}>
                       {r.path}
                     </div>
                   </td>
-                  <td className="col-num">
+                  <td data-label="Status">
+                    <div className="row-name">
+                      {r.exists && (r.primary || r.enabled) && (
+                        <span className="admin-watching">Watching</span>
+                      )}
+                      {!r.primary && !r.enabled && <span className="badge">Paused</span>}
+                      {!r.exists && (
+                        <span className="row-warning" title="This directory does not exist on the server">
+                          <ExclamationTriangleIcon className="size-3" aria-hidden="true" />
+                          Missing
+                        </span>
+                      )}
+                    </div>
+                  </td>
+                  <td className="col-num" data-label="Files">
                     {measuring ? <Measuring /> : u && r.exists ? u.files.toLocaleString() : "—"}
                   </td>
-                  <td className="col-num">
+                  <td className="col-num" data-label="Size">
                     {measuring ? <Measuring /> : u && r.exists ? fmtBytes(u.bytes) : "—"}
                   </td>
                   <td className="col-acts">
                     {canManageMusicRoot(r) && (
                       <div className="admin-actions">
-                        <button
-                          type="button"
-                          className="iconbtn"
+                        <Button
+                          size="sm"
                           onClick={() => void toggle(r)}
                           aria-label={`${r.enabled ? "Pause" : "Resume"} ${r.path}`}
                           title={r.enabled ? "Pause watching" : "Resume watching"}
                         >
-                          {r.enabled ? (
-                            <PauseIcon className="size-4" aria-hidden="true" />
-                          ) : (
-                            <PlayIcon className="size-4" aria-hidden="true" />
-                          )}
-                        </button>
+                          {r.enabled ? "Pause" : "Resume"}
+                        </Button>
                         <button
                           type="button"
                           className="iconbtn iconbtn-danger"
@@ -466,20 +424,15 @@ export function MusicRootsSection({
         )}
       </section>
 
-      {rescan && !rescan.running && (rescan.processed ?? 0) > 0 && (
-        <section
-          className="surface"
-          style={{ padding: 16, fontSize: 14, color: "var(--muted-foreground)" }}
-        >
-          <AdminSectionTitle as="div" style={{ marginBottom: 8 }}>
-            Last scan
-          </AdminSectionTitle>
-          <div style={{ display: "flex", flexWrap: "wrap", gap: 24 }}>
+      {rescan && !rescan.running && ((rescan.processed ?? 0) > 0 || (rescan.pruned ?? 0) > 0) && (
+        <section className="surface admin-scan">
+          <AdminSectionTitle>Last scan</AdminSectionTitle>
+          <div className="admin-stats">
             <Stat label="Processed" value={rescan.processed ?? 0} />
-            <Stat label="Inserted" value={rescan.inserted ?? 0} />
-            <Stat label="Dedup" value={rescan.dedup ?? 0} />
+            <Stat label="Added" value={rescan.inserted ?? 0} />
+            <Stat label="Duplicates" value={rescan.dedup ?? 0} />
             <Stat
-              label="Errored"
+              label="Failed"
               value={rescan.errored ?? 0}
               onClick={
                 (rescan.errored ?? 0) > 0 && (ingestErrors?.total ?? 0) > 0
@@ -488,7 +441,7 @@ export function MusicRootsSection({
               }
               title="Show the files that failed"
             />
-            <Stat label="Pruned" value={rescan.pruned ?? 0} />
+            <Stat label="Removed" value={rescan.pruned ?? 0} />
           </div>
         </section>
       )}

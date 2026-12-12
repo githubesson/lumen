@@ -50,7 +50,7 @@ afterEach(() => {
 
 function renderSection(roots: MusicRoot[] = [primary, inner], onError = vi.fn()) {
   return render(
-    <MusicRootsSection roots={roots} reloadRoots={vi.fn().mockResolvedValue(undefined)} error={null} onError={onError} />,
+    <MusicRootsSection roots={roots} reloadRoots={vi.fn().mockResolvedValue(undefined)} onError={onError} />,
   );
 }
 

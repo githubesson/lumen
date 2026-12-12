@@ -1,10 +1,8 @@
+import { Plus } from "lucide-react";
+import { Button } from "../../components/Button";
+import type { usePinForm } from "./PinCreateForm";
 import type { CSSProperties, ReactNode } from "react";
 
-/**
- * The admin pages' eyebrow heading (wider 0.12em tracking than the shared
- * `.eyebrow` class). Replaces the eight inline copies across the admin
- * sections; pass margins via `style` at the call site.
- */
 export function AdminSectionTitle({
   as: Tag = "h2",
   id,
@@ -21,7 +19,7 @@ export function AdminSectionTitle({
   return (
     <Tag
       id={id}
-      className={`eyebrow ${className ?? ""}`.trim()}
+      className={`admin-title ${className ?? ""}`.trim()}
       style={{
         margin: 0,
         ...style,
@@ -32,34 +30,34 @@ export function AdminSectionTitle({
   );
 }
 
-/**
- * Title + muted description intro shared by the pin sections
- * (ArtistGrid / Filen).
- */
 export function AdminSectionIntro({
   id,
   title,
   description,
+  action,
+  form,
 }: {
-  id?: string;
-  title: ReactNode;
-  description: ReactNode;
+  id: string;
+  title: string;
+  description: string;
+  action: string;
+  form: ReturnType<typeof usePinForm>;
 }) {
   return (
     <div>
-      <AdminSectionTitle id={id} style={{ margin: "0 0 6px" }}>
-        {title}
-      </AdminSectionTitle>
-      <p
-        style={{
-          color: "var(--muted-foreground)",
-          fontSize: 14,
-          margin: 0,
-          maxWidth: "72ch",
-        }}
-      >
-        {description}
-      </p>
+      <div className="admin-tools">
+        <AdminSectionTitle id={id}>{title}</AdminSectionTitle>
+        <Button
+          size="sm"
+          aria-expanded={form.open}
+          disabled={form.adding}
+          onClick={form.toggle}
+          leadingIcon={!form.open && <Plus className="size-3.5" />}
+        >
+          {form.open ? "Cancel" : action}
+        </Button>
+      </div>
+      <p className="admin-hint">{description}</p>
     </div>
   );
 }

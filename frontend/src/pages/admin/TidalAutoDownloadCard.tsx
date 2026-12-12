@@ -161,7 +161,7 @@ export function TidalAutoDownloadCard({ roots }: { roots: MusicRoot[] | null }) 
         onSubmit={save}
         style={{
           display: "grid",
-          gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
+          gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 220px), 1fr))",
           gap: 12,
           alignItems: "end",
         }}
@@ -209,7 +209,7 @@ export function TidalAutoDownloadCard({ roots }: { roots: MusicRoot[] | null }) 
       )}
       {recent.length > 0 && (
         <Disclosure label="Recent downloads" count={recent.length}>
-        <table className="table">
+        <table className="table table-static">
           <thead>
             <tr>
               <th>Status</th>
@@ -232,7 +232,7 @@ export function TidalAutoDownloadCard({ roots }: { roots: MusicRoot[] | null }) 
                     </div>
                   )}
                 </td>
-                <td>
+                <td data-label="Track">
                   <div>{row.title || `TIDAL ${row.tidal_id}`}</div>
                   {row.artist && (
                     <div style={{ color: "var(--muted-foreground)", fontSize: 12 }}>
@@ -240,10 +240,10 @@ export function TidalAutoDownloadCard({ roots }: { roots: MusicRoot[] | null }) 
                     </div>
                   )}
                 </td>
-                <td className="font-mono" style={{ wordBreak: "break-all" }}>
+                <td data-label="File" className="font-mono" style={{ wordBreak: "break-all" }}>
                   {row.file_path || "-"}
                 </td>
-                <td className="mono">{formatDate(row.updated_at)}</td>
+                <td data-label="Updated" className="mono">{formatDate(row.updated_at)}</td>
               </tr>
             ))}
           </tbody>

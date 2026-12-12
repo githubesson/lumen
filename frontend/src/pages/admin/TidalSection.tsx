@@ -45,11 +45,12 @@ const cardHeadStyle = {
   display: "flex",
   alignItems: "center",
   justifyContent: "space-between",
+  flexWrap: "wrap",
   gap: 10,
 } as const;
 
 const cardTitleStyle = {
-  fontSize: 14,
+  fontSize: 16,
   fontWeight: 600,
   letterSpacing: "-0.01em",
   margin: 0,
@@ -147,7 +148,7 @@ export function TidalSection({ roots }: { roots: MusicRoot[] | null }) {
       <div
         style={{
           display: "grid",
-          gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))",
+          gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 320px), 1fr))",
           gap: 14,
           alignItems: "start",
         }}
@@ -266,7 +267,6 @@ export function TidalSection({ roots }: { roots: MusicRoot[] | null }) {
                 {account.removable && (
                   <Button
                     size="sm"
-                    variant="danger"
                     leadingIcon={<TrashIcon className="size-3.5" />}
                     disabled={busy}
                     onClick={() => void removeAccount(account)}

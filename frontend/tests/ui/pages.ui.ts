@@ -1,4 +1,4 @@
-import { test, type Page } from "playwright/test";
+import { expect, test, type Page } from "playwright/test";
 import {
   albums,
   artists,
@@ -244,18 +244,55 @@ test("pending invites", async ({ page }, testInfo) => {
 test("admin library", async ({ page }, testInfo) => {
   await go(page, "/admin/library");
   await ready(page, page.getByText("/mnt/nas/uploads/lossless").first());
-  await checkUI(page, testInfo, {
-    exceptions: [
-      {
-        // The admin forms sit below the fold of the scrolling content area
-        // (and, on phones, partly scrolled sideways), where lintapple's
-        // placeholder check finds no background.
-        selector: ".admin-section-wrap .input, .admin-section-wrap > p",
-        rules: ["text-contrast"],
-        reason: "Fields and text outside the visible part of the scrolling content area. lintapple measures the same styles in view.",
-      },
-    ],
-  });
+  await checkUI(page, testInfo);
+});
+
+test("admin TIDAL", async ({ page }, testInfo) => {
+  await go(page, "/admin?section=tidal");
+  await ready(page, page.getByText("proxy online"));
+  await checkUI(page, testInfo);
+});
+
+test("admin imports", async ({ page }, testInfo) => {
+  await go(page, "/admin?section=imports");
+  await ready(page, page.getByText("Velvet Meridian demos"));
+  await checkUI(page, testInfo);
+});
+
+test("admin forms clear drafts on cancel", async ({ page }) => {
+  await go(page, "/admin");
+  await press(page, "button", "Add folder");
+  await page.getByLabel("Server path").fill("/music/draft");
+  await press(page, "button", "Cancel");
+  await press(page, "button", "Add folder");
+  await expect(page.getByLabel("Server path")).toHaveValue("");
+  await page.getByRole("navigation", { name: "Admin section" }).getByText("Imports").click();
+  await press(page, "button", "Add Filen share");
+  await page.getByLabel("Filen share URL").fill("https://example.org/share");
+  await page.getByLabel("Password", { exact: true }).fill("draft");
+  await press(page, "button", "Cancel");
+  await press(page, "button", "Add Filen share");
+  await expect(page.getByLabel("Filen share URL")).toHaveValue("");
+  await expect(page.getByLabel("Password", { exact: true })).toHaveValue("");
+});
+
+test("admin tabs support direct links and browser history", async ({ page }) => {
+  await go(page, "/admin?section=users");
+  const tabs = page.getByRole("navigation", { name: "Admin section" });
+  const tab = (name: string) => tabs.getByRole("link", { name, exact: true });
+  await expect(tab("Users")).toHaveAttribute("aria-current", "page");
+  await tab("Invites").click();
+  await expect(page).toHaveURL(/\/admin\?section=invites$/);
+  await expect(page.getByRole("heading", { name: "Active invites" })).toBeVisible();
+  await tab("Folders").click();
+  await expect(page).toHaveURL(/\/admin$/);
+  await expect(page.getByRole("heading", { name: "Music folders" })).toBeVisible();
+  await page.goBack();
+  await expect(tab("Invites")).toHaveAttribute("aria-current", "page");
+  await page.goBack();
+  await expect(tab("Users")).toHaveAttribute("aria-current", "page");
+  await page.goForward();
+  await expect(tab("Invites")).toHaveAttribute("aria-current", "page");
 });
 
 test("admin users", async ({ page }, testInfo) => {
@@ -289,6 +326,7 @@ test("disable user confirmation", async ({ page }, testInfo) => {
 test("admin invites", async ({ page }, testInfo) => {
   await go(page, "/admin/invites");
   await ready(page, page.getByRole("heading", { name: "Active invites" }));
+  await expect(page.getByRole("button", { name: /^Revoke / })).toBeVisible();
   await checkUI(page, testInfo);
 });
 
