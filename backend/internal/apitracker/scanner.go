@@ -71,6 +71,10 @@ type TrackContext struct {
 	Composer    string
 	Comment     string
 	Featured    []string
+	// OneOfMany marks a file that is one of several its tracker link stood
+	// for (a lastshare share or pixeldrain list). The row's title names none
+	// of them in particular, so every tag but the title applies.
+	OneOfMany bool
 }
 
 func (s *Scanner) Run(ctx context.Context) {
@@ -188,6 +192,9 @@ func (s *Scanner) scanPin(ctx context.Context, pin Pin, summary *ScanSummary) er
 		},
 		summary: summary,
 	}
+	// Share and list lookups go through the same SSRF-hardened client as the
+	// downloads: they hit hosts named by untrusted tracker URLs.
+	expander := &sourceurl.Expander{HTTP: s.downloadClient()}
 	for _, entry := range entries {
 		if !pinMatchesEntryTab(pin, entry) {
 			continue
@@ -196,20 +203,22 @@ func (s *Scanner) scanPin(ctx context.Context, pin Pin, summary *ScanSummary) er
 			summary.NoURL++
 			continue
 		}
-		trackCtx := BuildContext(tracker, pin, entry)
-		sourceURLs := s.expandRecordURLs(ctx, client, entry.Links)
-		for i, sourceURL := range sourceURLs {
-			sourceURL = strings.TrimSpace(sourceURL)
+		entryCtx := BuildContext(tracker, pin, entry)
+		links := s.expandRecordURLs(ctx, expander, entry.Links)
+		for i, link := range links {
+			sourceURL := strings.TrimSpace(link.URL)
 			if sourceURL == "" {
 				summary.NoURL++
 				continue
 			}
+			trackCtx := entryCtx
+			trackCtx.OneOfMany = link.OneOfMany
 			summary.Seen++
 			fallback := downloadfile.SanitizeName(trackCtx.Title)
 			if fallback == "" || fallback == "unnamed" {
 				fallback = fmt.Sprintf("tracker-%d-entry-%d", pin.TrackerID, entry.ID)
 			}
-			if len(sourceURLs) > 1 {
+			if len(links) > 1 {
 				fallback = fmt.Sprintf("%s_%d", fallback, i+1)
 			}
 			metadata := entryMetadata(tracker, pin, entry, trackCtx)
@@ -226,6 +235,18 @@ func (s *Scanner) scanPin(ctx context.Context, pin Pin, summary *ScanSummary) er
 				continue
 			}
 			if s.previousStillPresent(ctx, run, sourceURL, metadata, trackCtx) {
+				continue
+			}
+			if link.Skip != "" {
+				summary.Skipped++
+				s.record(ctx, run, DownloadInput{
+					PinID:     pin.ID,
+					EntryID:   entry.ID,
+					SourceURL: sourceURL,
+					Status:    StatusSkipped,
+					Error:     link.Skip,
+					Metadata:  metadata,
+				})
 				continue
 			}
 			status, resolvedURL, filePath, trackID, ingestInserted, err := s.downloadOne(
@@ -319,8 +340,9 @@ func (s *Scanner) record(ctx context.Context, run *scanRun, in DownloadInput) {
 	if in.EntryID != 0 {
 		d.EntryID = in.EntryID
 	}
-	if in.FilePath != "" {
-		d.FilePath = in.FilePath
+	if in.FilePath != "" && in.FilePath != d.FilePath {
+		// As in the store: the old file's track isn't the new one's.
+		d.FilePath, d.TrackID = in.FilePath, nil
 	}
 	if in.TrackID != nil {
 		d.TrackID = in.TrackID
@@ -441,22 +463,25 @@ func (s *Scanner) clientFor(pin Pin) *Client {
 	return &copy
 }
 
-func (s *Scanner) expandRecordURLs(ctx context.Context, client *Client, urls []string) []string {
-	out := make([]string, 0, len(urls))
+// expandRecordURLs resolves each tracker URL into the files it stands for
+// (see the artistgrid scanner's twin). A link whose expansion fails is kept
+// as-is so the download path records it as a failure.
+func (s *Scanner) expandRecordURLs(ctx context.Context, expander *sourceurl.Expander, urls []string) []sourceurl.Link {
+	out := make([]sourceurl.Link, 0, len(urls))
 	for _, raw := range urls {
 		raw = strings.TrimSpace(raw)
 		if raw == "" {
 			continue
 		}
-		expanded, err := client.ExpandSourceURL(ctx, raw, s.downloadClient())
+		links, err := expander.Expand(ctx, raw)
 		if err != nil {
 			if s.Logger != nil {
 				s.Logger.Warn("api tracker source url expansion failed", "url", raw, "err", err)
 			}
-			out = append(out, raw)
+			out = append(out, sourceurl.Link{URL: raw})
 			continue
 		}
-		out = append(out, expanded...)
+		out = append(out, links...)
 	}
 	return out
 }
@@ -472,11 +497,14 @@ func (s *Scanner) previousStillPresent(ctx context.Context, run *scanRun, source
 	}
 	switch prev.Status {
 	case StatusSkipped:
-		if downloadfile.SkipFinal(prev.Error, ingest.IsSupported) {
+		if downloadfile.SkipFinal(prev.Error, ingest.IsSupported) && !sourceurl.RecordOutdated(sourceURL, prev.ResolvedURL) {
 			run.summary.Skipped++
 			return true
 		}
 	case StatusDownloaded, StatusExisting:
+		if sourceurl.RecordOutdated(sourceURL, prev.ResolvedURL) {
+			return false
+		}
 		if !pinscan.DownloadPresent(ctx, s.Store.db, prev.FilePath, prev.TrackID) {
 			return false
 		}
@@ -517,7 +545,7 @@ func (s *Scanner) refreshTrackerMetadata(ctx context.Context, run *scanRun, prev
 		return
 	}
 	run.settled[prev.SourceURL] = true
-	tagsChanged, differs := compareEntryMetadata(prev.Metadata, metadata)
+	tagsChanged, differs := compareEntryMetadata(prev.Metadata, metadata, trackCtx.OneOfMany)
 	switch {
 	case tagsChanged:
 		applied, err := s.applyTrackerMetadataForFile(ctx, prev.TrackID, prev.FilePath, trackCtx)
@@ -555,8 +583,9 @@ var appliedMetadataKeys = []string{"title", "era", "primary_artist", "featured",
 // compareEntryMetadata compares the metadata recorded with an earlier download
 // against this scan's. tagsChanged means an applied tag differs; a key the
 // record lacks, written before the key existed, doesn't count. differs means
-// the record is out of date at all.
-func compareEntryMetadata(prev, next json.RawMessage) (tagsChanged, differs bool) {
+// the record is out of date at all. With oneOfMany the title doesn't count:
+// it isn't applied to a file that is one of several its link stood for.
+func compareEntryMetadata(prev, next json.RawMessage, oneOfMany bool) (tagsChanged, differs bool) {
 	var old, cur map[string]any
 	if json.Unmarshal(prev, &old) != nil || old == nil {
 		return true, true
@@ -565,6 +594,9 @@ func compareEntryMetadata(prev, next json.RawMessage) (tagsChanged, differs bool
 		return false, false
 	}
 	for _, key := range appliedMetadataKeys {
+		if oneOfMany && key == "title" {
+			continue
+		}
 		if v, ok := old[key]; ok && !reflect.DeepEqual(v, cur[key]) {
 			return true, true
 		}
@@ -596,7 +628,7 @@ func (s *Scanner) downloadOne(
 		return "", resolvedURL, "", nil, false, err
 	}
 	req.Header.Set("User-Agent", "Lumen API tracker downloader")
-	resp, err := s.downloadClient().Do(req)
+	resp, err := sourceurl.Do(s.downloadClient(), req)
 	if err != nil {
 		return "", resolvedURL, "", nil, false, err
 	}
@@ -666,7 +698,10 @@ func (s *Scanner) applyTrackerMetadata(ctx context.Context, trackID uuid.UUID, t
 	if len(artists) == 0 && tc.Artist != "" {
 		artists = append(artists, tc.Artist)
 	}
-	patch := library.TrackPatch{Title: &tc.Title}
+	patch := library.TrackPatch{}
+	if !tc.OneOfMany {
+		patch.Title = &tc.Title
+	}
 	if tc.Year > 0 {
 		patch.Year = &tc.Year
 	}

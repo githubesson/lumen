@@ -51,7 +51,7 @@ func (h *Stats) ReplayImage(w http.ResponseWriter, r *http.Request) {
 		title = string(runes[:replayImageMaxTitle])
 	}
 
-	data, err := h.Library.ReplayStats(r.Context(), library.ReplayStatsParams{
+	data, err := h.Library.ReplayTrackStats(r.Context(), library.ReplayStatsParams{
 		ViewerID: u.ID,
 		From:     from,
 		To:       to,

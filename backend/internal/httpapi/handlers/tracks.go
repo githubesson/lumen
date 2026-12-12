@@ -17,6 +17,7 @@ import (
 	"github.com/githubesson/lumen/internal/ingest"
 	"github.com/githubesson/lumen/internal/lastfm"
 	"github.com/githubesson/lumen/internal/library"
+	"github.com/githubesson/lumen/internal/models"
 	"github.com/githubesson/lumen/internal/pathsafe"
 	"github.com/githubesson/lumen/internal/safego"
 	"github.com/githubesson/lumen/internal/storage"
@@ -139,17 +140,30 @@ type trackLinkedResp struct {
 	Plays       bool   `json:"plays,omitempty"` // its file plays for the group
 }
 
+// List and playlist responses expose the same UUID in several fields.
+// Format it once per row, retaining the legacy bare-ID list format.
+func trackResponseIDs(source string, id uuid.UUID, externalID string, canonical bool) (itemID, dbID, sourceID string) {
+	dbID = id.String()
+	if source == trackref.SourceLocal {
+		if canonical {
+			return trackref.SourceLocal + ":" + dbID, dbID, dbID
+		}
+		return dbID, "", dbID
+	}
+	if canonical {
+		return trackref.Canonical(source, id, externalID), dbID, externalID
+	}
+	return dbID, dbID, externalID
+}
+
 func makeTrackListItemResp(it library.TrackListItem, favorited, canonical bool) trackListItemResp {
 	source := sourceOrLocal(it.Source)
-	id := it.ID.String()
-	if canonical {
-		id = trackref.Canonical(source, it.ID, it.ExternalID)
-	}
+	id, dbID, sourceID := trackResponseIDs(source, it.ID, it.ExternalID, canonical)
 	r := trackListItemResp{
 		ID:         id,
-		DBTrackID:  it.ID.String(),
+		DBTrackID:  dbID,
 		Source:     source,
-		SourceID:   it.ExternalID,
+		SourceID:   sourceID,
 		Title:      it.Title,
 		AlbumTitle: it.AlbumTitle,
 		TrackNo:    it.TrackNo,
@@ -159,12 +173,6 @@ func makeTrackListItemResp(it library.TrackListItem, favorited, canonical bool) 
 		Favorited:  favorited,
 		Owned:      it.Owned,
 		CoverURL:   proxyRemoteCoverURL(it.CoverURL, remoteCoverWarmRow),
-	}
-	if source == trackref.SourceLocal {
-		r.SourceID = it.ID.String()
-		if !canonical {
-			r.DBTrackID = ""
-		}
 	}
 	if it.AlbumID != nil {
 		r.AlbumID = it.AlbumID.String()
@@ -245,7 +253,7 @@ func (h *Tracks) Unfavorite(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	id, err := resolveTrackRowIDForRemoval(r.Context(), h.Library, h.TIDAL, chi.URLParam(r, "id"))
+	id, err := resolveTrackRowIDForRemoval(r.Context(), h.Library, chi.URLParam(r, "id"))
 	if err == nil {
 		// The favorite sits on the song's shown track (resolveSongRowID).
 		id, err = h.Library.ShownTrack(r.Context(), id)
@@ -298,21 +306,9 @@ func (h *Tracks) ListRecent(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	// Not discarded: on error every `_, ok := favs[id]` is false, so every
-	// track would serialize favorited:false with a 200 and the user's next
-	// click would toggle against stale state, unfavoriting a real favorite.
-	favs, err := h.Library.FavoriteIDs(r.Context(), u.ID, trackListIDs(items))
-	if err != nil {
-		writeStoreError(w, err)
-		return
-	}
 	out := make([]trackListItemResp, 0, len(items))
 	for _, it := range items {
-		favorited := false
-		if _, ok := favs[it.ID]; ok {
-			favorited = true
-		}
-		out = append(out, makeTrackListItemResp(it, favorited, true))
+		out = append(out, makeTrackListItemResp(it, it.Favorited, true))
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -491,9 +487,10 @@ type trackPatchReq struct {
 	AlbumArtist *string   `json:"album_artist,omitempty"` // "" means compilation
 }
 
-// Patch updates track metadata. Admin only — edits apply to the global row
-// (or the admin's personal copy if they own it). The updated track is
-// returned in the response so the client can refresh without a second GET.
+// Patch updates track metadata. Admins edit any local track; anyone else only
+// their own personal uploads (404 otherwise, as Delete does), and can't move
+// a track into an album by id. The updated track is returned in the response
+// so the client can refresh without a second GET.
 func (h *Tracks) Patch(w http.ResponseWriter, r *http.Request) {
 	u, ok := requireUser(w, r)
 	if !ok {
@@ -508,6 +505,14 @@ func (h *Tracks) Patch(w http.ResponseWriter, r *http.Request) {
 	var req trackPatchReq
 	if !decodeJSON(w, r, &req) {
 		return
+	}
+	var owner *uuid.UUID
+	if u.Role != models.RoleAdmin {
+		owner = &u.ID
+		if req.AlbumID != nil {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
 	}
 	var albumID *uuid.UUID
 	if req.AlbumID != nil {
@@ -528,6 +533,7 @@ func (h *Tracks) Patch(w http.ResponseWriter, r *http.Request) {
 		AlbumID:     albumID,
 		AlbumTitle:  req.AlbumTitle,
 		AlbumArtist: req.AlbumArtist,
+		Owner:       owner,
 	})
 	if err != nil {
 		writeStoreError(w, err)

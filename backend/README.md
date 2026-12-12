@@ -9,7 +9,9 @@ Go HTTP API for Lumen, the self-hosted, invite-only music library.
   the password is empty a random one is written, mode 0600, to
   `ADMIN_PASSWORD_FILE` (default `$MUSIC_PATH/.initial-admin-password`, or
   `<user config dir>/lumen/initial-admin-password` if that isn't writable), and
-  the seeded admin must reset it on first login).
+  the seeded admin must reset it on first login), and per-user API keys that
+  let scripts call the API as their owner (see
+  [docs/api-keys.md](docs/api-keys.md)).
 - **Invite-only registration** — admins mint invite tokens (role, max uses,
   expiry); users register via `/register?token=…`.
 - **Library** — admin-managed music roots, filesystem scanning and ingest with
@@ -28,6 +30,9 @@ Go HTTP API for Lumen, the self-hosted, invite-only music library.
   sources: Filen share links (via the bundled Node helper in
   `filen-downloader/`), ArtistGrid, Lastshare, and a tracker-API pin scanner
   (see [docs/api-tracker.md](docs/api-tracker.md) for that API's reference).
+  Tracker links to pixeldrain files and lists download through pixeldrain's
+  speed-bypass mirrors (`cdn18`–`cdn50.pixeldrain.eu.cc`), falling back to
+  pixeldrain itself, so the 6 GB daily cap and captcha don't stall scans.
 
 ## Layout
 
@@ -46,6 +51,7 @@ internal/
   invites/ users/     invite + user stores
   filen/ artistgrid/  external importers
   lastshare/ apitracker/ pinscan/
+  pixeldrain/         pixeldrain lists + speed-bypass mirror downloads
   musicroots/         admin-managed scan roots
 fonts/                fonts bundled for preview image rendering
 filen-downloader/     Node 22 helper the Docker image bundles for Filen links

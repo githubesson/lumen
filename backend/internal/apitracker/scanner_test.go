@@ -3,6 +3,7 @@ package apitracker
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -259,5 +260,49 @@ func TestDownloadOneRedactsNon2xxResponseBody(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "download 418 I'm a teapot") {
 		t.Fatalf("expected status-only download error, got: %v", err)
+	}
+}
+
+func TestDownloadOneFetchesPixeldrainThroughAMirror(t *testing.T) {
+	scanner := Scanner{FileTimeout: time.Second, downloadHTTP: pixeldrainMirrorClient(t)}
+	status, resolved, filePath, _, _, err := scanner.downloadOne(
+		context.Background(),
+		NewClient(""),
+		Pin{},
+		t.TempDir(),
+		Entry{Era: "era", Type: "category"},
+		"fallback",
+		"https://pixeldrain.com/u/AXCPM2gM",
+		TrackContext{Album: "era", Genre: "category"},
+	)
+	checkPixeldrainDownload(t, status, resolved, filePath, err)
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// pixeldrainMirrorClient serves song.mp3 from any speed-bypass mirror and
+// fails the test on a request anywhere else.
+func pixeldrainMirrorClient(t *testing.T) *http.Client {
+	return &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if !strings.HasSuffix(r.URL.Host, ".pixeldrain.eu.cc") || r.URL.Path != "/api/file/AXCPM2gM" {
+			t.Fatalf("download went to %s, not a mirror", r.URL)
+		}
+		h := http.Header{"Content-Disposition": {`inline; filename="song.mp3"`}}
+		return &http.Response{StatusCode: 200, Status: "200 OK", Header: h, Body: io.NopCloser(strings.NewReader("audio")), Request: r}, nil
+	})}
+}
+
+func checkPixeldrainDownload(t *testing.T, status, resolved, filePath string, err error) {
+	t.Helper()
+	if err != nil || status != StatusDownloaded {
+		t.Fatalf("status %q, error %v", status, err)
+	}
+	if !strings.HasSuffix(resolved, ".pixeldrain.eu.cc/api/file/AXCPM2gM") {
+		t.Fatalf("resolved URL %q is not a mirror", resolved)
+	}
+	if data, readErr := os.ReadFile(filePath); readErr != nil || string(data) != "audio" || filepath.Base(filePath) != "song.mp3" {
+		t.Fatalf("file %q: %q, %v", filePath, data, readErr)
 	}
 }

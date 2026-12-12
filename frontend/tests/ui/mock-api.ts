@@ -243,6 +243,9 @@ export function apiRoutes(signedIn: boolean): [string, RegExp, Handler][] {
     ["GET", /^\/api\/integrations\/lastfm$/, () => ({ json: data.lastfm })],
 
     // Playlists
+    ["POST", new RegExp(`^/api/playlists/${id}/tidal-auto-download/check-quality$`), () => ({
+      json: { total: 0, pending: 0, upgraded: 0, failed: 0 },
+    })],
     ["GET", /^\/api\/playlists$/, () => ({ json: data.playlists })],
     ["GET", /^\/api\/playlists\/invites$/, () => ({ json: data.pendingInvites })],
     ["GET", new RegExp(`^/api/playlists/${id}/tracks$`), (m) => {

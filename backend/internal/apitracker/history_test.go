@@ -45,10 +45,23 @@ func TestCompareEntryMetadata(t *testing.T) {
 		{"older record", json.RawMessage(`{"title":"Song","era":"Era","primary_artist":"Artist","featured":[],"producer":""}`), base, false, true},
 		{"no record", nil, base, true, true},
 	} {
-		tags, differs := compareEntryMetadata(tc.prev, tc.next)
+		tags, differs := compareEntryMetadata(tc.prev, tc.next, false)
 		if tags != tc.wantTags || differs != tc.wantDiffs {
 			t.Errorf("%s: tags=%v differs=%v, want %v %v", tc.name, tags, differs, tc.wantTags, tc.wantDiffs)
 		}
+	}
+	// A file that is one of several its link stood for never took the
+	// row's title, so a new title alone changes none of its tags. ("(v2)"
+	// above also lands in the comment, which it does take.)
+	retitled := entry
+	retitled.Name = "Another Song"
+	next := entryMetadata(tracker, Pin{}, retitled, BuildContext(tracker, Pin{}, retitled))
+	if tags, differs := compareEntryMetadata(base, next, true); tags || !differs {
+		t.Errorf("one of many, title changed: tags=%v differs=%v, want false true", tags, differs)
+	}
+	next = entryMetadata(tracker, Pin{}, renamed, BuildContext(tracker, Pin{}, renamed))
+	if tags, _ := compareEntryMetadata(base, next, true); !tags {
+		t.Error("one of many, version added: comment change not seen")
 	}
 }
 
@@ -334,4 +347,55 @@ func TestRecordedSkipFinality(t *testing.T) {
 			t.Errorf("%q: settled=%v skipped=%d, want final=%v", reason, got, summary.Skipped, final)
 		}
 	}
+	checkOutdatedPixeldrainSkips(t, func(link, resolved, reason string) bool {
+		if err := store.RecordDownload(ctx, DownloadInput{PinID: pin.ID, SourceURL: link, ResolvedURL: resolved, Status: StatusSkipped, Error: reason}); err != nil {
+			t.Fatal(err)
+		}
+		var summary ScanSummary
+		return scanner.previousStillPresent(ctx, loadRun(t, store, pin, &summary), link, nil, TrackContext{})
+	})
+}
+
+// checkOutdatedPixeldrainSkips records final-looking skips of pixeldrain
+// links through record, which reports whether the scan then settles the
+// link. One recorded before pixeldrain support, when the page was fetched
+// and named after a row like "Song (prod. Metro)", gets another look; one
+// whose file came from a mirror stays settled.
+func checkOutdatedPixeldrainSkips(t *testing.T, record func(link, resolved, reason string) bool) {
+	t.Helper()
+	if record("https://pixeldrain.com/u/old1", "https://pixeldrain.com/u/old1", `unsupported file extension ". Metro)"`) {
+		t.Error("a skip from before pixeldrain support stayed settled")
+	}
+	if !record("https://pixeldrain.com/u/new1", "https://cdn20.pixeldrain.eu.cc/api/file/new1", `unsupported file extension ".zip"`) {
+		t.Error("a mirror's unsupported file got another look")
+	}
+}
+
+// A download record that moves to another file, as a repair landing beside a
+// saved page does, keeps none of the old file's track, whether or not ingest
+// gave the new file one yet; a record about the same file keeps it. Both the
+// store and the scan's history follow the rule.
+func TestRecordDownloadDropsTheTrackOfAFileItLeaves(t *testing.T) {
+	f := newRescanFixture(t, 6)
+	scanner := Scanner{Store: f.store}
+	var summary ScanSummary
+	run := loadRun(t, f.store, f.pin, &summary)
+	check := func(when string, want *uuid.UUID) {
+		t.Helper()
+		stored, err := f.store.downloadsBySource(f.ctx, f.pin.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for where, got := range map[string]*uuid.UUID{"store": stored[f.sourceURL].TrackID, "history": run.history[f.sourceURL].TrackID} {
+			if (got == nil) != (want == nil) || (got != nil && *got != *want) {
+				t.Errorf("%s: %s has track %v, want %v", when, where, got, want)
+			}
+		}
+	}
+	scanner.record(f.ctx, run, DownloadInput{PinID: f.pin.ID, SourceURL: f.sourceURL, FilePath: filepath.Join(f.root, "song.flac"), Status: StatusFailed, Error: "download 503"})
+	check("failed on the same file", &f.trackID)
+	scanner.record(f.ctx, run, DownloadInput{PinID: f.pin.ID, SourceURL: f.sourceURL, Status: StatusFailed, Error: "download 503"})
+	check("failed before a file", &f.trackID)
+	scanner.record(f.ctx, run, DownloadInput{PinID: f.pin.ID, SourceURL: f.sourceURL, FilePath: filepath.Join(f.root, "song-1.flac"), Status: StatusDownloaded})
+	check("saved to another file", nil)
 }

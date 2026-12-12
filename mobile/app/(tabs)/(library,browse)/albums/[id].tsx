@@ -1,7 +1,8 @@
-import { useCallback, useMemo } from "react";
+import { useCallback, useMemo, useState } from "react";
 import {
   PixelRatio,
   Pressable,
+  View,
 } from "react-native";
 import { FlashList, type ListRenderItemInfo } from "@shopify/flash-list";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -12,38 +13,63 @@ import {
   ALBUM_DOWNLOAD_REFRESH_MS,
   albumArtists,
   albumArtUrl,
+  albumCredits,
   api,
   displayText,
+  formatTotalMs,
   libraryAlbumMetaParts,
   metaLine,
   playableTracks,
   startListPlayback,
+  startShuffledListPlayback,
   useAuth,
   type Album,
   type TrackListItem,
 } from "@music-library/core";
-import { TRACK_FLASH_LIST_PERFORMANCE_PROPS } from "../../../../components/list-performance";
+import { ALBUM_TRACK_LIST_PROPS } from "../../../../components/album-track-list";
 import {
   useBottomDockInset,
   useDockScrollHandler,
 } from "../../../../components/dock/dock-context";
-import { TrackRow } from "../../../../components/track-row";
-import { usePlayerPlayback, usePlayTrack } from "../../../../context/player";
+import { AlbumTrackRow } from "../../../../components/album-track-row";
+import {
+  useCurrentTrack,
+  useIsPlaying,
+  usePlayerPlayback,
+  usePlayTrack,
+} from "../../../../context/player";
 import { qk } from "../../../../lib/query-keys";
 import { listPlaybackQueue, usePlayQueue } from "../../../../lib/use-play-queue";
 import { useAlbumDownloadAction } from "../../../../lib/album-download";
+import { albumTrackNumbers } from "../../../../lib/album-track-numbers";
+import { useImageFailure } from "../../../../lib/use-image-failure";
 import { useTheme } from "../../../../theme/theme";
-import { AlbumHeader, ALBUM_ART_SIZE } from "../../../../components/album-header";
+import {
+  AlbumHeader,
+  AlbumTopScrim,
+  albumScrollEdgeEffects,
+  useAlbumCoverInset,
+  useAlbumCoverSize,
+  useAlbumHeroScroll,
+} from "../../../../components/album-header";
 import { EmptyState, retryAction } from "../../../../components/empty-state";
+import { AlbumFooter } from "../../../../components/album-footer";
+import { AlbumMoreBy } from "../../../../components/album-more-by";
+import { useLibraryMoreBy } from "../../../../lib/album-more-by";
 
 export default function AlbumDetailScreen() {
   const theme = useTheme();
   const router = useRouter();
   const dockInset = useBottomDockInset();
   const dockScroll = useDockScrollHandler();
+  const hero = useAlbumHeroScroll(dockScroll.onScroll);
+  const coverSize = useAlbumCoverSize();
+  const coverInset = useAlbumCoverInset();
   const { id } = useLocalSearchParams<{ id: string }>();
   const play = usePlayTrack();
   const { shuffle } = usePlayerPlayback();
+  const currentId = useCurrentTrack()?.id;
+  const isPlaying = useIsPlaying();
   const { me } = useAuth();
   const userId = me?.id;
   const isAdmin = me?.role === "admin";
@@ -103,39 +129,147 @@ export default function AlbumDetailScreen() {
     onQueuedChanged,
   );
 
-  const renderItem = useCallback(
-    ({ item }: ListRenderItemInfo<TrackListItem>) => (
-      <TrackRow track={item} onPress={onTrackPress} />
-    ),
-    [onTrackPress],
+  const credits = useMemo(
+    () => (albumQuery.data ? albumCredits(albumQuery.data) : []),
+    [albumQuery.data],
+  );
+  const numbers = useMemo(() => albumTrackNumbers(tracks), [tracks]);
+  const creditNames = useMemo(() => credits.map((credit) => credit.name), [credits]);
+  const linkedArtist = credits.find((credit) => credit.artistId);
+  const linkedArtistId = linkedArtist?.artistId;
+  // "More by" asks the library's album artist, whom the credits leave out
+  // when the copied TIDAL release names its artists differently.
+  const album = albumQuery.data;
+  const shelfArtist =
+    linkedArtist ??
+    (album?.artist_has_page && album.artist_id && album.artist_name
+      ? { name: album.artist_name, artistId: album.artist_id }
+      : undefined);
+  const [nearEnd, setNearEnd] = useState(false);
+  const moreBy = useLibraryMoreBy(shelfArtist?.artistId, id, nearEnd);
+  const openArtist = useMemo(
+    () =>
+      linkedArtistId
+        ? () =>
+            router.push({
+              pathname: "/(tabs)/artists/[id]",
+              params: { id: linkedArtistId },
+            })
+        : undefined,
+    [router, linkedArtistId],
+  );
+  const shelfArtistId = shelfArtist?.artistId;
+  const openShelfArtist = useMemo(
+    () =>
+      shelfArtistId
+        ? () =>
+            router.push({
+              pathname: "/(tabs)/artists/[id]",
+              params: { id: shelfArtistId },
+            })
+        : undefined,
+    [router, shelfArtistId],
   );
 
-  const keyExtractor = useCallback((t: TrackListItem) => t.id, []);
+  const renderItem = useCallback(
+    ({ item, index }: ListRenderItemInfo<TrackListItem>) => (
+      // On an iPad the rows line up with the centred cover.
+      <View style={coverInset ? { marginHorizontal: coverInset } : undefined}>
+        <AlbumTrackRow
+          track={item}
+          number={numbers[index] ?? index + 1}
+          albumArtists={creditNames}
+          current={item.id === currentId}
+          playing={item.id === currentId && isPlaying}
+          onPress={onTrackPress}
+        />
+      </View>
+    ),
+    [onTrackPress, numbers, creditNames, currentId, isPlaying, coverInset],
+  );
+
+  const rowState = useMemo(() => ({ currentId, isPlaying }), [currentId, isPlaying]);
+
+  const coverUri = useMemo(() => {
+    const album = albumQuery.data;
+    if (!album) return null;
+    const requestSize = Math.max(1, Math.round(coverSize * PixelRatio.get()));
+    return albumArtUrl(album, requestSize, coverBust);
+  }, [albumQuery.data, coverSize, coverBust]);
+  // A cover that fails to load shows the placeholder, with no scrim over it.
+  const coverFailure = useImageFailure(coverUri);
+  const shownCover = coverFailure.failed ? null : coverUri;
 
   const header = useMemo(() => {
     const album = albumQuery.data;
     if (!album) return null;
-    const requestSize = Math.max(
-      1,
-      Math.round(ALBUM_ART_SIZE * PixelRatio.get()),
-    );
-    const coverUri = albumArtUrl(album, requestSize, coverBust);
+    const playable = playableTracks(tracks).length;
     return (
       <AlbumHeader
         title={album.title}
         artist={albumArtists(album)}
-        coverUri={coverUri}
-        coverKey={coverUri ?? undefined}
-        metadata={metaLine(libraryAlbumMetaParts(album))}
+        onOpenArtist={openArtist}
+        coverUri={shownCover}
+        coverKey={shownCover ?? undefined}
+        onCoverError={coverFailure.onError}
+        metadata={metaLine([
+          ...libraryAlbumMetaParts(album),
+          album.duration_ms > 0 ? formatTotalMs(Math.max(album.duration_ms, 60_000)) : "",
+        ])}
         onPlay={
-          playableTracks(tracks).length > 0
+          playable > 0
             ? () => startListPlayback(play, listPlaybackQueue(tracks), shuffle)
             : undefined
         }
-        secondaryAction={downloadAction}
+        onShuffle={
+          playable > 1
+            ? () => {
+                void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+                startShuffledListPlayback(play, listPlaybackQueue(tracks));
+              }
+            : undefined
+        }
+        download={downloadAction}
+        onTitleBottom={hero.onTitleBottom}
       />
     );
-  }, [albumQuery.data, coverBust, tracks, play, shuffle, downloadAction]);
+  }, [
+    albumQuery.data,
+    shownCover,
+    coverFailure.onError,
+    tracks,
+    play,
+    shuffle,
+    downloadAction,
+    openArtist,
+    hero.onTitleBottom,
+  ]);
+
+  const footer = useMemo(() => {
+    const album = albumQuery.data;
+    if (!album) return null;
+    return (
+      <View>
+        <AlbumFooter
+          releaseDate={album.release_date}
+          releaseYear={album.release_year}
+          trackCount={album.track_count}
+          durationMs={album.duration_ms}
+          copyright={album.copyright}
+          inset={coverInset}
+        />
+        <AlbumMoreBy
+          artist={displayText(shelfArtist?.name ?? "")}
+          releases={moreBy}
+          onOpenArtist={openShelfArtist}
+          onOpenRelease={(release) =>
+            router.push({ pathname: "/(tabs)/albums/[id]", params: { id: release.id } })
+          }
+          inset={coverInset}
+        />
+      </View>
+    );
+  }, [albumQuery.data, coverInset, shelfArtist?.name, moreBy, openShelfArtist, router]);
 
   const openEdit = useCallback(() => {
     if (!id) return;
@@ -164,6 +298,14 @@ export default function AlbumDetailScreen() {
         options={{
           title: displayText(albumQuery.data.title),
           headerLargeTitle: false,
+          // The list sits under the bar from the first point of scroll, so
+          // the scrolled-under hairline would cross the cover.
+          headerShadowVisible: false,
+          scrollEdgeEffects: albumScrollEdgeEffects(hero.titleShown, hero.edgeNudge),
+          // The hero carries the title until it scrolls under the bar.
+          headerTitleStyle: {
+            color: hero.titleShown ? theme.color.fg : "transparent",
+          },
           headerRight: isAdmin
             ? () => (
                 <Pressable
@@ -185,16 +327,26 @@ export default function AlbumDetailScreen() {
         }}
       />
       <FlashList
-        {...TRACK_FLASH_LIST_PERFORMANCE_PROPS}
-        {...dockScroll}
+        {...ALBUM_TRACK_LIST_PROPS}
+        onScroll={hero.onScroll}
+        scrollEventThrottle={hero.scrollEventThrottle}
+        onLayout={hero.onListLayout}
+        // "More by" needs the artist's track listing: ask once near the end.
+        onEndReached={() => setNearEnd(true)}
+        onEndReachedThreshold={1}
         data={tracks}
         renderItem={renderItem}
-        keyExtractor={keyExtractor}
+        extraData={rowState}
         ListHeaderComponent={header}
-        contentInsetAdjustmentBehavior="automatic"
+        ListFooterComponent={footer}
+        // The cover runs up under the status bar and the nav bar.
+        contentInsetAdjustmentBehavior="never"
+        automaticallyAdjustsScrollIndicatorInsets={false}
+        scrollIndicatorInsets={{ top: hero.headerHeight, bottom: hero.bottomInset + dockInset }}
         style={{ backgroundColor: theme.color.bg }}
-        contentContainerStyle={{ paddingBottom: dockInset + 24 }}
+        contentContainerStyle={{ paddingBottom: hero.bottomInset + dockInset + 24 }}
       />
+      <AlbumTopScrim overCover={hero.overCover} hasCover={!!shownCover} />
     </>
   );
 }

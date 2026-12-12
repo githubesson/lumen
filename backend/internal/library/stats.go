@@ -107,42 +107,53 @@ type ReplayStatsParams struct {
 	Bucket   ReplayBucket
 }
 
-// ReplayStats produces the full Replay payload for a user and time window.
-// All queries share the same play_history filter and run sequentially on the
-// pool; on a single-user history table they're cheap and bounded.
-func (s *Store) ReplayStats(ctx context.Context, p ReplayStatsParams) (*ReplayData, error) {
+// ReplayTrackStats loads the totals and ranked tracks shared by the Replay
+// page and its share card. Rendering a card needs no other breakdowns.
+func (s *Store) ReplayTrackStats(ctx context.Context, p ReplayStatsParams) (*ReplayData, error) {
 	if p.ViewerID == uuid.Nil {
 		return nil, errors.New("ReplayStats: ViewerID required")
 	}
-	bucket := p.Bucket
-	if !bucket.valid() {
-		bucket = chooseBucket(p.From, p.To)
-	}
-
-	data := &ReplayData{Bucket: bucket}
-
+	data := &ReplayData{}
 	if err := s.replaySummary(ctx, p, data); err != nil {
 		return nil, fmt.Errorf("summary: %w", err)
 	}
-	if err := s.replayTopTracks(ctx, p, data); err != nil {
-		return nil, fmt.Errorf("top tracks: %w", err)
+	if data.Summary.TotalPlays > 0 {
+		if err := s.replayTopTracks(ctx, p, data); err != nil {
+			return nil, fmt.Errorf("top tracks: %w", err)
+		}
 	}
-	if err := s.replayTopArtists(ctx, p, data); err != nil {
-		return nil, fmt.Errorf("top artists: %w", err)
+	return data, nil
+}
+
+// ReplayStats produces the full Replay payload for a user and time window.
+func (s *Store) ReplayStats(ctx context.Context, p ReplayStatsParams) (*ReplayData, error) {
+	data, err := s.ReplayTrackStats(ctx, p)
+	if err != nil {
+		return nil, err
 	}
-	if len(data.TopArtists) > 0 {
-		first := data.TopArtists[0]
-		data.Summary.HeadlineArtist = &ReplayHeadlineArtist{ID: first.ID, Name: first.Name, Plays: first.Plays}
+	data.Bucket = p.Bucket
+	if !data.Bucket.valid() {
+		data.Bucket = chooseBucket(p.From, p.To)
 	}
-	if err := s.replayTopAlbums(ctx, p, data); err != nil {
-		return nil, fmt.Errorf("top albums: %w", err)
+	if data.Summary.TotalPlays > 0 {
+		if err := s.replayTopArtists(ctx, p, data); err != nil {
+			return nil, fmt.Errorf("top artists: %w", err)
+		}
+		if len(data.TopArtists) > 0 {
+			first := data.TopArtists[0]
+			data.Summary.HeadlineArtist = &ReplayHeadlineArtist{ID: first.ID, Name: first.Name, Plays: first.Plays}
+		}
+		if err := s.replayTopAlbums(ctx, p, data); err != nil {
+			return nil, fmt.Errorf("top albums: %w", err)
+		}
+		if err := s.replayTopGenres(ctx, p, data); err != nil {
+			return nil, fmt.Errorf("top genres: %w", err)
+		}
+		if err := s.replayActivity(ctx, p, data.Bucket, data); err != nil {
+			return nil, fmt.Errorf("activity: %w", err)
+		}
 	}
-	if err := s.replayTopGenres(ctx, p, data); err != nil {
-		return nil, fmt.Errorf("top genres: %w", err)
-	}
-	if err := s.replayActivity(ctx, p, bucket, data); err != nil {
-		return nil, fmt.Errorf("activity: %w", err)
-	}
+	// The year picker spans all history, even for an empty window.
 	if err := s.replayAvailableYears(ctx, p.ViewerID, data); err != nil {
 		return nil, fmt.Errorf("years: %w", err)
 	}
@@ -167,8 +178,7 @@ func chooseBucket(from, to *time.Time) ReplayBucket {
 }
 
 func (s *Store) replaySummary(ctx context.Context, p ReplayStatsParams, out *ReplayData) error {
-	// Total plays / unique tracks / total listening time
-	err := s.db.QueryRow(ctx, `
+	return s.db.QueryRow(ctx, `
 		SELECT
 			COUNT(*)::int,
 			COUNT(DISTINCT ph.track_id)::int,
@@ -181,27 +191,6 @@ func (s *Store) replaySummary(ctx context.Context, p ReplayStatsParams, out *Rep
 		  AND ($3::timestamptz IS NULL OR ph.played_at <  $3)`,
 		p.ViewerID, p.From, p.To,
 	).Scan(&out.Summary.TotalPlays, &out.Summary.UniqueTracks, &out.Summary.TotalMs)
-	if err != nil {
-		return err
-	}
-
-	// Unique primary artists across the same window
-	err = s.db.QueryRow(ctx, `
-		SELECT COUNT(DISTINCT ta.artist_id)::int
-		FROM play_history ph
-		JOIN tracks t ON t.id = ph.track_id AND t.deleted_at IS NULL
-		    AND `+trackVisibleP1+`
-		JOIN track_artists ta ON ta.track_id = t.id AND ta.role = 'primary'
-		WHERE ph.user_id = $1
-		  AND ($2::timestamptz IS NULL OR ph.played_at >= $2)
-		  AND ($3::timestamptz IS NULL OR ph.played_at <  $3)`,
-		p.ViewerID, p.From, p.To,
-	).Scan(&out.Summary.UniqueArtists)
-	if err != nil {
-		return err
-	}
-
-	return nil
 }
 
 func (s *Store) replayTopTracks(ctx context.Context, p ReplayStatsParams, out *ReplayData) error {
@@ -264,8 +253,10 @@ func (s *Store) replayTopTracks(ctx context.Context, p ReplayStatsParams, out *R
 }
 
 func (s *Store) replayTopArtists(ctx context.Context, p ReplayStatsParams, out *ReplayData) error {
+	// Count all artist groups before LIMIT, reusing the ranking query's
+	// history scan. No groups leaves UniqueArtists at its zero value.
 	rows, err := s.db.Query(ctx, `
-		SELECT ar.id, ar.name, COUNT(*)::int AS plays,
+		SELECT ar.id, ar.name, COUNT(*)::int AS plays, COUNT(*) OVER () AS unique_artists,
 		       `+artistHasPage("ar.id", artistPageTrackP1)+` AS has_page
 		FROM play_history ph
 		JOIN tracks t ON t.id = ph.track_id AND t.deleted_at IS NULL
@@ -285,7 +276,7 @@ func (s *Store) replayTopArtists(ctx context.Context, p ReplayStatsParams, out *
 	defer rows.Close()
 	for rows.Next() {
 		var a ReplayArtist
-		if err := rows.Scan(&a.ID, &a.Name, &a.Plays, &a.HasPage); err != nil {
+		if err := rows.Scan(&a.ID, &a.Name, &a.Plays, &out.Summary.UniqueArtists, &a.HasPage); err != nil {
 			return err
 		}
 		out.TopArtists = append(out.TopArtists, a)

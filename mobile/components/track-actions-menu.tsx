@@ -102,6 +102,9 @@ function TrackActionsContextMenuHost({
 
   return (
     <Host
+      // The list already positions the row. A host scrolled under the bar
+      // can otherwise keep the navigation inset when its cell is reused.
+      ignoreSafeArea="container"
       colorScheme={theme.scheme}
       style={[styles.contextHost, { height: height ?? theme.row.height }]}
     >

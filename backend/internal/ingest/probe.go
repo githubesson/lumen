@@ -19,8 +19,11 @@ import (
 )
 
 // AudioInfo is decode-free summary metadata about an audio stream.
-// Populated by in-process parsers; every field is "unknown" = 0.
+// A zero value means unknown. ProbeAudioStream also reports codec and bit
+// depth for containers like MP4 that can carry several types of audio.
 type AudioInfo struct {
+	Codec      string
+	BitDepth   int
 	DurationMS int
 	Bitrate    int // bits per second (0 when unknown)
 	SampleRate int
@@ -56,7 +59,7 @@ func ProbeAudio(ctx context.Context, path string) (*AudioInfo, error) {
 		}
 	}
 	if ffsafe.HasFFprobe() {
-		return ffprobeAudioInfo(ctx, path)
+		return ProbeAudioStream(ctx, path)
 	}
 	return nil, ErrProbeUnsupported
 }
@@ -372,11 +375,11 @@ func probeFLAC(path string) (*AudioInfo, error) {
 
 const ffprobeTimeout = 20 * time.Second
 
-// ffprobeAudioInfo shells out to ffprobe once to pull duration + nominal
+// ProbeAudioStream shells out to ffprobe once to pull duration + nominal
 // format info in a single subprocess. Used as a fallback for formats our
 // in-process parsers don't cover, and as a last-ditch retry when a native
 // parse fails on a damaged file.
-func ffprobeAudioInfo(parent context.Context, path string) (*AudioInfo, error) {
+func ProbeAudioStream(parent context.Context, path string) (*AudioInfo, error) {
 	if parent == nil {
 		parent = context.Background()
 	}
@@ -386,7 +389,7 @@ func ffprobeAudioInfo(parent context.Context, path string) (*AudioInfo, error) {
 	args := append([]string{"-v", "error"}, ffsafe.InputArgs()...)
 	args = append(args,
 		"-select_streams", "a:0",
-		"-show_entries", "format=duration:stream=bit_rate,sample_rate,channels",
+		"-show_entries", "format=duration:stream=codec_name,bits_per_raw_sample,bit_rate,sample_rate,channels",
 		"-of", "json",
 		path,
 	)
@@ -406,6 +409,8 @@ func ffprobeAudioInfo(parent context.Context, path string) (*AudioInfo, error) {
 	}
 	var parsed struct {
 		Streams []struct {
+			Codec      string `json:"codec_name"`
+			BitDepth   string `json:"bits_per_raw_sample"`
 			BitRate    string `json:"bit_rate"`
 			SampleRate string `json:"sample_rate"`
 			Channels   int    `json:"channels"`
@@ -423,6 +428,8 @@ func ffprobeAudioInfo(parent context.Context, path string) (*AudioInfo, error) {
 	}
 	if len(parsed.Streams) > 0 {
 		st := parsed.Streams[0]
+		info.Codec = st.Codec
+		info.BitDepth, _ = strconv.Atoi(st.BitDepth)
 		if n, err := strconv.Atoi(st.BitRate); err == nil {
 			info.Bitrate = n
 		}

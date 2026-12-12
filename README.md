@@ -246,7 +246,7 @@ Common checks:
 
 ### Saving playlist TIDAL tracks
 
-An admin can turn on **Auto-save TIDAL** from a playlist's page (web/desktop)
+An admin can turn on **Save TIDAL tracks to the library** in playlist settings (web/desktop)
 or **Save TIDAL to Server** from its menu (mobile). A background worker then
 downloads the playlist's TIDAL tracks, plus any added later, into the library:
 
@@ -261,6 +261,18 @@ downloads the playlist's TIDAL tracks, plus any added later, into the library:
   the library copy too.
 - Failures retry with backoff, from 5 minutes up to a day. The admin panel lists
   recent results and has a **Retry failed** button.
+
+With auto-download on, use **Playlist settings → Downloads → Check for upgrades**
+or **Check for TIDAL upgrades** in the mobile playlist menu. This retries failed
+downloads for that playlist and checks the files Lumen saved. Files matched by
+ISRC stay untouched. An upgrade keeps the track ID, so every playlist using
+the same library copy gets the upgrade. The check runs in the background and
+reports progress, upgrades and failures.
+
+Checks respect `TIDAL_QUALITY`, which defaults to `LOSSLESS`. To request 24-bit
+audio where available, set `TIDAL_QUALITY=HI_RES_LOSSLESS` and recreate the
+backend before checking. Lumen may need to download a candidate to compare
+its actual codec, bit depth and sample rate with the saved audio.
 
 `TIDAL_DOWNLOAD_POLL_INTERVAL` (default `5m`) sets the fallback poll interval;
 adding tracks to an opted-in playlist wakes the worker right away.

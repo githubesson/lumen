@@ -25,6 +25,7 @@ import {
   playlistAutoDownloadRefetchMs,
   playlistPermissions,
   playlistTidalQueued,
+  tidalQualitySummary,
   pluralize,
   removePlaylistEntry,
   sortForDisplay,
@@ -245,6 +246,18 @@ export default function PlaylistDetailScreen() {
         errorMessage(error, "Please try again."),
       ),
   });
+  const qualityMutation = useMutation({
+    mutationFn: () => api.checkPlaylistTidalQuality(id!),
+    onSuccess: (check) => {
+      queryClient.setQueryData<PlaylistTracks>(playlistTracksQueryKey, (data) =>
+        data ? { ...data, tidal_quality_check: check } : data,
+      );
+      void queryClient.invalidateQueries({ queryKey: playlistTracksQueryKey });
+      if (!check.total) Alert.alert(tidalQualitySummary(check));
+    },
+    onError: (error) =>
+      Alert.alert("Couldn't check TIDAL quality", errorMessage(error, "Please try again.")),
+  });
   const serverSaveEnabled = !!playlistQuery.data?.tidal_auto_download;
   const { mutate: setServerSave } = serverSaveMutation;
   const onToggleServerSave = useCallback(() => {
@@ -310,6 +323,9 @@ export default function PlaylistDetailScreen() {
   );
   const onTrackPress = usePlayQueue(tracks);
   const queuedForServer = playlistTidalQueued(serverData);
+  const qualityCheck = permissions.canToggleTidalAutoDownload && serverSaveEnabled
+    ? serverData?.tidal_quality_check
+    : undefined;
 
   // Fresh query data is the earliest signal that entries were added, so catch
   // up here too rather than waiting for the next foreground or reconnect.
@@ -477,6 +493,11 @@ export default function PlaylistDetailScreen() {
               tracks={tracks}
             />
           </View>
+          {qualityCheck ? (
+            <Text accessibilityLiveRegion="polite" style={{ color: theme.color.fgMuted, fontSize: 13, textAlign: "center" }}>
+              {tidalQualitySummary(qualityCheck)}
+            </Text>
+          ) : null}
         </View>
         <View
           style={{
@@ -573,6 +594,7 @@ export default function PlaylistDetailScreen() {
     onSelectSort,
     onToggleSortDirection,
     queuedForServer,
+    qualityCheck,
   ]);
 
   const renderDraggableItem = useCallback(
@@ -651,6 +673,8 @@ export default function PlaylistDetailScreen() {
                       enabled: serverSaveEnabled,
                       pending: serverSaveMutation.isPending,
                       onToggle: onToggleServerSave,
+                      checking: qualityMutation.isPending || !!qualityCheck?.pending,
+                      onCheck: () => qualityMutation.mutate(),
                     }
                   : undefined
               }

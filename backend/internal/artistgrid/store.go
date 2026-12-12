@@ -328,7 +328,12 @@ func (s *Store) RecordDownload(ctx context.Context, in DownloadInput) error {
 			END,
 			status = EXCLUDED.status,
 			error = EXCLUDED.error,
-			track_id = COALESCE(EXCLUDED.track_id, artistgrid_downloads.track_id),
+			-- A track stands for a file: a record that moves to another
+			-- file keeps none of the old one's.
+			track_id = CASE
+				WHEN EXCLUDED.file_path <> '' AND EXCLUDED.file_path <> artistgrid_downloads.file_path THEN EXCLUDED.track_id
+				ELSE COALESCE(EXCLUDED.track_id, artistgrid_downloads.track_id)
+			END,
 			metadata = EXCLUDED.metadata,
 			downloaded_at = COALESCE(EXCLUDED.downloaded_at, artistgrid_downloads.downloaded_at),
 			updated_at = NOW()`,

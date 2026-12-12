@@ -85,3 +85,18 @@ func TestMergeVisibleOrderPreservesHiddenSlots(t *testing.T) {
 			got[0].TrackID, got[1].TrackID, got[2].TrackID)
 	}
 }
+
+func BenchmarkOrderedEntries(b *testing.B) {
+	entries := make([]TrackEntry, 5000)
+	ids := make([]uuid.UUID, len(entries))
+	for i := range entries {
+		entries[i] = TrackEntry{Position: i, TrackID: uuid.New()}
+		ids[len(entries)-1-i] = entries[i].TrackID
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := orderedEntries(entries, ids); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

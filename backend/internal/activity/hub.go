@@ -1,10 +1,12 @@
 package activity
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -71,8 +73,13 @@ type pendingCommand struct {
 	timer   *time.Timer
 }
 
-type completedCommand struct {
-	result    CommandResult
+type commandKey struct {
+	userID    uuid.UUID
+	commandID string
+}
+
+type commandExpiry struct {
+	key       commandKey
 	expiresAt time.Time
 }
 
@@ -81,7 +88,7 @@ type deviceConnection struct {
 	subscription *Subscription
 	announced    bool
 	deviceName   string
-	capabilities map[string]struct{}
+	capabilities []string
 	control      bool
 	connectedAt  time.Time
 }
@@ -95,8 +102,9 @@ type Hub struct {
 	nextConnection uint64
 	connections    map[uuid.UUID]map[string]*deviceConnection
 	snapshots      map[uuid.UUID]*playbackSnapshot
-	pending        map[string]*pendingCommand
-	completed      map[string]completedCommand
+	pending        map[commandKey]*pendingCommand
+	completed      map[commandKey]CommandResult
+	expirations    []commandExpiry
 	commandTimeout time.Duration
 }
 
@@ -111,8 +119,8 @@ func NewHubWithCommandTimeout(timeout time.Duration) *Hub {
 	return &Hub{
 		connections:    make(map[uuid.UUID]map[string]*deviceConnection),
 		snapshots:      make(map[uuid.UUID]*playbackSnapshot),
-		pending:        make(map[string]*pendingCommand),
-		completed:      make(map[string]completedCommand),
+		pending:        make(map[commandKey]*pendingCommand),
+		completed:      make(map[commandKey]CommandResult),
 		commandTimeout: timeout,
 	}
 }
@@ -144,7 +152,6 @@ func (h *Hub) Register(userID uuid.UUID, deviceID string) (*Subscription, func()
 	}
 	h.connections[userID][deviceID] = &deviceConnection{
 		subscription: sub,
-		capabilities: make(map[string]struct{}),
 		connectedAt:  time.Now(),
 	}
 	h.signalDevicesLocked(userID)
@@ -182,6 +189,16 @@ func (h *Hub) Announce(
 	capabilities []string,
 	controlEnabled bool,
 ) bool {
+	// Publish a new immutable slice so readers can copy it after unlocking.
+	caps := make([]string, 0, len(capabilities))
+	for _, capability := range capabilities {
+		if c := strings.TrimSpace(capability); c != "" {
+			caps = append(caps, c)
+		}
+	}
+	slices.Sort(caps)
+	caps = slices.Compact(caps)
+
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
@@ -191,13 +208,7 @@ func (h *Hub) Announce(
 	}
 	connection.announced = true
 	connection.deviceName = strings.TrimSpace(deviceName)
-	connection.capabilities = make(map[string]struct{}, len(capabilities))
-	for _, capability := range capabilities {
-		capability = strings.TrimSpace(capability)
-		if capability != "" {
-			connection.capabilities[capability] = struct{}{}
-		}
-	}
+	connection.capabilities = caps
 	connection.control = controlEnabled
 	h.signalDevicesLocked(sub.UserID)
 	return true
@@ -212,7 +223,9 @@ func (h *Hub) UpdateQueue(sub *Subscription, queue json.RawMessage) bool {
 	if connection == nil {
 		return false
 	}
-	connection.queue = append(json.RawMessage(nil), queue...)
+	if !bytes.Equal(connection.queue, queue) {
+		connection.queue = append(json.RawMessage(nil), queue...)
+	}
 	h.signalDevicesLocked(sub.UserID)
 	return true
 }
@@ -226,33 +239,34 @@ func (h *Hub) IsAnnounced(sub *Subscription) bool {
 
 func (h *Hub) Devices(userID uuid.UUID) []Device {
 	h.mu.Lock()
-	defer h.mu.Unlock()
-
 	connections := h.connections[userID]
 	out := make([]Device, 0, len(connections))
 	for deviceID, connection := range connections {
 		if !connection.announced {
 			continue
 		}
-		capabilities := make([]string, 0, len(connection.capabilities))
-		for capability := range connection.capabilities {
-			capabilities = append(capabilities, capability)
-		}
-		sort.Strings(capabilities)
 		out = append(out, Device{
 			DeviceID:       deviceID,
 			DeviceName:     connection.deviceName,
-			Capabilities:   capabilities,
+			Capabilities:   connection.capabilities,
 			ControlEnabled: connection.control,
 			ConnectedAt:    connection.connectedAt,
-			Queue:          append(json.RawMessage(nil), connection.queue...),
+			Queue:          connection.queue,
 		})
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].DeviceName == out[j].DeviceName {
-			return out[i].DeviceID < out[j].DeviceID
+	h.mu.Unlock()
+
+	// Queue and capabilities are replaced, never modified in place.
+	// Keep copying large queues and sorting outside the shared lock.
+	for i := range out {
+		out[i].Queue = slices.Clone(out[i].Queue)
+		out[i].Capabilities = slices.Clone(out[i].Capabilities)
+	}
+	slices.SortFunc(out, func(a, b Device) int {
+		if n := cmp.Compare(a.DeviceName, b.DeviceName); n != 0 {
+			return n
 		}
-		return out[i].DeviceName < out[j].DeviceName
+		return cmp.Compare(a.DeviceID, b.DeviceID)
 	})
 	return out
 }
@@ -295,15 +309,14 @@ func (h *Hub) RouteCommand(sub *Subscription, command Command) *CommandResult {
 	now := time.Now()
 	h.pruneCompletedLocked(now)
 	command.SourceDeviceID = sub.DeviceID
-	key := commandKey(sub.UserID, command.CommandID)
+	key := commandKey{sub.UserID, command.CommandID}
 
 	if completed, ok := h.completed[key]; ok {
-		if completed.result.SourceDeviceID != sub.DeviceID ||
-			completed.result.TargetDeviceID != command.TargetDeviceID {
+		if completed.SourceDeviceID != sub.DeviceID ||
+			completed.TargetDeviceID != command.TargetDeviceID {
 			return immediateResult(command, "rejected", "command_id already used")
 		}
-		result := completed.result
-		return &result
+		return &completed
 	}
 	if pending, ok := h.pending[key]; ok {
 		if pending.command.SourceDeviceID != sub.DeviceID ||
@@ -325,7 +338,7 @@ func (h *Hub) RouteCommand(sub *Subscription, command Command) *CommandResult {
 		return immediateResult(command, "rejected", "target device has remote control disabled")
 	}
 	if command.RequiredCapability != "" {
-		if _, ok := target.capabilities[command.RequiredCapability]; !ok {
+		if !slices.Contains(target.capabilities, command.RequiredCapability) {
 			return immediateResult(command, "unsupported", ErrTargetUnsupported.Error())
 		}
 	}
@@ -357,7 +370,7 @@ func (h *Hub) ResolveCommand(sub *Subscription, status, commandID, errorMessage 
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	key := commandKey(sub.UserID, commandID)
+	key := commandKey{sub.UserID, commandID}
 	pending := h.pending[key]
 	if pending == nil || pending.command.TargetDeviceID != sub.DeviceID {
 		return false
@@ -389,7 +402,7 @@ func (h *Hub) currentConnectionLocked(sub *Subscription) *deviceConnection {
 func (h *Hub) timeoutCommand(userID uuid.UUID, commandID string, expected *pendingCommand) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	key := commandKey(userID, commandID)
+	key := commandKey{userID, commandID}
 	pending := h.pending[key]
 	if pending == nil || pending != expected {
 		return
@@ -402,7 +415,7 @@ func (h *Hub) timeoutCommand(userID uuid.UUID, commandID string, expected *pendi
 
 func (h *Hub) failPendingForTargetLocked(userID uuid.UUID, deviceID, status, message string) {
 	for key, pending := range h.pending {
-		if pending.command.TargetDeviceID != deviceID || !strings.HasPrefix(key, userID.String()+":") {
+		if pending.command.TargetDeviceID != deviceID || key.userID != userID {
 			continue
 		}
 		pending.timer.Stop()
@@ -429,25 +442,20 @@ func (h *Hub) signalDevicesLocked(userID uuid.UUID) {
 	}
 }
 
-// recordCompletedLocked stores a finished command's result and prunes expired
-// entries in the same step. Pruning used to happen only in RouteCommand, so a
-// device that resolved or timed out commands but never routed new ones — a
-// receiver-only client, or the state after the last controller disconnects —
-// left expired entries in the map indefinitely.
-func (h *Hub) recordCompletedLocked(key string, result CommandResult) {
+// All completions share a TTL and are recorded under mu, so they expire
+// in insertion order. A key cannot be reused until its old result expires.
+func (h *Hub) recordCompletedLocked(key commandKey, result CommandResult) {
 	now := time.Now()
 	h.pruneCompletedLocked(now)
-	h.completed[key] = completedCommand{
-		result:    result,
-		expiresAt: now.Add(completedCommandTTL),
-	}
+	h.completed[key] = result
+	h.expirations = append(h.expirations, commandExpiry{key: key, expiresAt: now.Add(completedCommandTTL)})
 }
 
 func (h *Hub) pruneCompletedLocked(now time.Time) {
-	for key, completed := range h.completed {
-		if !completed.expiresAt.After(now) {
-			delete(h.completed, key)
-		}
+	for len(h.expirations) > 0 && !h.expirations[0].expiresAt.After(now) {
+		delete(h.completed, h.expirations[0].key)
+		h.expirations[0] = commandExpiry{}
+		h.expirations = h.expirations[1:]
 	}
 }
 
@@ -475,8 +483,4 @@ func signal(ch chan struct{}) {
 	case ch <- struct{}{}:
 	default:
 	}
-}
-
-func commandKey(userID uuid.UUID, commandID string) string {
-	return userID.String() + ":" + commandID
 }

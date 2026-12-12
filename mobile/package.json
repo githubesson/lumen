@@ -2,6 +2,11 @@
   "name": "music-library-mobile",
   "main": "index.js",
   "version": "1.0.0",
+  "expo": {
+    "install": {
+      "exclude": ["@shopify/flash-list@2.0.2"]
+    }
+  },
   "scripts": {
     "start": "npm run sync:core && expo start",
     "configure": "node ./scripts/configure-app.mjs",
@@ -25,7 +30,7 @@
     "@react-native-community/slider": "5.2.0",
     "@react-native-segmented-control/segmented-control": "2.5.7",
     "@sentry/react-native": "~7.11.0",
-    "@shopify/flash-list": "2.0.2",
+    "@shopify/flash-list": "2.3.3",
     "@shopify/react-native-skia": "2.6.2",
     "@tanstack/react-query": "^5.99.2",
     "@tanstack/react-query-persist-client": "^5.99.2",

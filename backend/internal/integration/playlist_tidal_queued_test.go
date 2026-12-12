@@ -128,4 +128,17 @@ func TestPlaylistTracksTIDALQueued(t *testing.T) {
 	if got, retry := queued(); got != 2 || retry != "" {
 		t.Fatalf("with the retry due = %d, %q; want 2 and no retry", got, retry)
 	}
+
+	// A manual quality check also wakes failed first downloads, even when
+	// there are no saved files in the playlist yet.
+	if _, err := pool.Exec(ctx, `UPDATE tidal_downloads SET next_attempt_at = NOW() + INTERVAL '1 hour' WHERE tidal_id = $1`, failed); err != nil {
+		t.Fatal(err)
+	}
+	if check, err := pls.CheckTIDALQuality(ctx, playlist.ID); err != nil || check.Total != 0 {
+		t.Fatalf("quality check = %+v, %v", check, err)
+	}
+	if got, retry := queued(); got != 2 || retry != "" {
+		t.Fatalf("after manual retry = %d, %q; want 2 and no retry", got, retry)
+	}
+
 }

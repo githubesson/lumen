@@ -464,6 +464,7 @@ export const playlists: Playlist[] = [
   },
   {
     id: "pl-sunday-coffee",
+    tidal_auto_download: true,
     owner_id: me.id,
     name: "Sunday Morning Coffee & Vinyl",
     description: "Warm, unhurried records. Jonas and Priya add to this one too.",

@@ -177,6 +177,9 @@ func (s *Scanner) scanPin(ctx context.Context, pin Pin, summary *ScanSummary) er
 		return fmt.Errorf("load artistgrid download history: %w", err)
 	}
 
+	// Share and list lookups go through the same SSRF-hardened client as the
+	// downloads: they hit hosts named by untrusted tracker URLs.
+	expander := &sourceurl.Expander{HTTP: s.downloadClient()}
 	records := data.Records()
 	for _, rec := range records {
 		if len(rec.URLs) == 0 {
@@ -184,16 +187,18 @@ func (s *Scanner) scanPin(ctx context.Context, pin Pin, summary *ScanSummary) er
 			continue
 		}
 		ctxMeta := BuildContext(data, pin, tab, rec)
-		sourceURLs := s.expandRecordURLs(ctx, rec.URLs)
-		for i, sourceURL := range sourceURLs {
-			sourceURL = strings.TrimSpace(sourceURL)
+		links := s.expandRecordURLs(ctx, expander, rec.URLs)
+		for i, link := range links {
+			sourceURL := strings.TrimSpace(link.URL)
 			if sourceURL == "" {
 				summary.NoURL++
 				continue
 			}
+			trackCtx := ctxMeta
+			trackCtx.OneOfMany = link.OneOfMany
 			summary.Seen++
 			fallback := downloadfile.SanitizeName(rec.ItemName)
-			if len(sourceURLs) > 1 {
+			if len(links) > 1 {
 				fallback = fmt.Sprintf("%s_%d", fallback, i+1)
 			}
 			metadata := recordMetadata(data, pin, tab, rec, ctxMeta)
@@ -211,8 +216,19 @@ func (s *Scanner) scanPin(ctx context.Context, pin Pin, summary *ScanSummary) er
 			if s.previousStillPresent(ctx, history, pin.ID, sourceURL, summary) {
 				continue
 			}
+			if link.Skip != "" {
+				summary.Skipped++
+				s.record(ctx, history, DownloadInput{
+					PinID:     pin.ID,
+					SourceURL: sourceURL,
+					Status:    StatusSkipped,
+					Error:     link.Skip,
+					Metadata:  metadata,
+				})
+				continue
+			}
 			status, resolvedURL, filePath, trackID, ingestInserted, err := s.downloadOne(
-				ctx, pin, destBase, rec, fallback, sourceURL, ctxMeta,
+				ctx, pin, destBase, rec, fallback, sourceURL, trackCtx,
 			)
 			if err != nil {
 				var skipErr downloadfile.SkipError
@@ -280,29 +296,27 @@ func (s *Scanner) scanPin(ctx context.Context, pin Pin, summary *ScanSummary) er
 }
 
 // expandRecordURLs resolves each tracker URL into the concrete download URLs
-// it represents. A lastshare share link fans out into one URL per audio file;
-// every other URL passes through unchanged. A lastshare link whose expansion
-// fails is kept as-is so the normal download path records it as a failure
-// (with the underlying reason logged here).
-func (s *Scanner) expandRecordURLs(ctx context.Context, urls []string) []string {
-	out := make([]string, 0, len(urls))
+// it represents. A lastshare share or pixeldrain list link fans out into one
+// URL per audio file, marked OneOfMany when there are several; every other
+// URL passes through unchanged. A link whose expansion fails is kept as-is so
+// the normal download path records it as a failure (with the underlying
+// reason logged here, since it can quote the host's response body).
+func (s *Scanner) expandRecordURLs(ctx context.Context, expander *sourceurl.Expander, urls []string) []sourceurl.Link {
+	out := make([]sourceurl.Link, 0, len(urls))
 	for _, raw := range urls {
 		raw = strings.TrimSpace(raw)
 		if raw == "" {
 			continue
 		}
-		// Resolve lastshare links through the same SSRF-hardened client the
-		// download uses — the resolution fetch hits a host derived from an
-		// untrusted tracker URL and must get the same IP-level blocking.
-		expanded, err := s.client().ExpandSourceURL(ctx, raw, s.downloadClient())
+		links, err := expander.Expand(ctx, raw)
 		if err != nil {
 			if s.Logger != nil {
 				s.Logger.Warn("artistgrid source url expansion failed", "url", raw, "err", err)
 			}
-			out = append(out, raw)
+			out = append(out, sourceurl.Link{URL: raw})
 			continue
 		}
-		out = append(out, expanded...)
+		out = append(out, links...)
 	}
 	return out
 }
@@ -318,8 +332,9 @@ func (s *Scanner) record(ctx context.Context, history map[string]Download, in Do
 	d := history[key]
 	d.PinID, d.SourceURL, d.ResolvedURL = in.PinID, key, in.ResolvedURL
 	d.Status, d.Error, d.Metadata = in.Status, in.Error, in.Metadata
-	if in.FilePath != "" {
-		d.FilePath = in.FilePath
+	if in.FilePath != "" && in.FilePath != d.FilePath {
+		// As in the store: the old file's track isn't the new one's.
+		d.FilePath, d.TrackID = in.FilePath, nil
 	}
 	if in.TrackID != nil {
 		d.TrackID = in.TrackID
@@ -338,11 +353,14 @@ func (s *Scanner) previousStillPresent(ctx context.Context, history map[string]D
 	}
 	switch prev.Status {
 	case StatusSkipped:
-		if downloadfile.SkipFinal(prev.Error, ingest.IsSupported) {
+		if downloadfile.SkipFinal(prev.Error, ingest.IsSupported) && !sourceurl.RecordOutdated(sourceURL, prev.ResolvedURL) {
 			summary.Skipped++
 			return true
 		}
 	case StatusDownloaded, StatusExisting:
+		if sourceurl.RecordOutdated(sourceURL, prev.ResolvedURL) {
+			return false
+		}
 		if pinscan.DownloadPresent(ctx, s.Store.db, prev.FilePath, prev.TrackID) {
 			if prev.TrackID == nil {
 				trackID, inserted := s.ingestPath(ctx, prev.FilePath, TrackContext{}, false)
@@ -391,7 +409,7 @@ func (s *Scanner) downloadOne(
 	for k, v := range artistGridHeaders() {
 		req.Header.Set(k, v)
 	}
-	resp, err := s.downloadClient().Do(req)
+	resp, err := sourceurl.Do(s.downloadClient(), req)
 	if err != nil {
 		return "", resolvedURL, "", nil, false, err
 	}
@@ -472,8 +490,9 @@ func (s *Scanner) applyTrackerMetadata(ctx context.Context, trackID uuid.UUID, t
 	if len(artists) == 0 && tc.Artist != "" {
 		artists = append(artists, tc.Artist)
 	}
-	patch := library.TrackPatch{
-		Title: &tc.Title,
+	patch := library.TrackPatch{}
+	if !tc.OneOfMany {
+		patch.Title = &tc.Title
 	}
 	if tc.Year > 0 {
 		patch.Year = &tc.Year
