@@ -153,26 +153,46 @@ pub fn artist_search_href(name: &str) -> String {
     format!("/library?view=artists&q={}", urlencoding::encode(name))
 }
 
-/// `trackArtistHref`: the page for one of a track's artists, by the name
-/// shown. A library track's artists (not its composers) have library pages;
-/// a TIDAL track's, or a name the detail doesn't list, open the artist
-/// search instead.
+/// `trackArtistHref`: match the clicked name in the track's credits.
+/// TIDAL's public artist IDs come from its own track details.
 fn open_artist(app: &mut App, track: &TrackListItem, name: &str, shown: Shown) {
     let activation = overtake(app);
-    if crate::core::track::is_tidal_track(track) {
-        return app.navigate_to(&artist_search_href(name));
-    }
     let Some(client) = app.client.clone() else { return };
-    let (id, name) = (track.id.clone(), name.to_string());
+    let tidal = crate::core::track::is_tidal_track(track);
+    let id = crate::api::search::search_entity_id(&track.id, track.source, track.source_id.as_deref());
+    let name = name.to_string();
     app.net.run(
-        move || crate::api::library::get_track(&client, &id),
-        move |app, detail| {
-            let Ok(detail) = detail else { return };
-            if current(app, activation, shown) {
-                app.navigate_to(&artist_href(&detail.artists, &name));
+        move || {
+            if tidal {
+                crate::api::tidal::get_tidal_track(&client, &id).map(|info| tidal_artist_href(&info.artists, &name))
+            } else {
+                crate::api::library::get_track(&client, &id).map(|detail| artist_href(&detail.artists, &name))
+            }
+        },
+        move |app, href| {
+            if let Ok(href) = href
+                && current(app, activation, shown)
+            {
+                app.navigate_to(&href);
             }
         },
     );
+}
+
+fn tidal_artist_href(artists: &[crate::api::tidal::TidalTrackArtist], name: &str) -> String {
+    let key = name.to_lowercase();
+    for artist in artists {
+        if let Some(id) = artist.id.as_deref().filter(|id| !id.is_empty())
+            && artist.name.trim().to_lowercase() == key
+        {
+            return format!(
+                "/library?view=artists&tidalArtist={}&artistName={}",
+                urlencoding::encode(id),
+                urlencoding::encode(&artist.name)
+            );
+        }
+    }
+    artist_search_href(name)
 }
 
 /// Where a library track's artist `name` goes, from its detail's artists.
@@ -250,6 +270,32 @@ mod tests {
         open_album_while(&mut app, &on("al4"), |_| false);
         while Net::drain(&mut app) {}
         assert_eq!(app.location().path, "/search");
+    }
+
+    #[test]
+    fn tidal_artists_open_their_own_page_when_credited_with_an_id() {
+        use crate::api::testing::{MockServer, Res};
+        let server = MockServer::start(vec![Res::json(r#"{"id":"500","artists":[
+            {"id":"11","name":"Bonez MC","role":"main"},
+            {"id":"22","name":"A & B","role":"featured"},
+            {"name":"Guest","role":"main"}
+        ]}"#)]);
+        let mut app = App::for_tests(Some(server.client()));
+        let song = TrackListItem {
+            id: "tidal:500".into(),
+            source: Some(crate::api::TrackSource::Tidal),
+            ..track(Some("Bonez MC, Guest, A & B"), None)
+        };
+        for (link, href) in [
+            ("artist:0", "/library?view=artists&tidalArtist=11&artistName=Bonez%20MC"),
+            ("artist:2", "/library?view=artists&tidalArtist=22&artistName=A%20%26%20B"),
+            ("artist:1", "/library?view=artists&q=Guest"),
+        ] {
+            open(&mut app, &song, link, on_page);
+            while crate::net::Net::drain(&mut app) {}
+            assert_eq!(app.location().href(), href);
+        }
+        assert_eq!(server.requests()[0].path, "/api/tidal/tracks/500");
     }
 
     #[test]

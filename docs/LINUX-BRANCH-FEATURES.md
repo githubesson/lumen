@@ -237,10 +237,10 @@ one cover per album, admin album covers and failure reporting.
 - Each **artist** opens that artist's page.
 - The **album** opens the album.
 
-TIDAL albums open their TIDAL page. A TIDAL artist, or a name the track's
-details don't list, opens an artist search instead. The bar only lists the
-track's main artist line, so featured artists may not appear there. Links
-are off in the mini player.
+TIDAL albums and artists open their TIDAL pages. The player looks up the
+clicked artist in the track's credits and falls back to artist search if
+the credits have no matching ID. The bar only lists the track's main artist
+line, so featured artists may not appear there. Links are off in the mini player.
 
 **Files:** `frontend/src/components/player/NowPlaying.tsx`,
 `frontend/src/lib/nowPlayingLinks.ts` (new),
