@@ -56,7 +56,9 @@ type Status struct {
 }
 
 const eligible = "t.source = 'local' AND t.library_visible AND t.deleted_at IS NULL"
-const identity = "a.track_id = t.id AND a.audio_sha256 = t.audio_sha256"
+
+// Transient timeouts count as pending in both the admin totals and the scan.
+const finished = "a.track_id = t.id AND a.audio_sha256 = t.audio_sha256 AND a.timeout_count NOT IN (1,2)"
 
 func (w *Worker) Status(ctx context.Context) (Status, error) {
 	status := Status{FFmpeg: ffsafe.HasFFmpeg(), SampleLimit: sampleLimit}
@@ -65,7 +67,7 @@ func (w *Worker) Status(ctx context.Context) (Status, error) {
         SELECT mode, sample_left, stats.* FROM audio_analysis_job CROSS JOIN (
             SELECT count(*), count(a.energy), count(a.error),
                    COALESCE(avg(a.elapsed_ms) FILTER (WHERE a.error IS NULL), 0)::float8
-            FROM tracks t LEFT JOIN audio_analysis a ON `+identity+`
+            FROM tracks t LEFT JOIN audio_analysis a ON `+finished+`
             WHERE `+eligible+`
         ) stats`).Scan(&status.Mode, &status.SampleLeft, &status.Total, &status.Completed, &status.Failed, &avgMs)
 	if status.Completed > 0 {
@@ -98,7 +100,7 @@ func (w *Worker) Control(ctx context.Context, action string) error {
             sample_left=0 WHERE mode IN ('sample','running')`
 	case "retry":
 		// Successful results stay cached. Retrying never enables analysis.
-		sql = "DELETE FROM audio_analysis WHERE error IS NOT NULL"
+		sql = "DELETE FROM audio_analysis WHERE error IS NOT NULL AND timeout_count NOT IN (1,2)"
 	default:
 		return ErrAction
 	}
@@ -161,7 +163,7 @@ func (w *Worker) step(ctx context.Context, after uuid.UUID) (uuid.UUID, time.Dur
 		w.mu.Unlock()
 		return uuid.Nil, idle, nil
 	}
-	work, cancel := context.WithTimeout(ctx, w.timeout)
+	work, cancel := context.WithCancel(ctx)
 	w.cancel = cancel
 	w.mu.Unlock()
 	defer func() {
@@ -171,7 +173,11 @@ func (w *Worker) step(ctx context.Context, after uuid.UUID) (uuid.UUID, time.Dur
 		w.mu.Unlock()
 	}()
 
-	job, err := w.claim(work)
+	// Keep the read deadline separate from the short result write. Both
+	// are canceled by Pause, and together fit inside the 30-second lease.
+	readCtx, stopReading := context.WithTimeout(work, w.timeout)
+	defer stopReading()
+	job, err := w.claim(readCtx)
 	if err != nil || job == nil {
 		if work.Err() != nil {
 			err = ctx.Err()
@@ -179,8 +185,8 @@ func (w *Worker) step(ctx context.Context, after uuid.UUID) (uuid.UUID, time.Dur
 		return uuid.Nil, idle, err
 	}
 	defer w.release(job.id)
-	roots := w.roots(work)
-	batch, err := w.candidates(work, after)
+	roots := w.roots(readCtx)
+	batch, err := w.candidates(readCtx, after)
 	if err != nil {
 		if work.Err() != nil {
 			err = ctx.Err()
@@ -188,25 +194,20 @@ func (w *Worker) step(ctx context.Context, after uuid.UUID) (uuid.UUID, time.Dur
 		return uuid.Nil, idle, err
 	}
 	for _, track := range batch {
-		start := time.Now()
-		f, decodeErr := w.read(work, roots, track)
-		if work.Err() != nil {
-			// Give up on a stalled file, not this whole pass. Its root's
-			// slot remains occupied until the blocked call actually returns.
-			if errors.Is(work.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
-				if job.mode == "sample" {
-					// A string of timeouts must not stretch a trial across
-					// the entire library. These tracks remain pending.
-					return uuid.Nil, idle, w.stopSample(ctx, job)
-				}
-				return track.ID, cooldown, nil
-			}
+		if readCtx.Err() != nil {
 			return uuid.Nil, idle, ctx.Err()
 		}
-		if errors.Is(decodeErr, errFileUnavailable) || errors.Is(decodeErr, context.DeadlineExceeded) || errors.Is(decodeErr, context.Canceled) {
+		start := time.Now()
+		f, decodeErr := w.read(readCtx, roots, track)
+		if work.Err() != nil {
+			return uuid.Nil, idle, ctx.Err()
+		}
+		if errors.Is(decodeErr, errFileUnavailable) || errors.Is(decodeErr, context.Canceled) {
 			continue
 		}
-		err = w.store(work, job, track, f, decodeErr, time.Since(start))
+		writeCtx, stopWriting := context.WithTimeout(work, 3*time.Second)
+		err = w.store(writeCtx, job, track, f, decodeErr, time.Since(start))
+		stopWriting()
 		if work.Err() != nil {
 			return uuid.Nil, idle, ctx.Err()
 		}
@@ -215,6 +216,9 @@ func (w *Worker) step(ctx context.Context, after uuid.UUID) (uuid.UUID, time.Dur
 		}
 		if err != nil {
 			return uuid.Nil, idle, err
+		}
+		if job.mode == "sample" && errors.Is(decodeErr, context.DeadlineExceeded) {
+			return uuid.Nil, idle, nil
 		}
 		return track.ID, cooldown, nil
 	}

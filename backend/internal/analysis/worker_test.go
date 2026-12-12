@@ -552,3 +552,40 @@ func TestTimedOutSampleEndsWithFileStillPending(t *testing.T) {
 		t.Fatalf("timed-out trial: %+v %v", s, err)
 	}
 }
+
+func TestRepeatedTimeoutsStopUntilRequeued(t *testing.T) {
+	pool, exec := analysisPool(t)
+	ctx := t.Context()
+	exec("UPDATE tracks SET library_visible=false WHERE title='analysis-test' AND file_path<>'1'")
+	w := testWorker(pool)
+	if err := w.Control(ctx, "enable"); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 3; i++ {
+		// The counter follows the recording across restarts.
+		w = testWorker(pool)
+		w.decode = func(context.Context, []string, candidate) (features, error) {
+			return features{}, context.DeadlineExceeded
+		}
+		if id, _, err := w.step(ctx, uuid.Nil); err != nil || id == uuid.Nil {
+			t.Fatalf("attempt %d: %v %v", i, id, err)
+		}
+		s, err := w.Status(ctx)
+		if err != nil || s.Completed != 0 || (s.Failed == 1) != (i == 3) {
+			t.Fatalf("attempt %d: %+v %v", i, s, err)
+		}
+	}
+	w = testWorker(pool)
+	if id, _, err := w.step(ctx, uuid.Nil); err != nil || id != uuid.Nil {
+		t.Fatalf("retried a terminal timeout: %s %v", id, err)
+	}
+	if err := w.Control(ctx, "retry"); err != nil {
+		t.Fatal(err)
+	}
+	if id, _, err := w.step(ctx, uuid.Nil); err != nil || id == uuid.Nil {
+		t.Fatalf("requeued file: %s %v", id, err)
+	}
+	if s, err := w.Status(ctx); err != nil || s.Completed != 1 || s.Failed != 0 {
+		t.Fatalf("requeued status: %+v %v", s, err)
+	}
+}
