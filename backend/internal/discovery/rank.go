@@ -140,9 +140,7 @@ func radio(songs []*song, seed *song, salt uint64, page int) selection {
 	return out
 }
 
-func home(songs []*song, viewer uuid.UUID, now time.Time) ([]selection, selection) {
-	today := now.UTC().Truncate(24 * time.Hour)
-	salt := key(viewer) ^ shuffle(uint64(today.Unix()))
+func affinities(songs []*song, today time.Time) (map[string]float64, map[string]float64) {
 	artists := make(map[string]float64)
 	genres := make(map[string]float64)
 	for _, s := range songs {
@@ -163,17 +161,19 @@ func home(songs []*song, viewer uuid.UUID, now time.Time) ([]selection, selectio
 			genres[s.genre] += weight
 		}
 	}
-	radar := releaseRadar(songs, artists, today)
+	return artists, genres
+}
+
+func dailyPicks(songs []*song, viewer uuid.UUID, today time.Time, artists, genres map[string]float64) [][]uuid.UUID {
+	salt := key(viewer) ^ shuffle(uint64(today.Unix()))
 	seeds := dailySeeds(songs, artists, genres, salt)
-	mixes := make([]selection, len(seeds))
+	mixes := make([][]uuid.UUID, len(seeds))
 	used := make(map[uuid.UUID]bool)
 	for _, seed := range seeds {
 		used[seed.id] = true
 	}
 	recent := today.AddDate(0, 0, -2)
 	for i, seed := range seeds {
-		n := strconv.Itoa(i + 1)
-		m := selection{id: "daily-" + n, title: "Daily Mix " + n}
 		list := make([]ranked, 0, len(songs))
 		for _, s := range songs {
 			if used[s.id] {
@@ -190,21 +190,39 @@ func home(songs []*song, viewer uuid.UUID, now time.Time) ([]selection, selectio
 		}
 		diversify(list)
 		selected := interleave(seed, list, min(pageSize, len(songs)/len(seeds)))
-		names := make([]string, 0, 3)
 		for _, s := range selected {
-			m.ids = append(m.ids, s.id)
+			mixes[i] = append(mixes[i], s.id)
 			used[s.id] = true
-			if len(names) < 3 && s.artist != "" && !slices.Contains(names, s.artist) {
-				names = append(names, s.artist)
+		}
+	}
+	return mixes
+}
+
+// Titles come from the original slot, even if a different mix has lost all
+// its tracks. Build the subtitle from current, accessible artist credits.
+func dailySelections(picks [][]uuid.UUID) []selection {
+	out := make([]selection, len(picks))
+	for i, ids := range picks {
+		n := strconv.Itoa(i + 1)
+		out[i] = selection{id: "daily-" + n, title: "Daily Mix " + n, ids: ids}
+	}
+	return out
+}
+
+func dailySubtitle(tracks []Track) string {
+	names := make([]string, 0, 3)
+	for _, t := range tracks {
+		if t.Artist != "" && !slices.Contains(names, t.Artist) {
+			names = append(names, t.Artist)
+			if len(names) == 3 {
+				break
 			}
 		}
-		m.subtitle = strings.Join(names, ", ")
-		if m.subtitle == "" {
-			m.subtitle = "From your library"
-		}
-		mixes[i] = m
 	}
-	return mixes, radar
+	if len(names) == 0 {
+		return "From your library"
+	}
+	return strings.Join(names, ", ")
 }
 
 // Choose a different artist for each mix. Favor a range of genres when

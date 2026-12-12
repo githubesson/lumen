@@ -73,7 +73,7 @@ func catalog(ctx context.Context, db *pgxpool.Pool, viewer, seed uuid.UUID) ([]*
 
 // Fetch display metadata for the chosen songs in one bounded query. Recheck
 // visibility in case the library changed between selection and playback.
-func tracks(ctx context.Context, db *pgxpool.Pool, viewer uuid.UUID, lists ...selection) (map[uuid.UUID]Track, error) {
+func tracks(ctx context.Context, db *pgxpool.Pool, viewer, seed uuid.UUID, lists ...selection) (map[uuid.UUID]Track, error) {
 	var ids []uuid.UUID
 	for _, list := range lists {
 		ids = append(ids, list.ids...)
@@ -93,7 +93,7 @@ func tracks(ctx context.Context, db *pgxpool.Pool, viewer uuid.UUID, lists ...se
 		  LEFT JOIN albums a ON a.id=t.album_id
 		  LEFT JOIN user_track_stats s ON s.user_id=$1 AND s.track_id=t.id
 		 WHERE t.id=ANY($2::uuid[]) AND t.deleted_at IS NULL AND (t.owner_id IS NULL OR t.owner_id=$1)
-		   AND (t.library_visible OR t.source='tidal')`, viewer, ids)
+		   AND (t.library_visible OR (t.source='tidal' AND (s.favorited OR s.play_count>0 OR t.id=$3)))`, viewer, ids, seed)
 	if err != nil {
 		return nil, err
 	}
@@ -123,14 +123,22 @@ func Home(ctx context.Context, db *pgxpool.Pool, viewer uuid.UUID, now time.Time
 	if err != nil {
 		return nil, Mix{}, err
 	}
-	daily, radar := home(songs, viewer, now)
-	byID, err := tracks(ctx, db, viewer, append(daily, radar)...)
+	today := now.UTC().Truncate(24 * time.Hour)
+	artists, genres := affinities(songs, today)
+	radar := releaseRadar(songs, artists, today)
+	picks, err := dailySnapshot(ctx, db, viewer, today, songs, artists, genres)
+	if err != nil {
+		return nil, Mix{}, err
+	}
+	daily := dailySelections(picks)
+	byID, err := tracks(ctx, db, viewer, uuid.Nil, append(daily, radar)...)
 	if err != nil {
 		return nil, Mix{}, err
 	}
 	out := make([]Mix, 0, len(daily))
 	for _, list := range daily {
 		if mix := list.mix(byID); len(mix.Tracks) > 0 {
+			mix.Subtitle = dailySubtitle(mix.Tracks)
 			out = append(out, mix)
 		}
 	}
@@ -180,7 +188,7 @@ func Radio(ctx context.Context, db *pgxpool.Pool, viewer uuid.UUID, input Seed, 
 		salt = key(uuid.NewSHA1(uuid.NameSpaceURL, []byte("tidal:"+input.TIDALID)))
 	}
 	list := radio(songs, seed, key(viewer)^salt, page)
-	byID, err := tracks(ctx, db, viewer, list, selection{ids: []uuid.UUID{id}})
+	byID, err := tracks(ctx, db, viewer, id, list, selection{ids: []uuid.UUID{id}})
 	if err != nil {
 		return Mix{}, err
 	}

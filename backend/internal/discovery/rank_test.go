@@ -23,6 +23,12 @@ func sample(n int) []*song {
 	return tracks
 }
 
+func home(songs []*song, viewer uuid.UUID, now time.Time) ([]selection, selection) {
+	today := now.UTC().Truncate(24 * time.Hour)
+	artists, genres := affinities(songs, today)
+	return dailySelections(dailyPicks(songs, viewer, today, artists, genres)), releaseRadar(songs, artists, today)
+}
+
 func TestDailyMixes(t *testing.T) {
 	day := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	songs := sample(160)
@@ -34,7 +40,7 @@ func TestDailyMixes(t *testing.T) {
 	}
 	seen := map[uuid.UUID]bool{}
 	for i, m := range mixes {
-		if m.id != fmt.Sprintf("daily-%d", i+1) || len(m.ids) != pageSize || m.subtitle == "" {
+		if m.id != fmt.Sprintf("daily-%d", i+1) || len(m.ids) != pageSize {
 			t.Fatalf("bad mix: %+v", m)
 		}
 		for _, id := range m.ids {
@@ -72,7 +78,7 @@ func TestDailyColdStart(t *testing.T) {
 			}
 			continue
 		}
-		if len(mixes) != 1 || len(mixes[0].ids) != min(pageSize, n) || mixes[0].subtitle == "" {
+		if len(mixes) != 1 || len(mixes[0].ids) != min(pageSize, n) {
 			t.Fatalf("size=%d: %v", n, mixes)
 		}
 	}
