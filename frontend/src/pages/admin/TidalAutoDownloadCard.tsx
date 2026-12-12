@@ -233,12 +233,14 @@ export function TidalAutoDownloadCard({ roots }: { roots: MusicRoot[] | null }) 
                   )}
                 </td>
                 <td data-label="Track">
-                  <div>{row.title || `TIDAL ${row.tidal_id}`}</div>
-                  {row.artist && (
-                    <div style={{ color: "var(--muted-foreground)", fontSize: 12 }}>
-                      {row.artist}
-                    </div>
-                  )}
+                  <div>
+                    <div>{row.title || `TIDAL ${row.tidal_id}`}</div>
+                    {row.artist && (
+                      <div style={{ color: "var(--muted-foreground)", fontSize: 12 }}>
+                        {row.artist}
+                      </div>
+                    )}
+                  </div>
                 </td>
                 <td data-label="File" className="font-mono" style={{ wordBreak: "break-all" }}>
                   {row.file_path || "-"}

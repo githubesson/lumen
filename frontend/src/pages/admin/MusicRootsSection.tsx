@@ -187,7 +187,7 @@ export function MusicRootsSection({
           </div>
         </div>
         <p className="admin-hint">
-          Lumen watches these folders for new music. Uploads go to the primary folder set by <code>MUSIC_PATH</code>.
+          Enabled folders are included in library scans. Uploads go to the primary folder set by <code>MUSIC_PATH</code>.
         </p>
         <div id="add-root" hidden={!showForm}>
           <form onSubmit={add} className="surface admin-add-folder">
@@ -234,7 +234,7 @@ export function MusicRootsSection({
             {roots?.length === 0 && (
               <tr>
                 <td colSpan={5} style={{ color: "var(--muted-foreground)" }}>
-                  No folders yet. Choose Add folder to start watching one.
+                  No folders yet. Choose Add folder to include one in your library.
                 </td>
               </tr>
             )}
@@ -252,7 +252,7 @@ export function MusicRootsSection({
                   <td data-label="Status">
                     <div className="row-name">
                       {r.exists && (r.primary || r.enabled) && (
-                        <span className="admin-watching">Watching</span>
+                        <span className="admin-enabled">Enabled</span>
                       )}
                       {!r.primary && !r.enabled && <span className="badge">Paused</span>}
                       {!r.exists && (
@@ -276,7 +276,7 @@ export function MusicRootsSection({
                           size="sm"
                           onClick={() => void toggle(r)}
                           aria-label={`${r.enabled ? "Pause" : "Resume"} ${r.path}`}
-                          title={r.enabled ? "Pause watching" : "Resume watching"}
+                          title={r.enabled ? "Pause folder scans" : "Resume folder scans"}
                         >
                           {r.enabled ? "Pause" : "Resume"}
                         </Button>
