@@ -208,7 +208,10 @@ export function useTidalDeviceLogin<Context = undefined>({
   };
 
   const clearError = () => setError(null);
-  const clearNotice = useCallback(() => setNotice(null), []);
+  const clearMessages = useCallback(() => {
+    setError(null);
+    setNotice(null);
+  }, []);
 
   return {
     flow,
@@ -220,6 +223,6 @@ export function useTidalDeviceLogin<Context = undefined>({
     reopen,
     unlink,
     clearError,
-    clearNotice,
+    clearMessages,
   };
 }
