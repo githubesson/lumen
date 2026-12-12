@@ -398,6 +398,44 @@ it("opens the album from the title and album, and each artist's page from their 
   expect(at).toBe("/library?view=artists&artist=a-nujabes");
 });
 
+it("opens the clicked TIDAL artist's page, including featured artists", async () => {
+  const { MemoryRouter, useLocation } = await import("react-router-dom");
+  const { api } = await import("../../core/src/api");
+  const song: TrackListItem = {
+    ...track, id: "tidal:500", source: "tidal", artist: "Bonez MC, RAF Camora, A & B",
+  };
+  const lookup = vi.spyOn(api, "getTidalTrack").mockResolvedValue({
+    id: "500",
+    artists: [
+      { id: "22", name: "RAF Camora", role: "main" },
+      { id: "11", name: "Bonez MC", role: "main" },
+      { id: "33", name: "A & B", role: "featured" },
+    ],
+    credits: [],
+  });
+  let at = "";
+  function Where() { at = useLocation().pathname + useLocation().search; return null; }
+  render(
+    <MemoryRouter>
+      <NowPlaying track={song} title={song.title} artist="ignored" />
+      <Where />
+    </MemoryRouter>,
+  );
+  expect(lookup).not.toHaveBeenCalled();
+  await act(async () => { screen.getByRole("link", { name: "Bonez MC" }).click(); });
+  expect(lookup).toHaveBeenCalledWith("500");
+  expect(at).toBe("/library?view=artists&tidalArtist=11&artistName=Bonez%20MC");
+  await act(async () => { screen.getByRole("link", { name: "RAF Camora" }).click(); });
+  expect(at).toBe("/library?view=artists&tidalArtist=22&artistName=RAF%20Camora");
+  await act(async () => { screen.getByRole("link", { name: "A & B" }).click(); });
+  expect(at).toBe("/library?view=artists&tidalArtist=33&artistName=A%20%26%20B");
+  // Older servers can return names without artist IDs.
+  lookup.mockResolvedValueOnce({ id: "500", artists: [{ name: "A & B", role: "featured" }], credits: [] });
+  await act(async () => { screen.getByRole("link", { name: "A & B" }).click(); });
+  expect(at).toBe("/library?view=artists&q=A%20%26%20B");
+  lookup.mockRestore();
+});
+
 it("drops a slow artist lookup that a later link click overtook", async () => {
   const { MemoryRouter, Routes, Route, useLocation } = await import("react-router-dom");
   const { api } = await import("../../core/src/api");
