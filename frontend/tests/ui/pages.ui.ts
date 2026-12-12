@@ -244,6 +244,7 @@ test("pending invites", async ({ page }, testInfo) => {
 test("admin library", async ({ page }, testInfo) => {
   await go(page, "/admin/library");
   await ready(page, page.getByText("/mnt/nas/uploads/lossless").first());
+  await expect(page.getByText("Enabled", { exact: true })).toHaveCount(2);
   await checkUI(page, testInfo);
 });
 
@@ -257,6 +258,24 @@ test("admin imports", async ({ page }, testInfo) => {
   await go(page, "/admin?section=imports");
   await ready(page, page.getByText("Velvet Meridian demos"));
   await checkUI(page, testInfo);
+});
+
+test("admin table details stay aligned with the value on narrow screens", async ({ page }) => {
+  const expectAligned = async (label: string, value: string, detail: string) => {
+    const cell = page.locator(`td[data-label="${label}"]`).filter({ hasText: detail });
+    const [first, second] = await Promise.all([value, detail].map(async (text) => {
+      const line = cell.getByText(text, { exact: true });
+      await expect(line).toBeVisible();
+      return line.evaluate((el) => el.getBoundingClientRect().left);
+    }));
+    expect(second).toBe(first);
+  };
+  await go(page, "/admin");
+  await press(page, "button", /Files that failed to import/);
+  await expectAligned("Error", "flac: invalid STREAMINFO block", "Failed 4 times");
+  await page.getByRole("navigation", { name: "Admin section" }).getByText("TIDAL").click();
+  await press(page, "button", /Recent downloads/);
+  await expectAligned("Track", "Night Ferry (Live From the Union Chapel, Islington)", "Saint Lucien & The Harbour Lights");
 });
 
 test("admin forms clear drafts on cancel", async ({ page }) => {

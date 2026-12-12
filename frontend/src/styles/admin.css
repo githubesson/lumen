@@ -75,14 +75,14 @@
 .admin-section-wrap .track-sub { font-size: 13px; }
 .admin-section-wrap .row-name { flex-wrap: wrap; }
 .admin-actions { align-items: center; }
-.admin-watching {
+.admin-enabled {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   color: var(--foreground);
   font-size: 13px;
 }
-.admin-watching::before {
+.admin-enabled::before {
   content: "";
   background: var(--success);
   width: 7px;

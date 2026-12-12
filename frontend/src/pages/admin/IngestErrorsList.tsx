@@ -73,10 +73,12 @@ export const IngestErrorsList = memo(function IngestErrorsList({
                   )}
                 </td>
                 <td data-label="Error">
-                  <div style={{ color: "var(--destructive)", fontSize: 12 }}>{e.error}</div>
-                  {e.attempts > 1 && (
-                    <div className="track-sub">Failed {e.attempts} times</div>
-                  )}
+                  <div>
+                    <div style={{ color: "var(--destructive)", fontSize: 12 }}>{e.error}</div>
+                    {e.attempts > 1 && (
+                      <div className="track-sub">Failed {e.attempts} times</div>
+                    )}
+                  </div>
                 </td>
                 <td data-label="Last tried" className="mono" style={{ whiteSpace: "nowrap" }}>
                   {formatLastTried(e.created_at)}
