@@ -200,11 +200,12 @@ impl Player {
     /// The target: reconciled with fresh presence, its settings with its
     /// heartbeats, its command results taken in.
     pub(super) fn poll_remote(&mut self) {
-        if self.session.connected
-            && self.session.devices_ready
+        if let Some(revision) = self.session.devices_revision()
+            && self.remote.devices_revision != Some(revision)
             && let Some(id) = self.remote.selected.as_ref().map(|d| d.device_id.as_str())
         {
-            // Looked up in place: copied only when it changed.
+            // A device can carry 50 tracks. Compare it once per snapshot.
+            self.remote.devices_revision = Some(revision);
             let update = match self.remote_device(id) {
                 Some(fresh) if Some(fresh) == self.remote.selected.as_ref() => None,
                 fresh => Some(fresh.cloned()),

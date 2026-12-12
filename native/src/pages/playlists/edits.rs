@@ -3,7 +3,7 @@
 //! rows the edit before it left.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
+use std::rc::Rc;
 
 use crate::api::{ApiResult, Client, PlaylistTrackEntry};
 use crate::app::App;
@@ -30,7 +30,6 @@ struct Job {
     id: String,
     epoch: u64,
     fallback: &'static str,
-    next: Arc<[PlaylistTrackEntry]>,
     run: Request,
 }
 
@@ -44,15 +43,23 @@ pub struct Mutations {
     by_mount: HashMap<u64, Counters>,
 }
 
-
-/// Show `next` at once and queue `run`; if an edit fails, the ones queued
-/// behind it (computed from rows that no longer match) are dropped and the
-/// page reloads once the queue drains.
 /// How many edits the visit `mount` has queued or running.
 pub(super) fn pending(app: &App, mount: u64) -> u32 {
     app.pages.playlists.mutations.by_mount.get(&mount).map_or(0, |c| c.pending)
 }
 
+/// Take the buffer back from the cache while editing. If another view
+/// still owns a snapshot, leave it intact and copy on this first edit only.
+/// The player and menus already hold their own immutable play order.
+fn take_rows(app: &mut App) -> Option<(String, Vec<PlaylistTrackEntry>)> {
+    let d = detail_mut(app)?;
+    let (id, rows) = (d.id.clone(), d.tracks.take()?);
+    app.pages.cache.remove(&format!("playlist:{id}"));
+    Some((id, Rc::unwrap_or_clone(rows)))
+}
+
+/// Show `next` at once and queue `run`. A failure invalidates later jobs
+/// that depend on the optimistic order and triggers a single reload.
 fn commit_tracks(
     app: &mut App,
     next: Vec<PlaylistTrackEntry>,
@@ -61,15 +68,14 @@ fn commit_tracks(
 ) {
     invalidate_loads(app);
     let Some(d) = detail_mut(app) else { return };
-    let next: Arc<[_]> = next.into();
-    d.set_tracks(Some(next.clone()));
+    d.set_tracks(Some(next.into()));
     let (mount, id, seq) = (d.mount, d.id.clone(), d.load_gen);
     let m = &mut app.pages.playlists.mutations;
     let c = m.by_mount.entry(mount).or_default();
     c.pending += 1;
     c.seq = seq;
     let epoch = c.epoch;
-    m.jobs.push_back(Job { mount, id, epoch, fallback, next, run: Box::new(run) });
+    m.jobs.push_back(Job { mount, id, epoch, fallback, run: Box::new(run) });
     write_cache(app);
     pump(app);
 }
@@ -83,28 +89,30 @@ fn pump(app: &mut App) {
     let c = m.by_mount.entry(job.mount).or_default();
     if job.epoch != c.epoch || c.error.is_some() {
         c.error.get_or_insert_with(|| job.fallback.to_string());
-        finish(app, job.mount, job.id, job.next);
+        finish(app, job.mount, job.id);
         return;
     }
-    let Some(client) = app.client.clone() else { return };
+    let Some(client) = app.client.as_ref().map(|c| c.for_session()) else { return };
     m.running = true;
-    let Job { mount, id, fallback, next, run, .. } = job;
+    let Job { mount, id, fallback, run, .. } = job;
     app.net.run(
         move || run(&client),
         move |app, result| {
             let m = &mut app.pages.playlists.mutations;
+            // A sign-out drops the old queue. Its callback must not unlock
+            // the next account's write or invalidate its cached playlist.
+            let Some(c) = m.by_mount.get_mut(&mount) else { return };
             m.running = false;
             if let Err(e) = result {
-                let c = m.by_mount.entry(mount).or_default();
                 c.epoch += 1;
                 c.error = Some(error_message(&e, fallback));
             }
-            finish(app, mount, id, next);
+            finish(app, mount, id);
         },
     );
 }
 
-fn finish(app: &mut App, mount: u64, id: String, next: Arc<[PlaylistTrackEntry]>) {
+fn finish(app: &mut App, mount: u64, id: String) {
     let m = &mut app.pages.playlists.mutations;
     let c = m.by_mount.entry(mount).or_default();
     c.pending = c.pending.saturating_sub(1);
@@ -114,13 +122,13 @@ fn finish(app: &mut App, mount: u64, id: String, next: Arc<[PlaylistTrackEntry]>
     }
     let failure = c.error.take();
     let edit_gen = c.seq;
+    m.by_mount.remove(&mount);
     if !on_screen(app, mount) {
         // Left the page: its cache holds the optimistic rows. After a
         // failure, drop it so a revisit doesn't paint an edit that failed.
         if failure.is_some() {
             app.pages.cache.remove(&format!("playlist:{id}"));
         }
-        app.pages.playlists.mutations.by_mount.remove(&mount);
         pump(app);
         return;
     }
@@ -149,7 +157,7 @@ fn finish(app: &mut App, mount: u64, id: String, next: Arc<[PlaylistTrackEntry]>
         return;
     }
     let seq = d.load_gen;
-    if let Some(client) = app.client.clone() {
+    if let Some(client) = app.client.as_ref().map(|c| c.for_session()) {
         let read_id = id.clone();
         app.net.run(
             move || crate::api::playlists::list_playlist_tracks_if_changed(&client, &read_id, None),
@@ -160,10 +168,8 @@ fn finish(app: &mut App, mount: u64, id: String, next: Arc<[PlaylistTrackEntry]>
                 if seq != d.load_gen || busy {
                     return;
                 }
-                d.etag = fresh.etag;
-                let rows = fresh.data.map_or(next, |x| d.snapshot_rows(x).into());
-                let cover = cover_for(&rows);
-                d.set_tracks(Some(rows));
+                d.apply_snapshot(fresh);
+                let cover = cover_for(d.rows());
                 d.error = None;
                 update_playlists(app, |list| {
                     if let Some(r) = list.iter_mut().find(|r| r.id == id) {
@@ -180,10 +186,8 @@ fn finish(app: &mut App, mount: u64, id: String, next: Arc<[PlaylistTrackEntry]>
 
 /// Remove the row at `position`.
 pub fn remove(app: &mut App, position: u32) {
-    let Some(d) = detail(app) else { return };
-    let Some(rows) = &d.tracks else { return };
+    let Some((id, rows)) = take_rows(app) else { return };
     let next = logic::remove_entry(rows, position);
-    let id = d.id.clone();
     commit_tracks(app, next, "Failed to remove track.", move |c| crate::api::playlists::remove_playlist_track(c, &id, position));
 }
 
@@ -191,12 +195,9 @@ pub fn remove(app: &mut App, position: u32) {
 /// saved order with nothing filtered out).
 pub fn reorder(app: &mut App, from: usize, to: usize) {
     let Some(d) = detail(app) else { return };
-    let Some(rows) = &d.tracks else { return };
-    if from == to {
-        return;
-    }
+    if from == to || from.max(to) >= d.rows().len() { return; }
+    let Some((id, rows)) = take_rows(app) else { return };
     let next = logic::move_entry(rows, from, to);
     let ids: Vec<String> = next.iter().map(|t| t.track_id.clone()).collect();
-    let id = d.id.clone();
     commit_tracks(app, next, "Failed to reorder tracks.", move |c| crate::api::playlists::reorder_playlist(c, &id, &ids));
 }

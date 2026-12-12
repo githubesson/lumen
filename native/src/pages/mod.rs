@@ -11,9 +11,12 @@ pub mod library;
 pub mod library_drill;
 #[cfg(test)]
 mod memory;
+#[cfg(test)]
+mod workloads;
 pub mod playlists;
 pub mod recent;
 pub mod replay;
+mod search_keys;
 pub mod share_preview;
 
 use rune::{Cx, El, col, text};

@@ -2,6 +2,47 @@
 //! delays, and the hover and press tracks hover styles and press scales animate.
 use super::*;
 
+// Lumen patch: the two interaction passes each frame need only the nodes
+// that registered these styles. Preserve tree order for ties and focus.
+// A focus pass can temporarily swap in an uncommitted tree, in which
+// case the original full scan is the only safe index.
+#[derive(Default)]
+pub(in crate::runtime) struct HoverIndex {
+    tracks: Vec<usize>,
+    alone: Vec<usize>,
+    shared: Vec<usize>,
+    listeners: bool,
+    pub(in crate::runtime) current: bool,
+    pub(in crate::runtime) drawn: bool,
+}
+
+impl HoverIndex {
+    pub(in crate::runtime) fn reset(&mut self) {
+        self.tracks.clear();
+        self.alone.clear();
+        self.shared.clear();
+        self.listeners = false;
+        self.current = true;
+        self.drawn = false;
+    }
+
+    pub(in crate::runtime) fn add(&mut self, i: usize, n: &Node) {
+        let handlers = n.handlers.get();
+        if n.vis.hover().a > 0.0 || n.vis_flags.hover_group() || n.vis.tracks_press() || handlers.is_some_and(|h| h.press_scale.is_some()) {
+            self.tracks.push(i);
+        }
+        if n.vis.hover_alone { self.alone.push(i); }
+        if n.vis.hover_share.is_some() { self.shared.push(i); }
+        self.listeners |= handlers.is_some_and(|h| h.on_hover_change.is_some());
+    }
+
+    #[inline]
+    fn indices(&self, list: &[usize], n: usize) -> impl Iterator<Item = usize> {
+        let current = self.current;
+        (0..if current { list.len() } else { n }).map(move |k| if current { list[k] } else { k })
+    }
+}
+
 /// Hover under a pointer that hasn't moved while layout carries content under it: a row
 /// expanding and the rows below sliding, a growth stack, a flight, a glide the app asked for.
 /// As on macOS, where tracking areas enter and exit as the mouse moves and re-sync once layout
@@ -139,7 +180,8 @@ impl RuntimeCore {
     /// None when no element tracks `on_hover_change` and none is waiting on a delay.
     fn within_next(&self) -> Option<Within> {
         if self.pointer.hover_within.is_empty() && self.pointer.hover_delays.is_empty()
-            && !self.hit.hits().iter().any(|(id, _)| self.tree.node_index.get(id).is_some_and(|&i| self.tree.nodes[i].handlers.get().is_some_and(|h| h.on_hover_change.is_some())))
+            && ((self.tree.hover.current && !self.tree.hover.listeners)
+                || !self.hit.hits().iter().any(|(id, _)| self.tree.node_index.get(id).is_some_and(|&i| self.tree.nodes[i].handlers.get().is_some_and(|h| h.on_hover_change.is_some()))))
         {
             return None;
         }
@@ -205,7 +247,8 @@ impl RuntimeCore {
             Some(flips) => flips.iter().any(held),
             None => {
                 let (captured, alone, shared) = (self.pointer.captured_path(), self.hovered_alone(), self.shared_hovered());
-                (0..self.tree.nodes.len()).filter_map(|i| self.hover_flip(i, captured, alone, &shared)).any(|f| held(&f))
+                let h = &self.tree.hover;
+                h.indices(&h.tracks, self.tree.nodes.len()).filter_map(|i| self.hover_flip(i, captured, alone, &shared)).any(|f| held(&f))
             }
         }
     }
@@ -278,7 +321,8 @@ impl RuntimeCore {
     /// hover.
     fn hovered_alone(&self) -> Option<usize> {
         let (x, y) = self.pointer.pos?;
-        (0..self.tree.nodes.len())
+        let h = &self.tree.hover;
+        h.indices(&h.alone, self.tree.nodes.len())
             .filter(|&i| self.tree.nodes[i].vis.hover_alone && !self.subtree_exiting(i) && self.allowed(i) && self.node_contains(i, x, y))
             .max_by_key(|&i| self.tree.nodes[i].path.len())
     }
@@ -293,7 +337,8 @@ impl RuntimeCore {
     /// The `hover_group_shared` keys of the elements under the pointer or holding keyboard focus.
     fn shared_hovered(&self) -> Vec<Rc<str>> {
         let (x, y) = self.pointer.pos.unwrap_or((f32::NAN, f32::NAN));
-        (0..self.tree.nodes.len())
+        let h = &self.tree.hover;
+        h.indices(&h.shared, self.tree.nodes.len())
             .filter_map(|i| {
                 let key = self.tree.nodes[i].vis.hover_share.as_ref()?;
                 (!self.subtree_exiting(i) && self.allowed(i) && (self.node_contains(i, x, y) || self.keyboard_within(i))).then(|| key.clone())
@@ -306,7 +351,7 @@ impl RuntimeCore {
     /// `shared`: the `hover_group_shared` keys the pointer is over.
     fn hover_flip(&self, i: usize, captured: Option<&str>, alone: Option<usize>, shared: &[Rc<str>]) -> Option<Flip> {
         let n = &self.tree.nodes[i];
-        if !(n.vis.hover().a > 0.0 || n.vis_flags.hover_group()) || self.subtree_exiting(i) { return None; }
+        if !(n.vis.hover().a > 0.0 || n.vis_flags.hover_group()) { return None; }
         let inside = self.pointer.pos.is_some_and(|(x, y)| self.node_contains(i, x, y))
             || n.vis.hover_share.as_ref().is_some_and(|k| shared.contains(k))
             || (n.vis_flags.hover_group() && self.keyboard_within(i));
@@ -317,14 +362,19 @@ impl RuntimeCore {
         // rect away from the pointer. A group stays hovered while a descendant holds the press.
         let shadowed = alone.is_some_and(|a| a != i && holds(&n.path, &self.tree.nodes[a].path));
         let on = allowed && (inside || held) && !shadowed && captured.is_none_or(|p| holds(&n.path, p));
+        // Lumen patch: outside paint, checking exit walks the ancestor chain. Only
+        // do it for a track that will actually reach the store. A custom animation
+        // can carry a velocity or completion token even when its target is unchanged.
+        let changed = self.scene.store().target(n.id, P_HOVER).unwrap_or(0.0) != on as u8 as f32;
+        let motion = n.hover_motion();
+        if (!changed && motion.is_none()) || self.subtree_exiting(i) { return None; }
         // Like a native sidebar or menu: the highlight lands with the pointer and fades
         // briefly as it leaves.
-        let anim = match n.hover_motion() {
+        let anim = match motion {
             Some((enter, exit)) => if on { enter } else { exit },
             None if on => Anim::INSTANT,
             None => rune_motion::Curve::tween(0.1, rune_motion::Easing::EASE_OUT).into(),
         };
-        let changed = self.scene.store().target(n.id, P_HOVER).unwrap_or(0.0) != on as u8 as f32;
         Some(Flip { i, id: n.id, on, anim, changed, now: !on && !allowed })
     }
 
@@ -334,7 +384,7 @@ impl RuntimeCore {
         // Hit tests read last frame's drawn rects and clips by index. When a commit moved the
         // indices (a commit's focus pass runs before the frame is built again), they belong to
         // other elements until the build re-evaluates from fresh geometry.
-        if !self.tree.nodes.iter().map(|n| n.id).eq(self.tree.built_ids.iter().copied()) {
+        if !self.tree.hover.drawn && !self.tree.nodes.iter().map(|n| n.id).eq(self.tree.built_ids.iter().copied()) {
             return false;
         }
         let mut changed = false;
@@ -342,25 +392,19 @@ impl RuntimeCore {
         let captured = self.pointer.captured_path();
         let alone = self.hovered_alone();
         let shared = self.shared_hovered();
-        for i in 0..self.tree.nodes.len() {
+        let index = &self.tree.hover;
+        for i in index.indices(&index.tracks, self.tree.nodes.len()) {
             let n = &self.tree.nodes[i];
             let press_scale = n.handlers.get().and_then(|h| h.press_scale);
-            if n.vis.hover().a <= 0.0 && !n.vis_flags.hover_group() && !n.vis.tracks_press() && press_scale.is_none() { continue; }
-            if self.subtree_exiting(i) { continue; }
             match self.hover_flip(i, captured, alone, &shared) {
                 Some(f) if f.changed => flips.push(f),
-                // Default hover animations inherit velocity and have no completion token.
-                // An unchanged target preserves its trajectory in the store already; avoid
-                // dirtying the scene node for that no-op. Custom animations may carry an
-                // explicit velocity, decay or token and must still reach the store.
-                Some(f) if n.hover_motion().is_some() => {
+                Some(f) => {
                     if !self.scene.store().has(f.id, P_HOVER) { self.scene.set(f.id, P_HOVER, 0.0); }
                     self.scene.animate(f.id, P_HOVER, f.on as u8 as f32, f.anim);
                 }
-                Some(_) => {}
                 None => {}
             }
-            if !n.vis.tracks_press() && press_scale.is_none() { continue; }
+            if (!n.vis.tracks_press() && press_scale.is_none()) || self.subtree_exiting(i) { continue; }
             let capture_inside = if self.pointer.secondary_held() {
                 self.pointer.pos.is_some_and(|(x, y)| self.node_contains(i, x, y))
             } else {

@@ -2,7 +2,7 @@
 //! A station belongs to the local queue. Navigating away keeps it playing,
 //! while a new selection (including a remote command) invalidates its replies.
 use std::collections::HashSet;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::api::{TrackListItem, discovery};
 use crate::app::App;
@@ -41,7 +41,7 @@ pub(super) struct Station {
 }
 
 impl Player {
-    pub fn play_radio(&mut self, track: &TrackListItem, tracks: Rc<Vec<TrackListItem>>, seed: &str, next_page: Option<u32>, station: Option<&str>) -> bool {
+    pub fn play_radio(&mut self, track: &TrackListItem, tracks: Arc<Vec<TrackListItem>>, seed: &str, next_page: Option<u32>, station: Option<&str>) -> bool {
         let radio = next_page.filter(|n| *n > 0).map(|next_page| Continuation { seed: seed.to_owned(), next_page, station: station.map(str::to_owned) });
         self.play(track, tracks, PlayOptions { shuffle: Some(false), radio })
     }
@@ -109,7 +109,7 @@ mod tests {
 
     fn start(app: &mut App, ids: &[&str]) {
         let tracks: Vec<_> = ids.iter().map(|id| track(id)).collect();
-        assert!(app.player.play_radio(&tracks[0], Rc::new(tracks.clone()), ids[0], Some(1), None));
+        assert!(app.player.play_radio(&tracks[0], Arc::new(tracks.clone()), ids[0], Some(1), None));
     }
 
     fn page() -> Res {

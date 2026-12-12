@@ -3,19 +3,24 @@
 //! paths are fetched, and the session cookie goes to the server alone, never
 //! along a redirect to another host.
 
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::api::Client;
+use crate::api::{Client, TrackListItem};
 use crate::app::App;
 
-/// `ExportTrackFileItem`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ExportItem {
-    /// An API path, `/api/tracks/<id>/stream?download=1`.
-    pub url: String,
-    pub filename: String,
+/// Keep only the fallback filename fields while the picker is open.
+/// The selection can change on screen while the user chooses a folder.
+pub struct ExportTrack {
+    id: String,
+    title: String,
+    artist: Option<String>,
+}
+
+impl ExportTrack {
+    pub fn new(id: &str, title: &str, artist: Option<&str>) -> Self {
+        Self { id: id.into(), title: title.into(), artist: artist.map(str::to_string) }
+    }
 }
 
 /// `ExportTrackFilesResult`.
@@ -34,45 +39,55 @@ pub struct ExportResult {
 const TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_REDIRECTS: usize = 5;
 
-/// Asks for a folder, then downloads `items` into it in the background;
-/// `done` gets the outcome on the UI thread.
+/// Ask for a folder before making any metadata or stream requests.
 pub fn export_track_files(
     app: &App,
     tx: &mut rune::Tx,
-    items: Vec<ExportItem>,
+    client: Client,
+    tracks: Vec<ExportTrack>,
     done: impl FnOnce(&mut App, ExportResult) + Send + 'static,
 ) {
-    let items: Vec<ExportItem> = items.into_iter().filter(|i| !i.url.trim().is_empty() && !i.filename.trim().is_empty()).collect();
-    let Some(client) = app.client.clone().filter(|_| !items.is_empty()) else {
-        let error = if items.is_empty() { "No files selected for export." } else { "Not connected to a server." };
-        app.net.sender().send(move |app| done(app, ExportResult { error: Some(error.into()), ..ExportResult::default() }));
+    if !client.session_active() {
+        app.net.sender().send(move |app| done(app, ExportResult { canceled: true, ..Default::default() }));
         return;
-    };
+    }
     let options = rune::FileDialogOptions { title: "Choose export folder".into(), ..Default::default() };
     tx.open_folder(options, move |app: &mut App, result, _tx| match result {
         Ok(Some(folder)) => {
-            app.net.run(move || export_into(&client, &folder, &items), done);
+            app.net.run(move || export_into(&client, &folder, tracks), done);
         }
         Ok(None) => done(app, ExportResult { canceled: true, ..ExportResult::default() }),
         Err(e) => done(app, ExportResult { error: Some(e.to_string()), ..ExportResult::default() }),
     });
 }
 
-/// Downloads every item into `folder` (blocking).
-pub fn export_into(client: &Client, folder: &Path, items: &[ExportItem]) -> ExportResult {
+/// Resolve one name at a time so the first file can start immediately.
+/// Keep the HTTP pool across files, checking credentials again at each hop.
+fn export_into(client: &Client, folder: &Path, tracks: Vec<ExportTrack>) -> ExportResult {
     let mut result = ExportResult { folder: Some(folder.to_path_buf()), ..ExportResult::default() };
+    let agent: ureq::Agent = crate::net::agent_config()
+        .max_redirects(0)
+        .timeout_global(Some(TIMEOUT))
+        .build()
+        .into();
     let cookie = client.cookie_header();
-    for item in items {
-        let outcome = export_url(client, &item.url).and_then(|url| {
-            let dest = unique_export_path(folder, &item.filename)?;
-            download_to_file(client, &url, &dest, cookie.as_deref())
+    for ExportTrack { id, title, artist } in tracks {
+        if !client.session_active() {
+            result.canceled = true;
+            return result;
+        }
+        let track = TrackListItem { id, title, artist, ..Default::default() };
+        let filename = crate::core::audio_format::prepare_track_download(client, &track).filename;
+        let path = crate::api::media::download_stream_path(&track.id);
+        let outcome = export_url(client, &path).and_then(|url| {
+            download_to_file(&agent, client, &url, folder, &sanitize_filename(&filename), cookie.as_deref())
         });
         match outcome {
             Ok(()) => result.saved += 1,
             Err(e) => {
                 result.failed += 1;
                 if result.errors.len() < 5 {
-                    result.errors.push(format!("{}: {e}", item.filename));
+                    result.errors.push(format!("{filename}: {e}"));
                 }
             }
         }
@@ -101,33 +116,17 @@ pub fn sanitize_filename(name: &str) -> String {
     if safe.is_empty() { "track".into() } else { safe }
 }
 
-/// `uniqueExportPath`: `name.ext`, else `name (1).ext`, `name (2).ext`…
-pub fn unique_export_path(folder: &Path, filename: &str) -> Result<PathBuf, String> {
-    let safe = sanitize_filename(filename);
-    let (stem, ext) = match safe.rfind('.') {
-        Some(i) if i > 0 => (&safe[..i], &safe[i..]),
-        _ => (safe.as_str(), ""),
-    };
-    let stem = if stem.is_empty() { "track" } else { stem };
-    for i in 0..10_000 {
-        let candidate = folder.join(if i == 0 { format!("{stem}{ext}") } else { format!("{stem} ({i}){ext}") });
-        if !candidate.exists() {
-            return Ok(candidate);
-        }
-    }
-    Err("Could not choose a unique filename".into())
-}
-
-/// `downloadToFile`: follows up to five redirects, sending the cookie only to
-/// the server, and writes `dest` fresh (never over a file that appeared meanwhile).
-fn download_to_file(client: &Client, url: &str, dest: &Path, cookie: Option<&str>) -> Result<(), String> {
-    let agent: ureq::Agent = crate::net::agent_config()
-        .max_redirects(0)
-        .timeout_global(Some(TIMEOUT))
-        .build()
-        .into();
+/// Follow up to five redirects, sending the cookie only to the API origin.
+fn download_to_file(
+    agent: &ureq::Agent, client: &Client, url: &str, folder: &Path, name: &str, cookie: Option<&str>,
+) -> Result<(), String> {
     let mut current = url::Url::parse(url).map_err(|e| e.to_string())?;
     for _ in 0..=MAX_REDIRECTS {
+        if !client.session_active() {
+            return Err("Session ended".into());
+        }
+        // Do not carry cookies set by previous responses between origins.
+        agent.cookie_jar_lock().clear();
         let mut request = agent.get(current.as_str()).header("Accept", "application/octet-stream,*/*");
         // Re-evaluated per hop: a redirect to another host never gets the session.
         if let Some(cookie) = cookie.filter(|_| client.is_api_origin(current.as_str())) {
@@ -147,20 +146,11 @@ fn download_to_file(client: &Client, url: &str, dest: &Path, cookie: Option<&str
         if !(200..300).contains(&status) {
             return Err(format!("HTTP {status}"));
         }
-        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(dest).map_err(|e| e.to_string())?;
-        let copied = (|| -> std::io::Result<()> {
-            let mut reader = response.body_mut().with_config().limit(u64::MAX).reader();
-            let mut buf = vec![0u8; 64 * 1024];
-            loop {
-                let n = reader.read(&mut buf)?;
-                if n == 0 {
-                    return file.flush();
-                }
-                file.write_all(&buf[..n])?;
-            }
-        })();
+        let (mut file, dest) = crate::core::downloads::create_numbered(folder, name).map_err(|e| e.to_string())?;
+        let copied = crate::api::client::copy_to_file(response.body_mut(), &mut file);
+        drop(file);
         return copied.map_err(|e| {
-            drop(std::fs::remove_file(dest));
+            let _ = std::fs::remove_file(dest);
             e.to_string()
         });
     }
@@ -170,6 +160,55 @@ fn download_to_file(client: &Client, url: &str, dest: &Path, cookie: Option<&str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::api::testing::{MockServer, Res, temp_path};
+
+    #[test]
+    fn resolves_each_name_just_before_download_and_preserves_existing_files() {
+        let server = MockServer::with_handler(|req| {
+            if req.path.ends_with("/stream?download=1") {
+                Res::new(200).body(&req.path)
+            } else {
+                Res::json(r#"{"id":"id","title":"Song","format":"flac"}"#)
+            }
+        });
+        let dir = temp_path("export-order");
+        std::fs::create_dir_all(&dir).unwrap();
+        let tracks = ["a", "b"].map(|id| ExportTrack { id: id.into(), title: "title".into(), artist: None });
+        let result = export_into(&server.client().for_session(), &dir, tracks.into());
+        assert_eq!((result.saved, result.failed), (2, 0), "{result:?}");
+        let paths: Vec<_> = server.requests().into_iter().map(|r| r.path).collect();
+        assert_eq!(paths, ["/api/tracks/a", "/api/tracks/a/stream?download=1", "/api/tracks/b", "/api/tracks/b/stream?download=1"]);
+        assert_eq!(std::fs::read_to_string(dir.join("Song.flac")).unwrap(), paths[1]);
+        assert_eq!(std::fs::read_to_string(dir.join("Song (1).flac")).unwrap(), paths[3]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn switching_accounts_while_choosing_a_folder_stops_the_export() {
+        let server = MockServer::start(vec![]);
+        let client = server.client();
+        let bound = client.for_session();
+        client.advance_auth_generation();
+        let tracks = vec![ExportTrack { id: "a".into(), title: "title".into(), artist: None }];
+        let result = export_into(&bound, &temp_path("canceled-export"), tracks);
+        assert!(result.canceled);
+        assert!(server.requests().is_empty());
+    }
+
+    #[test]
+    fn a_redirect_gets_no_api_cookie() {
+        let files = MockServer::start(vec![Res::new(200).body("music")]);
+        let api = MockServer::start(vec![Res::new(302).header("Location", &format!("{}/music", files.base()))]);
+        let agent: ureq::Agent = crate::net::agent_config().max_redirects(0).build().into();
+        let dir = temp_path("export-redirect");
+        std::fs::create_dir_all(&dir).unwrap();
+        download_to_file(&agent, &api.client(), api.base(), &dir, "out", Some("session=test")).unwrap();
+        assert_eq!(api.requests()[0].header("cookie").as_deref(), Some("session=test"));
+        assert_eq!(files.requests()[0].header("cookie"), None);
+        assert_eq!(std::fs::read(dir.join("out")).unwrap(), b"music");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn makes_filenames_safe() {
@@ -184,11 +223,11 @@ mod tests {
     fn picks_a_name_no_file_has() {
         let dir = std::env::temp_dir().join(format!("lumen-export-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let first = unique_export_path(&dir, "Song.flac").unwrap();
+        let (_, first) = crate::core::downloads::create_numbered(&dir, "Song.flac").unwrap();
         assert_eq!(first.file_name().unwrap(), "Song.flac");
         std::fs::write(&first, b"x").unwrap();
-        assert_eq!(unique_export_path(&dir, "Song.flac").unwrap().file_name().unwrap(), "Song (1).flac");
-        assert_eq!(unique_export_path(&dir, "noext").unwrap().file_name().unwrap(), "noext");
+        assert_eq!(crate::core::downloads::create_numbered(&dir, "Song.flac").unwrap().1.file_name().unwrap(), "Song (1).flac");
+        assert_eq!(crate::core::downloads::create_numbered(&dir, "noext").unwrap().1.file_name().unwrap(), "noext");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

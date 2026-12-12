@@ -6,7 +6,7 @@
 //! texture that keeps its pixels between frames. Each frame compares its instances with the last
 //! frame's, keeping their order. The screen areas of what was added, removed or changed, and of
 //! images whose atlas texels changed, are the damage: up to `MAX_RECTS` rectangles, each cleared
-//! with `BlendState` = replace and redrawn under a scissor with all instances in order. The
+//! with `BlendState` = replace and redrawn under a scissor in paint order. The
 //! canvas is then copied to the drawable.
 //!
 //! A pixel outside the damage is covered by the same instances in the same order as last frame,
@@ -134,13 +134,15 @@ fn to_screen(mut e: Edges, chain: &[Scope]) -> Edges {
     e
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Placement { Root, Layer, Cached }
+
 /// Where each instance lands on screen, and what each layer and backdrop blur covers.
 struct Analysis {
     screen: Vec<Option<Edges>>,
     /// A marker's whole scope on screen.
     scope: Vec<Option<Edges>>,
-    /// In a cached subtree, whose pixels may not follow its instances.
-    cached: Vec<bool>,
+    placement: Vec<Placement>,
     /// What each backdrop blur samples and draws.
     blurs: Vec<Edges>,
     effects: bool,
@@ -148,7 +150,7 @@ struct Analysis {
 
 fn analyse(list: &[Instance]) -> Analysis {
     let n = list.len();
-    let mut a = Analysis { screen: Vec::with_capacity(n), scope: vec![None; n], cached: vec![false; n], blurs: Vec::new(), effects: false };
+    let mut a = Analysis { screen: Vec::with_capacity(n), scope: vec![None; n], placement: Vec::with_capacity(n), blurs: Vec::new(), effects: false };
     let mut chain: Vec<Scope> = Vec::new();
     for (k, i) in list.iter().enumerate() {
         let kind = i.params[1];
@@ -160,7 +162,9 @@ fn analyse(list: &[Instance]) -> Analysis {
                 cached: i.params[3] == 1.0,
             });
         }
-        a.cached[k] = chain.iter().any(|s| s.cached);
+        a.placement.push(if chain.is_empty() { Placement::Root }
+            else if chain.iter().any(|s| s.cached) { Placement::Cached }
+            else { Placement::Layer });
         a.effects |= kind == KIND_EFFECT;
         let e = local_extent(i).map(|e| to_screen(e, &chain));
         if kind == KIND_BACKDROP_BLUR && let Some(e) = e {
@@ -177,6 +181,32 @@ fn analyse(list: &[Instance]) -> Analysis {
         }
     }
     a
+}
+
+impl Analysis {
+    /// Scissors stop fragment work but still run the vertex shader on every
+    /// quad. Skip long runs of unrelated instances, keeping short gaps in
+    /// the draw call. Never cut through a layer or a backdrop dependency.
+    fn draw_ranges(&self, rect: [u32; 4], mut draw: impl FnMut(std::ops::Range<u32>)) {
+        const GAP: usize = 32;
+        let n = self.screen.len();
+        if n < GAP || !self.blurs.is_empty() {
+            draw(0..n as u32);
+            return;
+        }
+        let [x0, y0, x1, y1] = rect.map(|v| v as f32);
+        let (mut start, mut end) = (0, 0);
+        for (i, (&place, &bounds)) in self.placement.iter().zip(&self.screen).enumerate() {
+            if place == Placement::Root && let Some([l, t, r, b]) = bounds
+                && (r <= x0 || b <= y0 || l >= x1 || t >= y1) { continue; }
+            if i - end >= GAP {
+                if start < end { draw(start as u32..end as u32); }
+                start = i;
+            }
+            end = i + 1;
+        }
+        if start < end { draw(start as u32..end as u32); }
+    }
 }
 
 fn same(a: &Instance, b: &Instance) -> bool {
@@ -267,7 +297,7 @@ fn change_with(prev: &[Instance], pa: &Analysis, cur: &[Instance], ca: &Analysis
     let mut damage: Vec<Edges> = Vec::new();
     for (a, changed) in [(pa, &gone), (ca, &new)] {
         for &k in changed {
-            if a.cached[k] { return Change::Whole(Whole::Opaque); }
+            if a.placement[k] == Placement::Cached { return Change::Whole(Whole::Opaque); }
             damage.extend(a.screen[k]);
             damage.extend(a.scope[k]);
         }
@@ -278,7 +308,7 @@ fn change_with(prev: &[Instance], pa: &Analysis, cur: &[Instance], ca: &Analysis
             if i.params[1] != KIND_IMAGE { continue; }
             let (page, y0, y1) = (i.params[0] as usize, i.uv[1].floor() - 1.0, (i.uv[1] + i.uv[3]).ceil() + 1.0);
             if dirty.iter().any(|&(p, a, b)| p == page && (a as f32) < y1 && (b as f32) > y0) {
-                if ca.cached[k] { return Change::Whole(Whole::Opaque); }
+                if ca.placement[k] == Placement::Cached { return Change::Whole(Whole::Opaque); }
                 damage.extend(ca.screen[k]);
             }
         }
@@ -347,16 +377,23 @@ pub(crate) struct Partial {
     key: Option<Key>,
 }
 
+// Lumen patch: a swap chain can hand us different pixels every frame. A
+// private offscreen or alpha surface already keeps them, so use it in place.
+pub(crate) enum Target<'a> {
+    Drawable(&'a wgpu::TextureView),
+    Persistent(&'a wgpu::TextureView),
+}
+
 struct Canvas {
-    texture: wgpu::Texture,
     view: wgpu::TextureView,
+    persistent: bool,
     format: wgpu::TextureFormat,
     size: (u32, u32),
     clear: wgpu::RenderPipeline,
     clear_color: wgpu::Buffer,
     clear_bind: wgpu::BindGroup,
-    blit: wgpu::RenderPipeline,
-    blit_layout: wgpu::BindGroupLayout,
+    blit: Option<(wgpu::RenderPipeline, wgpu::BindGroupLayout)>,
+    blit_bind: std::cell::OnceCell<wgpu::BindGroup>,
 }
 
 /// What `Partial::draw` needs of the frame.
@@ -374,6 +411,22 @@ pub(crate) struct Frame<'a> {
     pub image_dirty: &'a [(usize, u32, u32)],
 }
 
+impl<'a> Frame<'a> {
+    /// Both hosts must invalidate for the same changes to GPU resources.
+    pub(crate) fn new(rt: &'a crate::runtime::RuntimeCore, image_dirty: &'a [(usize, u32, u32)], swap: u64) -> Self {
+        Self {
+            instances: &rt.instances,
+            clear: rt.clear_color(),
+            srgb: rt.srgb_blend(),
+            scale: rt.env.scale,
+            glyph_resets: rt.text.atlas.resets(),
+            swap,
+            outside: !rt.surfaces.is_empty() || !rt.paint.materials().is_empty(),
+            image_dirty,
+        }
+    }
+}
+
 impl Partial {
     /// Forgets the canvas's pixels: the next frame draws whole.
     pub(crate) fn invalidate(&mut self) {
@@ -381,12 +434,12 @@ impl Partial {
     }
 
     /// Draws the frame `renderer` prepared into the canvas, whole or only where it changed, and
-    /// copies it to `target` (`target_texture`'s view, when the canvas can be copied to it).
+    /// copies it to `target` when the target is a drawable.
     /// Returns `Some(change)` when this frame used the canvas, or `None` when the caller should
     /// draw it as before.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn draw(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, renderer: &Renderer, encoder: &mut wgpu::CommandEncoder,
-        target: &wgpu::TextureView, target_texture: Option<&wgpu::Texture>, format: wgpu::TextureFormat, size: (u32, u32), f: Frame<'_>) -> Option<Change> {
+        target: Target<'_>, format: wgpu::TextureFormat, size: (u32, u32), f: Frame<'_>) -> Option<Change> {
         // Effect slots draw what a compositor hook paints; backdrop blurs are followed below.
         let effects = renderer.effects.iter().any(|(_, i)| i.params[1] != KIND_BACKDROP_BLUR);
         let usable = mode() != Mode::Off && !f.outside && renderer.springs.is_none() && !effects && size.0 > 0 && size.1 > 0;
@@ -396,15 +449,16 @@ impl Partial {
             self.prev_analysis = None;
             return None;
         }
+        let persistent = match target { Target::Persistent(view) => Some(view), Target::Drawable(_) => None };
         match self.canvas.as_mut() {
-            Some(c) if c.format == format => {
-                if c.size != size {
-                    c.resize(device, size);
+            Some(c) if c.format == format && c.persistent == persistent.is_some() => {
+                if c.size != size || persistent.is_some_and(|view| view != &c.view) {
+                    c.resize(device, size, persistent);
                     self.key = None;
                 }
             }
             _ => {
-                self.canvas = Some(Canvas::new(device, format, size));
+                self.canvas = Some(Canvas::new(device, format, size, persistent));
                 self.key = None;
             }
         }
@@ -433,11 +487,14 @@ impl Partial {
         if mode() == Mode::Stats { stats(&change, size); }
         let canvas = self.canvas.as_ref().unwrap();
         match &change {
-            Change::Same => {}
+            Change::Same => {
+                if mode() == Mode::Verify { canvas.verify(device, queue, renderer, encoder, f.clear, &[]); }
+            }
             Change::Whole(_) => renderer.draw(encoder, &canvas.view, f.clear),
             Change::Rects(rects) => {
                 queue.write_buffer(&canvas.clear_color, 0, bytemuck::cast_slice(&f.clear));
-                renderer.draw_damaged(encoder, &canvas.view, rects, [size.0, size.1], &mut |pass| {
+                let analysis = next_analysis.as_ref().expect("damage is computed from this frame's geometry");
+                renderer.draw_damaged(encoder, &canvas.view, rects, analysis, [size.0, size.1], &mut |pass| {
                     pass.set_pipeline(&canvas.clear);
                     pass.set_bind_group(0, &canvas.clear_bind, &[]);
                     pass.draw(0..3, 0..1);
@@ -445,7 +502,7 @@ impl Partial {
                 if mode() == Mode::Verify { canvas.verify(device, queue, renderer, encoder, f.clear, rects); }
             }
         }
-        canvas.copy_to(device, encoder, target, target_texture);
+        if let Target::Drawable(view) = target { canvas.copy_to(device, encoder, view); }
         if !unchanged_instances {
             self.prev.clear();
             self.prev.extend_from_slice(f.instances);
@@ -472,15 +529,14 @@ impl Canvas {
         (texture, view)
     }
 
-    fn resize(&mut self, device: &wgpu::Device, size: (u32, u32)) {
-        let (texture, view) = Self::make_texture(device, self.format, size);
-        self.texture = texture;
-        self.view = view;
+    fn resize(&mut self, device: &wgpu::Device, size: (u32, u32), persistent: Option<&wgpu::TextureView>) {
+        self.view = persistent.cloned().unwrap_or_else(|| Self::make_texture(device, self.format, size).1);
+        self.blit_bind.take();
         self.size = size;
     }
 
-    fn new(device: &wgpu::Device, format: wgpu::TextureFormat, size: (u32, u32)) -> Canvas {
-        let (texture, view) = Self::make_texture(device, format, size);
+    fn new(device: &wgpu::Device, format: wgpu::TextureFormat, size: (u32, u32), persistent: Option<&wgpu::TextureView>) -> Canvas {
+        let view = persistent.cloned().unwrap_or_else(|| Self::make_texture(device, format, size).1);
         let fullscreen = "@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
             let p = array(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
             return vec4(p[i], 0.0, 1.0);
@@ -538,25 +594,28 @@ impl Canvas {
         });
         Canvas {
             clear: pipeline(&clear_layout, "clear"),
-            blit: pipeline(&blit_layout, "blit"),
-            texture, view, format, size, clear_color, clear_bind, blit_layout,
+            blit: persistent.is_none().then(|| (pipeline(&blit_layout, "blit"), blit_layout)),
+            blit_bind: std::cell::OnceCell::new(),
+            persistent: persistent.is_some(), view, format, size, clear_color, clear_bind,
         }
     }
 
     /// The canvas onto the drawable: a texture copy when its texture takes one, else a draw.
-    fn copy_to(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, texture: Option<&wgpu::Texture>) {
+    fn copy_to(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView) {
         // A copy takes the bytes as they are: formats may differ only in their sRGB view.
-        if let Some(t) = texture.filter(|t| t.usage().contains(wgpu::TextureUsages::COPY_DST)
+        let t = target.texture();
+        if t.usage().contains(wgpu::TextureUsages::COPY_DST)
             && t.format().remove_srgb_suffix() == self.format.remove_srgb_suffix()
-            && (t.width(), t.height()) == self.size) {
+            && (t.width(), t.height()) == self.size {
             let extent = wgpu::Extent3d { width: self.size.0, height: self.size.1, depth_or_array_layers: 1 };
-            encoder.copy_texture_to_texture(self.texture.as_image_copy(), t.as_image_copy(), extent);
+            encoder.copy_texture_to_texture(self.view.texture().as_image_copy(), t.as_image_copy(), extent);
             return;
         }
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("partial blit"), layout: &self.blit_layout,
+        let (blit, layout) = self.blit.as_ref().expect("only drawables need blits");
+        let bind = self.blit_bind.get_or_init(|| device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("partial blit"), layout,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&self.view) }],
-        });
+        }));
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("partial blit"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -565,8 +624,8 @@ impl Canvas {
             })],
             depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
         });
-        pass.set_pipeline(&self.blit);
-        pass.set_bind_group(0, &bind, &[]);
+        pass.set_pipeline(blit);
+        pass.set_bind_group(0, bind, &[]);
         pass.draw(0..3, 0..1);
     }
 
@@ -586,7 +645,7 @@ impl Canvas {
             }, wgpu::Extent3d { width: self.size.0, height: self.size.1, depth_or_array_layers: 1 });
             buf
         };
-        let (a, b) = (read(&self.texture, encoder), read(&whole_texture, encoder));
+        let (a, b) = (read(self.view.texture(), encoder), read(&whole_texture, encoder));
         // The frame's encoder submits later; read after a submission of this one's work.
         let taken = std::mem::replace(encoder, device.create_command_encoder(&Default::default()));
         renderer.submit(queue, taken);
@@ -623,7 +682,7 @@ impl Renderer {
     /// needs the pass owned; `change` folds damage into a single rectangle whenever any merged
     /// rectangle reaches a blur, and multi-rect passes otherwise rely on `Renderer::draw_backdrop_blur`
     /// returning early when the active scissor misses the blur.
-    pub(crate) fn draw_damaged(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, rects: &[[u32; 4]], size: [u32; 2],
+    fn draw_damaged(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, rects: &[[u32; 4]], analysis: &Analysis, size: [u32; 2],
         clear: &mut dyn FnMut(&mut wgpu::RenderPass<'_>)) {
         self.encode_layers_timed(encoder, None, &mut |_, _| {});
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -657,7 +716,9 @@ impl Renderer {
             if self.count == 0 { continue; }
             let mut active = pass::ActivePass::borrowed(&mut pass).bounded(b);
             active.set_scissor(None, size);
-            self.draw_layer_range(&mut active, self.format, 0..self.count, None, &mut |_, _| {});
+            analysis.draw_ranges(*rect, |range| {
+                self.draw_layer_range(&mut active, self.format, range, None, &mut |_, _| {});
+            });
         }
     }
 }
@@ -699,6 +760,27 @@ mod tests {
 
     fn rect(x: f32, y: f32, w: f32, h: f32) -> Instance {
         Instance { rect: [x, y, w, h], clip: NO_CLIP, fill: [1.0; 4], ..bytemuck::Zeroable::zeroed() }
+    }
+
+    #[test]
+    fn damage_skips_unrelated_batches_in_order_but_never_splits_a_layer() {
+        let outside = rect(350.0, 350.0, 12.0, 12.0);
+        let inside = rect(18.0, 18.0, 2.0, 2.0);
+        let mut list = vec![outside; 400];
+        list[80] = inside;
+        list[88] = inside;
+        list[160].params[1] = KIND_LAYER;
+        list[240].params[1] = KIND_LAYER_END;
+        list[330] = inside;
+        let ranges = |list: &[Instance]| {
+            let mut out = Vec::new();
+            analyse(list).draw_ranges([10, 10, 32, 32], |r| out.push(r));
+            out
+        };
+        assert_eq!(ranges(&list), vec![80..89, 160..241, 330..331]);
+        list[385].params[1] = KIND_BACKDROP_BLUR;
+        assert_eq!(ranges(&list), vec![0..400]);
+        assert!(ranges(&vec![outside; 100]).is_empty());
     }
 
     #[test]

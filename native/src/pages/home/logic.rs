@@ -12,7 +12,6 @@ pub use crate::api::error_message;
 pub use crate::core::entity_target::{EntityTarget, replay_album_target};
 pub use crate::core::replay::figures::{ReplayCalendar, TopArtistAction, activity_series, genre_shares, plays_by_id};
 pub use crate::core::replay::period::{Period, ReplayRange};
-pub use crate::core::track::playable_tracks;
 pub use crate::format::{group_thousands as locale_int, pluralize, pluralize_grouped as pluralize_locale};
 
 /// `buildPeriodOptions`: the evergreen windows first, then any past years

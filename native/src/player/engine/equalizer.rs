@@ -391,6 +391,20 @@ impl Equalizer {
             }
             return;
         }
+        // A stereo frame shares the coefficients and band indices, but
+        // the two filter histories are independent. Advance them together.
+        if let [left, right] = &mut self.history[..] {
+            for frame in rest.as_chunks_mut::<2>().0 {
+                let [mut l, mut r] = frame.map(f64::from);
+                for &b in active {
+                    let coeff = self.coeff[b];
+                    l = left[b].sample(l, coeff);
+                    r = right[b].sample(r, coeff);
+                }
+                *frame = [(l * gain) as f32, (r * gain) as f32];
+            }
+            return;
+        }
         for frame in rest.chunks_exact_mut(ch) {
             for (sample, history) in frame.iter_mut().zip(&mut self.history) {
                 let mut x = *sample as f64;

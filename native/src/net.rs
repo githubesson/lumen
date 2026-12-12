@@ -7,7 +7,7 @@
 //! on the calling thread, so a scene can load its data before the first
 //! frame and snapshots are deterministic.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -49,36 +49,54 @@ impl LateWaker {
     }
 }
 
-/// A fixed pool of worker threads.
+/// Grow up to the configured parallelism only as requests overlap.
+/// The Welcome screen and synchronous headless scenes need no workers.
 #[derive(Clone)]
 pub struct Pool {
     tx: Sender<Job>,
+    workers: Arc<Workers>,
+}
+
+struct Workers {
+    name: &'static str,
+    limit: usize,
+    rx: Mutex<Receiver<Job>>,
+    pending: AtomicUsize,
+    started: AtomicUsize,
 }
 
 impl Pool {
-    pub fn new(name: &str, workers: usize) -> Pool {
-        let (tx, rx) = channel::<Job>();
-        let rx = Arc::new(Mutex::new(rx));
-        for i in 0..workers {
-            let rx = rx.clone();
-            std::thread::Builder::new()
-                .name(format!("{name}-{i}"))
-                .spawn(move || {
-                    loop {
-                        let job = { rx.lock().unwrap().recv() };
-                        match job {
-                            Ok(job) => job(),
-                            Err(_) => break,
-                        }
-                    }
-                })
-                .expect("spawn worker");
-        }
-        Pool { tx }
+    pub fn new(name: &'static str, limit: usize) -> Pool {
+        let (tx, rx) = channel();
+        let workers = Arc::new(Workers {
+            name, limit, rx: Mutex::new(rx), pending: AtomicUsize::new(0), started: AtomicUsize::new(0),
+        });
+        Pool { tx, workers }
     }
 
     pub fn spawn(&self, job: impl FnOnce() + Send + 'static) {
-        let _ = self.tx.send(Box::new(job));
+        let workers = &self.workers;
+        let pending = workers.pending.fetch_add(1, Ordering::Relaxed) + 1;
+        // These counters size the pool only. The channel synchronizes the
+        // jobs themselves, and disconnects once the last Pool is dropped.
+        self.tx.send(Box::new(job)).expect("pool holds a receiver");
+        let target = pending.min(workers.limit);
+        let Ok(i) = workers.started.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < target).then_some(n + 1)) else {
+            return;
+        };
+        let workers = workers.clone();
+        std::thread::Builder::new()
+            .name(format!("{}-{i}", workers.name))
+            .spawn(move || {
+                loop {
+                    // Release the receiver lock before running the job.
+                    let next = workers.rx.lock().unwrap().recv();
+                    let Ok(job) = next else { break };
+                    job();
+                    workers.pending.fetch_sub(1, Ordering::Relaxed);
+                }
+            })
+            .expect("spawn worker");
     }
 }
 
@@ -216,5 +234,42 @@ impl NetSender {
     pub fn send(&self, f: impl FnOnce(&mut App) + Send + 'static) {
         let _ = self.tx.send(Box::new(f));
         self.waker.wake();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workers_start_on_demand_and_drain_the_queue_on_drop() {
+        let pool = Pool::new("test", 2);
+        let (started, ready) = channel();
+        let (done, finished) = channel();
+        assert_eq!(pool.workers.started.load(Ordering::Relaxed), 0);
+        let mut release = Vec::new();
+        for n in 0..2 {
+            let (send, wait) = channel();
+            release.push(send);
+            let started = started.clone();
+            pool.spawn(move || {
+                started.send(n).unwrap();
+                wait.recv().unwrap();
+            });
+            assert_eq!(ready.recv_timeout(Duration::from_secs(5)).unwrap(), n);
+            assert_eq!(pool.workers.started.load(Ordering::Relaxed), n + 1);
+        }
+        for n in 0..32 {
+            let done = done.clone();
+            pool.spawn(move || done.send(n).unwrap());
+        }
+        assert_eq!(pool.workers.started.load(Ordering::Relaxed), 2);
+        assert!(finished.try_recv().is_err());
+        drop(pool);
+        drop(done);
+        for send in release { send.send(()).unwrap(); }
+        let mut received: Vec<_> = finished.iter().collect();
+        received.sort_unstable();
+        assert_eq!(received, (0..32).collect::<Vec<_>>());
     }
 }

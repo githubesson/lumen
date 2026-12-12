@@ -53,7 +53,7 @@ jobs:
       - name: System packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev mesa-vulkan-drivers
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev mesa-vulkan-drivers time
 
       # The toolchain native/rust-toolchain.toml pins (Rune's).
       - name: Rust toolchain
@@ -69,6 +69,11 @@ jobs:
 
       - run: cargo test --locked
         working-directory: native
+
+      # Reuse the test executable. No timing thresholds on shared runners.
+      - name: Native workload budgets
+        working-directory: native
+        run: python3 tools/bench.py --debug --check --runs 1
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -99,6 +104,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/snap"
           native/target/debug/lumen --snap "$RUNNER_TEMP/snap/home-linux.png" --scene home --size 1280x820 --scale 1 --theme dark
           node native/packaging/check-snapshot.mjs "$RUNNER_TEMP/snap/home-linux.png" 1280 820
+          python3 native/tools/bench-gpu.py --binary native/target/debug/lumen --mock-port 4791 --verify --runs 1
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
@@ -175,10 +181,11 @@ jobs:
         with:
           workspaces: native
 
-      - run: cargo build --release --locked
+      # Use the same stripped, thin-LTO profile as the other desktop packages.
+      - run: cargo build --profile dist --locked
         working-directory: native
 
-      - run: cargo test --release --locked
+      - run: cargo test --profile dist --locked
         working-directory: native
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -208,7 +215,7 @@ jobs:
           done
           curl -sf http://127.0.0.1:4791/api/auth/me >/dev/null || { cat "$RUNNER_TEMP/mock.log"; exit 1; }
           mkdir -p "$RUNNER_TEMP/snap"
-          native/target/release/lumen.exe --snap "$RUNNER_TEMP/snap/home-windows.png" --scene home --size 1280x820 --scale 1 --theme dark
+          native/target/dist/lumen.exe --snap "$RUNNER_TEMP/snap/home-windows.png" --scene home --size 1280x820 --scale 1 --theme dark
           node native/packaging/check-snapshot.mjs "$RUNNER_TEMP/snap/home-windows.png" 1280 820
 
       - name: Package
@@ -216,7 +223,7 @@ jobs:
           if ! command -v makensis >/dev/null && [[ ! -x "/c/Program Files (x86)/NSIS/makensis.exe" ]]; then
             choco install nsis --no-progress -y
           fi
-          native/packaging/windows/package.sh native/target/release/lumen.exe "$LUMEN_BUILD_VERSION" native/out/package
+          native/packaging/windows/package.sh native/target/dist/lumen.exe "$LUMEN_BUILD_VERSION" native/out/package
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

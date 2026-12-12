@@ -56,97 +56,79 @@ pub enum OutputCmd {
 }
 
 pub fn start(mixer: Arc<Mutex<Mixer>>, shared: Arc<OutputShared>, waker: LateWaker, device: Option<String>) -> Sender<OutputCmd> {
+    shared.supported.store(device::SUPPORTED, Ordering::Relaxed);
     let (tx, rx) = channel();
     let _ = std::thread::Builder::new().name("lumen-output".into()).spawn(move || run(mixer, shared, waker, rx, device));
     tx
 }
 
 fn run(mixer: Arc<Mutex<Mixer>>, shared: Arc<OutputShared>, waker: LateWaker, rx: Receiver<OutputCmd>, mut selected: Option<String>) {
-    shared.supported.store(device::SUPPORTED, Ordering::Relaxed);
+    // Settings asks for a fresh listing whenever its output row appears.
+    // Device enumeration can block, particularly on a disconnected sink.
     let refresh = |shared: &OutputShared| *shared.devices.lock().unwrap() = device::list();
-    refresh(&shared);
     let failed = Arc::new(AtomicBool::new(false));
     let mut stream: Option<device::Stream> = None;
     let mut default_id: Option<String> = None;
     let mut retry_at = Instant::now();
     let mut clock = Instant::now();
     let mut scratch = Vec::new();
+    let mut check_selection = false;
+    let mut paused_last_check = false;
     loop {
-        if stream.is_none() && device::SUPPORTED && Instant::now() >= retry_at {
-            match device::open(selected.as_deref(), &mixer, &failed) {
-                Ok(opened) => {
-                    *shared.format.lock().unwrap() = opened.format;
-                    *shared.error.lock().unwrap() = None;
-                    default_id = if selected.is_none() { opened.id } else { None };
-                    stream = Some(opened.stream);
-                    shared.changed(&waker);
-                }
-                Err(device::OpenError::NotFound) => {
-                    // The chosen device is gone: play on the default, and say so.
-                    selected = None;
-                    shared.lost.store(true, Ordering::Relaxed);
-                    *shared.error.lock().unwrap() = Some("Requested device not found".into());
-                    shared.changed(&waker);
-                    continue;
-                }
-                Err(device::OpenError::Failed(message)) => {
-                    *shared.error.lock().unwrap() = Some(message);
-                    retry_at = Instant::now() + Duration::from_secs(3);
-                    shared.changed(&waker);
-                }
-            }
-            clock = Instant::now();
-        }
-        // Without a hardware audio backend on this build, park with zero wakeups while paused
-        // instead of spinning the fallback clock at 100 Hz.
-        let cmd = if !device::SUPPORTED {
-            let is_playing = {
-                let mut m = mixer.lock().unwrap();
-                m.drain_cmds();
-                m.is_playing()
-            };
-            if !is_playing {
+        // With no stream, no callback will read the mixer's commands.
+        // Arm the wakeup *before* the last check so a racing Play either
+        // lands in drain_cmds or queues a Wake (Engine::send_mixer).
+        let park = stream.is_none() && !check_selection && {
+            let mut m = mixer.lock().unwrap();
+            if !m.is_playing() {
                 shared.sleeping.store(true, Ordering::SeqCst);
-                let woke = {
-                    let mut m = mixer.lock().unwrap();
-                    m.drain_cmds();
-                    m.is_playing()
-                };
-                if woke {
-                    shared.sleeping.store(false, Ordering::Relaxed);
-                    clock = Instant::now();
-                    continue;
-                }
-                match rx.recv() {
-                    Ok(c) => {
-                        shared.sleeping.store(false, Ordering::Relaxed);
-                        clock = Instant::now();
-                        Some(c)
-                    }
-                    Err(_) => return,
-                }
-            } else {
-                let elapsed = clock.elapsed();
-                clock = Instant::now();
-                let mut m = mixer.lock().unwrap();
-                let format = m.format();
-                let frames = ((elapsed.as_secs_f64().min(0.1)) * format.rate as f64) as usize;
-                scratch.resize(frames * format.channels, 0.0);
-                m.render(&mut scratch);
-                match rx.recv_timeout(Duration::from_millis(10)) {
-                    Ok(c) => Some(c),
-                    Err(RecvTimeoutError::Timeout) => None,
-                    Err(RecvTimeoutError::Disconnected) => return,
+                m.drain_cmds();
+                if m.is_playing() {
+                    shared.sleeping.store(false, Ordering::SeqCst);
                 }
             }
+            !m.is_playing()
+        };
+        let cmd = if park {
+            // Neither enumerate nor open a device at launch. A failed
+            // device also needs no fallback clock or retries while idle.
+            let Ok(cmd) = rx.recv() else { return };
+            shared.sleeping.store(false, Ordering::SeqCst);
+            clock = Instant::now();
+            Some(cmd)
         } else {
-            // Without an opened device the mix plays on this thread's clock while retrying.
+            if stream.is_none() && device::SUPPORTED && Instant::now() >= retry_at {
+                check_selection = false;
+                match device::open(selected.as_deref(), &mixer, &failed) {
+                    Ok(opened) => {
+                        *shared.format.lock().unwrap() = opened.format;
+                        *shared.error.lock().unwrap() = None;
+                        default_id = if selected.is_none() { opened.id } else { None };
+                        stream = Some(opened.stream);
+                        paused_last_check = false;
+                        shared.changed(&waker);
+                    }
+                    Err(device::OpenError::NotFound) => {
+                        selected = None;
+                        shared.lost.store(true, Ordering::Relaxed);
+                        *shared.error.lock().unwrap() = Some("Requested device not found".into());
+                        shared.changed(&waker);
+                        continue;
+                    }
+                    Err(device::OpenError::Failed(message)) => {
+                        *shared.error.lock().unwrap() = Some(message);
+                        retry_at = Instant::now() + Duration::from_secs(3);
+                        shared.changed(&waker);
+                    }
+                }
+                clock = Instant::now();
+            }
             let wait = if stream.is_none() {
                 let elapsed = clock.elapsed();
                 clock = Instant::now();
                 let mut m = mixer.lock().unwrap();
                 let format = m.format();
-                let frames = ((elapsed.as_secs_f64().min(0.1)) * format.rate as f64) as usize;
+                let frames = (elapsed.as_secs_f64().min(0.1) * format.rate as f64) as usize;
                 scratch.resize(frames * format.channels, 0.0);
                 m.render(&mut scratch);
                 Duration::from_millis(10)
@@ -155,8 +137,20 @@ fn run(mixer: Arc<Mutex<Mixer>>, shared: Arc<OutputShared>, waker: LateWaker, rx
             };
             match rx.recv_timeout(wait) {
                 Ok(c) => Some(c),
-                Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Timeout) => {
+                    // Let the hardware buffer drain and keep short pauses
+                    // responsive. After two idle checks release the device
+                    // instead of rendering silence indefinitely.
+                    if stream.is_some() {
+                        let paused = mixer.try_lock().is_ok_and(|m| !m.is_playing());
+                        if paused && paused_last_check {
+                            stream = None;
+                        }
+                        paused_last_check = paused;
+                    }
+                    None
+                }
             }
         };
         if let Some(cmd) = cmd {
@@ -165,6 +159,7 @@ fn run(mixer: Arc<Mutex<Mixer>>, shared: Arc<OutputShared>, waker: LateWaker, rx
                     if device != selected {
                         selected = device;
                         stream = None;
+                        check_selection = device::SUPPORTED;
                         retry_at = Instant::now();
                     }
                 }

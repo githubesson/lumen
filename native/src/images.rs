@@ -13,11 +13,12 @@
 //! Chromium's HTTP cache does for the Electron app, so a relaunch shows Home's
 //! covers at once.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::UNIX_EPOCH;
+
+mod disk;
 
 use rune::{Image, ImageCache};
 
@@ -309,26 +310,29 @@ impl Shared {
     }
 }
 
+#[derive(Default)]
+struct ImageSession {
+    client: Option<Client>,
+    account: Option<Arc<str>>,
+}
+
 pub struct Images {
     /// Lazily initialized only if an SVG or fallback format needs Rune's own decoder.
     cache: Arc<OnceLock<ImageCache>>,
     shared: Arc<Shared>,
     jobs: Arc<Stack>,
-    client: Arc<Mutex<Option<Client>>>,
+    session: Mutex<ImageSession>,
     waker: LateWaker,
     sync: AtomicBool,
     /// The window's device pixels per point, as the last view ran.
     scale: AtomicU32,
-    disk: Option<PathBuf>,
+    disk: Option<Arc<disk::Cache>>,
 }
 
 impl Images {
     pub fn new(waker: LateWaker) -> Images {
         let disk = (rune::tooling::headless_run().is_none() && std::env::var_os("LUMEN_NO_DISK_CACHE").is_none())
-            .then(|| crate::config::data_dir().join("Cache").join("covers"));
-        if let Some(dir) = disk.clone() {
-            std::thread::Builder::new().name("lumen-img-prune".into()).spawn(move || prune(&dir)).ok();
-        }
+            .then(|| disk::Cache::new(crate::config::data_dir().join("Cache").join("covers"), DISK_BUDGET));
         Images {
             cache: Arc::new(OnceLock::new()),
             shared: Arc::new(Shared {
@@ -339,7 +343,7 @@ impl Images {
                 generation: AtomicU64::new(0),
             }),
             jobs: Stack::new(),
-            client: Arc::default(),
+            session: Mutex::default(),
             waker,
             sync: Default::default(),
             scale: AtomicU32::new(1.0f32.to_bits()),
@@ -358,9 +362,25 @@ impl Images {
 
     /// The server covers are fetched from (its session included).
     pub fn set_client(&self, client: Option<Client>) {
-        *self.client.lock().unwrap() = client;
+        let mut session = self.session.lock().unwrap();
+        *session = ImageSession { client, account: None };
+        self.invalidate();
+    }
+
+    /// The same private URL can resolve to different art for two users.
+    /// Keep a signed-in user's disk hits across launches, never across users.
+    pub fn set_account(&self, account: Option<&str>) {
+        let mut session = self.session.lock().unwrap();
+        if session.account.as_deref() != account {
+            session.account = account.map(Arc::from);
+            self.invalidate();
+        }
+    }
+
+    fn invalidate(&self) {
         // Before the clear: a job checks it under the same lock it writes in.
         self.shared.generation.fetch_add(1, Ordering::AcqRel);
+        self.jobs.jobs.lock().unwrap().clear();
         self.shared.decoded.lock().unwrap().clear();
         self.shared.encoded.lock().unwrap().clear();
     }
@@ -384,6 +404,12 @@ impl Images {
     /// The cover at `url` at its natural size (at most 512 px a side).
     pub fn get(&self, url: &str) -> Cover {
         self.request(url, Fit::Natural, true)
+    }
+
+    /// Retain the source aspect ratio for the 200 pt list header.
+    pub fn header(&self, url: &str) -> Cover {
+        let pixels = (self.scale() * 200.0).ceil() as u32;
+        self.get(&crate::api::media::thumbnail_url(url, pixels))
     }
 
     /// The cover at `url` decoded to `fit`. It may be off screen: its fetch
@@ -417,10 +443,21 @@ impl Images {
         Fit::Cover((w * s).round().max(1.0) as u32, (h * s).round().max(1.0) as u32, w.max(h))
     }
 
+    fn url(url: &str, fit: Fit) -> Cow<'_, str> {
+        match fit {
+            Fit::Cover(w, h, _) => crate::api::media::thumbnail_url(url, w.max(h)),
+            // A corner depends on the original image's scale and crop.
+            Fit::Natural | Fit::Corner(..) => Cow::Borrowed(url),
+        }
+    }
+
     fn key(url: &str, fit: Fit) -> String {
         match fit {
             Fit::Natural => url.to_string(),
-            Fit::Cover(w, h, _) => format!("{w}x{h}@{url}"),
+            Fit::Cover(w, h, _) => {
+                let url = crate::api::media::thumbnail_key(url, w.max(h));
+                format!("{w}x{h}@{url}")
+            }
             Fit::Corner(w, h) => format!("tl{w}x{h}@{url}"),
         }
     }
@@ -434,13 +471,15 @@ impl Images {
                 Slot::Failed => Cover::Failed,
             };
         }
-        let Some(client) = self.client.lock().unwrap().clone() else { return Cover::Failed };
+        let session = self.session.lock().unwrap();
+        let Some(client) = &session.client else { return Cover::Failed };
         self.shared.decoded.lock().unwrap().put(key.clone(), Slot::Loading, 64);
         let job = Job {
-            client,
+            client: client.for_session(),
+            account: session.account.clone(),
             generation: self.shared.generation.load(Ordering::Acquire),
-            url: url.to_string(),
-            key: key.clone(),
+            url: Self::url(url, fit).into_owned(),
+            key,
             fit,
             scale: self.scale(),
             cache: self.cache.clone(),
@@ -448,6 +487,7 @@ impl Images {
             waker: self.waker.clone(),
             disk: self.disk.clone(),
         };
+        drop(session);
         if self.sync.load(Ordering::Relaxed) {
             job.run();
             return self.request(url, fit, urgent);
@@ -465,6 +505,7 @@ impl Drop for Images {
 
 struct Job {
     client: Client,
+    account: Option<Arc<str>>,
     /// [`Shared::generation`] when it was asked for.
     generation: u64,
     url: String,
@@ -474,7 +515,7 @@ struct Job {
     cache: Arc<OnceLock<ImageCache>>,
     shared: Arc<Shared>,
     waker: LateWaker,
-    disk: Option<PathBuf>,
+    disk: Option<Arc<disk::Cache>>,
 }
 
 impl Task for Job {
@@ -497,7 +538,10 @@ impl Task for Job {
 
 impl Job {
     fn run(self) {
-        let (slot, bytes) = match self.encoded() {
+        if !self.current() { return; }
+        let encoded = self.encoded();
+        if !self.current() { return; }
+        let (slot, bytes) = match encoded {
             Some(bytes) => self.decode(&bytes),
             None => (Slot::Failed, 64),
         };
@@ -521,10 +565,10 @@ impl Job {
     /// server (a stale disk copy stands in if the server can't answer).
     /// Concurrent requests for the same URL coalesce on [`Shared::in_flight`].
     fn encoded(&self) -> Option<Arc<[u8]>> {
-        let mem_key = format!("{}|{}", self.client.base(), self.url);
+        let mem_key = format!("{:?}|{}|{}", self.account, self.client.base(), self.url);
         self.shared.fetch_encoded(&mem_key, self.generation, || {
-            let file = self.disk.as_ref().map(|d| d.join(disk_name(&mem_key)));
-            let stale = file.as_ref().and_then(read_disk);
+            let file = self.disk.as_ref().map(|d| d.path(&mem_key));
+            let stale = file.as_deref().and_then(disk::read);
             if let Some((bytes, expires)) = &stale
                 && *expires > now_secs()
             {
@@ -544,12 +588,18 @@ impl Job {
                             enc.put(mem_key.clone(), b.clone(), b.len());
                         }
                     }
-                    if let (Some(f), Some(age)) = (&file, max_age) {
-                        write_disk(f, &b, now_secs() + age);
+                    if self.current() && let (Some(cache), Some(f)) = (&self.disk, &file) {
+                        if let Some(age) = max_age {
+                            cache.write(f, &b, now_secs().saturating_add(age));
+                        } else if stale.is_some() {
+                            let _ = std::fs::remove_file(f);
+                        }
                     }
                     Some(b)
                 }
-                _ => stale.map(|(bytes, _)| bytes),
+                // Keep an offline fallback for transient failures only.
+                Err(e) if e.status == 0 || e.status >= 500 => stale.map(|(bytes, _)| bytes),
+                _ => None,
             }
         })
     }
@@ -559,7 +609,7 @@ impl Job {
     }
 
     fn decode(&self, bytes: &[u8]) -> (Slot, usize) {
-        let svg = String::from_utf8_lossy(&bytes[..bytes.len().min(512)]).contains("<svg");
+        let svg = bytes[..bytes.len().min(512)].windows(4).any(|s| s == b"<svg");
         if svg {
             // A corner stays whole: Rune keeps an SVG's pixels to itself
             // (the mock server's covers; real ones are JPEG or PNG).
@@ -725,56 +775,80 @@ fn max_age(cc: Option<&str>) -> Option<u64> {
     cc.split(',').find_map(|d| d.trim().strip_prefix("max-age=")?.trim().parse::<u64>().ok()).filter(|&a| a > 0)
 }
 
-fn disk_name(key: &str) -> String {
-    let d = ring::digest::digest(&ring::digest::SHA256, key.as_bytes());
-    d.as_ref()[..16].iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// A cached file: 8 bytes of expiry (unix seconds, little-endian), then the body.
-fn read_disk(path: &PathBuf) -> Option<(Arc<[u8]>, u64)> {
-    let data = std::fs::read(path).ok()?;
-    if data.len() < 8 {
-        return None;
-    }
-    let expires = u64::from_le_bytes(data[..8].try_into().ok()?);
-    Some((Arc::from(&data[8..]), expires))
-}
-
-fn write_disk(path: &PathBuf, body: &[u8], expires: u64) {
-    let mut data = Vec::with_capacity(body.len() + 8);
-    data.extend_from_slice(&expires.to_le_bytes());
-    data.extend_from_slice(body);
-    let _ = crate::config::write_atomic(path, &data);
-}
-
-/// Keep the disk cache under its budget: oldest files out first.
-fn prune(dir: &PathBuf) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = entries
-        .flatten()
-        .filter_map(|e| {
-            let m = e.metadata().ok()?;
-            m.is_file().then(|| (m.modified().unwrap_or(UNIX_EPOCH), m.len(), e.path()))
-        })
-        .collect();
-    let mut total: u64 = files.iter().map(|f| f.1).sum();
-    if total <= DISK_BUDGET {
-        return;
-    }
-    files.sort_by_key(|f| f.0);
-    for (_, len, path) in files {
-        if total <= DISK_BUDGET {
-            break;
-        }
-        if std::fs::remove_file(&path).is_ok() {
-            total -= len;
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playlist_and_library_share_one_thumbnail_even_across_device_scales() {
+        use crate::api::testing::{MockServer, Res};
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(64, 64).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let server = MockServer::with_handler(move |_| Res::new(200).bytes(png.get_ref().clone()));
+        let mut images = Images::new(LateWaker::default());
+        images.disk = None;
+        images.set_client(Some(server.client()));
+        images.set_sync(true);
+        let url = "/api/albums/a/cover";
+        for scale in [1.0, 2.0, 3.0] {
+            images.set_scale(scale);
+            let fit = images.sized(32., 32.);
+            for path in [url, "/api/albums/a/cover?size=64"] {
+                let Cover::Ready(pic) = images.get_lazy(path, fit) else { panic!("missing image") };
+                assert_eq!(pic.size(), Some([(32. * scale) as u32; 2]));
+                images.want(path, fit, true);
+            }
+        }
+        assert_eq!(images.shared.decoded.lock().unwrap().map.len(), 3);
+        assert_eq!(Images::url(url, Fit::Natural), url);
+        assert_eq!(Images::url(url, Fit::Corner(24, 24)), url);
+        let paths: Vec<_> = server.requests().into_iter().map(|r| r.path).collect();
+        assert_eq!(paths, ["/api/albums/a/cover?size=64", "/api/albums/a/cover?size=128"]);
+    }
+
+    #[test]
+    fn private_covers_are_scoped_to_the_account_in_memory_and_on_disk() {
+        use crate::api::testing::{MockServer, Res, temp_path};
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(16, 16).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let server = MockServer::start(vec![
+            Res::new(200).header("Cache-Control", "private, max-age=600").bytes(png.into_inner()),
+            Res::new(403),
+        ]);
+        let dir = temp_path("account-covers");
+        let mut images = Images::new(LateWaker::default());
+        images.disk = Some(disk::Cache::new(dir.clone(), DISK_BUDGET));
+        images.set_client(Some(server.client()));
+        images.set_sync(true);
+        let url = "/api/albums/private/cover";
+        images.set_account(Some("one"));
+        assert!(matches!(images.get(url), Cover::Ready(_)));
+        images.set_account(Some("two"));
+        assert!(matches!(images.get(url), Cover::Failed));
+        images.set_account(None);
+        assert!(matches!(images.get(url), Cover::Failed));
+        images.set_account(Some("one"));
+        assert!(matches!(images.get(url), Cover::Ready(_)));
+        assert_eq!(server.requests().len(), 3);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn switching_servers_discards_queued_jobs_before_fetch() {
+        use crate::api::testing::MockServer;
+        let server = MockServer::start(vec![]);
+        let images = Images::new(LateWaker::default());
+        images.jobs.started.call_once(|| {}); // hold workers
+        images.set_client(Some(server.client()));
+        images.get("/a");
+        images.get("/b");
+        let started = images.jobs.jobs.lock().unwrap().pop_back().unwrap();
+        images.set_client(None);
+        started.run();
+        assert!(images.jobs.jobs.lock().unwrap().is_empty());
+        assert!(server.requests().is_empty());
+        assert!(images.shared.decoded.lock().unwrap().map.is_empty());
+    }
 
     #[test]
     fn max_age_reads_cache_control() {
@@ -971,3 +1045,6 @@ mod tests {
         assert_eq!(out.dimensions(), (48, 48));
     }
 }
+
+#[cfg(test)]
+mod bench;

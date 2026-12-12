@@ -281,7 +281,7 @@ fn share_image(app: &mut App) {
     app.net.run(
         move || {
             let bytes = get_replay_image(&client, params.from.as_deref(), params.to.as_deref(), Some(&params.title))?;
-            crate::core::downloads::save_to_downloads(&name, &bytes).map(|_| ()).map_err(|e| crate::api::ApiError::transport(e.to_string()))
+            crate::core::downloads::save_to_downloads(&name, &bytes)
         },
         |app, result| {
             app.pages.replay.downloading = false;
@@ -441,7 +441,7 @@ fn head(t: &Theme, s: &State, now: i64, no_tracks: bool, narrow: bool) -> El {
         .disabled(no_tracks || s.downloading)
         .build(t)
         .on_press(share_image);
-    let mut actions = row().flex_wrap().items_center().gap(8.0).child(fit(play)).child(fit(crate::ui::blocks::shuffle_list_button(t, "replay-shuffle", |a| &a.pages.replay.queue, no_tracks))).child(fit(generate)).child(fit(share));
+    let mut actions = row().flex_wrap().items_center().gap(8.0).child(fit(play)).child(fit(crate::ui::blocks::shuffle_list_button(t, "replay-shuffle", crate::ui::track_row::PlaySource::Rows(|a| crate::ui::track_select::TrackRows::new(&a.pages.replay.queue)), no_tracks))).child(fit(generate)).child(fit(share));
     if narrow {
         actions = actions.w_full();
     }

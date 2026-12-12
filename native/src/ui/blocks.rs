@@ -12,7 +12,7 @@ use crate::api::TrackListItem;
 use crate::app::App;
 use crate::theme::Theme;
 use crate::ui::kit::{error_banner, loading_state};
-use crate::ui::track_select::Source;
+use crate::ui::track_row::PlaySource;
 use crate::ui::{Btn, exact, font, ico, icons as i, tnum, with_lh};
 
 /// `Section`: the eyebrow (`sub`) over the 16 px title, an optional action
@@ -99,7 +99,7 @@ pub fn list_page_header(app: &App, t: &Theme, key: &str, h: ListHeader) -> El {
         match h.hero {
             Some(tr) => {
                 let url = tr.cover_at(None);
-                match app.images.get(&url) {
+                match app.images.header(&url) {
                     crate::images::Cover::Ready(img) => base.child(el().size(200.0, 200.0).pixels_fit(img.pixels(), rune::SurfaceFit::Fill)),
                     _ => base,
                 }
@@ -358,7 +358,7 @@ pub fn format_count(n: f64) -> String {
 
 /// `PlayListButton`: the primary button that plays a whole list, from its
 /// first playable track or, with shuffle on, a random one.
-pub fn play_list_button(t: &Theme, key: &str, label: &str, source: Source, disabled: bool) -> El {
+pub fn play_list_button(t: &Theme, key: &str, label: &str, source: fn(&App) -> &[TrackListItem], disabled: bool) -> El {
     play_button(t, key, label, disabled).on_press(move |app: &mut App| {
         crate::ui::track_row::start_source(app, source, app.player.shuffle);
     })
@@ -377,19 +377,20 @@ pub fn shuffle_button(t: &Theme, key: &str, disabled: bool) -> El {
 }
 
 /// Start this collection at once in shuffled order, shuffle on (native only).
-pub fn shuffle_list_button(t: &Theme, key: &str, source: Source, disabled: bool) -> El {
+pub fn shuffle_list_button(t: &Theme, key: &str, source: PlaySource, disabled: bool) -> El {
     shuffle_button(t, key, disabled)
         .on_press(move |app: &mut App| {
-            let tracks = crate::player::playable_tracks(source(app));
-            app.player.start_playable(tracks.into(), true, crate::player::PlayOptions { shuffle: Some(true), ..Default::default() });
+            app.player.start_shuffled_list(source.read(app));
         })
 }
 
 /// Favorites' and Recent's Play all, which (as on the web) always starts from
 /// the top whatever the shuffle mode, and the native Shuffle play beside it.
-pub fn list_play_actions(t: &Theme, key: &str, source: Source, disabled: bool) -> El {
+pub fn list_play_actions(t: &Theme, key: &str, source: PlaySource, disabled: bool) -> El {
     row().gap(8.0).flex_wrap().items_center()
         .child(play_button(t, &format!("{key}-play"), "Play all", disabled)
-            .on_press(move |app: &mut App| crate::ui::track_row::start_source(app, source, false)))
+            .on_press(move |app: &mut App| {
+                app.player.start_playable(source.read(app), false, Default::default());
+            }))
         .child(shuffle_list_button(t, &format!("{key}-shuffle"), source, disabled))
 }

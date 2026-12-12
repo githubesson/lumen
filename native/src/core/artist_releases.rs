@@ -3,6 +3,8 @@
 //! clean and Dolby Atmos versions folded into one tile) and library albums
 //! grouped from the artist's tracks.
 
+use std::collections::{HashMap, HashSet};
+
 use crate::api::{SearchAlbum, TrackListItem, TrackSource};
 use crate::core::entity_target::{EntityTarget, search_entity_target};
 use crate::format::pluralize;
@@ -120,25 +122,18 @@ fn version_rank(r: &ArtistRelease) -> u8 {
 }
 
 /// What a release's versions share.
-fn release_key(r: &ArtistRelease) -> String {
-    format!(
-        "{}\n{}\n{}\n{}",
+fn release_key(r: &ArtistRelease) -> (bool, String, String, Option<i32>) {
+    (
         r.kind == Some(ReleaseKind::Single),
         r.title.trim().to_lowercase(),
-        r.version.as_deref().map(|v| v.trim().to_lowercase()).unwrap_or_default(),
-        r.release_year.map(|y| y.to_string()).unwrap_or_default()
+        r.version.as_deref().unwrap_or_default().trim().to_lowercase(),
+        r.release_year,
     )
 }
 
-/// What TIDAL's duplicate copies of one version share.
-fn copy_key(r: &ArtistRelease) -> String {
-    format!(
-        "{}\n{}\n{}\n{}",
-        release_key(r),
-        r.explicit == Some(true),
-        r.dolby_atmos == Some(true),
-        r.track_count
-    )
+/// Distinguish copies *within* one release group.
+fn copy_key(r: &ArtistRelease) -> (bool, bool, u32) {
+    (r.explicit == Some(true), r.dolby_atmos == Some(true), r.track_count)
 }
 
 /// `foldReleaseVersions`: one tile per release. Versions share the title,
@@ -147,29 +142,28 @@ fn copy_key(r: &ArtistRelease) -> String {
 /// same flags and track count) keep only the first. A folded tile is its
 /// preferred version, with `versions` listing them all.
 pub fn fold_release_versions(releases: &[ArtistRelease]) -> Vec<ArtistRelease> {
-    let mut groups: Vec<(String, Vec<ArtistRelease>)> = Vec::new();
-    let mut copies = std::collections::HashSet::new();
+    // Keep insertion order for equal-date releases and ties in version_rank.
+    let mut groups: Vec<Vec<&ArtistRelease>> = Vec::new();
+    let mut indices = HashMap::with_capacity(releases.len());
+    let mut copies = HashSet::with_capacity(releases.len());
     for r in releases {
-        if !copies.insert(copy_key(r)) {
-            continue;
-        }
-        let key = release_key(r);
-        match groups.iter_mut().find(|(k, _)| *k == key) {
-            Some((_, g)) => g.push(r.clone()),
-            None => groups.push((key, vec![r.clone()])),
+        let index = *indices.entry(release_key(r)).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        if copies.insert((index, copy_key(r))) {
+            groups[index].push(r);
         }
     }
-    let mut out: Vec<ArtistRelease> = groups
-        .into_iter()
-        .map(|(_, group)| {
-            if group.len() == 1 {
-                return group.into_iter().next().unwrap();
-            }
-            let mut versions = group;
-            versions.sort_by_key(version_rank);
-            ArtistRelease { versions: Some(versions.clone()), ..versions[0].clone() }
-        })
-        .collect();
+    drop(indices);
+    drop(copies);
+    let mut out: Vec<_> = groups.into_iter().map(|mut group| {
+        if group.len() == 1 { return group[0].clone() }
+        group.sort_by_key(|r| version_rank(r));
+        let mut preferred = group[0].clone();
+        preferred.versions = Some(group.into_iter().cloned().collect());
+        preferred
+    }).collect();
     out.sort_by(newest_first);
     out
 }
@@ -179,11 +173,18 @@ pub fn fold_release_versions(releases: &[ArtistRelease]) -> Vec<ArtistRelease> {
 /// dropped stands in for the copy kept, so its page can switch too.
 pub fn release_versions_of(releases: &[ArtistRelease], source_id: &str) -> Option<Vec<ArtistRelease>> {
     let album = releases.iter().find(|r| r.source_id.as_deref() == Some(source_id))?;
+    // The album page only needs this group. Avoid cloning and sorting
+    // unrelated releases when opening or switching versions.
     let key = release_key(album);
-    let folded = fold_release_versions(releases);
-    let versions = folded.into_iter().find(|r| release_key(r) == key)?.versions?;
     let own = copy_key(album);
-    Some(versions.into_iter().map(|v| if copy_key(&v) == own { album.clone() } else { v }).collect())
+    let mut copies = HashSet::new();
+    let mut versions: Vec<_> = releases.iter()
+        .filter(|r| release_key(r) == key && copies.insert(copy_key(r)))
+        .map(|r| if copy_key(r) == own { album } else { r })
+        .collect();
+    if versions.len() < 2 { return None }
+    versions.sort_by_key(|r| version_rank(r));
+    Some(versions.into_iter().cloned().collect())
 }
 
 /// Names for one version.
@@ -250,22 +251,23 @@ pub fn release_version_labels(versions: &[ArtistRelease]) -> Vec<ReleaseVersionL
 /// tracks list them.
 pub fn library_artist_releases(tracks: &[TrackListItem]) -> Vec<ArtistRelease> {
     let mut out: Vec<ArtistRelease> = Vec::new();
+    let mut indices = HashMap::new();
     for t in tracks {
         let (Some(id), Some(title)) = (t.album_id.as_deref(), t.album_title.as_deref()) else { continue };
         if id.is_empty() || title.is_empty() {
             continue;
         }
-        match out.iter_mut().find(|r| r.id == id) {
-            Some(r) => r.track_count += 1,
-            None => out.push(ArtistRelease {
+        let index = *indices.entry(id).or_insert_with(|| {
+            out.push(ArtistRelease {
                 id: id.to_string(),
                 title: title.to_string(),
-                track_count: 1,
                 has_cover: t.has_cover,
                 cover_url: t.cover_url.clone(),
                 ..Default::default()
-            }),
-        }
+            });
+            out.len() - 1
+        });
+        out[index].track_count += 1;
     }
     out
 }
@@ -276,17 +278,19 @@ pub fn has_release_filters(releases: &[ArtistRelease]) -> bool {
         && releases.iter().any(|r| matches!(r.kind, Some(ReleaseKind::Ep | ReleaseKind::Single)))
 }
 
-/// Releases for a filter; everything when the split isn't available (a
+/// Indices for a filter; everything when the split isn't available (a
 /// refresh can drop one of the kinds).
-pub fn filter_releases(releases: &[ArtistRelease], filter: ReleaseFilter) -> Vec<&ArtistRelease> {
+pub fn release_indices(releases: &[ArtistRelease], filter: ReleaseFilter) -> Vec<usize> {
     let all = filter == ReleaseFilter::All || !has_release_filters(releases);
     releases
         .iter()
-        .filter(|r| match filter {
+        .enumerate()
+        .filter(|(_, r)| match filter {
             _ if all => true,
             ReleaseFilter::Albums => r.kind == Some(ReleaseKind::Album),
             _ => matches!(r.kind, Some(ReleaseKind::Ep | ReleaseKind::Single)),
         })
+        .map(|(i, _)| i)
         .collect()
 }
 
@@ -390,7 +394,7 @@ mod tests {
                 a.album.duration_ms = 3 * MIN;
             }),
         ]);
-        let filtered = |r: &[ArtistRelease], f| filter_releases(r, f).into_iter().cloned().collect::<Vec<_>>();
+        let filtered = |r: &[ArtistRelease], f| release_indices(r, f).into_iter().map(|i| r[i].clone()).collect::<Vec<_>>();
         assert!(has_release_filters(&r));
         assert_eq!(ids(&filtered(&r, ReleaseFilter::Albums)), ["lp"]);
         assert_eq!(ids(&filtered(&r, ReleaseFilter::Singles)), ["ep", "single"]);

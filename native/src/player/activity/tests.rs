@@ -136,3 +136,86 @@ fn commands_fail_fast_when_disconnected_and_time_out() {
     assert!(matches!(work[..], [SessionWork::Changed]));
     assert_eq!(s.results[0].0.status, "timeout");
 }
+
+#[test]
+fn activity_messages_reuse_only_the_right_queue_and_preserve_json() {
+    use crate::player::Queue;
+    let mut s = Session::new("desk\n\"top".into(), LateWaker::default());
+    let (out, rx) = channel();
+    s.server = Some("http://h".into());
+    s.socket = Some(SocketHandle { out, stop: Arc::default(), poller: None });
+    s.connected = true;
+    let read = || {
+        let Out::Send(text) = rx.try_recv().unwrap() else { panic!("no activity") };
+        assert!(text.len() <= PLAYBACK_SOCKET_MAX_BYTES);
+        serde_json::from_str::<Value>(&text).unwrap()
+    };
+    let mut t = track("a");
+    t.title = "Été\n\\\"🎼".into();
+    let queue = Queue::from(vec![t.clone(), track("b"), track("c")]);
+    let changed = Queue::from(vec![t.clone(), track("b"), track("d")]);
+    let mut p = Published {
+        track: Some(&t), playing: true, volume: 0.9, muted: false, time: (12.7, 199.6), queue: &queue,
+        queue_rev: 1, index: 0, shuffle: false, repeat: Repeat::Off,
+    };
+    s.publish(&p);
+    let initial = read();
+    assert_eq!(initial["activity"], s.payload(&p).unwrap());
+    assert_eq!(initial["queue"]["tracks"][0]["title"], t.title);
+    let ptr = s.encoded_window.as_ref().unwrap().json.as_ptr();
+    p.time.0 = 91.1;
+    s.publish(&p);
+    let seek = read();
+    assert_eq!(seek["activity"]["position_sec"], 91);
+    assert_eq!(seek["queue"], initial["queue"]);
+    assert_eq!(s.encoded_window.as_ref().unwrap().json.as_ptr(), ptr);
+    p.index = 1;
+    p.track = queue.get(1);
+    p.repeat = Repeat::All;
+    p.shuffle = true;
+    s.publish(&p);
+    let next = read();
+    assert_eq!(next["queue"]["index"], 1);
+    assert_eq!(next["queue"]["repeat"], "all");
+    assert_eq!(next["queue"]["shuffle"], true);
+    p.queue_rev += 1;
+    p.queue = &changed;
+    s.publish(&p);
+    let replaced = read();
+    assert_ne!(replaced["queue"]["revision"], initial["queue"]["revision"]);
+    assert_eq!(replaced["queue"]["tracks"][2]["id"], "d");
+    assert!(s.rest.is_empty());
+    drop(rx);
+    s.publish(&p);
+    assert_eq!(s.rest, [Rest::Upsert(s.payload(&p).unwrap())]);
+}
+
+#[test]
+fn a_smaller_socket_budget_trims_a_cached_window_or_falls_back_to_rest() {
+    use crate::player::Queue;
+    let mut s = Session::new("me".into(), LateWaker::default());
+    let (out, rx) = channel();
+    s.server = Some("http://h".into());
+    s.socket = Some(SocketHandle { out, stop: Arc::default(), poller: None });
+    s.connected = true;
+    let queue = Queue::from((0..50).map(|i| track(&format!("t{i}"))).collect::<Vec<_>>());
+    let p = Published {
+        track: queue.get(24), playing: true, volume: 0.9, muted: false, time: (12.7, 199.6), queue: &queue,
+        queue_rev: 1, index: 24, shuffle: false, repeat: Repeat::Off,
+    };
+    s.publish(&p);
+    let Out::Send(_) = rx.try_recv().unwrap() else { panic!() };
+    assert!(s.encoded_window.is_some());
+    s.device_name = "x".repeat(PLAYBACK_SOCKET_MAX_BYTES - 1024);
+    s.publish(&p);
+    let Out::Send(text) = rx.try_recv().unwrap() else { panic!() };
+    assert!(text.len() <= PLAYBACK_SOCKET_MAX_BYTES);
+    let v: Value = serde_json::from_str(&text).unwrap();
+    let tracks = v["queue"]["tracks"].as_array().unwrap();
+    assert!(tracks.len() < 50);
+    assert_eq!(tracks[v["queue"]["index"].as_u64().unwrap() as usize]["id"], "t24");
+    s.device_name = "x".repeat(PLAYBACK_SOCKET_MAX_BYTES);
+    s.publish(&p);
+    assert!(rx.try_recv().is_err());
+    assert_eq!(s.rest, [Rest::Upsert(s.payload(&p).unwrap())]);
+}

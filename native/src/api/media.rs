@@ -6,6 +6,9 @@
 //! art derived from a track (an artist's releases, an artist image) must
 //! still be tried. Only an explicit false skips the request.
 
+use std::borrow::Cow;
+use std::fmt::Write;
+
 use serde::{Deserialize, Serialize};
 
 use super::client::{ApiResult, Client, query, seg};
@@ -61,16 +64,68 @@ pub fn resolve_cover(url: &str, size: Option<u32>) -> String {
     match size.filter(|s| *s > 0) {
         Some(s) if url.starts_with("/api/") && !url.contains("sig=") => {
             let (path, query) = url.split_once('?').unwrap_or((url, ""));
-            let mut params: Vec<String> = query
-                .split('&')
-                .filter(|p| !p.is_empty() && !p.starts_with("size="))
-                .map(str::to_string)
-                .collect();
-            params.push(format!("size={s}"));
-            format!("{path}?{}", params.join("&"))
+            let mut out = String::with_capacity(url.len() + 16);
+            out.push_str(path);
+            out.push('?');
+            for param in query.split('&').filter(|p| !p.is_empty() && !p.starts_with("size=")) {
+                out.push_str(param);
+                out.push('&');
+            }
+            write!(out, "size={s}").unwrap();
+            out
         }
         _ => url.to_string(),
     }
+}
+
+fn cover_endpoint(path: &str) -> bool {
+    if path == "/api/covers/remote" { return true; }
+    let Some(path) = path.strip_prefix("/api/").and_then(|s| s.strip_suffix("/cover")) else { return false };
+    matches!(path.split_once('/'), Some(("albums" | "tracks" | "playlists", id)) if !id.is_empty() && !id.contains('/'))
+}
+
+fn cover_size(pixels: u32) -> u32 {
+    [64, 128, 256, 384, 512, 768].into_iter().find(|&n| n >= pixels).unwrap_or(1024)
+}
+
+/// The decoded cache key already includes the device dimensions. On a
+/// row hit, skip adding a size that those dimensions determine anyway.
+pub fn thumbnail_key(url: &str, pixels: u32) -> Cow<'_, str> {
+    let Some((path, query)) = url.split_once('?') else { return Cow::Borrowed(url) };
+    if let Some(size) = query.strip_prefix("size=").and_then(|s| s.parse::<u32>().ok())
+        && size <= cover_size(pixels) && !path.contains('#') && cover_endpoint(path)
+    {
+        return Cow::Borrowed(path);
+    }
+    thumbnail_url(url, pixels)
+}
+
+/// Request a thumbnail for a device-sized view. The server rounds every
+/// requested edge up to this same ladder (`roundCoverSize`). Share its URL
+/// between different views, preserving versions and explicit larger sizes.
+/// Only rewrite known, unsigned endpoints and their known parameters.
+pub fn thumbnail_url(url: &str, pixels: u32) -> Cow<'_, str> {
+    let (path, query) = url.split_once('?').unwrap_or((url, ""));
+    if !cover_endpoint(path) || url.contains('#') {
+        return Cow::Borrowed(url);
+    }
+    let mut explicit = None;
+    for param in query.split('&').filter(|p| !p.is_empty()) {
+        match param.split_once('=') {
+            Some(("size", value)) if explicit.is_none() => {
+                let Ok(n) = value.parse::<u32>() else { return Cow::Borrowed(url) };
+                explicit = Some(n);
+            }
+            Some(("v" | "url", _)) => {}
+            _ => return Cow::Borrowed(url),
+        }
+    }
+    let wanted = pixels.max(explicit.unwrap_or(0));
+    let size = cover_size(wanted);
+    if explicit == Some(size) && query.rsplit('&').next().is_some_and(|s| s.starts_with("size=")) {
+        return Cow::Borrowed(url);
+    }
+    Cow::Owned(resolve_cover(url, Some(size)))
 }
 
 /// `trackCoverUrl`.
@@ -165,6 +220,34 @@ mod tests {
     }
 
     // artwork.test.ts: albumCoverUrl
+    #[test]
+    fn thumbnails_follow_the_device_scale_and_server_ladder() {
+        for (n, want) in [(32, 64), (64, 64), (65, 128), (180, 256), (304, 384), (390, 512), (520, 768), (9000, 1024)] {
+            assert_eq!(thumbnail_url("/api/tracks/t/cover", n), format!("/api/tracks/t/cover?size={want}"));
+        }
+        assert_eq!(thumbnail_url("/api/albums/a/cover?size=64", 96), "/api/albums/a/cover?size=128");
+        assert_eq!(thumbnail_url("/api/albums/a/cover?size=200&v=a%2Bb", 64), "/api/albums/a/cover?v=a%2Bb&size=256");
+        assert_eq!(thumbnail_url("/api/playlists/p/cover?v=3", 32), "/api/playlists/p/cover?v=3&size=64");
+        let remote = "/api/covers/remote?url=https%3A%2F%2Fcdn%2Fcover%3Fsize%3D320";
+        assert_eq!(thumbnail_url(remote, 120), format!("{remote}&size=128"));
+        assert!(matches!(thumbnail_url("/api/albums/a/cover?size=64", 32), Cow::Borrowed(_)));
+        assert_eq!(thumbnail_key("/api/albums/a/cover?size=64", 32), "/api/albums/a/cover");
+        assert_eq!(thumbnail_key("/api/albums/a/cover?size=128", 32), "/api/albums/a/cover?size=128");
+        assert_eq!(thumbnail_key("/api/albums/a/cover?size=64&v=1", 32), "/api/albums/a/cover?v=1&size=64");
+        assert_eq!(thumbnail_key("https://cdn/a?size=64", 32), "https://cdn/a?size=64");
+    }
+
+    #[test]
+    fn signed_external_and_unknown_cover_urls_are_opaque() {
+        for raw in [
+            "https://cdn/a/cover", "/api/public/covers/album/1?sig=s", "/api/albums/a/cover?sig=s",
+            "/api/tracks/t/cover?SIG=x", "/api/albums/a/cover?%73ig=x", "/api/other/t/cover", "/api/tracks/t/cover?v=3#x",
+            "/api/playlists/p/cover?size=big", "/api/playlists/p/cover?size=32&size=256",
+        ] {
+            assert_eq!(thumbnail_url(raw, 32), raw);
+        }
+    }
+
     #[test]
     fn album_cover_takes_a_size_and_version() {
         assert_eq!(album_cover_path("a1", None, None), "/api/albums/a1/cover");

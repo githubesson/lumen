@@ -110,7 +110,7 @@ fn play_row(app: &App, t: &Theme, tracks: &[TrackListItem], loading: bool, grow:
     }
     if can_play {
         play = play.on_press(|app: &mut App| {
-            crate::ui::track_row::start_source(app, super::detail_tracks, app.player.shuffle);
+            app.player.start_playable(super::detail_queue(app), app.player.shuffle, Default::default());
         });
     }
     let on = app.player.shuffle;

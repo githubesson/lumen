@@ -27,6 +27,7 @@ use super::report_traffic_light_overlaps;
 pub(super) struct PreparedHeadlessFrame {
     encoder: wgpu::CommandEncoder,
     shot: Shot,
+    image_dirty: Vec<(usize, u32, u32)>,
 }
 
 /// Persistent offscreen rendering resources and frame-to-frame state owned by `run_headless`.
@@ -55,6 +56,8 @@ pub(super) struct HeadlessLoop<'a> {
     pub(super) target_format: wgpu::TextureFormat,
     pub(super) renderer: Renderer,
     pub(super) target: Offscreen,
+    // Lumen patch: share the window's damage tracking on persistent targets.
+    pub(super) partial: Option<crate::render::partial::Partial>,
     pub(super) readback: crate::tooling::record::Readback<Shot>,
     pub(super) alpha: Option<crate::render::surface_alpha::AlphaSurface>,
     pub(super) overlay: Option<(crate::input::keycaps::Overlay, Renderer)>,
@@ -223,6 +226,8 @@ impl<F: FnMut(Shot, Vec<u8>)> FrameHost for HeadlessFrame<'_, '_, F> {
     #[inline]
     fn prepare_render(&mut self, _drawable: (), _info: &mut StepInfo) -> RenderPrep<PreparedHeadlessFrame> {
         let s = &mut *self.state;
+        // Lumen patch: uploads clear these markers.
+        let image_dirty = if s.partial.is_some() { crate::render::partial::image_dirty(&self.app.rt().images) } else { Vec::new() };
         prepare_gpu_resources(&mut s.renderer, s.gpu, self.app.rt_mut(), (s.wp, s.hp), false);
         let encoder = s.gpu.device.create_command_encoder(&Default::default());
         let in_range = self.k >= s.start_frame && self.k < s.start_frame + s.frames;
@@ -236,7 +241,7 @@ impl<F: FnMut(Shot, Vec<u8>)> FrameHost for HeadlessFrame<'_, '_, F> {
         let want_pixels = shot.dump || shot.video || shot.snap || first_pixels;
         self.want_pixels = want_pixels;
         self.first_pixels = first_pixels;
-        RenderPrep::Ready(PreparedHeadlessFrame { encoder, shot })
+        RenderPrep::Ready(PreparedHeadlessFrame { encoder, shot, image_dirty })
     }
 
     #[inline]
@@ -258,7 +263,19 @@ impl<F: FnMut(Shot, Vec<u8>)> FrameHost for HeadlessFrame<'_, '_, F> {
         } else {
             let rt = self.app.rt_mut();
             let clear = rt.clear_color();
-            draw_ui(&mut s.renderer, s.gpu, &mut prepared.encoder, view, rt, (s.wp, s.hp), clear);
+            // Lumen patch: render into the same texture through the sequence.
+            // Still run every update, upload and readback at its requested time.
+            if let Some(partial) = &mut s.partial {
+                use crate::render::partial::{Frame, Target};
+                let size = (s.wp, s.hp);
+                s.renderer.prepare_ui(&s.gpu.device, &s.gpu.queue, &mut rt.text.atlas, &rt.instances, size);
+                let frame = Frame::new(rt, &prepared.image_dirty, 0);
+                if partial.draw(&s.gpu.device, &s.gpu.queue, &s.renderer, &mut prepared.encoder, Target::Persistent(view), s.target_format, size, frame).is_none() {
+                    s.renderer.draw(&mut prepared.encoder, view, clear);
+                }
+            } else {
+                draw_ui(&mut s.renderer, s.gpu, &mut prepared.encoder, view, rt, (s.wp, s.hp), clear);
+            }
             false
         };
         if let Some((ov, ui)) = s.overlay.as_mut() {
@@ -268,7 +285,8 @@ impl<F: FnMut(Shot, Vec<u8>)> FrameHost for HeadlessFrame<'_, '_, F> {
                 ui.draw_over(&mut prepared.encoder, view);
             }
         }
-        if let Some(alpha) = &s.alpha {
+        // Lumen patch: conversion to straight alpha is only read by captures.
+        if self.want_pixels && let Some(alpha) = &s.alpha {
             alpha.draw(&mut prepared.encoder, &s.target.view);
         }
         if prepared.shot.snap {

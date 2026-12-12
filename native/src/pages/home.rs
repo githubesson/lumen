@@ -44,7 +44,7 @@ use crate::ui::{Btn, font, icons as i, track_row};
 use arrangement::{CUSTOMIZE_PARAM, DEFAULT_PANEL_IDS, HomeArrangement, HomePanel, default_slots, read_arrangement};
 use kinds::{DEFAULT_PERIOD, PanelKind};
 use layout::{BoardCell, PackItem, board_layout, packed_layout};
-use logic::{Period, error_message, playable_tracks};
+use logic::{Period, error_message};
 use crate::api::stats::ReplayData;
 use crate::format::clean_text;
 
@@ -652,14 +652,11 @@ fn effects(needs: sources::Needs) -> El {
 /// The player's `play(track, queue)`, the queue as it is: the track where
 /// the list has it, else alone (Jump back in's fallback list, unfiltered as
 /// the web plays it).
-fn play_in(app: &mut App, track: &TrackListItem, queue: &[TrackListItem]) {
+fn play_in(app: &mut App, track: &TrackListItem, queue: Vec<TrackListItem>) {
     if track.unavailable == Some(true) {
         return;
     }
-    match queue.iter().position(|t| t.id == track.id) {
-        Some(i) => app.player.play_list(queue.to_vec(), i),
-        None => app.player.play_list(vec![track.clone()], 0),
-    }
+    track_row::play_from_queue(app, track, queue.into());
 }
 
 /// `useFetchAndPlay`: plays a list fetched on demand. When it can't play,
@@ -683,12 +680,12 @@ pub fn play_fetched(
             if app.pages.home.play_seq != seq || !app.location().is("/") {
                 return;
             }
-            let (loaded, error) = match result {
+            let (mut loaded, error) = match result {
                 Ok(list) => (list, None),
                 Err(e) => (Vec::new(), Some(e)),
             };
-            if loaded.iter().any(|t| t.unavailable != Some(true)) {
-                track_row::start_list(app, &loaded, false);
+            loaded.retain(crate::player::core::can_start_track);
+            if app.player.start_playable(loaded.into(), false, Default::default()) {
                 return;
             }
             let message = match error {
@@ -706,7 +703,7 @@ pub fn play_fetched(
 pub fn play_hero(app: &mut App, track: &TrackListItem) {
     let fallback = sources::fallback_queue(&app.pages.home);
     let Some(album) = library_album_target(track) else {
-        play_in(app, track, &fallback);
+        play_in(app, track, fallback);
         return;
     };
     let Some(client) = app.client.clone() else { return };
@@ -725,10 +722,13 @@ pub fn play_hero(app: &mut App, track: &TrackListItem) {
             if !app.location().is("/") {
                 return;
             }
-            let queue = result.map(|l| playable_tracks(&l)).unwrap_or_default();
-            match queue.iter().find(|t| t.id == track.id).or(queue.first()).cloned() {
-                Some(start) => play_in(app, &start, &queue),
-                None => play_in(app, &track, &fallback),
+            let mut queue = result.unwrap_or_default();
+            queue.retain(crate::player::core::can_start_track);
+            if queue.is_empty() {
+                play_in(app, &track, fallback);
+            } else {
+                let start = queue.iter().position(|t| t.id == track.id).unwrap_or(0);
+                app.player.play_first_at(queue.into(), start);
             }
         },
     );

@@ -115,39 +115,50 @@ pub fn build_snapshot(
     max_bytes: usize,
 ) -> Option<Value> {
     let len = queue.len();
+    if index >= len && len != 0 { return None; }
     let window = queue_window(index, len);
     let mut offset = window.start;
-    let mut tracks: Vec<Value> = window.map(|i| compact_track(&queue[i])).collect();
     let mut rel = if len > 0 { index - offset } else { 0 };
-    let mut sizes: Vec<usize> = tracks.iter().map(|t| t.to_string().len()).collect();
-    let envelope = |tracks: usize, offset: usize, rel: usize| {
-        json!({ "revision": revision, "tracks": [], "index": rel, "offset": offset, "total": len, "shuffle": shuffle, "repeat": repeat.as_str() })
-            .to_string()
-            .len()
-            + tracks.saturating_sub(1)
-    };
-    let fits = |sizes: &[usize], offset: usize, rel: usize| envelope(sizes.len(), offset, rel) + sizes.iter().sum::<usize>() <= max_bytes;
-    while !fits(&sizes, offset, rel) && tracks.len() > 1 {
-        // Drop the farther edge so the current entry stays in the window.
-        if rel > tracks.len() - rel - 1 {
-            tracks.remove(0);
-            sizes.remove(0);
+    let mut tracks: Vec<Value> = window.map(|i| compact_track(&queue[i])).collect();
+    let mut snapshot = json!({
+        "revision": revision, "tracks": [], "index": 0, "offset": 0,
+        "total": len, "shuffle": shuffle, "repeat": repeat.as_str()
+    });
+    // The empty envelope already includes both array brackets. Only the
+    // index and offset change width as the farther edge is trimmed.
+    let fixed = snapshot.to_string().len() - 2;
+    let digits = |n: usize| n.max(1).ilog10() as usize + 1;
+    let sizes: Vec<_> = tracks.iter().map(|t| t.to_string().len()).collect();
+    let mut bytes = sizes.iter().sum::<usize>();
+    let (mut begin, mut end) = (0, tracks.len());
+    loop {
+        let n = end - begin;
+        let envelope = fixed + digits(offset) + digits(rel) + n.saturating_sub(1);
+        if envelope + bytes <= max_bytes { break; }
+        if n == 0 { return None; }
+        if n == 1 {
+            // Strip optional fields only as a last resort.
+            let t = &mut tracks[begin];
+            t.as_object_mut()?.retain(|k, _| matches!(k.as_str(), "id" | "title" | "duration_ms"));
+            if envelope + t.to_string().len() > max_bytes { return None; }
+            break;
+        }
+        if rel > n - rel - 1 {
+            bytes -= sizes[begin];
+            begin += 1;
             rel -= 1;
             offset += 1;
         } else {
-            tracks.pop();
-            sizes.pop();
+            end -= 1;
+            bytes -= sizes[end];
         }
     }
-    if !fits(&sizes, offset, rel) && tracks.len() == 1 {
-        // A single track's optional fields can exceed the budget by themselves.
-        let t = &tracks[0];
-        tracks[0] = json!({ "id": t["id"], "title": t["title"], "duration_ms": t["duration_ms"] });
-        sizes[0] = tracks[0].to_string().len();
-    }
-    fits(&sizes, offset, rel).then(|| {
-        json!({ "revision": revision, "tracks": tracks, "index": rel, "offset": offset, "total": len, "shuffle": shuffle, "repeat": repeat.as_str() })
-    })
+    tracks.truncate(end);
+    tracks.drain(..begin);
+    snapshot["index"] = json!(rel);
+    snapshot["offset"] = json!(offset);
+    snapshot["tracks"] = Value::Array(tracks);
+    Some(snapshot)
 }
 
 #[cfg(test)]

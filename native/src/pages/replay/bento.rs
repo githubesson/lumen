@@ -750,7 +750,7 @@ fn foot(t: &Theme, all: bool, total: usize) -> El {
 
 /// The top tracks' whole table, with a Plays column.
 fn full_list(app: &App, t: &Theme, d: &ReplayData, more: bool) -> El {
-    let list = TrackList::new("replay-top", queue_source)
+    let list = TrackList::new("replay-top", |a| crate::ui::track_select::TrackRows::new(queue_source(a)))
         .extra(Extra { header: "Plays", width: 64.0, align_end: true, render: plays_cell })
         .build(app, t);
     let mut tile = tile(t, "replay-list").role("region").label("Top tracks").child(rise(head(t, label(t, "Top tracks"), None), 3)).child(rise(list, 3));

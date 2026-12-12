@@ -7,12 +7,13 @@ headless and packages on every change to `native/`; its artifacts are
 ## Windows
 
 ```sh
-# On Windows (MSVC, what CI ships; the C runtime is linked statically, see .cargo/config.toml)
-cargo build --release
-# Or from Linux (MinGW)
-cargo build --release --target x86_64-pc-windows-gnu
+# Windows CI uses MSVC with the C runtime linked statically.
+cargo build --profile dist --locked
+packaging/windows/package.sh target/dist/lumen.exe <version> out/package
 
-packaging/windows/package.sh <path to lumen.exe> <version> out/package
+# Or cross-compile from Linux with MinGW.
+cargo build --profile dist --locked --target x86_64-pc-windows-gnu
+packaging/windows/package.sh target/x86_64-pc-windows-gnu/dist/lumen.exe <version> out/package
 ```
 
 `package.sh` writes, for version `V`:

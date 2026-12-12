@@ -99,8 +99,7 @@ fn shows_and_routes_to_the_controlled_device() {
     let (mut p, _a) = player();
     p.play_list(list(&["a", "b"]), 0);
     p.session.connected = true;
-    p.session.devices_ready = true;
-    p.session.devices = vec![phone(true)];
+    p.session.set_devices(vec![phone(true)]);
     p.select_target(Some("phone"));
     assert!(!p.local.is_playing(), "local audio pauses first");
     assert_eq!(p.target_device().map(|d| d.device_id.as_str()), Some("phone"));
@@ -124,17 +123,16 @@ fn a_vanished_target_hands_back_to_local_controls() {
     let (mut p, _a) = player();
     p.play_list(list(&["a"]), 0);
     p.session.connected = true;
-    p.session.devices_ready = true;
-    p.session.devices = vec![phone(false)];
+    p.session.set_devices(vec![phone(false)]);
     p.select_target(Some("phone"));
     assert!(p.target_device().is_some());
-    p.session.devices.clear();
+    p.session.set_devices(Vec::new());
     p.poll_remote();
     p.refresh();
     assert!(p.target_device().is_none());
     assert_eq!(p.current().map(|t| t.id.as_str()), Some("a"));
     // Selecting back to this device.
-    p.session.devices = vec![phone(false)];
+    p.session.set_devices(vec![phone(false)]);
     p.select_target(Some("phone"));
     p.select_target(None);
     assert_eq!(p.current().map(|t| t.id.as_str()), Some("a"));
@@ -144,8 +142,7 @@ fn a_vanished_target_hands_back_to_local_controls() {
 fn applied_results_move_the_controlled_state_and_send_follow_ups() {
     let (mut p, _a) = player();
     p.session.connected = true;
-    p.session.devices_ready = true;
-    p.session.devices = vec![phone(false)];
+    p.session.set_devices(vec![phone(false)]);
     p.select_target(Some("phone"));
     let applied = CommandResult { command_id: "c1".into(), source_device_id: "me".into(), target_device_id: "phone".into(), status: "applied".into(), error: None };
     p.session.results.push((applied, "set_volume".into(), json!({ "volume": 0.9 })));
@@ -227,7 +224,7 @@ fn shuffle_play_turns_shuffle_on_and_play_all_leaves_it() {
     let (mut p, _) = player();
     let mut tracks = list(&["a", "b", "c", "d"]);
     tracks[1].unavailable = Some(true);
-    assert!(p.start_shuffled_list(&tracks));
+    assert!(p.start_shuffled_list(Queue::from(tracks.clone()).into_playable()));
     assert!(p.shuffle);
     assert_eq!(p.queue.len(), 3);
     let mut ids: Vec<_> = p.queue.iter().map(|t| t.id.as_str()).collect(); ids.sort();
@@ -242,7 +239,7 @@ fn shuffle_play_turns_shuffle_on_and_play_all_leaves_it() {
     assert_eq!(p.queue.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["a", "c", "d"]);
     // Nothing playable: nothing changes, shuffle included.
     tracks.iter_mut().for_each(|t| t.unavailable = Some(true));
-    assert!(!p.start_shuffled_list(&tracks));
+    assert!(!p.start_shuffled_list(Queue::from(tracks.clone()).into_playable()));
     assert!(!p.shuffle);
     assert_eq!(p.current().unwrap().id, "a");
 }
@@ -261,4 +258,28 @@ fn loading_a_paused_room_does_not_start_audio() {
     assert!(calls.iter().all(|c| c != "play"));
     p.resume();
     assert!(a.calls().iter().any(|c| c == "play"));
+}
+
+#[test]
+fn a_remote_snapshot_updates_equal_length_queues_and_drops_a_missing_target() {
+    let (mut p, _) = player();
+    let mut device = phone(true);
+    p.scene_set_session(true, vec![device.clone()]);
+    p.select_target(Some("phone"));
+    p.poll_remote();
+    let first = p.session.devices_revision();
+    assert!(!p.session.set_devices(vec![device.clone()]));
+    assert_eq!(p.session.devices_revision(), first);
+    device.queue.as_mut().unwrap().tracks[1].title = "Renamed".into();
+    device.activity.as_mut().unwrap().volume = Some(0.7);
+    assert!(p.session.set_devices(vec![device]));
+    p.poll_remote();
+    assert_eq!(p.target_device().unwrap().queue.as_ref().unwrap().tracks[1].title, "Renamed");
+    assert_eq!(p.remote.controlled.unwrap().volume, 0.7);
+    p.scene_set_session(false, vec![]);
+    p.poll_remote();
+    assert!(p.target_device().is_some(), "wait for an authoritative list");
+    p.scene_set_session(true, vec![]);
+    p.poll_remote();
+    assert!(p.target_device().is_none());
 }

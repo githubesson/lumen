@@ -9,7 +9,7 @@ fn rows(ids: &[&str]) -> Vec<PlaylistTrackEntry> {
 /// Every index the table holds points at a row, and its queue items are
 /// those rows.
 fn assert_in_step(d: &Detail) {
-    let rows = d.tracks.as_deref().unwrap_or(&[]);
+    let rows = d.rows();
     assert_eq!((d.order.len(), d.queue().len()), (rows.len(), rows.len()));
     assert!(d.order.iter().chain(&d.shown_idx).all(|&i| i < rows.len()));
     let shown: Vec<&str> = d.shown_idx.iter().map(|&i| rows[i].track_id.as_str()).collect();
@@ -25,7 +25,7 @@ fn removing_a_row_redoes_the_tables_indices_before_the_next_view() {
     assert_eq!(d.shown_idx, [0, 2, 4]);
     // The view right after the handler: no `sync` has run, and index 4
     // would now be past the rows.
-    d.set_tracks(Some(logic::remove_entry(d.tracks.as_deref().unwrap(), 4).into()));
+    d.set_tracks(Some(logic::remove_entry(d.rows().to_vec(), 4).into()));
     assert_in_step(&d);
     assert_eq!(d.shown_idx, [0, 2]);
     // Still filtered by the search the table showed.
@@ -40,7 +40,7 @@ fn a_new_sort_shows_in_the_next_view() {
     assert_eq!(d.shown_idx, [1, 2, 0]);
     d.set_sort(SortKey::Title, false);
     assert_eq!(d.shown_idx, [0, 2, 1]);
-    d.set_tracks(Some(logic::remove_entry(d.tracks.as_deref().unwrap(), 0).into()));
+    d.set_tracks(Some(logic::remove_entry(d.rows().to_vec(), 0).into()));
     assert_in_step(&d);
     assert_eq!(d.shown_idx, [1, 0]);
     // The Select fires on re-picking its current value: under a search,
@@ -71,7 +71,7 @@ fn the_table_only_converts_requested_rows_and_keeps_playback_stable_across_edits
     assert!(std::ptr::eq(&playing[1], app.player.current().unwrap()));
     app.pages.playlists.fields.search.text.clear();
     assert!(sync(&mut app));
-    assert!(std::ptr::eq(shown_source(&app), playing.as_slice()));
+    assert!(std::ptr::eq(&shown_source(&app)[0], &playing[0]));
     detail_mut(&mut app).unwrap().set_sort(SortKey::Title, true);
     assert_eq!(queue_source(&app)[0].id, "a");
     assert_eq!(app.player.queue[0].id, "c");
@@ -96,10 +96,141 @@ fn cached_rows_are_shared_until_a_new_edit_replaces_them() {
     app.pages.playlists.detail = Some(d);
     write_cache(&mut app);
     let Some(Resource::Playlist(cached)) = app.pages.cache.get("playlist:p") else { panic!() };
-    assert!(Arc::ptr_eq(&cached.tracks, detail(&app).unwrap().tracks.as_ref().unwrap()));
+    assert!(Rc::ptr_eq(&cached.tracks, detail(&app).unwrap().tracks.as_ref().unwrap()));
     detail_mut(&mut app).unwrap().set_tracks(Some(rows(&["a"]).into()));
     write_cache(&mut app);
     assert_eq!(cached.tracks.len(), 2);
     let Some(Resource::Playlist(fresh)) = app.pages.cache.get("playlist:p") else { panic!() };
     assert_eq!(fresh.tracks.len(), 1);
+}
+
+#[test]
+fn revisits_validate_the_complete_snapshot_and_never_erase_a_cached_cover() {
+    use crate::api::testing::{MockServer, Res};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let read = AtomicUsize::new(0);
+    let server = MockServer::with_handler(move |r| {
+        if r.path == "/api/playlists/p" {
+            return Res::json(r#"{"id":"p","name":"Playlist","tidal_auto_download":true}"#);
+        }
+        assert_eq!(r.path, "/api/playlists/p/tracks");
+        match read.fetch_add(1, Ordering::Relaxed) {
+            0 => Res::json(r#"{"tracks":[{"position":0,"track_id":"a","album_id":"album","title":"A","added_at":""}],"tidal_queued":1,"tidal_quality_check":{"total":3,"pending":1,"upgraded":1,"failed":0}}"#)
+                .header("ETag", "\"v1\""),
+            1 | 2 => Res::new(304), // A proxy can omit the response ETag.
+            3 => Res::json(r#"{"tracks":[{"position":0,"track_id":"b","title":"B","added_at":""}]}"#),
+            _ => Res::new(404),
+        }
+    });
+    let mut app = App::for_tests(Some(server.client()));
+    app.playlists.set(serde_json::from_str(r#"[{"id":"p","name":"Playlist"}]"#).unwrap());
+    enter(&mut app, "p");
+    app.settle_sync();
+    let first = detail(&app).unwrap().tracks.clone().unwrap();
+    enter(&mut app, "p");
+    assert!(detail(&app).unwrap().download.is_none());
+    app.settle_sync();
+    let d = detail(&app).unwrap();
+    assert!(Rc::ptr_eq(&first, d.tracks.as_ref().unwrap()));
+    assert_eq!(d.quality_check().unwrap().pending, 1);
+    assert_eq!(d.download.as_ref().unwrap().queued, Some(1));
+    assert_eq!(listed(&app, d).unwrap().cover.as_ref().unwrap().track_id, "a");
+    let queue = queue_source(&app);
+    load(&mut app, None);
+    app.settle_sync();
+    assert!(Arc::ptr_eq(&queue, &queue_source(&app)));
+    enter(&mut app, "p");
+    app.settle_sync();
+    assert_eq!(shown_source(&app)[0].id, "b");
+    assert!(detail(&app).unwrap().quality_check().is_none());
+    enter(&mut app, "p");
+    app.settle_sync();
+    assert!(detail(&app).unwrap().gone);
+    assert!(app.pages.cache.peek("playlist:p").is_none());
+    let tags: Vec<_> = server.requests().iter()
+        .filter(|r| r.path.ends_with("/tracks")).map(|r| r.header("If-None-Match")).collect();
+    let tag = Some("\"v1\"".to_string());
+    assert_eq!(tags, [None, tag.clone(), tag.clone(), tag, None]);
+}
+
+#[test]
+fn a_reply_from_a_forgotten_session_cannot_fill_the_new_accounts_cache() {
+    use crate::api::testing::{MockServer, Res};
+    let server = MockServer::with_handler(|r| {
+        if r.path.ends_with("/tracks") {
+            Res::json(r#"{"tracks":[{"position":0,"track_id":"a","title":"A","added_at":""}]}"#).header("ETag", "\"old\"")
+        } else {
+            Res::json(r#"{"id":"p","name":"Playlist"}"#)
+        }
+    });
+    let mut app = App::for_tests(Some(server.client()));
+    enter(&mut app, "p");
+    let old = detail(&app).unwrap().mount;
+    // Both visits are the first load after a reset. Land the old result
+    // after the new visit has started and before its own reply arrives.
+    app.signed_out();
+    app.client = None;
+    enter(&mut app, "p");
+    let d = detail_mut(&mut app).unwrap();
+    d.load_gen = 1;
+    assert_ne!(d.mount, old);
+    app.settle_sync();
+    assert!(detail(&app).unwrap().tracks.is_none());
+    assert!(app.pages.cache.peek("playlist:p").is_none());
+}
+
+#[test]
+fn edits_release_intermediate_snapshots_and_invalidate_old_reads() {
+    use crate::api::testing::{MockServer, Res};
+    let server = MockServer::with_handler(|r| match r.method.as_str() {
+        "DELETE" => Res::new(204),
+        _ if r.path.ends_with("/tracks") => Res::json(r#"{"tracks":[]}"#).header("ETag", "\"v2\""),
+        _ => Res::json(r#"{"id":"p","name":"Playlist"}"#),
+    });
+    let mut app = App::for_tests(Some(server.client()));
+    app.history.replace(crate::route::Location::parse("/playlists/p"));
+    let mut d = Detail::new("p", 1, None, None);
+    d.loaded = Some(serde_json::from_str(r#"{"id":"p","name":"Playlist"}"#).unwrap());
+    d.full_load_done = true;
+    d.download = Some(Download::default());
+    d.set_tracks(Some(rows(&["a", "b", "c"]).into()));
+    d.etag = Some("\"v1\"".into());
+    app.pages.playlists.detail = Some(d);
+    load(&mut app, None); // Its completion will race the edits.
+    super::super::edits::remove(&mut app, 0);
+    let intermediate = Rc::downgrade(detail(&app).unwrap().tracks.as_ref().unwrap());
+    super::super::edits::remove(&mut app, 0);
+    assert!(intermediate.upgrade().is_none());
+    assert_eq!(shown_source(&app)[0].id, "c");
+    assert!(detail(&app).unwrap().etag.is_none());
+    let Some(Resource::Playlist(cached)) = app.pages.cache.peek("playlist:p") else { panic!() };
+    assert!(cached.validation.is_none());
+    app.settle_sync();
+    assert!(shown_source(&app).is_empty());
+    assert_eq!(detail(&app).unwrap().etag.as_deref(), Some("\"v2\""));
+    let reads: Vec<_> = server.requests().into_iter().filter(|r| r.path.ends_with("/tracks")).collect();
+    assert_eq!(reads.len(), 2);
+    assert_eq!(reads[1].header("If-None-Match"), None);
+}
+
+#[test]
+fn selection_borrows_sorted_and_filtered_entries_without_duplicating_track_metadata() {
+    use crate::ui::track_select::{select_all, toggle_row};
+    let mut app = App::for_tests(None);
+    let mut d = Detail::new("p", 1, None, None);
+    d.set_tracks(Some(rows(&["album 3", "album 1", "other", "album 2"]).into()));
+    d.set_sort(SortKey::Title, true);
+    app.pages.playlists.detail = Some(d);
+    toggle_row(&mut app, TRACKS_LIST, shown_source, "album 1", 0, false);
+    toggle_row(&mut app, TRACKS_LIST, shown_source, "album 3", 2, true);
+    let selection = app.widgets.lists.selection(TRACKS_LIST);
+    assert_eq!(selection.ids.len(), 3);
+    assert!(!selection.ids.contains("other"));
+    assert_eq!(selection.all_some(shown_source(&app)), (false, true));
+    detail_mut(&mut app).unwrap().derive("album".into());
+    assert_eq!(app.widgets.lists.selection(TRACKS_LIST).all_some(shown_source(&app)), (true, true));
+    select_all(&mut app, TRACKS_LIST, shown_source);
+    assert!(app.widgets.lists.selection(TRACKS_LIST).ids.is_empty());
+    let d = detail(&app).unwrap();
+    assert!(d.queue_items.get().is_none() && d.filtered_items.get().is_none());
 }

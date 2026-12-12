@@ -309,6 +309,26 @@ impl PlaylistTrackEntry {
             ..Default::default()
         }
     }
+
+    /// Consume a response that only needs the track fields (Home panels).
+    pub fn into_track(self) -> TrackListItem {
+        TrackListItem {
+            id: self.track_id,
+            db_track_id: self.db_track_id,
+            source: self.source,
+            source_id: self.source_id,
+            source_album_id: self.source_album_id,
+            title: self.title,
+            album_id: self.album_id,
+            album_title: self.album_title,
+            track_no: self.track_no,
+            duration_ms: self.duration_ms,
+            artist: self.artist,
+            has_cover: self.has_cover,
+            cover_url: self.cover_url,
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]

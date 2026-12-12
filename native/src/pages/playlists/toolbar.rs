@@ -33,7 +33,7 @@ pub fn toolbar(app: &App, t: &Theme, d: &Detail, collabs: bool, settings: bool) 
     if d.tab != Tab::Tracks {
         return bar;
     }
-    let rows = d.tracks.as_deref().unwrap_or(&[]);
+    let rows = d.rows();
     if rows.len() > 1 {
         let options: Vec<SelectOption> = logic::SORT_OPTIONS.iter().map(|(k, l)| SelectOption::new(logic::sort_value(*k), *l)).collect();
         let mut controls = vec![tracks::selection_host(app, t)];

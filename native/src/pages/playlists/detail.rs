@@ -27,8 +27,10 @@ use super::{add_tracks, collaborators, header, settings, tracks, update_playlist
 #[derive(Clone)]
 pub struct Cached {
     pub playlist: Playlist,
-    pub tracks: Arc<[PlaylistTrackEntry]>,
+    pub tracks: Rc<Vec<PlaylistTrackEntry>>,
     pub collabs: Vec<Collaborator>,
+    /// Both belong to exactly this server snapshot, never optimistic edits.
+    validation: Option<(String, Download)>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -56,12 +58,12 @@ pub struct Detail {
     pub loaded: Option<Playlist>,
     /// The rows; set through [`Detail::set_tracks`], which keeps what's
     /// worked out from them.
-    pub tracks: Option<Arc<[PlaylistTrackEntry]>>,
+    pub tracks: Option<Rc<Vec<PlaylistTrackEntry>>>,
     /// [`Detail::derive`] compares this revision to detect replacement rows.
     tracks_rev: u64,
     /// From the rows: their total length, the header art's track (the
-    /// saved order's, so re-sorting doesn't swap the cover), who added them
-    /// (each once).
+    /// saved order's, so re-sorting doesn't swap the cover), and up to two
+    /// distinct contributors (enough to detect any non-owner).
     pub total_ms: u64,
     pub first_cover: Option<TrackListItem>,
     pub adders: Vec<String>,
@@ -87,12 +89,12 @@ pub struct Detail {
     /// Rows in play order, and the subset matching the current search.
     order: Vec<usize>,
     pub shown_idx: Vec<usize>,
-    /// The table draws entries directly. Only playing, opening a menu or
-    /// selecting needs the converted tracks. A search never changes playback.
-    queue_items: OnceCell<Rc<Vec<TrackListItem>>>,
-    filtered_items: OnceCell<Vec<TrackListItem>>,
+    /// The table and selection borrow entries directly. Playback and menu
+    /// actions can request converted tracks. A search never changes playback.
+    queue_items: OnceCell<Arc<Vec<TrackListItem>>>,
+    filtered_items: OnceCell<Arc<Vec<TrackListItem>>>,
     /// Indexed by saved position, independent of the display order.
-    search_keys: Vec<String>,
+    search_keys: crate::pages::search_keys::SearchKeys,
     search_input: String,
     /// Bumped when `shown_idx` changes (the virtual rows' version).
     pub shown_rev: u64,
@@ -115,6 +117,17 @@ impl Detail {
             quality: data.tidal_quality_check,
         });
         data.tracks
+    }
+
+    /// A successful conditional read retains the rows, sort, search and
+    /// queue. A replacement invalidates the old validator in set_tracks.
+    pub(super) fn apply_snapshot(&mut self, snapshot: PlaylistTracksIfChanged) {
+        if let Some(data) = snapshot.data {
+            let mut rows = self.snapshot_rows(data);
+            rows.shrink_to_fit();
+            self.set_tracks(Some(rows.into()));
+        }
+        self.etag = snapshot.etag;
     }
 
     pub(super) fn quality_check(&self) -> Option<TidalQualityCheck> {
@@ -153,7 +166,7 @@ impl Detail {
             shown_idx: Vec::new(),
             queue_items: OnceCell::new(),
             filtered_items: OnceCell::new(),
-            search_keys: Vec::new(),
+            search_keys: Default::default(),
             search_input: String::new(),
             shown_rev: 0,
             sorted_of: None,
@@ -168,18 +181,20 @@ impl Detail {
 
     /// The rows from now on (None: not known yet), and what's worked out
     /// from them once rather than each frame.
-    pub(super) fn set_tracks(&mut self, rows: Option<Arc<[PlaylistTrackEntry]>>) {
-        let list = rows.as_deref().unwrap_or(&[]);
+    pub(super) fn set_tracks(&mut self, rows: Option<Rc<Vec<PlaylistTrackEntry>>>) {
+        self.etag = None;
+        let list = rows.as_deref().map_or(&[][..], Vec::as_slice);
         self.total_ms = list.iter().map(|r| r.duration_ms).sum();
         self.first_cover = list.iter().find(|t| t.album_id.is_some()).or(list.first()).map(|e| e.as_track());
         self.adders.clear();
         for by in list.iter().filter_map(|t| t.added_by_id.as_deref()) {
             if !self.adders.iter().any(|a| a == by) {
                 self.adders.push(by.to_string());
+                if self.adders.len() == 2 { break; }
             }
         }
         self.ids.take();
-        self.search_keys.clear();
+        self.search_keys = Default::default();
         self.tracks = rows;
         self.tracks_rev += 1;
         // The table's indices point into the rows, so redo them now: a view
@@ -210,48 +225,55 @@ impl Detail {
     /// them by `q`. Returns whether what the table shows changed.
     fn derive(&mut self, q: String) -> bool {
         let sorted = (self.tracks_rev, self.sort, self.sort_asc);
-        let rows = self.tracks.as_deref().unwrap_or(&[]);
-        if self.sorted_of != Some(sorted) {
-            self.order = logic::sort_for_display(rows, self.sort, self.sort_asc);
+        let rows = self.tracks.as_deref().map_or(&[][..], Vec::as_slice);
+        let reordered = self.sorted_of != Some(sorted);
+        if reordered {
+            if self.sort != SortKey::Custom && self.sorted_of == Some((self.tracks_rev, self.sort, !self.sort_asc)) {
+                // Descending is exactly the reverse, including tied rows.
+                self.order.reverse();
+            } else {
+                self.order = logic::sort_for_display(rows, self.sort, self.sort_asc);
+            }
             self.queue_items.take();
             self.sorted_of = Some(sorted);
         } else if self.shown_query == q {
             return false;
         }
         self.filtered_items.take();
-        self.shown_idx.clear();
         if q.is_empty() {
-            self.shown_idx.extend_from_slice(&self.order);
+            self.shown_idx.clone_from(&self.order);
+        } else if !reordered && !self.shown_query.is_empty() && q.starts_with(&self.shown_query) {
+            self.shown_idx.retain(|&i| self.search_keys[i].contains(&q));
         } else {
+            self.shown_idx.clear();
             if self.search_keys.is_empty() {
-                self.search_keys.extend(rows.iter().map(logic::search_key));
+                self.search_keys.build(rows, logic::search_key);
             }
             self.shown_idx.extend(self.order.iter().copied().filter(|&i| self.search_keys[i].contains(&q)));
         }
-        self.shown_rev += 1;
+        self.shown_rev = crate::resource::ticket();
         self.shown_query = q;
         true
     }
 
+    pub(super) fn rows(&self) -> &[PlaylistTrackEntry] {
+        self.tracks.as_deref().map_or(&[], Vec::as_slice)
+    }
+
     pub(super) fn ids(&self) -> &HashSet<String> {
-        self.ids.get_or_init(|| self.tracks.as_deref().unwrap_or(&[]).iter().map(|e| e.track_id.clone()).collect())
+        self.ids.get_or_init(|| self.rows().iter().map(|e| e.track_id.clone()).collect())
     }
 
-    fn queue(&self) -> &Rc<Vec<TrackListItem>> {
+    fn queue(&self) -> &Arc<Vec<TrackListItem>> {
         self.queue_items.get_or_init(|| {
-            let rows = self.tracks.as_deref().unwrap_or(&[]);
-            Rc::new(self.order.iter().map(|&i| rows[i].as_track()).collect())
+            let rows = self.rows();
+            Arc::new(self.order.iter().map(|&i| rows[i].as_track()).collect())
         })
     }
 
-    fn shown_items(&self) -> &[TrackListItem] {
-        if self.shown_query.is_empty() {
-            return self.queue();
-        }
-        self.filtered_items.get_or_init(|| {
-            let rows = self.tracks.as_deref().unwrap_or(&[]);
-            self.shown_idx.iter().map(|&i| rows[i].as_track()).collect()
-        })
+    fn shown_items(&self) -> crate::ui::track_select::TrackRows<'_> {
+        let cache = if self.shown_query.is_empty() { &self.queue_items } else { &self.filtered_items };
+        crate::ui::track_select::TrackRows::playlist(self.rows(), &self.shown_idx, cache).versioned(self.shown_rev)
     }
 }
 
@@ -259,12 +281,12 @@ impl Detail {
 pub const TRACKS_LIST: &str = "playlist-tracks";
 
 /// The rows the table shows, as queue items (the selection's `Source`).
-pub fn shown_source(app: &App) -> &[TrackListItem] {
-    detail(app).map_or(&[], Detail::shown_items)
+pub fn shown_source(app: &App) -> crate::ui::track_select::TrackRows<'_> {
+    detail(app).map(Detail::shown_items).unwrap_or_default()
 }
 
 /// The whole play queue, sorted as the table is.
-pub fn queue_source(app: &App) -> Rc<Vec<TrackListItem>> {
+pub fn queue_source(app: &App) -> Arc<Vec<TrackListItem>> {
     detail(app).map(|d| d.queue().clone()).unwrap_or_default()
 }
 
@@ -348,7 +370,8 @@ fn same_listing(row: &Playlist, p: &Playlist, cover: &Option<PlaylistCover>) -> 
 pub(super) fn write_cache(app: &mut App) {
     let Some(d) = detail(app) else { return };
     if let (Some(p), Some(t)) = (&d.loaded, &d.tracks) {
-        let entry = Cached { playlist: p.clone(), tracks: t.clone(), collabs: d.collabs.clone() };
+        let validation = d.etag.clone().zip(d.download.clone());
+        let entry = Cached { playlist: p.clone(), tracks: t.clone(), collabs: d.collabs.clone(), validation };
         app.pages.cache.insert(format!("playlist:{}", d.id), Resource::Playlist(Rc::new(entry)));
     }
 }
@@ -365,14 +388,15 @@ pub(super) fn invalidate_loads(app: &mut App) {
 
 /// A fresh visit, seeded from the cache or the sidebar's row.
 pub fn enter(app: &mut App, id: &str) {
-    let pages = &mut app.pages.playlists;
-    pages.mounts += 1;
-    let mount = pages.mounts;
+    // A session change discards every page. Even the first visit by the
+    // next account must reject callbacks for the previous account.
+    let mount = crate::resource::ticket();
     let cached = match app.pages.cache.get(&format!("playlist:{id}")) {
         Some(Resource::Playlist(p)) => Some(p),
         _ => None,
     };
     let listed = app.playlists.data.as_ref().and_then(|l| l.iter().find(|p| p.id == id));
+    let validation = cached.as_ref().and_then(|c| c.validation.clone());
     let d = Detail::new(id, mount, cached, listed);
     let fields = &mut app.pages.playlists.fields;
     *fields = super::Fields::default();
@@ -381,25 +405,33 @@ pub fn enter(app: &mut App, id: &str) {
     // A new visit is a new table: nothing selected.
     crate::ui::track_select::clear(app, TRACKS_LIST);
     sync(app);
-    load(app, None);
+    load_if_changed(app, None, validation);
 }
 
 /// Load the playlist, its rows and (when it has them) its collaborators.
 /// `then` runs once it settles, whether or not a newer load overtook it.
 pub fn load(app: &mut App, then: Option<Then>) {
-    let Some(client) = app.client.clone() else { return };
+    let validation = detail(app).and_then(|d| d.etag.clone().zip(d.download.clone()));
+    load_if_changed(app, then, validation);
+}
+
+fn load_if_changed(app: &mut App, then: Option<Then>, validation: Option<(String, Download)>) {
+    let (etag, saved_download) = validation.unzip();
+    let Some(client) = app.client.as_ref().map(|c| c.for_session()) else { return };
     let Some(d) = detail(app) else { return };
     // Fetch collaborators alongside when the row we have says the tab exists.
     let early = listed(app, d).is_some_and(shows_collaborators);
     let d = detail_mut(app).unwrap();
+    // A timer armed against the old snapshot must not race a conditional
+    // load and replace the rows its validator belongs to.
+    d.poll += 1;
     d.load_gen += 1;
-    d.etag = None;
     let (id, mount, seq) = (d.id.clone(), d.mount, d.load_gen);
     app.net.run(
         move || {
             let (p, t, first) = std::thread::scope(|s| {
                 let p = s.spawn(|| crate::api::playlists::get_playlist(&client, &id));
-                let t = s.spawn(|| crate::api::playlists::list_playlist_tracks_if_changed(&client, &id, None));
+                let t = s.spawn(|| crate::api::playlists::list_playlist_tracks_if_changed(&client, &id, etag.as_deref()));
                 let c = early.then(|| s.spawn(|| crate::api::playlists::list_collaborators(&client, &id).ok()));
                 (
                     p.join().expect("playlist fetch panicked"),
@@ -416,7 +448,7 @@ pub fn load(app: &mut App, then: Option<Then>) {
             (p.and_then(|p| t.map(|t| (p, t))), collabs)
         },
         move |app, (result, collabs)| {
-            loaded(app, mount, seq, result, collabs);
+            loaded(app, mount, seq, result, collabs, saved_download);
             if let Some(f) = then
                 && current(app, mount).is_some()
             {
@@ -432,6 +464,7 @@ fn loaded(
     seq: u64,
     result: ApiResult<(Playlist, PlaylistTracksIfChanged)>,
     collabs: Option<Vec<Collaborator>>,
+    saved_download: Option<Download>,
 ) {
     let busy = pending(app, mount) > 0;
     let pages = &mut app.pages.playlists;
@@ -443,12 +476,15 @@ fn loaded(
         Ok((p, t)) => {
             d.full_load_done = true;
             d.loaded = Some(p.clone());
-            let cover = cover_for(t.data.as_ref().map_or(&[][..], |x| &x.tracks));
             if !busy {
-                d.etag = t.etag;
-                let rows = t.data.map(|x| d.snapshot_rows(x)).unwrap_or_default();
-                d.set_tracks(Some(rows.into()));
+                if t.data.is_none() {
+                    // A revisit doesn't show cached download progress until
+                    // the server confirms the whole snapshot is current.
+                    d.download = saved_download;
+                }
+                d.apply_snapshot(t);
             }
+            let cover = cover_for(d.rows());
             if let Some(c) = collabs {
                 d.collabs = c;
             }
@@ -484,7 +520,10 @@ fn loaded(
             // Take it out of the sidebar too.
             app.load_playlists();
         }
-        Err(e) => d.error = Some(error_message(&e, "Failed to load playlist.")),
+        Err(e) => {
+            d.error = Some(error_message(&e, "Failed to load playlist."));
+            arm_poll(app);
+        }
     }
 }
 
@@ -528,7 +567,7 @@ pub(super) fn arm_poll(app: &mut App) {
 
 fn refresh(app: &mut App, mount: u64, token: u64) {
     let busy = pending(app, mount) > 0;
-    let Some(client) = app.client.clone() else { return };
+    let Some(client) = app.client.as_ref().map(|c| c.for_session()) else { return };
     if !on_screen(app, mount) {
         return;
     }
@@ -551,12 +590,11 @@ fn refresh(app: &mut App, mount: u64, token: u64) {
             if let Ok(r) = result
                 && seq == d.load_gen
             {
-                d.etag = r.etag;
-                if let Some(x) = r.data {
-                    let rows = d.snapshot_rows(x);
-                    d.set_tracks(Some(rows.into()));
+                let changed = r.data.is_some() || d.etag != r.etag;
+                d.apply_snapshot(r);
+                if changed {
+                    write_cache(app);
                 }
-                write_cache(app);
             }
             arm_poll(app);
         },
@@ -588,7 +626,7 @@ pub fn toggle_auto_download(app: &mut App) {
     let mount = d.mount;
     let next = !playlist(app, d).is_some_and(|p| p.tidal_auto_download == Some(true));
     let id = d.id.clone();
-    let Some(client) = app.client.clone() else { return };
+    let Some(client) = app.client.as_ref().map(|c| c.for_session()) else { return };
     invalidate_loads(app);
     detail_mut(app).unwrap().saving_auto = true;
     app.net.run(
@@ -622,7 +660,7 @@ pub fn toggle_auto_download(app: &mut App) {
 pub fn save_details(app: &mut App, details: Details, done: impl FnOnce(&mut App, Result<(), String>) + Send + 'static) {
     let Some(d) = detail(app) else { return };
     let id = d.id.clone();
-    let Some(client) = app.client.clone() else { return };
+    let Some(client) = app.client.as_ref().map(|c| c.for_session()) else { return };
     invalidate_loads(app);
     let sent = details.clone();
     app.net.run(
@@ -680,7 +718,7 @@ fn change_cover(app: &mut App, image: Option<std::path::PathBuf>, fallback: &'st
         return;
     }
     let id = d.id.clone();
-    let Some(client) = app.client.clone() else { return };
+    let Some(client) = app.client.as_ref().map(|c| c.for_session()) else { return };
     invalidate_loads(app);
     detail_mut(app).unwrap().saving_cover = true;
     app.net.run(
@@ -752,7 +790,7 @@ pub fn delete(app: &mut App) {
         if !yes {
             return;
         }
-        let Some(client) = app.client.clone() else { return };
+        let Some(client) = app.client.as_ref().map(|c| c.for_session()) else { return };
         app.net.run(
             move || crate::api::playlists::delete_playlist(&client, &id),
             |app, result| match result {
@@ -819,7 +857,7 @@ pub fn view(app: &App, t: &Theme, cx: &mut Cx<App>) -> El {
         header::Props {
             playlist: p,
             perms,
-            tracks: d.tracks.as_deref(),
+            tracks: d.tracks.as_deref().map(Vec::as_slice),
             total_ms: d.total_ms,
             first_cover: d.first_cover.as_ref(),
             queued: if auto { queued } else { None },

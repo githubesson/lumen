@@ -178,6 +178,7 @@ impl App {
     /// A session landed (`/me`, sign-in, registration): the shell's data,
     /// and the route `App.tsx` sends this user to.
     pub fn signed_in(&mut self, me: Me) {
+        self.images.set_account(Some(&me.id));
         let forced = me.must_reset_password;
         self.session = Session::SignedIn(me);
         if forced {
@@ -185,9 +186,7 @@ impl App {
             self.playlists.set(Vec::new());
             self.pending_invites = 0;
         } else {
-            self.load_playlists();
             self.load_pending_invites();
-            crate::pages::favorites::refresh(self);
         }
         let at = self.location().path.clone();
         if at == "/login" {
@@ -199,6 +198,18 @@ impl App {
         } else {
             let loc = self.location().clone();
             crate::pages::enter(self, &loc);
+        }
+        // Home, Favorites and Playlists start their own refresh on entry.
+        // Let those requests populate the shell as well. In particular,
+        // starting a second favorites refresh would paginate the whole
+        // collection twice and discard one result.
+        if !forced {
+            if !self.playlists.loading {
+                self.load_playlists();
+            }
+            if !self.pages.favorites.loading {
+                crate::pages::favorites::refresh(self);
+            }
         }
     }
 
@@ -348,8 +359,10 @@ impl App {
     /// the shell's data, every page's state, and the history (which starts
     /// again at `at`).
     fn forget_session(&mut self, at: &str) {
+        self.images.set_account(None);
         crate::rooms::reset(self);
         crate::overlays::upload::session_ended(self);
+        crate::overlays::collection_play::close(self);
         crate::ui::entity_links::overtake(self);
         self.player.stop();
         self.playlists = Res::default();

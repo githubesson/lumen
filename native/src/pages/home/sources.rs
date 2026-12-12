@@ -140,7 +140,7 @@ fn load_keyed<T: Send + 'static>(
 pub fn load_playlist(app: &mut App, id: &str) {
     load_keyed(
         app, |s| &mut s.playlist_tracks, id,
-        |c, id| crate::api::playlists::list_playlist_tracks(c, id).map(|l| l.tracks.iter().map(|e| e.as_track()).collect()),
+        |c, id| crate::api::playlists::list_playlist_tracks(c, id).map(|l| l.tracks.into_iter().map(crate::api::PlaylistTrackEntry::into_track).collect()),
         "Could not load the playlist.",
     );
 }

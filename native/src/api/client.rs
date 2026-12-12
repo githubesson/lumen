@@ -14,7 +14,7 @@
 //! ([`Client::advance_auth_generation`], on login and logout) never signs the
 //! new session out.
 
-use std::io::{BufReader, Read};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -223,6 +223,22 @@ struct Inner {
 
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+enum Destination<'a> {
+    Memory,
+    File(&'a mut std::fs::File),
+    Probe,
+}
+
+/// Bound memory even for chunked responses. Flush here so disk-full errors
+/// are returned to the caller before it publishes the file.
+pub(crate) fn copy_to_file(body: &mut ureq::Body, file: &mut std::fs::File) -> std::io::Result<()> {
+    let mut reader = body.with_config().limit(u64::MAX).reader();
+    let mut writer = BufWriter::with_capacity(64 * 1024, file);
+    std::io::copy(&mut reader, &mut writer)?;
+    writer.flush()
+}
+
+
 /// How long a [`Client::with_cancel`] request may take to resolve the
 /// server's name, and then to connect. A cancel can't cut either short, so
 /// it waits them out.
@@ -303,6 +319,10 @@ impl Client {
     /// bound the same way.
     pub fn for_session(&self) -> Client {
         Client { session: Some(self.inner.auth_generation.load(Ordering::Acquire)), ..self.clone() }
+    }
+
+    pub fn session_active(&self) -> bool {
+        self.session.is_none_or(|s| s == self.inner.auth_generation.load(Ordering::Acquire))
     }
 
     pub fn base(&self) -> &str {
@@ -388,6 +408,34 @@ impl Client {
         body: Body,
         headers: &[(&str, &str)],
         behavior: &Behavior,
+    ) -> ApiResult<Reply> {
+        self.request_to(method, path, body, headers, behavior, Destination::Memory)
+    }
+
+    /// Some media endpoints don't implement HEAD. If they also ignore
+    /// Range, dropping the body here avoids a second full download.
+    pub fn probe_content_type(&self, path: &str) -> ApiResult<String> {
+        let headers = [("Accept", "*/*"), ("Range", "bytes=0-0")];
+        let reply = self.request_to("GET", path, Body::None, &headers, &Behavior::no_sign_out(), Destination::Probe)?;
+        Ok(reply.content_type)
+    }
+
+    /// Keep the session, redirects and 401 handling of an ordinary GET, but
+    /// send successful bodies straight to disk. Never save an error page.
+    pub fn download(&self, path: &str, file: &mut std::fs::File) -> ApiResult<()> {
+        let behavior = Behavior::timeout(Duration::from_secs(120));
+        self.request_to("GET", path, Body::None, &[("Accept", "*/*")], &behavior, Destination::File(file))?;
+        Ok(())
+    }
+
+    fn request_to(
+        &self,
+        method: &str,
+        path: &str,
+        body: Body,
+        headers: &[(&str, &str)],
+        behavior: &Behavior,
+        destination: Destination<'_>,
     ) -> ApiResult<Reply> {
         let generation = self.inner.auth_generation.load(Ordering::Acquire);
         if self.session.is_some_and(|s| s != generation) {
@@ -485,25 +533,29 @@ impl Client {
         let etag = header("etag");
         let cache_control = header("cache-control");
         let retry_after = header("retry-after");
-        let cap = if method == "HEAD" {
-            0
-        } else {
-            header("content-length")
-                .and_then(|v| v.trim().parse::<usize>().ok())
-                .map(|n| n.min(64 << 20))
-                .unwrap_or(0)
-        };
-        let mut body = Vec::with_capacity(cap);
-        if method != "HEAD" {
-            response
-                .body_mut()
-                .with_config()
-                .limit(u64::MAX)
-                .reader()
-                .read_to_end(&mut body)
-                .map_err(|e| cut(ApiError::transport(e.to_string())))?;
-        }
         let ok = (200..300).contains(&status) || (behavior.allow_not_modified && status == 304);
+        let mut body = Vec::new();
+        if method != "HEAD" {
+            let io_error = |e: std::io::Error| cut(ApiError::transport(e.to_string()));
+            match destination {
+                Destination::File(file) if ok => copy_to_file(response.body_mut(), file).map_err(io_error)?,
+                Destination::Probe if ok => {
+                    // Finish a one-byte response so the connection can be reused.
+                    if status == 206 {
+                        response.body_mut().as_reader().take(1).read_to_end(&mut body).map_err(io_error)?;
+                    }
+                }
+                Destination::File(_) | Destination::Probe => {
+                    // A proxy can return an arbitrarily large error document.
+                    response.body_mut().as_reader().take(64 * 1024).read_to_end(&mut body).map_err(io_error)?;
+                }
+                Destination::Memory => {
+                    let cap = header("content-length").and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
+                    body.reserve_exact(cap.min(64 << 20));
+                    response.body_mut().with_config().limit(u64::MAX).reader().read_to_end(&mut body).map_err(io_error)?;
+                }
+            }
+        }
         if !ok {
             let text = String::from_utf8_lossy(&body).trim().to_string();
             if status == 401 && generation == self.inner.auth_generation.load(Ordering::Acquire) {
@@ -520,6 +572,8 @@ impl Client {
             // status text) on the web, so callers show their own fallback.
             return Err(ApiError { retry_after_seconds: retry_after_seconds(retry_after.as_deref()), ..ApiError::http(status, text) });
         }
+        #[cfg(test)]
+        super::testing::traffic::record(status, body.len());
         Ok(Reply { status, content_type, total, etag, cache_control, body })
     }
 

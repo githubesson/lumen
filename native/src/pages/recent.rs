@@ -50,7 +50,7 @@ pub fn view(app: &App, t: &Theme, cx: &mut Cx<App>) -> El {
             hero: list.and_then(|l| l.first()),
             fallback_icon: Some(&i::CLOCK),
             meta: Some(meta_line(t, &[&count, "each track once, most recent first"])),
-            actions: Some(crate::ui::blocks::list_play_actions(t, "recent", tracks, !playable)),
+            actions: Some(crate::ui::blocks::list_play_actions(t, "recent", crate::ui::track_row::PlaySource::Rows(|a| crate::ui::track_select::TrackRows::new(tracks(a))), !playable)),
             ..Default::default()
         },
     );
@@ -61,7 +61,7 @@ pub fn view(app: &App, t: &Theme, cx: &mut Cx<App>) -> El {
     if list.is_none() {
         return col().w_full().padding(t.pad()).child(head);
     }
-    TrackList::new("recent", tracks)
+    TrackList::new("recent", |a| crate::ui::track_select::TrackRows::new(tracks(a)))
         .view_gap(18.0)
         .empty(empty_state(t, None, "Nothing played yet.", Some("Play some tracks from the library and they'll show up here."), None))
         .page(app, t, head, None)

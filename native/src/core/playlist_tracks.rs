@@ -13,7 +13,7 @@ use crate::core::dates;
 pub const PLAYLIST_AUTO_DOWNLOAD_REFRESH_MS: u64 = 20_000;
 
 /// A row with a playlist position.
-pub trait Positioned: Clone {
+pub trait Positioned {
     fn position(&self) -> u32;
     fn set_position(&mut self, position: u32);
 }
@@ -71,38 +71,34 @@ pub fn playlist_auto_download_refetch_ms(
 /// `removePlaylistEntry`: the list after removing the row at `position`;
 /// every later row moves up one, like the server. Unchanged when no row has
 /// that position (the server answers 404).
-pub fn remove_playlist_entry<T: Positioned>(entries: &[T], position: u32) -> Vec<T> {
-    if !entries.iter().any(|e| e.position() == position) {
-        return entries.to_vec();
+pub fn remove_playlist_entry<T: Positioned>(mut entries: Vec<T>, position: u32) -> Vec<T> {
+    let Some(at) = entries.iter().position(|e| e.position() == position) else { return entries };
+    entries.remove(at);
+    for e in &mut entries {
+        if e.position() > position {
+            e.set_position(e.position() - 1);
+        }
     }
     entries
-        .iter()
-        .filter(|e| e.position() != position)
-        .map(|e| {
-            let mut e = e.clone();
-            if e.position() > position {
-                e.set_position(e.position() - 1);
-            }
-            e
-        })
-        .collect()
 }
 
 /// `movePlaylistEntry`: the list after dragging the row at index `from` to
-/// index `to`; the rows go back into the same set of slots.
-pub fn move_playlist_entry<T: Positioned>(entries: &[T], from: usize, to: usize) -> Vec<T> {
+/// index `to`. Move the metadata in place, keeping the same set of slots.
+pub fn move_playlist_entry<T: Positioned>(mut entries: Vec<T>, from: usize, to: usize) -> Vec<T> {
     if from == to || from >= entries.len() || to >= entries.len() {
-        return entries.to_vec();
+        return entries;
     }
-    let mut moved = entries.to_vec();
-    let entry = moved.remove(from);
-    moved.insert(to, entry);
     let mut slots: Vec<u32> = entries.iter().map(Positioned::position).collect();
     slots.sort_unstable();
-    for (e, slot) in moved.iter_mut().zip(slots) {
+    if from < to {
+        entries[from..=to].rotate_left(1);
+    } else {
+        entries[to..=from].rotate_right(1);
+    }
+    for (e, slot) in entries.iter_mut().zip(slots) {
         e.set_position(slot);
     }
-    moved
+    entries
 }
 
 #[cfg(test)]
@@ -134,27 +130,27 @@ mod tests {
 
     #[test]
     fn removal_moves_later_rows_up() {
-        assert_eq!(pairs(&remove_playlist_entry(&rows(&[0, 1, 2, 3]), 1)), [("p0", 0), ("p2", 1), ("p3", 2)]);
+        assert_eq!(pairs(&remove_playlist_entry(rows(&[0, 1, 2, 3]), 1)), [("p0", 0), ("p2", 1), ("p3", 2)]);
     }
 
     #[test]
     fn removal_keeps_hidden_gaps() {
-        let next = remove_playlist_entry(&rows(&[0, 2, 3]), 0);
+        let next = remove_playlist_entry(rows(&[0, 2, 3]), 0);
         assert_eq!(pairs(&next), [("p2", 1), ("p3", 2)]);
-        assert_eq!(pairs(&remove_playlist_entry(&next, 1)), [("p3", 1)]);
+        assert_eq!(pairs(&remove_playlist_entry(next, 1)), [("p3", 1)]);
         let before = rows(&[0, 1, 2]);
-        let after = remove_playlist_entry(&before, 2);
+        let after = remove_playlist_entry(before.clone(), 2);
         assert_eq!(after[..], before[..2]);
-        assert_eq!(remove_playlist_entry(&rows(&[0, 2]), 1), rows(&[0, 2]));
+        assert_eq!(remove_playlist_entry(rows(&[0, 2]), 1), rows(&[0, 2]));
     }
 
     #[test]
     fn moves_into_the_same_slots() {
-        assert_eq!(pairs(&move_playlist_entry(&rows(&[0, 1, 2]), 0, 2)), [("p1", 0), ("p2", 1), ("p0", 2)]);
-        assert_eq!(pairs(&move_playlist_entry(&rows(&[0, 2, 5]), 2, 0)), [("p5", 0), ("p0", 2), ("p2", 5)]);
+        assert_eq!(pairs(&move_playlist_entry(rows(&[0, 1, 2]), 0, 2)), [("p1", 0), ("p2", 1), ("p0", 2)]);
+        assert_eq!(pairs(&move_playlist_entry(rows(&[0, 2, 5]), 2, 0)), [("p5", 0), ("p0", 2), ("p2", 5)]);
         let before = rows(&[0, 1]);
-        assert_eq!(move_playlist_entry(&before, 1, 1), before);
-        assert_eq!(move_playlist_entry(&before, 0, 2), before);
+        assert_eq!(move_playlist_entry(before.clone(), 1, 1), before);
+        assert_eq!(move_playlist_entry(before.clone(), 0, 2), before);
         assert_eq!(PLAYLIST_AUTO_DOWNLOAD_REFRESH_MS, 20_000);
     }
 

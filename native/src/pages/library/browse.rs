@@ -21,7 +21,7 @@ use super::cards;
 use super::paging::{self, PageResult, Paged};
 use super::{Display, View, toolbar};
 
-fn tracks_slot(app: &mut App) -> &mut Paged<TrackListItem> {
+fn tracks_slot(app: &mut App) -> &mut Paged<TrackListItem, Arc<Vec<TrackListItem>>> {
     &mut app.pages.library.tracks
 }
 fn albums_slot(app: &mut App) -> &mut Paged<Album> {
@@ -69,8 +69,14 @@ pub fn content_width(t: &Theme, cx: &mut Cx<App>, key: &str) -> f32 {
 pub const TRACKS_LIST: &str = "library-tracks";
 
 /// The Tracks tab's rows.
-pub fn tracks_source(app: &App) -> &[TrackListItem] {
-    app.pages.library.tracks.items.as_deref().unwrap_or(&[])
+pub fn tracks_source(app: &App) -> crate::ui::track_select::TrackRows<'_> {
+    let page = &app.pages.library.tracks;
+    crate::ui::track_select::TrackRows::new(page.items.as_deref().map_or(&[], Vec::as_slice)).versioned(page.revision)
+}
+
+fn tracks_queue(app: &App) -> Arc<Vec<TrackListItem>> {
+    let tracks = app.pages.library.tracks.items.clone().unwrap_or_default();
+    crate::player::Queue::new(tracks).into_playable()
 }
 
 pub fn view(app: &App, t: &Theme, cx: &mut Cx<App>, view: View, query: &str, search_type: SearchType) -> El {
@@ -138,7 +144,7 @@ pub fn refreshable(key: &str, stale: bool) -> El {
 
 /// Play all and Shuffle play for the whole library (native only), off
 /// until the first page is in and while a new sort loads.
-fn play_actions(t: &Theme, p: &Paged<TrackListItem>) -> El {
+fn play_actions(t: &Theme, p: &Paged<TrackListItem, Arc<Vec<TrackListItem>>>) -> El {
     let off = p.items.as_ref().is_none_or(|v| v.is_empty()) || p.stale();
     row()
         .gap(8.0)
@@ -163,13 +169,13 @@ fn tracks_view(app: &App, t: &Theme, mut head: El, grid_w: f32) -> El {
         Some(items) if !items.is_empty() && s.display == Display::List => {
             // `.refreshable { margin-top: 14px }` above the table.
             let tail = sentinel(col().key("lib-tracks-tail").w_full());
-            TrackList::new(TRACKS_LIST, tracks_source).bar_elsewhere().stale(p.stale()).view_gap(14.0).page(app, t, head, Some(tail))
+            TrackList::new(TRACKS_LIST, tracks_source).queue(tracks_queue).bar_elsewhere().stale(p.stale()).view_gap(14.0).page(app, t, head, Some(tail))
         }
         Some(items) if !items.is_empty() => grid_page(app, t, "lib-tracks", grid_page_key(View::Tracks), head, Vec::new(), grid_w, Grid {
             items: |app| tracks_source(app).len(),
             card: |app, t, n, w| {
                 let items = tracks_source(app);
-                cards::track_card(app, t, &format!("track-card-{n}"), &items[n], tracks_source, w)
+                cards::track_card(app, t, &format!("track-card-{n}"), &items[n], tracks_queue, w)
             },
             tail: |app, t| paging::sentinel(t, "lib-tracks", &app.pages.library.tracks, tracks_slot),
             stale: |app| app.pages.library.tracks.stale(),

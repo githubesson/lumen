@@ -71,6 +71,8 @@ enum Msg {
 #[derive(Default)]
 struct Remote {
     selected: Option<PlaybackDevice>,
+    /// Device list already compared with this target.
+    devices_revision: Option<u64>,
     /// The views show `selected`'s queue (copied once per change of it).
     shown: bool,
     /// When `selected`'s heartbeat was sent (ms since the epoch), parsed once.
@@ -278,8 +280,7 @@ impl Player {
     /// leave it (the reference's mock answers with this device alone).
     pub fn scene_set_session(&mut self, connected: bool, devices: Vec<PlaybackDevice>) {
         self.session.connected = connected;
-        self.session.devices_ready = true;
-        self.session.devices = devices;
+        self.session.set_devices(devices);
         self.generation += 1;
     }
 }

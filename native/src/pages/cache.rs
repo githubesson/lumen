@@ -4,6 +4,7 @@
 
 use std::collections::VecDeque;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::api::tidal::{TidalAlbum, TidalArtist};
 use crate::api::{Album, Artist, TrackListItem};
@@ -16,8 +17,8 @@ const MAX_ROWS: usize = 16_384;
 
 #[derive(Clone)]
 pub(super) enum Resource {
-    Album(Rc<Album>, Rc<Vec<TrackListItem>>),
-    Artist(Rc<Artist>, Rc<Vec<TrackListItem>>),
+    Album(Rc<Album>, Arc<Vec<TrackListItem>>),
+    Artist(Rc<Artist>, Arc<Vec<TrackListItem>>),
     TidalAlbum(Rc<TidalAlbum>),
     TidalArtist(Rc<TidalArtist>),
     Playlist(Rc<super::playlists::Cached>),
@@ -29,7 +30,7 @@ impl Resource {
             Self::Album(_, tracks) | Self::Artist(_, tracks) => tracks.capacity(),
             Self::TidalAlbum(album) => album.tracks.capacity(),
             Self::TidalArtist(artist) => artist.tracks.capacity() + artist.albums.capacity(),
-            Self::Playlist(p) => p.tracks.len() + p.collabs.capacity(),
+            Self::Playlist(p) => p.tracks.capacity() + p.collabs.capacity(),
         }
     }
 }
@@ -89,7 +90,7 @@ mod tests {
     use crate::route::Location;
 
     fn album(slots: usize) -> Resource {
-        Resource::Album(Rc::default(), Rc::new(Vec::with_capacity(slots)))
+        Resource::Album(Rc::default(), Arc::new(Vec::with_capacity(slots)))
     }
 
     #[test]
@@ -117,20 +118,23 @@ mod tests {
     #[test]
     fn the_page_shares_tracks_and_survives_eviction_then_releases_them_on_browse() {
         let mut app = App::for_tests(None);
-        let tracks = Rc::new(vec![track("one"), track("two")]);
+        let tracks = Arc::new(vec![track("one"), track("two")]);
         app.pages.cache.insert("artist:a".into(), Resource::Artist(Rc::default(), tracks.clone()));
         library::artist::enter_library(&mut app, "a");
-        assert!(std::ptr::eq(library::detail_rows(&app), tracks.as_slice()));
+        assert!(library::detail_rows(&app).iter().eq(tracks.iter()));
+        assert!(std::ptr::eq(&library::detail_rows(&app)[0], &tracks[0]));
         app.pages.library.detail.search.text = "one".into();
         library::refilter(&mut app);
-        assert_eq!(library::detail_rows(&app), &tracks[..1]);
+        assert!(library::detail_rows(&app).iter().eq(tracks[..1].iter()));
+        assert!(std::ptr::eq(&library::detail_rows(&app)[0], &tracks[0]));
         app.pages.cache.insert("album:b".into(), album(MAX_ROWS));
         assert!(app.pages.cache.peek("artist:a").is_none());
         assert_eq!(library::detail_tracks(&app), tracks.as_slice());
         app.pages.library.detail.search.text.clear();
         library::refilter(&mut app);
-        assert!(std::ptr::eq(library::detail_rows(&app), tracks.as_slice()));
+        assert!(library::detail_rows(&app).iter().eq(tracks.iter()));
+        assert!(std::ptr::eq(&library::detail_rows(&app)[0], &tracks[0]));
         library::enter(&mut app, &Location::parse("/library"));
-        assert_eq!(Rc::strong_count(&tracks), 1);
+        assert_eq!(Arc::strong_count(&tracks), 1);
     }
 }

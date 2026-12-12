@@ -471,16 +471,16 @@ impl LocalPlayer {
     /// `play`: start `track` with `queue` (just the track when empty). False
     /// when the track can't start.
     pub fn play(&mut self, track: &TrackListItem, queue: &[TrackListItem], options: PlayOptions) -> bool {
-        self.play_queue(track, queue.to_vec().into(), options)
+        self.play_queue(track, queue.to_vec().into(), options, None)
     }
 
-    pub(super) fn play_queue(&mut self, track: &TrackListItem, queue: Queue, options: PlayOptions) -> bool {
+    pub(super) fn play_queue(&mut self, track: &TrackListItem, queue: Queue, options: PlayOptions, first: Option<usize>) -> bool {
         if !can_start_track(track) {
             return false;
         }
         let base = if queue.is_empty() { vec![track.clone()].into() } else { queue };
         self.shuffle = options.shuffle.unwrap_or(self.shuffle);
-        let next_index = if self.shuffle { 0 } else { base.iter().position(|t| t.id == track.id).unwrap_or(0) };
+        let next_index = if self.shuffle { 0 } else { first.or_else(|| base.iter().position(|t| t.id == track.id)).unwrap_or(0) };
         self.set_queue(if self.shuffle { base.shuffled(Some(&track.id)) } else { base });
         self.station = options.radio.map(|radio| radio.start(self.queue_rev));
         self.select(next_index, track.clone(), false);

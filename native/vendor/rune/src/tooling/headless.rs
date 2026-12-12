@@ -299,6 +299,9 @@ fn run_headless(prep: HeadlessPrep, config: HeadlessConfig, app: &mut dyn Headle
         target_format,
         renderer,
         target,
+        // Lumen patch: a sequence can retain its own target. Keycaps and
+        // pointer overlays draw over it after the UI and need a fresh frame.
+        partial: (last_frame > 0 && !has_comp && overlay.is_none()).then(crate::render::partial::Partial::default),
         readback,
         alpha,
         overlay,

@@ -4,24 +4,25 @@
 
 use std::ops::Index;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use super::core::random_below;
 use crate::api::TrackListItem;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Queue {
-    source: Rc<Vec<TrackListItem>>,
+    source: Arc<Vec<TrackListItem>>,
     order: Option<Rc<Vec<usize>>>,
 }
 
 impl From<Vec<TrackListItem>> for Queue {
     fn from(tracks: Vec<TrackListItem>) -> Self {
-        Self::new(Rc::new(tracks))
+        Self::new(Arc::new(tracks))
     }
 }
 
 impl Queue {
-    pub fn new(source: Rc<Vec<TrackListItem>>) -> Self {
+    pub fn new(source: Arc<Vec<TrackListItem>>) -> Self {
         Self { source, order: None }
     }
 
@@ -46,11 +47,11 @@ impl Queue {
 
     /// Playing from a context menu makes the displayed order the new
     /// source order. The common case can keep the list exactly as it is.
-    pub fn into_playable(self) -> Rc<Vec<TrackListItem>> {
+    pub fn into_playable(self) -> Arc<Vec<TrackListItem>> {
         if self.order.is_none() && self.source.iter().all(super::core::can_start_track) {
             return self.source;
         }
-        Rc::new(self.iter().filter(|t| super::core::can_start_track(t)).cloned().collect())
+        Arc::new(self.iter().filter(|t| super::core::can_start_track(t)).cloned().collect())
     }
 
     /// Extend both orders without reshuffling the already buffered tracks.
@@ -59,7 +60,7 @@ impl Queue {
         if let Some(order) = &mut self.order {
             Rc::make_mut(order).extend(start..start + tracks.len());
         }
-        Rc::make_mut(&mut self.source).extend(tracks);
+        Arc::make_mut(&mut self.source).extend(tracks);
     }
 
     pub fn original(&self) -> Self {
@@ -116,12 +117,12 @@ mod tests {
         assert_eq!(playable[0].id, "d");
         assert_eq!(playable.len(), 3);
         assert!(playable.iter().eq(shuffled.iter().filter(|t| t.id != "b")));
-        assert!(Rc::ptr_eq(&playable, &Queue::new(playable.clone()).into_playable()));
+        assert!(Arc::ptr_eq(&playable, &Queue::new(playable.clone()).into_playable()));
     }
 
     #[test]
     fn shuffle_pins_the_anchor_and_keeps_every_track() {
-        let tracks = Rc::new(["a", "b", "c", "d", "e"].map(track).to_vec());
+        let tracks = Arc::new(["a", "b", "c", "d", "e"].map(track).to_vec());
         let list = Queue::new(tracks.clone());
         for _ in 0..20 {
             let out = list.shuffled(Some("c"));

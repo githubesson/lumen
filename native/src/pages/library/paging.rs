@@ -22,6 +22,15 @@ pub type Slot<T, R = Vec<T>> = fn(&mut App) -> &mut Paged<T, R>;
 pub trait Rows<T>: Default {
     fn len(&self) -> usize;
     fn append_page(&mut self, items: Vec<T>);
+
+    /// Only a stable, ordered snapshot can be compared on the fetch worker.
+    fn snapshot(&self) -> Option<Arc<Vec<T>>> { None }
+
+    fn replace_from(&mut self, prefix: usize, items: Vec<T>) {
+        debug_assert_eq!(prefix, 0);
+        *self = Self::default();
+        self.append_page(items);
+    }
 }
 
 impl<T> Rows<T> for Vec<T> {
@@ -36,6 +45,43 @@ impl<T> Rows<T> for Vec<T> {
             self.extend(items);
         }
     }
+}
+
+/// When a list is playing, appending a page must leave the player's old
+/// snapshot alone. The common unshared case still moves the page in place.
+impl<T: Clone> Rows<T> for Arc<Vec<T>> {
+    fn len(&self) -> usize {
+        self.as_ref().len()
+    }
+
+    fn append_page(&mut self, items: Vec<T>) {
+        if !items.is_empty() {
+            Arc::make_mut(self).append_page(items);
+        }
+    }
+
+    fn snapshot(&self) -> Option<Arc<Vec<T>>> { Some(self.clone()) }
+
+    fn replace_from(&mut self, prefix: usize, items: Vec<T>) {
+        if prefix == 0 {
+            *self = Arc::new(items);
+        } else if let Some(rows) = Arc::get_mut(self) {
+            rows.truncate(prefix);
+            rows.extend(items);
+        } else {
+            // A playing queue still owns the old rows. Copy only the part
+            // that survives the refresh, leaving playback untouched.
+            let mut rows = Vec::with_capacity(prefix + items.len());
+            rows.extend_from_slice(&self[..prefix]);
+            rows.extend(items);
+            *self = Arc::new(rows);
+        }
+    }
+}
+
+enum Update {
+    Append,
+    ReplaceFrom(usize),
 }
 
 pub struct Paged<T, R = Vec<T>> {
@@ -59,6 +105,7 @@ pub struct Paged<T, R = Vec<T>> {
     pub near_end: bool,
     /// When the shown rows were last read from the server.
     pub loaded_at: Option<std::time::Instant>,
+    pub revision: u64,
 }
 
 impl<T, R: Rows<T>> Paged<T, R> {
@@ -79,6 +126,7 @@ impl<T, R: Rows<T>> Paged<T, R> {
             warnings: Vec::new(),
             near_end: false,
             loaded_at: None,
+            revision: 0,
         }
     }
 
@@ -91,20 +139,38 @@ impl<T, R: Rows<T>> Paged<T, R> {
         self.items.as_ref().map(Rows::len)
     }
 
+    /// The complete, current list for this exact query, never a partial
+    /// page, an old sort or data awaiting a refresh.
+    pub fn complete(&self, key: &str) -> Option<&R> {
+        if self.loading || self.has_more || self.error.is_some() || self.key != key
+            || self.loaded_key.as_deref() != Some(key)
+            || self.loaded_at.is_none_or(|t| t.elapsed() >= super::POLL_INTERVAL)
+        {
+            return None;
+        }
+        let items = self.items.as_ref()?;
+        (self.total == Some(items.len() as u64)).then_some(items)
+    }
+
     /// Commit only after the whole request has succeeded. Keep the existing
     /// list on errors and move the response buffers on success.
-    fn commit(&mut self, page: PageResult<T>, last: usize, reset: bool) {
-        let start = if reset { 0 } else { self.len().unwrap_or(0) };
+    fn commit(&mut self, page: PageResult<T>, last: usize, update: Update) {
+        let start = match update { Update::Append => self.len().unwrap_or(0), Update::ReplaceFrom(prefix) => prefix };
         let more = more_after(&page, last, start + page.items.len());
         self.has_more = more;
         self.total = if page.next_offsets.is_some() && more { None } else { Some(page.total) };
         self.next_offsets = page.next_offsets;
-        if reset {
-            self.items = None;
+        if let Update::ReplaceFrom(prefix) = update {
             self.warnings.clear();
             self.loaded_at = Some(std::time::Instant::now());
+            if self.len() != Some(prefix) || !page.items.is_empty() {
+                self.items.get_or_insert_with(R::default).replace_from(prefix, page.items);
+                self.revision = crate::resource::ticket();
+            }
+        } else {
+            self.items.get_or_insert_with(R::default).append_page(page.items);
+            self.revision = crate::resource::ticket();
         }
-        self.items.get_or_insert_with(R::default).append_page(page.items);
         if !page.warnings.is_empty() {
             self.warnings = crate::api::search::merge_search_warnings(&self.warnings, &page.warnings);
         }
@@ -127,11 +193,12 @@ pub fn reload<T: Send + 'static, R: Rows<T> + 'static>(
     p.error = None;
     if p.key != key && !keep_previous && p.loaded_key.as_deref() != Some(key.as_str()) {
         p.items = None;
+        p.revision = 0;
         p.total = None;
     }
     p.key = key;
     p.fetch = Some(fetch);
-    p.seq += 1;
+    p.seq = crate::resource::ticket();
     p.loading_more = false;
     p.has_more = false;
     p.next_offsets = None;
@@ -150,7 +217,7 @@ pub fn load_more<T: Send + 'static, R: Rows<T> + 'static>(app: &mut App, slot: S
 }
 
 fn run<T: Send + 'static, R: Rows<T> + 'static>(app: &mut App, slot: Slot<T, R>, offset: usize, reset: bool) {
-    let Some(client) = app.client.clone() else { return };
+    let Some(client) = app.client.as_ref().map(Client::for_session) else { return };
     let p = slot(app);
     let Some(fetch) = p.fetch.clone() else { return };
     p.loading = true;
@@ -168,8 +235,13 @@ fn run<T: Send + 'static, R: Rows<T> + 'static>(app: &mut App, slot: Slot<T, R>,
             p.loading_more = false;
             match result {
                 Ok(page) => {
+                    if !reset && page.next_offsets.is_some() && page.next_offsets == p.next_offsets {
+                        // A repeated cursor would ask for this page forever.
+                        p.has_more = false;
+                        return;
+                    }
                     let last = page.items.len();
-                    p.commit(page, last, reset);
+                    p.commit(page, last, if reset { Update::ReplaceFrom(0) } else { Update::Append });
                 }
                 Err(e) => {
                     p.error = Some(error_message(&e, "Failed to load."));
@@ -205,8 +277,8 @@ fn more_after<T>(page: &PageResult<T>, last: usize, loaded: usize) -> bool {
 /// and what was loaded past the first page. Failures keep what's there.
 /// False when a load already running (a reload, a page more) kept it from
 /// starting, for a caller that must have it to try again; true otherwise.
-pub fn revalidate<T: Send + 'static, R: Rows<T> + 'static>(app: &mut App, slot: Slot<T, R>) -> bool {
-    let Some(client) = app.client.clone() else { return true };
+pub fn revalidate<T: PartialEq + Send + Sync + 'static, R: Rows<T> + 'static>(app: &mut App, slot: Slot<T, R>) -> bool {
+    let Some(client) = app.client.as_ref().map(Client::for_session) else { return true };
     let p = slot(app);
     let Some(fetch) = p.fetch.clone() else { return true };
     if p.loading {
@@ -216,31 +288,46 @@ pub fn revalidate<T: Send + 'static, R: Rows<T> + 'static>(app: &mut App, slot: 
         return true;
     }
     let shown = p.len().unwrap_or(0);
+    let old = p.items.as_ref().and_then(Rows::snapshot);
     let limit = p.page_size.max(shown.min(1000));
     p.loading = true;
     let seq = p.seq;
     app.net.run(
-        move || -> ApiResult<(PageResult<T>, usize)> {
+        move || -> ApiResult<(PageResult<T>, usize, usize)> {
             let mut page = fetch(&client, limit, 0, None)?;
-            let mut items = std::mem::take(&mut page.items);
+            // Drop matching pages as soon as they're read. An unchanged
+            // refresh needs just one page of scratch space. On the first
+            // difference, keep the remaining suffix for one atomic commit.
+            let mut prefix = 0;
+            let mut items = Vec::new();
             // Every page's warnings, not just the last one's: a stream that
             // failed on the first page isn't asked again on the next.
             let mut warnings = std::mem::take(&mut page.warnings);
-            let mut last = items.len();
-            if items.len() < shown && more_after(&page, last, items.len()) {
-                // The old rows remain on screen, so avoid growing the new
-                // backing array geometrically past the known visible count.
-                items.reserve_exact(shown - items.len());
-            }
-            while items.len() < shown && more_after(&page, last, items.len()) {
-                page = fetch(&client, limit, items.len(), page.next_offsets.as_ref())?;
+            let mut last;
+            loop {
                 last = page.items.len();
-                items.append(&mut page.items);
+                let loaded = prefix + items.len() + last;
+                let more = loaded < shown && more_after(&page, last, loaded);
+                if items.is_empty() && old.as_ref().is_some_and(|rows| rows.get(prefix..loaded) == Some(&page.items)) {
+                    prefix = loaded;
+                    page.items = Vec::new();
+                } else if items.is_empty() {
+                    items = std::mem::take(&mut page.items);
+                    if more { items.reserve_exact(shown - loaded); }
+                } else {
+                    items.append(&mut page.items);
+                }
+                if !more { break; }
+                let previous = page.next_offsets.take();
+                page = fetch(&client, limit, loaded, previous.as_ref())?;
+                if previous.is_some() && page.next_offsets == previous {
+                    return Err(crate::api::ApiError::transport("Search cursor did not advance"));
+                }
                 warnings = crate::api::search::merge_search_warnings(&warnings, &page.warnings);
             }
             page.items = items;
             page.warnings = warnings;
-            Ok((page, last))
+            Ok((page, last, prefix))
         },
         move |app, result| {
             let p = slot(app);
@@ -248,8 +335,8 @@ pub fn revalidate<T: Send + 'static, R: Rows<T> + 'static>(app: &mut App, slot: 
                 return;
             }
             p.loading = false;
-            let Ok((page, last)) = result else { return };
-            p.commit(page, last, true);
+            let Ok((page, last, prefix)) = result else { return };
+            p.commit(page, last, Update::ReplaceFrom(prefix));
             // A scroll to the end while this was out found the list busy
             // (`load_more` waits for no one), and the sentinel only speaks
             // up again when it leaves and comes back: load the page now.
@@ -310,27 +397,97 @@ mod tests {
     #[test]
     fn a_quiet_refresh_reads_every_search_page_shown_again() {
         let mut app = App::for_tests(Some(Client::new("http://127.0.0.1:9", None)));
-        let slot: Slot<TrackListItem> = |a| &mut a.pages.library.tracks;
+        let slot: Slot<TrackListItem, Arc<Vec<TrackListItem>>> = |a| &mut a.pages.library.tracks;
         let log = Arc::new(Mutex::new(Vec::new()));
         reload(&mut app, slot, "q".into(), search_like(log.clone()), true);
         while crate::net::Net::drain(&mut app) {}
         load_more(&mut app, slot);
         while crate::net::Net::drain(&mut app) {}
         assert_eq!(slot(&mut app).len(), Some(160));
+        let playing = slot(&mut app).items.clone().unwrap();
+        let revision = slot(&mut app).revision;
         log.lock().unwrap().clear();
         revalidate(&mut app, slot);
         while crate::net::Net::drain(&mut app) {}
         assert_eq!(*log.lock().unwrap(), [None, Some(80)]);
         let p = slot(&mut app);
-        let ids: Vec<&str> = p.items.iter().flatten().map(|t| t.id.as_str()).collect();
+        assert!(Arc::ptr_eq(&playing, p.items.as_ref().unwrap()));
+        assert_eq!(revision, p.revision);
+        let ids: Vec<&str> = p.items.iter().flat_map(|items| items.iter()).map(|t| t.id.as_str()).collect();
         assert_eq!((ids.len(), ids[159], p.has_more), (160, "t159", true));
         assert_eq!(p.next_offsets.as_ref().map(|o| o["local"]), Some(160));
     }
 
     #[test]
+    fn refresh_replaces_a_changed_suffix_atomically_without_touching_playback() {
+        let mut app = App::for_tests(Some(Client::new("http://127.0.0.1:9", None)));
+        let slot: Slot<TrackListItem, Arc<Vec<TrackListItem>>> = |a| &mut a.pages.library.tracks;
+        let fetch = |total: usize, fail: bool| -> Fetch<TrackListItem> {
+            Arc::new(move |_, _, offset, _| {
+                if offset == 4 && fail { return Err(crate::api::ApiError::transport("offline")); }
+                let items = (offset..(offset + 2).min(total)).map(|i| TrackListItem {
+                    id: i.to_string(),
+                    title: if i == 3 && total != 6 { "changed".into() } else { i.to_string() },
+                    ..Default::default()
+                }).collect();
+                Ok(PageResult { items, total: total as u64, next_offsets: None, warnings: Vec::new() })
+            })
+        };
+        reload(&mut app, slot, "all".into(), fetch(6, false), false);
+        app.settle_sync();
+        for _ in 0..2 {
+            load_more(&mut app, slot);
+            app.settle_sync();
+        }
+        let playing = slot(&mut app).items.clone().unwrap();
+        let revision = slot(&mut app).revision;
+        for (total, fail) in [(5, true), (5, false), (2, false), (0, false)] {
+            slot(&mut app).fetch = Some(fetch(total, fail));
+            assert!(revalidate(&mut app, slot));
+            app.settle_sync();
+            let p = slot(&mut app);
+            let current = p.items.as_ref().unwrap();
+            if fail {
+                assert!(Arc::ptr_eq(&playing, current));
+                assert_eq!(p.revision, revision);
+                continue;
+            }
+            assert_ne!(p.revision, revision);
+            assert_eq!(current.len(), total);
+            assert_eq!(p.total, Some(total as u64));
+            assert!(!p.has_more);
+            assert_eq!(current.get(3).map(|t| t.title.as_str()), (total > 3).then_some("changed"));
+            assert_eq!(playing[3].title, "3");
+            assert_eq!(playing.len(), 6);
+        }
+    }
+
+    #[test]
+    fn a_stalled_search_cursor_neither_loops_nor_replaces_a_good_list() {
+        let mut app = App::for_tests(Some(Client::new("http://127.0.0.1:9", None)));
+        let slot: Slot<TrackListItem, Arc<Vec<TrackListItem>>> = |a| &mut a.pages.library.tracks;
+        reload(&mut app, slot, "q".into(), search_like(Arc::new(Mutex::new(Vec::new()))), true);
+        app.settle_sync();
+        let original = slot(&mut app).items.clone().unwrap();
+        let fetch: Fetch<TrackListItem> = Arc::new(|_, _, _, _| {
+            Ok(PageResult {
+                items: Vec::new(), total: 0, next_offsets: Some(SearchOffsets::from([("local".to_string(), 80)])), warnings: Vec::new(),
+            })
+        });
+        slot(&mut app).fetch = Some(fetch);
+        revalidate(&mut app, slot);
+        app.settle_sync();
+        load_more(&mut app, slot);
+        app.settle_sync();
+        let p = slot(&mut app);
+        assert!(Arc::ptr_eq(&original, p.items.as_ref().unwrap()));
+        assert!(!p.has_more);
+    }
+
+    #[test]
     fn a_quiet_refresh_says_when_a_running_load_kept_it_out() {
         let mut app = App::for_tests(Some(Client::new("http://127.0.0.1:9", None)));
-        let slot: Slot<TrackListItem> = |a| &mut a.pages.library.tracks;
+        let slot: Slot<TrackListItem, Arc<Vec<TrackListItem>>> = |a| &mut a.pages.library.tracks;
         reload(&mut app, slot, "q".into(), search_like(Arc::new(Mutex::new(Vec::new()))), true);
         assert!(!revalidate(&mut app, slot), "started over a load still out");
         while crate::net::Net::drain(&mut app) {}
@@ -340,7 +497,7 @@ mod tests {
     #[test]
     fn a_quiet_refresh_loads_the_next_page_a_scroll_asked_for_meanwhile() {
         let mut app = App::for_tests(Some(Client::new("http://127.0.0.1:9", None)));
-        let slot: Slot<TrackListItem> = |a| &mut a.pages.library.tracks;
+        let slot: Slot<TrackListItem, Arc<Vec<TrackListItem>>> = |a| &mut a.pages.library.tracks;
         reload(&mut app, slot, "q".into(), search_like(Arc::new(Mutex::new(Vec::new()))), true);
         while crate::net::Net::drain(&mut app) {}
         assert_eq!(slot(&mut app).len(), Some(80));

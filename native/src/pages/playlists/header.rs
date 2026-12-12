@@ -34,7 +34,7 @@ fn art(app: &App, t: &Theme, p: &Playlist, first: Option<&TrackListItem>, tracks
     let r = t.radius_lg();
     let url = art_url(p, first);
     let mut tile = el().key("playlist-art").size(200.0, 200.0).radius(r).fill(t.c.muted).clip_rounded(r).center();
-    match url.as_deref().map(|u| app.images.get(u)) {
+    match url.as_deref().map(|u| app.images.header(u)) {
         Some(Cover::Ready(img)) => tile = tile.child(el().size(200.0, 200.0).absolute(0.0, 0.0).pixels_fit(img.pixels(), rune::SurfaceFit::Fill)),
         Some(_) => {}
         None if tracks_known => tile = tile.child(ico(&i::MUSIC, 48.0, t.c.muted_foreground)),
@@ -136,7 +136,7 @@ pub fn view(app: &App, t: &Theme, cx: &mut Cx<App>, h: Props) -> El {
         app.player.start_playable(detail::queue_source(app), app.player.shuffle, Default::default());
     });
     let shuffle = shuffle_button(t, "playlist-shuffle", disabled).on_press(|app: &mut App| {
-        app.player.start_playable(detail::queue_source(app), true, crate::player::PlayOptions { shuffle: Some(true), ..Default::default() });
+        app.player.start_shuffled_list(detail::queue_source(app));
     });
     let mut actions = row().gap(8.0).items_center().flex_wrap().child(play).child(shuffle);
     if h.perms.can_edit_tracks {

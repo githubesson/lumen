@@ -264,9 +264,8 @@ impl Worker {
                 self.ctx.voice.decoder_waiting.store(false, Ordering::Relaxed);
                 continue;
             }
-            if let Ok(chunk) = writer.tx.write_chunk_uninit(n) {
-                chunk.fill_from_iter(samples[at..at + n].iter().copied());
-            }
+            // The producer has already observed room for n complete samples.
+            if writer.tx.push_entire_slice(&samples[at..at + n]).is_err() { continue; }
             at += n;
             self.ctx.voice.ready.store(true, Ordering::Release);
         }

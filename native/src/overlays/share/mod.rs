@@ -242,14 +242,14 @@ fn download_video(app: &mut App) {
 }
 
 fn save_video(app: &mut App, url: String, path: std::path::PathBuf) {
-    let Some(client) = app.client.clone() else {
+    let Some(client) = app.client.as_ref().map(|c| c.for_session()) else {
         app.overlays.share.downloading = false;
         return;
     };
     app.net.run(
         move || {
-            let (bytes, _) = client.bytes(&url).map_err(|e| super::error_message(&e, "Couldn't download the video — try again."))?;
-            std::fs::write(&path, bytes).map_err(|e| e.to_string())
+            crate::core::downloads::download_to_path(&client, &url, &path)
+                .map_err(|e| super::error_message(&e, "Couldn't download the video — try again."))
         },
         |app, result: Result<(), String>| {
             let s = &mut app.overlays.share;

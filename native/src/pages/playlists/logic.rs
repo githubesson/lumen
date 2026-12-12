@@ -50,12 +50,12 @@ pub use crate::core::playlist_tracks::{
 };
 
 /// `removePlaylistEntry`: drop the row at `position`, moving later rows up.
-pub fn remove_entry(entries: &[PlaylistTrackEntry], position: u32) -> Vec<PlaylistTrackEntry> {
+pub fn remove_entry(entries: Vec<PlaylistTrackEntry>, position: u32) -> Vec<PlaylistTrackEntry> {
     crate::core::playlist_tracks::remove_playlist_entry(entries, position)
 }
 
 /// `movePlaylistEntry`: the row at index `from` dragged to index `to`.
-pub fn move_entry(entries: &[PlaylistTrackEntry], from: usize, to: usize) -> Vec<PlaylistTrackEntry> {
+pub fn move_entry(entries: Vec<PlaylistTrackEntry>, from: usize, to: usize) -> Vec<PlaylistTrackEntry> {
     crate::core::playlist_tracks::move_playlist_entry(entries, from, to)
 }
 
@@ -86,22 +86,26 @@ pub const SORT_OPTIONS: [(SortKey, &str); 4] =
 /// `sortForDisplay`, as indices into `items`: the saved order for
 /// `custom`, else sorted (titles collated), reversed when descending.
 pub fn sort_for_display(items: &[PlaylistTrackEntry], key: SortKey, asc: bool) -> Vec<usize> {
-    use crate::core::track_sort::{compare_with_title_keys, folded_title};
+    use crate::core::track_sort::{TitleKeys, compare_with_title_keys};
     let mut order: Vec<usize> = (0..items.len()).collect();
     if key == SortKey::Custom {
         return order;
     }
-    let keys: Vec<_> = items.iter().map(|t| folded_title(&t.title)).collect();
-    order.sort_by(|&i, &j| compare_with_title_keys(&items[i], &items[j], key, &keys[i], &keys[j]));
+    let keys = TitleKeys::new(items);
+    order.sort_by(|&i, &j| compare_with_title_keys(&items[i], &items[j], key, keys.get(i), keys.get(j)));
     if !asc {
         order.reverse();
     }
     order
 }
 
-/// `usePlaylistTrackKeys`' search key: title, artist and album, lowercased.
-pub fn search_key(t: &PlaylistTrackEntry) -> String {
-    format!("{} {} {}", t.title, t.artist.as_deref().unwrap_or(""), t.album_title.as_deref().unwrap_or("")).to_lowercase()
+/// Keep both separators even when an artist or album is absent.
+pub fn search_key(t: &PlaylistTrackEntry, key: &mut String) {
+    key.push_str(&t.title);
+    key.push(' ');
+    key.push_str(t.artist.as_deref().unwrap_or(""));
+    key.push(' ');
+    key.push_str(t.album_title.as_deref().unwrap_or(""));
 }
 
 /// `pluralize`: "1 track", "9 tracks".
@@ -166,15 +170,15 @@ mod tests {
     #[test]
     fn removes_and_shifts_positions() {
         let rows = vec![entry(0, "a"), entry(2, "b"), entry(3, "c")];
-        let next = remove_entry(&rows, 2);
+        let next = remove_entry(rows.clone(), 2);
         assert_eq!(next.iter().map(|e| (e.position, e.track_id.as_str())).collect::<Vec<_>>(), [(0, "a"), (2, "c")]);
-        assert_eq!(remove_entry(&rows, 9), rows);
+        assert_eq!(remove_entry(rows.clone(), 9), rows);
     }
 
     #[test]
     fn moves_keep_the_slots() {
         let rows = vec![entry(0, "a"), entry(2, "b"), entry(5, "c")];
-        let next = move_entry(&rows, 0, 2);
+        let next = move_entry(rows, 0, 2);
         assert_eq!(next.iter().map(|e| (e.position, e.track_id.as_str())).collect::<Vec<_>>(), [(0, "b"), (2, "c"), (5, "a")]);
     }
 

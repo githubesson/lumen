@@ -5,6 +5,7 @@
 //! checkbox cell.
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use rune::{Color, Cursor, El, el, row, text};
 use rune_motion::{Beat, Sequence};
@@ -23,18 +24,35 @@ pub use crate::core::track::{
     playable_tracks as playable, track_actions as actions,
 };
 
-/// `usePlayFromList().playTrack`: read the source on press, copying only
-/// playable tracks. A row that disappeared plays on its own.
-pub fn play_row(app: &mut App, track: &TrackListItem, source: Source) {
-    if track.unavailable != Some(true) {
-        let queue = playable(source(app));
-        play_from_queue(app, track, queue.into());
+pub type QueueSource = fn(&App) -> Arc<Vec<TrackListItem>>;
+
+/// Resolve on press so a rendered row never pins an old page. Large
+/// collections can hand out an immutable, already playable snapshot.
+#[derive(Clone, Copy)]
+pub enum PlaySource {
+    Rows(Source),
+    Shared(QueueSource),
+}
+
+impl PlaySource {
+    pub fn read(self, app: &App) -> Arc<Vec<TrackListItem>> {
+        match self {
+            Self::Rows(rows) => Arc::new(rows(app).iter().filter(|t| t.unavailable != Some(true)).cloned().collect()),
+            Self::Shared(snapshot) => snapshot(app),
+        }
     }
 }
 
-pub fn play_from_queue(app: &mut App, track: &TrackListItem, queue: Rc<Vec<TrackListItem>>) {
+/// `usePlayFromList().playTrack`: a row that disappeared plays on its own.
+pub fn play_row(app: &mut App, track: &TrackListItem, source: PlaySource) {
+    if track.unavailable != Some(true) {
+        play_from_queue(app, track, source.read(app));
+    }
+}
+
+pub fn play_from_queue(app: &mut App, track: &TrackListItem, queue: Arc<Vec<TrackListItem>>) {
     if let Some(start) = queue.iter().position(|t| t.id == track.id) {
-        app.player.play_list(queue, start);
+        app.player.play_first_at(queue, start);
     } else {
         app.player.play_list(vec![track.clone()], 0);
     }
@@ -47,7 +65,7 @@ pub fn start_list(app: &mut App, tracks: &[TrackListItem], shuffle: bool) -> boo
 }
 
 /// Materialize the source just once before mutating the player.
-pub fn start_source(app: &mut App, source: Source, shuffle: bool) {
+pub fn start_source(app: &mut App, source: fn(&App) -> &[TrackListItem], shuffle: bool) {
     let tracks = playable(source(app));
     app.player.start_playable(tracks.into(), shuffle, crate::player::PlayOptions::default());
 }
@@ -167,7 +185,7 @@ pub struct RowPlay {
 pub struct RowSpec<'a> {
     pub list: &'a str,
     pub source: Source,
-    pub queue: Source,
+    pub queue: PlaySource,
     pub play: Option<RowPlay>,
     pub index: usize,
     pub track: &'a TrackListItem,

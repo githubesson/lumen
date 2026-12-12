@@ -11,7 +11,7 @@ use crate::api::stats::ReplayData;
 use crate::api::{Playlist, TrackListItem};
 use crate::app::App;
 use crate::theme::Theme;
-use crate::ui::{Btn, font, icons as i, line, skeleton_line, skeleton_line_w, tnum, track_row};
+use crate::ui::{Btn, font, icons as i, line, skeleton_line, skeleton_line_w, tnum};
 
 use crate::ui::cards::{Action, MediaCard, media_card_height, media_card_placeholders, replay_rank};
 use crate::ui::chart::activity_chart_sized;
@@ -230,15 +230,15 @@ fn repeat(app: &App, t: &Theme, ctx: &Ctx, p: &HomePanel, w: f32, h: Option<f32>
     let on_repeat: Vec<TrackListItem> = top.iter().take(count).map(|r| r.track.clone()).collect();
     let loading = ctx.pending(if empty { 0 } else { on_repeat.len() }, source.loading, source.error);
     let plays = logic::plays_by_id(top);
-    let queue = Rc::new(on_repeat);
+    let queue = std::sync::Arc::new(on_repeat);
     if !queue.is_empty() || loading {
         let n = queue.len();
         let label = if n > 0 { format!("Play all {n}") } else { "Play all".to_string() };
-        let all = queue.clone();
+        let all = Queue::Rows(queue.clone());
         frame.footer = Some(
             Btn::new(format!("{}-playall", p.id), label).disabled(n == 0).icon(&i::PLAY_FILLED).icon_size(16.0).build(t).on_press(
                 move |app: &mut App| {
-                    track_row::start_list(app, &all, false);
+                    app.player.start_playable(all.playable(app), false, Default::default());
                 },
             ),
         );
@@ -512,7 +512,7 @@ fn track_rows(app: &App, t: &Theme, ctx: &Ctx, p: &HomePanel, w: f32, h: Option<
     // queues it, as it is when they're used.
     let (sub, to, source, paged, queue): (&str, String, Source<[TrackListItem]>, bool, Queue) = match p.kind {
         PanelKind::Recent => ("Picked up where you left off", "/recent".into(), Source::list(&st.recent), true, Queue::of(|a| Source::list(&a.pages.home.recent).rows())),
-        PanelKind::Favorites => ("Hearts", "/favorites".into(), ctx.favorites, false, Queue::of(|a| super::favorites(a).rows())),
+        PanelKind::Favorites => ("Hearts", "/favorites".into(), ctx.favorites, false, Queue::Favorites),
         PanelKind::Added => ("New in your library", "/library".into(), Source::list(&st.tracks), true, Queue::of(|a| Source::list(&a.pages.home.tracks).rows())),
         _ => {
             let id = p.playlist.clone().unwrap_or_default();
@@ -561,8 +561,7 @@ fn track_rows(app: &App, t: &Theme, ctx: &Ctx, p: &HomePanel, w: f32, h: Option<
         frame.footer = Some(
             Btn::new(format!("{}-playall", p.id), format!("Play all {}", tracks.len())).icon(&i::PLAY_FILLED).icon_size(16.0).build(t)
                 .on_press(move |app: &mut App| {
-                    let list = all.read(app).to_vec();
-                    track_row::start_list(app, &list, false);
+                    app.player.start_playable(all.playable(app), false, Default::default());
                 }),
         );
     }
@@ -649,7 +648,7 @@ fn playlists(app: &App, t: &Theme, ctx: &Ctx, p: &HomePanel, w: f32, h: Option<f
                     let (panel, name, pid) = (id.clone(), pl.name.clone(), pl.id.clone());
                     let play: Action = Rc::new(move |app: &mut App| {
                         let pid = pid.clone();
-                        super::play_fetched(app, &panel, &name, move |c| crate::api::playlists::list_playlist_tracks(c, &pid).map(|l| l.tracks.iter().map(|e| e.as_track()).collect::<Vec<_>>()))
+                        super::play_fetched(app, &panel, &name, move |c| crate::api::playlists::list_playlist_tracks(c, &pid).map(|l| l.tracks.into_iter().map(crate::api::PlaylistTrackEntry::into_track).collect::<Vec<_>>()))
                     });
                     board::playlist_row(app, t, format!("{id}-pl-{}", pl.id), pl, play)
                 })

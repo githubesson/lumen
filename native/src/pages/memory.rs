@@ -103,7 +103,7 @@ fn memory_search() {
 #[ignore = "manual peak memory measurement"]
 fn memory_refresh() {
     let mut app = App::for_tests(Some(Client::new("http://127.0.0.1:9", None)));
-    let slot: paging::Slot<TrackListItem> = |a| &mut a.pages.library.tracks;
+    let slot: paging::Slot<TrackListItem, Arc<Vec<TrackListItem>>> = |a| &mut a.pages.library.tracks;
     let fetch: paging::Fetch<TrackListItem> = Arc::new(|_, limit, offset, _| {
         let items = (offset..offset + limit).map(|i| TrackListItem {
             id: format!("track-{i}"),

@@ -7,14 +7,17 @@
 
 use std::collections::HashMap;
 use std::io::{self, Read, Seek, SeekFrom};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::mpsc::{Receiver, sync_channel};
 use std::time::Duration;
 
 use symphonia::core::io::MediaSource;
 
 use super::source::{Http, HttpError};
+
+mod cache;
+use cache::{Cache, Chunk};
 
 /// `#EXT-X-KEY`.
 #[derive(Clone, Debug, PartialEq)]
@@ -205,14 +208,18 @@ pub fn decrypt_in_place(mut data: Vec<u8>, key: &[u8; 16], iv: Option<[u8; 16]>,
     Ok(data)
 }
 
+// The init section and audio may need the same key. Serialize requests
+// for that URI while allowing a seek to fetch a different key immediately.
+type KeySlot = Arc<Mutex<Option<[u8; 16]>>>;
+
 /// A TIDAL stream: its media playlist, its URL, and the keys fetched so far.
 #[derive(Clone)]
 pub struct HlsStream {
     pub url: String,
     pub playlist: Arc<MediaPlaylist>,
     http: Http,
-    keys: Arc<std::sync::Mutex<HashMap<String, [u8; 16]>>>,
-    init: Arc<std::sync::Mutex<Option<Vec<u8>>>>,
+    keys: Arc<Mutex<HashMap<String, KeySlot>>>,
+    chunks: Arc<Cache>,
 }
 
 impl HlsStream {
@@ -236,26 +243,32 @@ impl HlsStream {
                 return Err(format!("HLS key method {} isn't supported", key.method));
             }
         }
-        Ok(HlsStream { url, playlist: Arc::new(playlist), http, keys: Default::default(), init: Default::default() })
+        Ok(HlsStream { url, playlist: Arc::new(playlist), http, keys: Default::default(), chunks: Default::default() })
     }
 
     fn key(&self, index: usize) -> Result<[u8; 16], HttpError> {
         let key = &self.playlist.keys[index];
         let uri = resolve(&self.url, &key.uri);
-        if let Some(k) = self.keys.lock().unwrap().get(&uri) {
-            return Ok(*k);
+        let slot = {
+            let mut keys = self.keys.lock().unwrap();
+            keys.get(&uri).cloned().unwrap_or_else(|| keys.entry(uri.clone()).or_default().clone())
+        };
+        let mut cached = slot.lock().unwrap();
+        if let Some(k) = *cached {
+            return Ok(k);
         }
         let (bytes, _) = self.http.get_bytes(&uri, 64)?;
         let k: [u8; 16] = bytes.as_slice().try_into().map_err(|_| HttpError { status: 0, message: format!("HLS key has {} bytes", bytes.len()) })?;
-        self.keys.lock().unwrap().insert(uri, k);
+        *cached = Some(k);
         Ok(k)
     }
 
     /// One segment (or the init section, `None`), fetched and decrypted.
-    fn fetch(&self, index: Option<usize>) -> Result<Vec<u8>, String> {
-        if index.is_none() && let Some(bytes) = self.init.lock().unwrap().as_ref() {
-            return Ok(bytes.clone());
-        }
+    fn fetch(&self, index: Option<usize>) -> Result<Chunk, String> {
+        self.chunks.fetch(index, || self.download(index))
+    }
+
+    fn download(&self, index: Option<usize>) -> Result<Vec<u8>, String> {
         let (uri, key, sequence) = match index {
             None => {
                 let (uri, key) = self.playlist.init.clone().ok_or("no init section")?;
@@ -280,76 +293,87 @@ impl HlsStream {
                 }
             }
         };
-        let bytes = match key {
+        match key {
             None => Ok(body),
             Some(k) => {
                 let iv = self.playlist.keys[k].iv;
                 let key = self.key(k).map_err(|e| format!("HLS key: {e}"))?;
                 decrypt_in_place(body, &key, iv, sequence).map_err(|e| format!("{what}: {e}"))
             }
-        }?;
-        if index.is_none() {
-            *self.init.lock().unwrap() = Some(bytes.clone());
         }
-        Ok(bytes)
     }
 
     /// A reader over the init section and the segments from `first` on,
     /// fetched ahead on a thread.
     pub fn reader(&self, first: usize, cancel: Arc<AtomicBool>) -> HlsReader {
         // About 20 s ahead (TIDAL cuts segments of ~4 s), as hls.js buffers.
-        let (tx, rx) = sync_channel::<Result<Vec<u8>, String>>(4);
+        const AHEAD: usize = 4;
+        let (tx, rx) = sync_channel(AHEAD);
+        let reader = HlsReader { rx: std::sync::Mutex::new(rx), chunk: Arc::default(), at: 0, pos: 0, done: false, dropped: Arc::default() };
+        if cancel.load(Ordering::Relaxed) { return reader; }
+
+        // Send the already buffered prefix directly. A seek near the end
+        // often needs neither a fetch nor a worker.
+        let mut init = self.playlist.init.is_some();
+        let mut next = first;
+        for _ in 0..AHEAD {
+            if !init && next == self.playlist.segments.len() { return reader; }
+            let Some(chunk) = self.chunks.ready((!init).then_some(next)) else { break };
+            tx.send(Ok(chunk)).unwrap();
+            if init { init = false; } else { next += 1; }
+        }
+        if !init && next >= self.playlist.segments.len() { return reader; }
+
         let stream = self.clone();
-        let stop = cancel.clone();
+        let dropped = reader.dropped.clone();
         let _ = std::thread::Builder::new().name("lumen-hls".into()).spawn(move || {
-            let send = |chunk: Result<Vec<u8>, String>, tx: &SyncSender<Result<Vec<u8>, String>>| tx.send(chunk).is_ok();
+            let stopped = || cancel.load(Ordering::Relaxed) || dropped.load(Ordering::Relaxed);
+            let send = |chunk: Result<Chunk, String>| {
+                let success = chunk.is_ok();
+                !stopped() && tx.send(chunk).is_ok() && success
+            };
+            if stopped() { return; }
             // Initialization and the first audio segment are independent HTTP
             // requests. Fetch them together, but deliver init before audio.
-            let mut next = first;
-            if stream.playlist.init.is_some() && first < stream.playlist.segments.len() {
+            if init && next < stream.playlist.segments.len() {
                 let delivered = std::thread::scope(|scope| {
-                    let first_audio = scope.spawn(|| stream.fetch(Some(first)));
-                    let init = stream.fetch(None);
-                    let failed = init.is_err();
-                    if !send(init, &tx) || failed || stop.load(Ordering::Relaxed) {
-                        return false;
-                    }
-                    let chunk = first_audio.join().unwrap_or_else(|_| Err("HLS fetch worker stopped".into()));
-                    let failed = chunk.is_err();
-                    send(chunk, &tx) && !failed
+                    let first_audio = scope.spawn(|| stream.fetch(Some(next)));
+                    if !send(stream.fetch(None)) { return false; }
+                    send(first_audio.join().unwrap_or_else(|_| Err("HLS fetch worker stopped".into())))
                 });
                 if !delivered { return; }
                 next += 1;
-            } else if stream.playlist.init.is_some() && !send(stream.fetch(None), &tx) {
+            } else if init && !send(stream.fetch(None)) {
                 return;
             }
             for i in next..stream.playlist.segments.len() {
-                if stop.load(Ordering::Relaxed) {
-                    return;
-                }
-                let chunk = stream.fetch(Some(i));
-                let failed = chunk.is_err();
-                if !send(chunk, &tx) || failed {
-                    return;
-                }
+                if stopped() || !send(stream.fetch(Some(i))) { return; }
             }
         });
-        HlsReader { rx: std::sync::Mutex::new(rx), chunk: Vec::new(), at: 0, pos: 0, done: false }
+        reader
     }
 }
 
 /// The bytes of an HLS stream from a segment on, in order. Seeks only
 /// within what's buffered (symphonia reads fMP4 forward).
 pub struct HlsReader {
-    rx: std::sync::Mutex<Receiver<Result<Vec<u8>, String>>>,
-    chunk: Vec<u8>,
+    rx: std::sync::Mutex<Receiver<Result<Chunk, String>>>,
+    chunk: Chunk,
+    dropped: Arc<AtomicBool>,
     at: usize,
     pos: u64,
     done: bool,
 }
 
+impl Drop for HlsReader {
+    fn drop(&mut self) {
+        self.dropped.store(true, Ordering::Relaxed);
+    }
+}
+
 impl Read for HlsReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() { return Ok(0); }
         while self.at >= self.chunk.len() {
             if self.done {
                 return Ok(0);
@@ -488,17 +512,50 @@ mod startup_tests {
     use std::sync::atomic::AtomicUsize;
 
     #[test]
-    fn init_and_audio_overlap_and_seeks_reuse_init() {
+    fn a_slow_key_does_not_block_an_unrelated_seek_and_failures_can_retry() {
+        use crate::api::testing::{MockServer, Res};
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let first = AtomicBool::new(true);
+        let server = MockServer::with_handler(move |r| {
+            if r.path == "/old" && first.swap(false, Ordering::Relaxed) {
+                seen_tx.send(()).unwrap();
+                if release_rx.lock().unwrap().recv_timeout(Duration::from_secs(3)).is_err() {
+                    return Res::new(503);
+                }
+                return Res::new(404);
+            }
+            if r.path == "/new" { release_tx.send(()).unwrap(); }
+            Res::new(200).bytes(vec![7; 16])
+        });
+        let list = "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"old\"\n#EXTINF:4,\na\n\
+                    #EXT-X-KEY:METHOD=AES-128,URI=\"new\"\n#EXTINF:4,\nb\n#EXT-X-ENDLIST\n";
+        let stream = HlsStream::open(Http::new(None), &format!("{}/index.m3u8", server.base()), list).unwrap();
+        std::thread::scope(|s| {
+            let old = s.spawn(|| stream.key(0));
+            seen_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            let new = s.spawn(|| stream.key(1));
+            assert_eq!(stream.key(1).unwrap(), [7; 16]);
+            assert_eq!(new.join().unwrap().unwrap(), [7; 16]);
+            assert_eq!(old.join().unwrap().unwrap_err().status, 404);
+        });
+        assert_eq!(stream.key(0).unwrap(), [7; 16]);
+        assert_eq!(server.requests().len(), 3);
+    }
+
+    #[test]
+    fn init_and_audio_overlap_and_seeks_reuse_both() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}/list.m3u8", listener.local_addr().unwrap());
         let (audio_tx, audio_rx) = std::sync::mpsc::channel();
         let audio_rx = Arc::new(std::sync::Mutex::new(audio_rx));
         let inits = Arc::new(AtomicUsize::new(0));
         let count = inits.clone();
-        // Exactly one init and two audio requests (the second reader is a seek).
+        // The second reader is a seek. Both requests must be reused.
         let server = std::thread::spawn(move || {
             let mut workers = Vec::new();
-            for socket in listener.incoming().take(3) {
+            for socket in listener.incoming().take(2) {
                 let (audio_tx, audio_rx, count) = (audio_tx.clone(), audio_rx.clone(), count.clone());
                 workers.push(std::thread::spawn(move || {
                     let mut socket = socket.unwrap();

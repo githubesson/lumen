@@ -348,28 +348,21 @@ pub(super) fn render_window_frame(
         let clear = rt.clear_color();
         // Lumen patch: redraw only what changed into `l.partial`'s canvas, then copy it in.
         renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, prepared.size);
-        let frame_texture = l.alpha.is_none().then_some(&prepared.frame.texture);
+        // Lumen patch: a private premultiplied surface can keep the canvas
+        // unless a post-pass (rounded corners) changes its pixels in place.
+        use crate::render::partial::Target;
+        let destination = if l.alpha.is_some() && corners == 0.0 { Target::Persistent(target) } else { Target::Drawable(target) };
         #[cfg(target_os = "windows")]
         let swap = l.surface.as_ref().map_or(0, crate::window::surface::configure::generation);
         #[cfg(not(target_os = "windows"))]
         let swap = 0;
-        let partial = crate::render::partial::Frame {
-            instances: &rt.instances,
-            clear,
-            srgb: rt.srgb_blend(),
-            scale: rt.env.scale,
-            glyph_resets: rt.text.atlas.resets(),
-            swap,
-            outside: !rt.surfaces.is_empty() || !rt.paint.materials().is_empty(),
-            image_dirty: &prepared.image_dirty,
-        };
+        let partial = crate::render::partial::Frame::new(rt, &prepared.image_dirty, swap);
         let drawn = l.partial.draw(
             &gpu.device,
             &gpu.queue,
             renderer,
             &mut prepared.encoder,
-            target,
-            frame_texture,
+            destination,
             prepared.target_format,
             prepared.size,
             partial,

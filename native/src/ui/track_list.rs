@@ -7,9 +7,9 @@
 //!
 //! ```ignore
 //! // Short lists: the bar and the table, in the page's own column.
-//! TrackList::new("artist-popular", |a| &a.pages.library.popular).headless().build(app, t)
+//! TrackList::new("artist-popular", |a| TrackRows::new(&a.pages.library.popular)).headless().build(app, t)
 //! // Long lists: the whole page as the content's virtual rows, `head` on top.
-//! TrackList::new("favorites", |a| &a.pages.favorites.tracks).page(app, t, head, None)
+//! TrackList::new("favorites", |a| TrackRows::new(&a.pages.favorites.tracks)).page(app, t, head, None)
 //! ```
 
 use std::borrow::Cow;
@@ -40,7 +40,7 @@ pub struct Extra {
 pub struct TrackList {
     key: String,
     source: Source,
-    queue: Option<Source>,
+    queue: Option<track_row::QueueSource>,
     on_play: Option<fn(&mut App, usize)>,
     cover: bool,
     album: bool,
@@ -103,7 +103,7 @@ impl TrackList {
     }
 
     /// `queueSource`: what plays when a row does (defaults to the rows).
-    pub fn queue(mut self, queue: Source) -> Self {
+    pub fn queue(mut self, queue: track_row::QueueSource) -> Self {
         self.queue = Some(queue);
         self
     }
@@ -295,7 +295,7 @@ impl TrackList {
                     end
                 },
             )
-            .virtual_rows_version((count, pad.to_bits(), lead, me.stale, items.first().map(|t| t.id.clone()), items.last().map(|t| t.id.clone())))
+            .virtual_rows_version((count, pad.to_bits(), lead, me.stale, items.revision, items.first().map(|t| t.id.clone()), items.last().map(|t| t.id.clone())))
     }
 
     fn row(&self, app: &App, t: &Theme, index: usize, tr: &TrackListItem) -> El {
@@ -306,7 +306,7 @@ impl TrackList {
             RowSpec {
                 list: &self.key,
                 source: self.source,
-                queue: self.queue.unwrap_or(self.source),
+                queue: self.queue.map_or(track_row::PlaySource::Rows(self.source), track_row::PlaySource::Shared),
                 play: self.on_play.map(|action| track_row::RowPlay { action, index }),
                 index,
                 track: tr,
@@ -449,13 +449,13 @@ pub fn virtual_page(
 
 /// A row's right-click: the track menu at the pointer, for the selection
 /// when the row is part of one of two or more (`useMenuSelection`).
-pub fn open_menu(app: &mut App, list: &str, source: Source, queue: Source, tr: &TrackListItem, at: [f32; 2], play: Option<track_row::RowPlay>) {
+pub fn open_menu(app: &mut App, list: &str, source: Source, queue: track_row::PlaySource, tr: &TrackListItem, at: [f32; 2], play: Option<track_row::RowPlay>) {
     use crate::overlays::track_menu::{self, MenuContext};
     let selection = menu_selection(app, list, source, tr);
     let is_admin = app.me().is_some_and(|m| m.is_admin());
     let acts = track_row::actions(tr, is_admin);
     let ctx = MenuContext {
-        queue: track_row::playable(queue(app)).into(),
+        queue: crate::player::Queue::new(queue.read(app)),
         play,
         edit: acts.edit_metadata,
         move_to_album: acts.move_to_album,

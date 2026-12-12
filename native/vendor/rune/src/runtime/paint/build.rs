@@ -688,8 +688,14 @@ impl RuntimeCore {
         self.paint.layer_scratch = layers;
         self.tree.built = true;
         self.land_unseen_entrances();
-        self.tree.built_ids.clear();
-        self.tree.built_ids.extend(self.tree.nodes.iter().map(|n| n.id));
+        // Lumen patch: until a commit or prune changes the nodes, the
+        // geometry and tree still have identical indices.
+        if !self.tree.hover.drawn {
+            self.tree.built_ids.clear();
+            self.tree.built_ids.extend(self.tree.nodes.iter().map(|n| n.id));
+            self.tree.hover.drawn = self.tree.hover.current;
+        }
+        debug_assert!(self.tree.nodes.iter().map(|n| n.id).eq(self.tree.built_ids.iter().copied()));
         if video_signature != self.paint.video_signature {
             // A video loaded, ended or failed: views reading its state re-run next frame.
             self.paint.video_signature = video_signature;

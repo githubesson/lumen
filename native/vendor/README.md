@@ -30,7 +30,9 @@ need a second copy.
 Left out, as the build doesn't need them: `README.md`, `examples/`, `tests/`, `assets/`, and the
 in-source tests (every `src/**/tests/` directory, `*_tests.rs`, `tests.rs` and the `*_data/`
 fixtures they read). Each of those modules is declared under `#[cfg(test)]`, so nothing else
-changes; `cargo test` in `native/` doesn't run Rune's own tests.
+changes. On Linux, run `bash tools/test-rune.sh` from `native/` to restore the missing tests
+from the pinned Cargo checkout in a temporary directory, overlay the vendored code and run the
+library suite. This is separate from Lumen's `cargo test`. See [PERFORMANCE.md](../PERFORMANCE.md).
 
 `Cargo.toml` changes (needed to build outside Rune's workspace):
 
@@ -88,6 +90,18 @@ changes; `cargo test` in `native/` doesn't run Rune's own tests.
 Every hook in an upstream file carries a `Lumen patch` comment; `grep -rn "Lumen patch"`
 finds them all.
 
+#### Hover and press tracking
+
+`src/runtime/commit/prune.rs` collects hover groups, exclusive and shared hover targets,
+press tracks and listener presence during the existing node flag pass. The interaction passes in
+`src/runtime/input/hover.rs` visit candidates in tree order. They check exiting ancestors only
+for actionable changes or custom animations. Temporary trees used during focus changes fall back
+to the full scan. `src/runtime/types.rs` invalidates the index when the node list changes.
+
+`src/runtime/paint/build.rs` refreshes the geometry-to-node mapping on the first paint after
+commit or pruning. Debug builds verify the mapping every frame. `src/runtime/paint/keep.rs`
+reserves the scratch array for checking retained subtrees only when those checks run.
+
 #### Rounded clips settle per corner instead of opening layers
 
 An instance carries one clip rectangle whose corners may round. Upstream drops a rounded mask
@@ -132,9 +146,10 @@ The screen areas of what was added, removed or changed (using upstream's WGSL-de
 were rewritten are gathered and merged into up to 8 rectangles; blur reach is checked iteratively
 against the merged rectangles so merging or hulling can never expand a rectangle over an unreached
 backdrop blur. Each rectangle is cleared with a dedicated `BlendState` = replace shader (correctly
-clearing transparent pixels) and redrawn under a scissor with every instance in order. `ActivePass`
-keeps every nested scissor inside it (including across owned backdrop-blur splits), and the canvas
-is then copied into the drawable. On Windows, `render_window_frame` maps `Partial::draw`'s result
+clearing transparent pixels) and redrawn under a scissor in paint order. For small redraws,
+`Analysis::draw_ranges` skips runs of at least 32 root instances outside the damage. It preserves
+complete layers and all backdrop dependencies. `ActivePass` keeps every nested scissor inside
+the rectangle, including across owned backdrop-blur splits. On Windows, `render_window_frame` maps `Partial::draw`'s result
 into `prepared.present_rect` so DX12 presents via `Present1` dirty rects (tracking
 `configure::generation` in `Partial`'s key so a fresh or rebound swap chain always presents whole
 first).
@@ -148,12 +163,20 @@ cached subtrees, new/resized/reconfigured canvases, changed key parameters (size
 colour, sRGB blending, scale, glyph atlas resets, swap-chain generation), and damage over 85% of
 the window.
 
-`RUNE_PARTIAL=off` draws every frame whole; `verify` also draws each partial frame whole and
-reports any differing pixel; `stats` prints per-second partial-redraw statistics.
+Swap-chain drawables receive a copy of the retained canvas. A private premultiplied surface
+without a corner post-pass can retain pixels in place. Multi-frame headless captures also use
+their persistent render target directly, with the same invalidation rules as windows. Replacing
+the view forces a full redraw even if the dimensions have stayed the same.
+
+`RUNE_PARTIAL=off` draws every frame whole. `verify` compares each partial or reused frame
+with a full render and reports differing pixels. `stats` prints per-second redraw statistics.
 
 Hooks in upstream files:
 
 - `src/render.rs`: `pub(crate) mod partial`.
+- `src/tooling/headless.rs` and `src/tooling/headless/frame.rs` retain the target for sequences
+  without overlays or compositors. Input, updates, uploads and timed readbacks still run. The
+  conversion to straight alpha runs when pixels are requested.
 - `src/render/backdrop_blur.rs`: check `pass.scissor()` before `pass.split(...)` so blurs outside
   the active damage bound skip the backdrop copy and pyramid passes.
 - `src/render/instance.rs`: expose `Instance::damage_quad_bounds` on all platforms (not only Windows).

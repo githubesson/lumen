@@ -3,6 +3,7 @@
 //! for symphonia that follows the read position with range requests, as a
 //! browser's media cache does for `GET /api/tracks/:id/stream`.
 
+use std::collections::VecDeque;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -127,6 +128,9 @@ fn total_length(response: &Response) -> Option<u64> {
 
 /// A forward seek shorter than this reads through instead of a new request.
 const SKIP_READ_LIMIT: u64 = 256 * 1024;
+/// Keep the same distance behind the response cursor for container probes
+/// and short backwards scrubs. The window belongs to just this voice.
+const HISTORY: usize = SKIP_READ_LIMIT as usize;
 const RETRIES: u32 = 3;
 
 /// A seekable stream over HTTP. Reads continue one response; a seek far
@@ -136,6 +140,9 @@ pub struct HttpSource {
     http: Http,
     url: String,
     pos: u64,
+    // The response is at pos + replay. Only live reads advance that cursor.
+    history: VecDeque<u8>,
+    replay: usize,
     len: Option<u64>,
     ranges: bool,
     body: Option<std::sync::Mutex<ureq::BodyReader<'static>>>,
@@ -152,6 +159,8 @@ impl HttpSource {
             http,
             url: url.to_string(),
             pos: 0,
+            history: VecDeque::with_capacity(HISTORY),
+            replay: 0,
             len,
             ranges,
             body: Some(std::sync::Mutex::new(response.into_body().into_reader())),
@@ -161,6 +170,13 @@ impl HttpSource {
 
     pub fn len(&self) -> Option<u64> {
         self.len
+    }
+
+    fn remember(&mut self, data: &[u8]) {
+        let data = &data[data.len().saturating_sub(HISTORY)..];
+        let discard = (self.history.len() + data.len()).saturating_sub(HISTORY);
+        self.history.drain(..discard);
+        self.history.extend(data);
     }
 
     /// Open the body at `self.pos`.
@@ -198,7 +214,17 @@ impl Read for HttpSource {
         let mut attempt = 0;
         loop {
             if self.cancel.load(Ordering::Relaxed) {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+                // read_exact and copy retry Interrupted indefinitely.
+                return Err(io::Error::other("cancelled"));
+            }
+            if self.replay > 0 {
+                let offset = self.history.len() - self.replay;
+                let (a, b) = self.history.as_slices();
+                let mut part = if offset < a.len() { &a[offset..] } else { &b[offset - a.len()..] };
+                let n = part.read(buf)?;
+                self.pos += n as u64;
+                self.replay -= n;
+                return Ok(n);
             }
             if self.body.is_none() {
                 match self.open() {
@@ -221,6 +247,7 @@ impl Read for HttpSource {
                     self.body = None;
                 }
                 Some(Ok(n)) => {
+                    self.remember(&buf[..n]);
                     self.pos += n as u64;
                     return Ok(n);
                 }
@@ -239,23 +266,24 @@ impl Read for HttpSource {
 impl Seek for HttpSource {
     fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
         let target = match to {
-            SeekFrom::Start(n) => n as i64,
-            SeekFrom::Current(d) => self.pos as i64 + d,
+            SeekFrom::Start(n) => Some(n),
+            SeekFrom::Current(d) => self.pos.checked_add_signed(d),
             SeekFrom::End(d) => {
                 let len = self.len.ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "unknown length"))?;
-                len as i64 + d
+                len.checked_add_signed(d)
             }
-        };
-        if target < 0 {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "seek before the start"));
-        }
-        let target = target as u64;
-        if target == self.pos {
+        }.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "seek outside the addressable range"))?;
+        let cursor = self.pos + self.replay as u64;
+        if target <= cursor && cursor - target <= self.history.len() as u64 {
+            self.replay = (cursor - target) as usize;
+            self.pos = target;
             return Ok(target);
         }
-        let ahead = target > self.pos && target - self.pos <= SKIP_READ_LIMIT;
-        if self.body.is_some() && (ahead || (!self.ranges && target > self.pos)) {
-            let skip = target - self.pos;
+        // Skip any bytes already in memory before considering a network seek.
+        self.pos = cursor;
+        self.replay = 0;
+        if self.body.is_some() && target > cursor && (!self.ranges || target - cursor <= SKIP_READ_LIMIT) {
+            let skip = target - cursor;
             let mut limited = (&mut *self).take(skip);
             let skipped = io::copy(&mut limited, &mut io::sink())?;
             if skipped == skip {
@@ -264,12 +292,16 @@ impl Seek for HttpSource {
         }
         // A fresh request at the target (from the start when there are no ranges).
         self.body = None;
+        self.history.clear();
         self.pos = if self.ranges { target } else { 0 };
         if !self.ranges && target > 0 {
             self.open()?;
             let skip = target;
             let mut limited = (&mut *self).take(skip);
-            io::copy(&mut limited, &mut io::sink())?;
+            if io::copy(&mut limited, &mut io::sink())? < skip {
+                // A seek past EOF creates a gap, not cached bytes.
+                self.history.clear();
+            }
         }
         self.pos = target;
         Ok(target)
@@ -282,5 +314,77 @@ impl MediaSource for HttpSource {
     }
     fn byte_len(&self) -> Option<u64> {
         self.len
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::test_server::Server;
+
+    fn stream(ranges: bool) -> (Server, Vec<u8>, HttpSource) {
+        let server = Server::start();
+        let data: Vec<u8> = (0..HISTORY * 4 + 97).map(|i| (i % 251) as u8).collect();
+        server.route("/test", data.clone(), "audio/wav", ranges);
+        let url = server.url("/test");
+        let http = Http::new(None);
+        let response = http.get(&url, None).unwrap();
+        let source = HttpSource::from_response(http, &url, response, Arc::default());
+        (server, data, source)
+    }
+
+    #[test]
+    fn short_seeks_cross_the_wrapped_window_and_resume_the_live_response() {
+        for ranges in [true, false] {
+            let (server, data, mut source) = stream(ranges);
+            let mut buf = vec![0; HISTORY + 12345];
+            source.read_exact(&mut buf).unwrap();
+            assert_eq!(buf, data[..buf.len()]);
+            assert_eq!(source.seek(SeekFrom::Current(-(HISTORY as i64))).unwrap(), 12345);
+            source.read_exact(&mut buf).unwrap();
+            assert_eq!(buf, data[12345..12345 + buf.len()]);
+            source.seek(SeekFrom::Current(-1000)).unwrap();
+            source.seek(SeekFrom::Current(500)).unwrap();
+            // The forward skip beyond the cached end is only 32 bytes.
+            let start = 12345 + buf.len() + 32;
+            source.seek(SeekFrom::Start(start as u64)).unwrap();
+            source.read_exact(&mut buf).unwrap();
+            assert_eq!(buf, data[start..start + buf.len()]);
+            assert_eq!(server.log.lock().unwrap().len(), 1);
+            assert!(source.history.capacity() <= HISTORY);
+        }
+    }
+
+    #[test]
+    fn distant_seeks_reset_the_window_and_eof_can_be_replayed() {
+        let (server, data, mut source) = stream(true);
+        let mut buf = [0; 97];
+        source.read_exact(&mut buf).unwrap();
+        source.seek(SeekFrom::End(-97)).unwrap();
+        source.read_exact(&mut buf).unwrap();
+        assert_eq!(buf, data[data.len() - 97..]);
+        assert_eq!(source.read(&mut buf).unwrap(), 0);
+        source.seek(SeekFrom::End(-97)).unwrap();
+        source.read_exact(&mut buf).unwrap();
+        assert_eq!(buf, data[data.len() - 97..]);
+        assert_eq!(server.log.lock().unwrap().len(), 2);
+        // Old bytes must never be treated as adjacent to the new response.
+        source.seek(SeekFrom::End(-100)).unwrap();
+        source.read_exact(&mut buf).unwrap();
+        assert_eq!(buf, data[data.len() - 100..data.len() - 3]);
+        assert_eq!(server.log.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn cancellation_and_invalid_offsets_apply_even_to_cached_bytes() {
+        let (_, _, mut source) = stream(true);
+        let mut buf = [0; 2048];
+        source.read_exact(&mut buf).unwrap();
+        assert!(source.seek(SeekFrom::Current(-2049)).is_err());
+        assert_eq!(source.seek(SeekFrom::Current(-2048)).unwrap(), 0);
+        source.cancel.store(true, Ordering::Relaxed);
+        assert!(source.read_exact(&mut buf).is_err());
+        source.seek(SeekFrom::Start(u64::MAX)).unwrap();
+        assert!(source.seek(SeekFrom::Current(1)).is_err());
     }
 }

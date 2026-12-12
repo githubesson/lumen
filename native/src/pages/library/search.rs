@@ -26,7 +26,7 @@ use crate::api::PageParams;
 pub struct Results {
     artists: Vec<(usize, SearchArtist)>,
     albums: Vec<(usize, SearchAlbum)>,
-    tracks: Vec<TrackListItem>,
+    tracks: Arc<Vec<TrackListItem>>,
 }
 
 impl Rows<SearchItem> for Results {
@@ -40,7 +40,7 @@ impl Rows<SearchItem> for Results {
             match item {
                 SearchItem::Artist(a) => self.artists.push((start + i, a)),
                 SearchItem::Album(a) => self.albums.push((start + i, a)),
-                SearchItem::Track(t) => self.tracks.push(t),
+                SearchItem::Track(t) => Arc::make_mut(&mut self.tracks).push(t),
             }
         }
     }
@@ -58,8 +58,14 @@ fn search_key(q: &str, ty: SearchType) -> String {
 pub const TRACKS_LIST: &str = "search-tracks";
 
 /// The results' songs (the list's rows and its queue).
-fn tracks_source(app: &App) -> &[TrackListItem] {
-    app.pages.library.search.items.as_ref().map_or(&[], |items| &items.tracks)
+fn tracks_source(app: &App) -> crate::ui::track_select::TrackRows<'_> {
+    let page = &app.pages.library.search;
+    crate::ui::track_select::TrackRows::new(page.items.as_ref().map_or(&[], |items| &items.tracks)).versioned(page.revision)
+}
+
+fn tracks_queue(app: &App) -> Arc<Vec<TrackListItem>> {
+    let tracks = app.pages.library.search.items.as_ref().map(|r| r.tracks.clone()).unwrap_or_default();
+    crate::player::Queue::new(tracks).into_playable()
 }
 
 /// Start the search for `q` (kept up while the next query loads).
@@ -110,32 +116,28 @@ pub fn view(app: &App, t: &Theme, head: El, query: &str, ty: SearchType, width: 
     } else if items.len() == 0 && p.error.is_none() && warning.is_none() {
         v = v.child(empty_state(t, None, "No matching results.", Some("Try another search or type."), None));
     }
-    let artist_cards: Vec<Box<dyn FnOnce(f32) -> El + '_>> = items.artists
-        .iter()
-        .map(|(n, a)| Box::new(move |w| {
+    if !items.artists.is_empty() {
+        let grid = cards::grid(app, t, "search-artists", width, items.artists.len(), |app, t, i, w| {
+            let Some((n, a)) = app.pages.library.search.items.as_ref().and_then(|r| r.artists.get(i)) else { return rune::el() };
             cards::artist_card(app, t, &format!("search-artist-{n}"), &a.artist, Some(a.source), Some(a), w)
-        }) as Box<dyn FnOnce(f32) -> El + '_>)
-        .collect();
-    let album_cards: Vec<Box<dyn FnOnce(f32) -> El + '_>> = items.albums
-        .iter()
-        .map(|(n, a)| Box::new(move |w| {
-            cards::search_album_card(app, t, &format!("search-album-{n}"), a, w)
-        }) as Box<dyn FnOnce(f32) -> El + '_>)
-        .collect();
-    if !artist_cards.is_empty() {
-        v = v.child(col().w_full().label("Artists").child(heading(t, "Artists")).child(cards::grid(t, "search-artists", width, artist_cards)));
+        });
+        v = v.child(col().w_full().label("Artists").child(heading(t, "Artists")).child(grid));
     }
-    if !album_cards.is_empty() {
-        v = v.child(col().w_full().label("Albums").child(heading(t, "Albums")).child(cards::grid(t, "search-albums", width, album_cards)));
+    if !items.albums.is_empty() {
+        let grid = cards::grid(app, t, "search-albums", width, items.albums.len(), |app, t, i, w| {
+            let Some((n, a)) = app.pages.library.search.items.as_ref().and_then(|r| r.albums.get(i)) else { return rune::el() };
+            cards::search_album_card(app, t, &format!("search-album-{n}"), a, w)
+        });
+        v = v.child(col().w_full().label("Albums").child(heading(t, "Albums")).child(grid));
     }
     let stale = p.stale() && !searching;
     if !items.tracks.is_empty() {
-        v = v.child(rune::row().child(crate::ui::blocks::shuffle_list_button(t, "search-shuffle", tracks_source, stale)
+        v = v.child(rune::row().child(crate::ui::blocks::shuffle_list_button(t, "search-shuffle", crate::ui::track_row::PlaySource::Shared(tracks_queue), stale)
             .help("Shuffle the loaded song results")));
         // `<section aria-label="Songs">`: its heading ends the list's head.
         v = v.child(crate::ui::exact(heading(t, "Songs"), 20.3).label("Songs"));
         let tail = col().key("lib-search-tail").w_full().children(paging::sentinel(t, "lib-search", p, slot));
-        return TrackList::new(TRACKS_LIST, tracks_source).stale(stale).head_gap(0.0).page(app, t, head.child(v), Some(tail));
+        return TrackList::new(TRACKS_LIST, tracks_source).queue(tracks_queue).stale(stale).head_gap(0.0).page(app, t, head.child(v), Some(tail));
     }
     super::browse::padded(t, head.child(v.children(paging::sentinel(t, "lib-search", p, slot))))
 }
@@ -155,8 +157,12 @@ mod tests {
         let mut app = App::for_tests(Some(server.client()));
         load(&mut app, "q", SearchType::All);
         app.settle_sync();
+        let playing = tracks_queue(&app);
+        assert!(Arc::ptr_eq(&playing, &app.pages.library.search.items.as_ref().unwrap().tracks));
         paging::load_more(&mut app, slot);
         app.settle_sync();
+        assert_eq!(playing.len(), 1);
+        assert_eq!(playing[0].id, "first");
         let p = slot(&mut app);
         assert_eq!(p.len(), Some(4));
         assert!(!p.has_more);

@@ -1,5 +1,5 @@
 //! `core/src/track-sort.ts`: display-only sorting for playlist track lists
-//! (never the saved order), and [`compare_folded`], the stand-in for
+//! (never the saved order), and [`TitleKeys`], the stand-in for
 //! `Intl.Collator(undefined, { sensitivity: "base", numeric: true })`.
 
 use std::cmp::Ordering;
@@ -30,8 +30,8 @@ fn is_emoji(c: char) -> bool {
 
 /// `sortTitleKey`: emoji stripped and whitespace collapsed, so "🔥 Song"
 /// sorts under S; the original when nothing would be left.
-pub fn sort_title_key(title: &str) -> String {
-    let mut key = String::with_capacity(title.len());
+fn clean_title(title: &str, key: &mut String) {
+    key.clear();
     let mut space = false;
     for c in title.chars().filter(|c| !is_emoji(*c)) {
         if c.is_whitespace() {
@@ -45,6 +45,12 @@ pub fn sort_title_key(title: &str) -> String {
         }
     }
     if key.is_empty() { key.push_str(title); }
+}
+
+#[cfg(test)]
+pub fn sort_title_key(title: &str) -> String {
+    let mut key = String::new();
+    clean_title(title, &mut key);
     key
 }
 
@@ -77,10 +83,10 @@ pub fn compare_with_title_keys<A: SortableTrack, B: SortableTrack>(
     a: &A,
     b: &B,
     key: SortKey,
-    title_a: &[char],
-    title_b: &[char],
+    title_a: &[u8],
+    title_b: &[u8],
 ) -> Ordering {
-    let by_title = || compare_folded(title_a, title_b);
+    let by_title = || title_a.cmp(title_b);
     match key {
         SortKey::Title => by_title(),
         SortKey::Duration => a.sort_duration_ms().cmp(&b.sort_duration_ms()).then_with(by_title),
@@ -115,14 +121,63 @@ fn base_letter(c: char) -> char {
     }
 }
 
-fn fold(s: &str) -> Vec<char> {
-    s.chars().flat_map(char::to_lowercase).map(base_letter).collect()
+/// Contiguous sort keys, discarded after the index sort. Byte comparison
+/// avoids walking every shared prefix and parsing its numbers at each tie.
+pub struct TitleKeys {
+    bytes: Vec<u8>,
+    offsets: Vec<usize>,
 }
 
-/// Normalize once per track, including its case and accents. Comparing
-/// two keys never needs a temporary string, even for long digit runs.
-pub fn folded_title(title: &str) -> Vec<char> {
-    fold(&sort_title_key(title))
+impl TitleKeys {
+    pub fn new(rows: &[PlaylistTrackEntry]) -> Self {
+        let mut bytes = Vec::with_capacity(rows.len() * 48);
+        let mut offsets = Vec::with_capacity(rows.len() + 1);
+        let mut cleaned = String::new();
+        for row in rows {
+            offsets.push(bytes.len());
+            clean_title(&row.title, &mut cleaned);
+            append_key(&cleaned, &mut bytes);
+        }
+        offsets.push(bytes.len());
+        Self { bytes, offsets }
+    }
+
+    pub fn get(&self, index: usize) -> &[u8] {
+        &self.bytes[self.offsets[index]..self.offsets[index + 1]]
+    }
+}
+
+fn append_key(title: &str, bytes: &mut Vec<u8>) {
+    let mut chars = title.chars().flat_map(char::to_lowercase).map(base_letter).peekable();
+    while let Some(c) = chars.next() {
+        if c.is_ascii_digit() {
+            // All ASCII digits sort before other numeric characters. Compare
+            // runs by significant length then by digits, without integer overflow.
+            bytes.extend_from_slice(&[1, b'0']);
+            let at = bytes.len();
+            bytes.extend_from_slice(&0usize.to_be_bytes());
+            let start = bytes.len();
+            let mut digit = c;
+            loop {
+                if digit != '0' || bytes.len() > start { bytes.push(digit as u8); }
+                let Some(next) = chars.next_if(char::is_ascii_digit) else { break };
+                digit = next;
+            }
+            let len = bytes.len() - start;
+            bytes[at..start].copy_from_slice(&len.to_be_bytes());
+        } else {
+            // UTF-8 byte order is Unicode scalar order, within each class.
+            bytes.push(class(c));
+            bytes.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+        }
+    }
+}
+
+#[cfg(test)]
+fn folded_title(title: &str) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    append_key(&sort_title_key(title), &mut bytes);
+    bytes
 }
 
 /// Root-collation class: whitespace and punctuation, then digits, then letters.
@@ -141,13 +196,16 @@ fn class(c: char) -> u8 {
 /// value, punctuation before digits before letters.
 #[cfg(test)]
 pub fn collate(a: &str, b: &str) -> Ordering {
+    let fold = |s: &str| s.chars().flat_map(char::to_lowercase).map(base_letter).collect::<Vec<_>>();
     compare_folded(&fold(a), &fold(b))
 }
 
+#[cfg(test)]
 fn significant(digits: &[char]) -> &[char] {
     &digits[digits.iter().take_while(|&&d| d == '0').count()..]
 }
 
+#[cfg(test)]
 fn compare_folded(a: &[char], b: &[char]) -> Ordering {
     let (mut i, mut j) = (0, 0);
     while i < a.len() && j < b.len() {
@@ -230,6 +288,19 @@ mod tests {
         assert_eq!(collate("X1", "X999999999999999999999999"), Ordering::Less);
         assert_eq!(collate("X02a", "x2b"), Ordering::Less);
         assert_eq!(folded_title("   🎵É  🎵  12 "), folded_title("e 12"));
+    }
+
+    #[test]
+    fn byte_order_matches_the_character_comparator() {
+        let parts = ["", "  ", "🔥", "K", "É", "👩‍🎤", "İ", "a", "!", "[", "0", "00", "03", "٣", "11", "一", "𐒡", "½", "999999999999999999999999"];
+        let titles: Vec<_> = parts.iter().flat_map(|x| parts.iter().map(move |y| format!("{x}{y}"))).collect();
+        let keys: Vec<_> = titles.iter().map(|t| folded_title(t)).collect();
+        let clean: Vec<_> = titles.iter().map(|t| sort_title_key(t)).collect();
+        for (i, a) in clean.iter().enumerate() {
+            for (j, b) in clean.iter().enumerate() {
+                assert_eq!(keys[i].cmp(&keys[j]), collate(a, b), "{a:?} vs {b:?}");
+            }
+        }
     }
 
     #[test]

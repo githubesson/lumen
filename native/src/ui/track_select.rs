@@ -6,7 +6,7 @@
 //! that shows the bar somewhere else (Library's toolbar group) reads the same
 //! state with [`selection_bar`].
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 
 use rune::{Color, Cursor, El, Key, KeyEvent, LineCap, Shape, Tx, canvas, el, row, text};
@@ -16,8 +16,11 @@ use crate::app::App;
 use crate::theme::{Theme, color_mix};
 use crate::ui::{Btn, BtnState, font, ico, iconbtn, icons as i, line, tnum};
 
+mod rows;
+pub use rows::TrackRows;
+
 /// Where a list reads its rows from: a field of the app's state.
-pub type Source = for<'a> fn(&'a App) -> &'a [TrackListItem];
+pub type Source = fn(&App) -> TrackRows<'_>;
 
 /// Why the selection's Export can't run.
 pub const EXPORT_DISABLED_REASON: &str = "Selected streaming tracks cannot be exported as files.";
@@ -31,34 +34,61 @@ pub struct Selection {
     pub last_index: Option<usize>,
     pub exporting: bool,
     pub notice: Option<String>,
+    /// After selecting every row of a versioned list with unique IDs, all
+    /// IDs are known to be visible. A toggle can update counts in O(1).
+    totals: Option<Totals>,
+    /// All selected IDs were visible in this revision (duplicates allowed).
+    validated: Option<u64>,
+    /// Exact toolbar counts for partial selections, including duplicate rows.
+    visible: Cell<Option<(u64, usize, bool)>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Totals {
+    revision: u64,
+    local: usize,
 }
 
 impl Selection {
     /// The selected rows of `items`, in list order (`selectedItems`).
-    pub fn selected<'a>(&self, items: &'a [TrackListItem]) -> Vec<&'a TrackListItem> {
+    pub fn selected<'a>(&self, items: TrackRows<'a>) -> Vec<&'a TrackListItem> {
         items.iter().filter(|t| self.ids.contains(&t.id)).collect()
     }
-    /// How many of `items` are selected (ids no longer listed don't count).
-    pub fn count(&self, items: &[TrackListItem]) -> usize {
-        if self.ids.is_empty() { return 0; }
-        items.iter().filter(|t| self.ids.contains(&t.id)).count()
+
+    /// Count rows as well as local (exportable) tracks. Duplicate IDs
+    /// and stale selections always use the rows themselves as the authority.
+    fn totals(&self, items: TrackRows<'_>) -> (usize, bool) {
+        if self.ids.is_empty() { return (0, false); }
+        if let Some(t) = self.totals.filter(|t| Some(t.revision) == items.revision) {
+            return (self.ids.len(), t.local != 0);
+        }
+        if let Some((rev, count, local)) = self.visible.get()
+            && Some(rev) == items.revision
+        {
+            return (count, local);
+        }
+        let mut count = 0;
+        let mut local = false;
+        for t in items.rows().filter(|t| self.ids.contains(t.id)) {
+            count += 1;
+            local |= t.local;
+        }
+        self.visible.set(items.revision.map(|rev| (rev, count, local)));
+        (count, local)
     }
-    /// Whether every one of `items` is selected, and whether any is (the
-    /// select-all box: checked, or its dash), in one pass.
-    pub fn all_some(&self, items: &[TrackListItem]) -> (bool, bool) {
-        let n = self.count(items);
+
+    pub fn all_some(&self, items: TrackRows<'_>) -> (bool, bool) {
+        let (n, _) = self.totals(items);
         (n > 0 && n == items.len(), n > 0)
     }
 }
-
-/// The selection of a list nobody has touched.
-static NO_SELECTION: std::sync::LazyLock<Selection> = std::sync::LazyLock::new(Selection::default);
 
 /// Every list's selection, by list key, and the selectable lists the last
 /// view drew (they take the `v`, Escape and Ctrl+A shortcuts).
 #[derive(Default)]
 pub struct Lists {
     map: HashMap<String, Selection>,
+    empty: Selection,
     mounted: RefCell<Vec<(String, Source)>>,
     /// Hearts that just turned on, by track id: they pop once.
     pub pops: HashMap<String, u32>,
@@ -67,7 +97,7 @@ pub struct Lists {
 impl Lists {
     /// The list's selection (an empty one for a list nobody has touched).
     pub fn selection(&self, key: &str) -> &Selection {
-        self.map.get(key).unwrap_or(&NO_SELECTION)
+        self.map.get(key).unwrap_or(&self.empty)
     }
     pub fn entry(&mut self, key: &str) -> &mut Selection {
         self.map.entry(key.to_string()).or_default()
@@ -104,21 +134,38 @@ pub fn clear(app: &mut App, key: &str) {
     let s = app.widgets.lists.entry(key);
     s.mode = false;
     s.ids.clear();
+    s.totals = None;
+    s.validated = None;
+    s.visible.take();
     s.last_index = None;
     s.notice = None;
 }
 
 /// `selectAll`: everything, or nothing when everything already is.
 pub fn select_all(app: &mut App, key: &str, source: Source) {
+    select_every_row(app, key, source, true);
+}
+
+fn select_every_row(app: &mut App, key: &str, source: Source, toggle: bool) {
     let items = source(app);
-    let selected = &app.widgets.lists.selection(key).ids;
-    let all = !items.is_empty() && selected.len() == items.len() && items.iter().all(|t| selected.contains(&t.id));
-    let ids = if all { HashSet::new() } else { items.iter().map(|t| t.id.clone()).collect() };
+    let all = toggle && app.widgets.lists.selection(key).all_some(items).0;
+    let mut local = 0;
+    let ids = if all {
+        HashSet::new()
+    } else {
+        items.rows().map(|t| {
+            local += usize::from(t.local);
+            t.id.to_string()
+        }).collect()
+    };
+    let revision = items.revision;
+    let totals = revision.filter(|_| ids.len() == items.len()).map(|revision| Totals { revision, local });
     let s = app.widgets.lists.entry(key);
     s.ids = ids;
-    if s.ids.is_empty() {
-        s.last_index = None;
-    }
+    s.totals = totals;
+    s.validated = revision;
+    s.visible.take();
+    if s.ids.is_empty() { s.last_index = None; }
     s.mode = true;
     s.notice = None;
 }
@@ -134,24 +181,36 @@ pub fn toggle_row(app: &mut App, key: &str, source: Source, id: &str, index: usi
     s.notice = None;
     // Drop stale IDs after filtering or removing tracks. A handful of
     // short-circuiting scans is cheaper than indexing the entire list.
-    if s.ids.len() <= 4 {
-        s.ids.retain(|id| items.iter().any(|t| t.id == *id));
-    } else {
-        let visible: HashSet<_> = items.iter().map(|t| t.id.as_str()).collect();
-        s.ids.retain(|id| visible.contains(id.as_str()));
+    let revision = items.revision.filter(|_| items.row(index).is_some_and(|row| row.id == id));
+    s.visible.take();
+    s.totals = s.totals.filter(|t| Some(t.revision) == revision);
+    if revision.is_none() || revision != s.validated {
+        if s.ids.len() <= 4 {
+            s.ids.retain(|id| items.rows().any(|t| t.id == id));
+        } else {
+            let visible: HashSet<_> = items.rows().map(|t| t.id).collect();
+            s.ids.retain(|id| visible.contains(id.as_str()));
+        }
     }
+    s.validated = revision;
     match s.last_index {
         Some(last) if range => {
             let (from, to) = (last.min(index), last.max(index));
-            for t in items.iter().take(to.saturating_add(1)).skip(from) {
-                if !s.ids.contains(&t.id) {
-                    s.ids.insert(t.id.clone());
+            for i in from..to.saturating_add(1).min(items.len()) {
+                let Some(t) = items.row(i) else { continue };
+                if !s.ids.contains(t.id) {
+                    s.ids.insert(t.id.to_string());
+                    if let Some(totals) = &mut s.totals {
+                        totals.local += usize::from(t.local);
+                    }
                 }
             }
         }
         _ => {
-            if !s.ids.remove(id) {
-                s.ids.insert(id.to_string());
+            let removed = s.ids.remove(id);
+            if !removed { s.ids.insert(id.to_string()); }
+            if let Some(totals) = &mut s.totals && items.row(index).is_some_and(|row| row.local) {
+                if removed { totals.local -= 1; } else { totals.local += 1; }
             }
         }
     }
@@ -159,54 +218,40 @@ pub fn toggle_row(app: &mut App, key: &str, source: Source, id: &str, index: usi
     *app.widgets.lists.entry(key) = s;
 }
 
-/// `exportSelected` (`exportTracksAsFiles`): name each selected library
-/// file (`prepareTrackDownload`, off the UI thread), then the desktop's
-/// folder picker and download (`desktop::export`).
+/// Snapshot the selected library files, then ask for a destination.
 pub fn export_selected(app: &mut App, key: &str, source: Source) {
     let s = app.widgets.lists.selection(key);
     if s.exporting {
         return;
     }
-    let tracks: Vec<TrackListItem> =
-        s.selected(source(app)).into_iter().filter(|t| crate::ui::track_row::is_local(*t)).cloned().collect();
+    let tracks: Vec<_> = source(app).rows()
+        .filter(|t| t.local && s.ids.contains(t.id))
+        .map(|t| crate::desktop::export::ExportTrack::new(t.id, t.title, t.artist))
+        .collect();
     if tracks.is_empty() {
         return;
     }
-    let Some(client) = app.client.clone() else { return };
+    let Some(client) = app.client.as_ref().map(|c| c.for_session()) else { return };
     {
         let e = app.widgets.lists.entry(key);
         e.exporting = true;
         e.notice = None;
     }
     let key = key.to_string();
-    app.net.run(
-        move || {
-            tracks
-                .iter()
-                .map(|t| {
-                    let prepared = crate::core::audio_format::prepare_track_download(&client, t);
-                    crate::desktop::export::ExportItem { url: crate::api::media::download_stream_path(&t.id), filename: prepared.filename }
-                })
-                .collect::<Vec<_>>()
-        },
-        move |app, items| {
-            // The folder picker needs the window's Tx: on the next frame.
-            crate::overlays::later(app, move |app: &mut App, tx: &mut Tx| {
-                let k = key.clone();
-                crate::desktop::export::export_track_files(app, tx, items, move |app, res| {
-                    if res.canceled {
-                        return export_done(app, &k, "Export canceled.".into());
-                    }
-                    if let Some(e) = res.error.filter(|_| res.saved == 0 && res.failed == 0) {
-                        return export_done(app, &k, e);
-                    }
-                    let suffix = if res.failed > 0 { format!(", {} failed", res.failed) } else { String::new() };
-                    let plural = if res.saved == 1 { "" } else { "s" };
-                    export_done(app, &k, format!("Exported {} file{plural}{suffix}.", res.saved));
-                });
-            });
-        },
-    );
+    // The folder picker needs the window's Tx on the next frame.
+    crate::overlays::later(app, move |app: &mut App, tx: &mut Tx| {
+        crate::desktop::export::export_track_files(app, tx, client, tracks, move |app, res| {
+            if res.canceled {
+                return export_done(app, &key, "Export canceled.".into());
+            }
+            if let Some(e) = res.error.filter(|_| res.saved == 0 && res.failed == 0) {
+                return export_done(app, &key, e);
+            }
+            let suffix = if res.failed > 0 { format!(", {} failed", res.failed) } else { String::new() };
+            let plural = if res.saved == 1 { "" } else { "s" };
+            export_done(app, &key, format!("Exported {} file{plural}{suffix}.", res.saved));
+        });
+    });
 }
 
 fn export_done(app: &mut App, key: &str, notice: String) {
@@ -230,11 +275,7 @@ pub fn on_key(app: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             true
         }
         Key::Command('a') if app.widgets.lists.is_selecting(&key) && !typing => {
-            let ids: HashSet<String> = source(app).iter().map(|t| t.id.clone()).collect();
-            let s = app.widgets.lists.entry(&key);
-            s.ids = ids;
-            s.mode = true;
-            s.notice = None;
+            select_every_row(app, &key, source, false);
             true
         }
         _ => false,
@@ -287,14 +328,8 @@ pub fn selection_bar(app: &App, t: &Theme, key: &str, source: Source, place: Bar
     let s = app.widgets.lists.selection(key);
     // Outside selection mode only an inline bar shows a count. In
     // particular, avoid materializing a playlist's rows just to show Select.
-    let items = if (s.mode && !s.ids.is_empty()) || (!s.mode && place == BarPlace::Inline) { source(app) } else { &[] };
-    let (mut count, mut local) = (0, false);
-    if s.mode && !s.ids.is_empty() {
-        for t in items.iter().filter(|t| s.ids.contains(&t.id)) {
-            count += 1;
-            local |= crate::ui::track_row::is_local(t);
-        }
-    }
+    let items = if (s.mode && !s.ids.is_empty()) || (!s.mode && place == BarPlace::Inline) { source(app) } else { TrackRows::default() };
+    let (count, local) = if s.mode { s.totals(items) } else { (0, false) };
     let all = count > 0 && count == items.len();
     let some = count > 0;
     let export_disabled = !local;
@@ -420,22 +455,34 @@ mod tests {
     use super::*;
     use crate::player::core::track;
 
-    fn items(app: &App) -> &[TrackListItem] {
-        &app.pages.favorites.tracks
+    fn items(app: &App) -> TrackRows<'_> {
+        TrackRows::new(&app.pages.favorites.tracks)
+    }
+
+    #[test]
+    fn opening_the_export_picker_makes_no_requests() {
+        let server = crate::api::testing::MockServer::start(vec![]);
+        let mut app = App::for_tests(Some(server.client()));
+        app.settle_sync();
+        app.pages.favorites.tracks = ["a", "b", "c"].map(track).to_vec().into();
+        select_all(&mut app, "list", items);
+        export_selected(&mut app, "list", items);
+        assert!(app.widgets.lists.selection("list").exporting);
+        assert!(server.requests().is_empty());
     }
 
     #[test]
     fn ranges_and_toggles_prune_ids_after_the_source_changes() {
         let mut app = App::for_tests(None);
-        app.pages.favorites.tracks = ["a", "b", "c", "d", "e", "f", "g"].map(track).into();
+        app.pages.favorites.tracks = ["a", "b", "c", "d", "e", "f", "g"].map(track).to_vec().into();
         select_all(&mut app, "list", items);
-        app.pages.favorites.tracks.truncate(4);
+        std::sync::Arc::make_mut(&mut app.pages.favorites.tracks).truncate(4);
         toggle_row(&mut app, "list", items, "b", 1, false);
         let s = app.widgets.lists.selection("list");
         assert_eq!(s.ids.len(), 3);
         assert!(["a", "c", "d"].iter().all(|id| s.ids.contains(*id)));
         assert_eq!(s.last_index, Some(1));
-        app.pages.favorites.tracks.remove(0);
+        std::sync::Arc::make_mut(&mut app.pages.favorites.tracks).remove(0);
         toggle_row(&mut app, "list", items, "b", 0, true);
         let s = app.widgets.lists.selection("list");
         assert!(!s.ids.contains("a"));
@@ -443,5 +490,47 @@ mod tests {
         select_all(&mut app, "list", items);
         let s = app.widgets.lists.selection("list");
         assert!(s.mode && s.ids.is_empty() && s.last_index.is_none());
+    }
+
+    #[test]
+    fn versioned_partial_selections_recount_on_change_and_prune_missing_ids() {
+        let mut app = App::for_tests(None);
+        app.pages.favorites.tracks = vec![track("a"), track("a"), track("c")].into();
+        let first: Source = |a| items(a).versioned(1);
+        toggle_row(&mut app, "list", first, "a", 0, false);
+        assert_eq!(app.widgets.lists.selection("list").totals(first(&app)), (2, true));
+        assert_eq!(app.widgets.lists.selection("list").visible.get(), Some((1, 2, true)));
+        app.pages.favorites.tracks = vec![track("c")].into();
+        let next: Source = |a| items(a).versioned(2);
+        assert_eq!(app.widgets.lists.selection("list").totals(next(&app)), (0, false));
+        toggle_row(&mut app, "list", next, "c", 0, false);
+        let s = app.widgets.lists.selection("list");
+        assert_eq!(s.ids.len(), 1);
+        assert_eq!(s.totals(next(&app)), (1, true));
+    }
+
+    #[test]
+    fn versioned_totals_count_local_rows_ranges_and_duplicate_ids() {
+        let mut app = App::for_tests(None);
+        let mut remote = track("remote");
+        remote.source = Some(crate::api::TrackSource::Tidal);
+        app.pages.favorites.tracks = vec![track("a"), remote.clone(), track("c")].into();
+        let source: Source = |a| items(a).versioned(1);
+        select_all(&mut app, "list", source);
+        let totals = |app: &App| app.widgets.lists.selection("list").totals(source(app));
+        assert_eq!(totals(&app), (3, true));
+        toggle_row(&mut app, "list", source, "c", 2, false);
+        toggle_row(&mut app, "list", source, "a", 0, false);
+        assert_eq!(totals(&app), (1, false));
+        toggle_row(&mut app, "list", source, "c", 2, true);
+        assert_eq!(totals(&app), (3, true));
+        app.pages.favorites.tracks = vec![track("a"), remote, track("a")].into();
+        let source: Source = |a| items(a).versioned(2);
+        clear(&mut app, "list");
+        select_all(&mut app, "list", source);
+        assert!(app.widgets.lists.selection("list").totals.is_none());
+        assert_eq!(app.widgets.lists.selection("list").totals(source(&app)), (3, true));
+        toggle_row(&mut app, "list", source, "a", 0, false);
+        assert_eq!(app.widgets.lists.selection("list").totals(source(&app)), (1, false));
     }
 }

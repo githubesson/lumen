@@ -511,9 +511,8 @@ fn parked_decoder_survives_retired_feed_before_seek_and_wakes_on_pull_and_cancel
     }
 }
 
-#[cfg(not(any(windows, target_os = "macos", feature = "alsa")))]
 #[test]
-fn output_thread_sleeps_when_paused_and_wakes_on_play() {
+fn idle_output_parks_and_never_loses_a_mixer_wakeup() {
     let mut engine = Engine::start(LateWaker::default(), None);
     let wait_sleeping = |engine: &Engine, want: bool| {
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -535,11 +534,46 @@ fn output_thread_sleeps_when_paused_and_wakes_on_play() {
         }
     };
 
+    // Works on hardware builds too, without opening the test host's device.
+    for seq in 1..=8 {
+        wait_sleeping(&engine, true);
+        engine.send_mixer(MixerCmd::Pause { seq });
+        wait_event(&mut engine, EngineEvent::Paused { seq });
+    }
     wait_sleeping(&engine, true);
-    engine.send_mixer(MixerCmd::Play { seq: 1 });
-    wait_event(&mut engine, EngineEvent::Played { seq: 1 });
-    wait_sleeping(&engine, false);
-    engine.send_mixer(MixerCmd::Pause { seq: 2 });
-    wait_event(&mut engine, EngineEvent::Paused { seq: 2 });
-    wait_sleeping(&engine, true);
+    assert_eq!(engine.output.changes.load(Ordering::Relaxed), 0);
+    #[cfg(not(any(windows, target_os = "macos", feature = "alsa")))]
+    {
+        engine.send_mixer(MixerCmd::Play { seq: 9 });
+        wait_event(&mut engine, EngineEvent::Played { seq: 9 });
+        wait_sleeping(&engine, false);
+        engine.send_mixer(MixerCmd::Pause { seq: 10 });
+        wait_event(&mut engine, EngineEvent::Paused { seq: 10 });
+        wait_sleeping(&engine, true);
+    }
+}
+
+#[test]
+#[ignore = "release workload"]
+fn perf_audio_start_and_mix() {
+    // Actual HTTP, WAV probe, decoder, resampler, mixer and output buffers.
+    // Drive the test sink directly to avoid hardware and rig pacing sleeps.
+    let mut r = rig();
+    let frames = 44_100 * 8;
+    r.server.route("/song", wav(44_100, frames, |i| (i as f32 / frames as f32, 0.0)), "audio/wav", true);
+    let url = r.server.url("/song");
+    let start = Instant::now();
+    r.a.load(&url);
+    r.a.play();
+    let mut buf = [0.0; 960];
+    for i in 0..700 {
+        r.a.render(&mut []);
+        r.pump();
+        r.a.settle(480);
+        r.a.render(&mut buf);
+        if i == 0 { eprintln!("first_buffer_ns={}", start.elapsed().as_nanos()); }
+        let expected = (i as f32 + 0.5) / 800.0;
+        assert!((buf[480] - expected).abs() < 0.003, "buffer {i}: {} vs {expected}", buf[480]);
+    }
+    eprintln!("work_ns={} requests={}", start.elapsed().as_nanos(), r.server.log.lock().unwrap().len());
 }

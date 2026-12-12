@@ -47,13 +47,10 @@ pub fn view(app: &App, t: &Theme, cx: &mut Cx<App>) -> El {
     let width = cx
         .layout_size("discover-mixes")
         .map_or_else(|| crate::shell::content_estimate(app, t, crate::shell::window_size(cx)[0]) - 2.0 * t.pad(), |size| size[0]);
-    let cards = home
-        .mixes
-        .iter()
-        .chain([&home.release_radar])
-        .map(|mix| Box::new(move |w| mix_card(app, t, mix, w)) as Box<dyn FnOnce(f32) -> El + '_>)
-        .collect();
-    let made_for_you = grid(t, "discover-mixes", width, cards);
+    let made_for_you = grid(app, t, "discover-mixes", width, home.mixes.len() + 1, |app, t, i, w| {
+        let Some(home) = &app.pages.discover.home.data else { return el() };
+        mix_card(app, t, home.mixes.get(i).unwrap_or(&home.release_radar), w)
+    });
     page.padding(t.pad())
         .child(page_header(t, "Discover", None, None))
         .child(section(t, "discover-made", None, "Made for you", None, made_for_you).mt(8.0))
@@ -86,19 +83,14 @@ fn radio_picks(app: &App, t: &Theme, width: f32) -> El {
     if songs.is_empty() {
         return empty_state(t, None, "Pick a song to start a station", Some("Open any song’s menu and choose Go to song radio."), None);
     }
-    let cards = songs
-        .iter()
-        .map(|tr| {
-            Box::new(move |w: f32| {
-                let key = format!("discover-pick-{}", tr.id);
-                let href = format!("/discover?seed={}", urlencoding::encode(&tr.id));
-                let size = (w - card_metrics(t).0 * 2.0).max(0.0);
-                let art = cover(app, t, tr, 256, size, t.radius_lg());
-                card(t, &key, w, &tr.title, tr.artist.as_deref().unwrap_or_default(), href, art)
-            }) as Box<dyn FnOnce(f32) -> El + '_>
-        })
-        .collect();
-    grid(t, "discover-stations", width, cards)
+    grid(app, t, "discover-stations", width, songs.len(), |app, t, i, w| {
+        let Some(tr) = app.pages.discover.recent.data.as_ref().and_then(|songs| songs.get(i)) else { return el() };
+        let key = format!("discover-pick-{}", tr.id);
+        let href = format!("/discover?seed={}", urlencoding::encode(&tr.id));
+        let size = (w - card_metrics(t).0 * 2.0).max(0.0);
+        let art = cover(app, t, tr, 256, size, t.radius_lg());
+        card(t, &key, w, &tr.title, tr.artist.as_deref().unwrap_or_default(), href, art)
+    })
 }
 
 fn mix_card(app: &App, t: &Theme, mix: &DiscoveryMix, width: f32) -> El {
@@ -240,7 +232,7 @@ fn mix_detail(app: &App, t: &Theme, mut head: El, mix: &DiscoveryMix, station: O
         Some("Play or favorite more music to shape your recommendations."),
         None,
     );
-    let mut list = TrackList::new(format!("discover-rows-{}", station.unwrap_or(&mix.id)), tracks).view_gap(t.gap()).empty(empty);
+    let mut list = TrackList::new(format!("discover-rows-{}", station.unwrap_or(&mix.id)), |a| crate::ui::track_select::TrackRows::new(tracks(a))).view_gap(t.gap()).empty(empty);
     if radio {
         list = list.on_play(play_radio);
     }

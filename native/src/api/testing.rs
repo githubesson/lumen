@@ -173,3 +173,23 @@ pub fn temp_path(name: &str) -> std::path::PathBuf {
     std::fs::create_dir_all(&dir).unwrap();
     dir.join(format!("{}-{name}", std::process::id()))
 }
+
+/// Process-wide counters for isolated benchmark processes. Include worker
+/// threads so concurrent playlist metadata and track reads both count.
+pub mod traffic {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    static REQUESTS: AtomicUsize = AtomicUsize::new(0);
+    static BYTES: AtomicUsize = AtomicUsize::new(0);
+    static UNCHANGED: AtomicUsize = AtomicUsize::new(0);
+
+    pub fn record(status: u16, len: usize) {
+        REQUESTS.fetch_add(1, Relaxed);
+        BYTES.fetch_add(len, Relaxed);
+        if status == 304 { UNCHANGED.fetch_add(1, Relaxed); }
+    }
+
+    pub fn take() -> (usize, usize, usize) {
+        (REQUESTS.swap(0, Relaxed), BYTES.swap(0, Relaxed), UNCHANGED.swap(0, Relaxed))
+    }
+}

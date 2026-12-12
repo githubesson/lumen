@@ -171,6 +171,11 @@ clients to the same server, start a room from the top bar and enter its code
 on the other client. Seek on the host, pause locally on the guest, then
 choose **Catch up**. Ending the room should pause the guest.
 
+## Performance
+
+See [PERFORMANCE.md](PERFORMANCE.md) for paired release benchmarks, real-server fixtures,
+GPU selection, renderer verification and the regression checks used in CI.
+
 ## Rune
 
 Docs: `~/src/rune/crates/rune/README.md` (core) and `crates/rune-kit/README.md`; the pinned rev
@@ -207,7 +212,7 @@ never in headless runs. Call these on the UI thread:
 | `config:test-server` | `desktop::test_server(url)` (blocks: run it on `app.net`) |
 | `external:open` | `desktop::open_external(tx, url)` |
 | `updates:get` / `save` / `check` / `download` / `install` | `app.desktop.updater.status()`, `desktop::save_update_config`, `updater::{check, download_update, install}` |
-| `tracks:export-files` | `desktop::export::export_track_files(app, tx, items, done)` |
+| `tracks:export-files` | `desktop::export::export_track_files(app, tx, client, tracks, done)` |
 | `discord:activity` / `discord:clear` | none: `desktop::presence` watches `app.player` |
 
 The Discord card preview uses `desktop::discord_card::DiscordCard::lines`, as Discord will.

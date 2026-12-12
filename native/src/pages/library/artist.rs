@@ -3,6 +3,7 @@
 //! (popular tracks, folded discography, retry on failure).
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use rune::{Cursor, Cx, El, col, el, row, text};
 
@@ -54,7 +55,7 @@ pub fn enter_library(app: &mut App, id: &str) {
         |app, (artist, mut tracks)| {
             let s = &mut app.pages.library;
             tracks.shrink_to_fit();
-            let (artist, tracks) = (Rc::new(artist), Rc::new(tracks));
+            let (artist, tracks) = (Rc::new(artist), Arc::new(tracks));
             app.pages.cache.insert(s.detail.key.clone(), Resource::Artist(artist.clone(), tracks.clone()));
             s.detail.artist = Some(artist);
             s.detail.tracks = Some(tracks);
@@ -209,7 +210,7 @@ fn actions(app: &App, t: &Theme, name: &str, tracks: &[TrackListItem], end: Opti
                 if here {
                     app.player.toggle_play();
                 } else {
-                    crate::ui::track_row::start_source(app, super::detail_tracks, app.player.shuffle);
+                    app.player.start_playable(super::detail_queue(app), app.player.shuffle, Default::default());
                 }
             });
     } else {
@@ -295,7 +296,7 @@ fn chip(t: &Theme, key: String, label: &str, active: bool, on_press: impl Fn(&mu
 /// `Discography`: filter chips, then a shelf (or every release in a grid).
 fn discography(app: &App, t: &Theme, releases: &[ArtistRelease], width: f32) -> El {
     let d = &app.pages.library.detail;
-    let shown = logic::filter_releases(releases, d.filter);
+    let shown = logic::release_indices(releases, d.filter);
     let action = (shown.len() > SHELF_LIMIT).then(|| {
         more_button(t, "artist-show-all", if d.show_all { "Show less" } else { "Show all" }, |app| {
             let d = &mut app.pages.library.detail;
@@ -323,15 +324,14 @@ fn discography(app: &App, t: &Theme, releases: &[ArtistRelease], width: f32) -> 
         body = body.child(chips);
     }
     if d.show_all {
-        let list: Vec<Box<dyn FnOnce(f32) -> El + '_>> = shown
-            .into_iter()
-            .enumerate()
-            .map(|(n, r)| -> Box<dyn FnOnce(f32) -> El + '_> { Box::new(move |w| cards::release_card(app, t, &format!("release-{n}"), r, w)) })
-            .collect();
-        body = body.child(cards::grid(t, "artist-releases", width, list));
+        body = body.child(cards::grid(app, t, "artist-releases", width, shown.len(), move |app, t, n, w| {
+            let Some(r) = app.pages.library.detail.releases.get(shown[n]) else { return el() };
+            cards::release_card(app, t, &format!("release-{n}"), r, w)
+        }));
     } else {
-        let list: Vec<El> = shown.iter().enumerate().map(|(n, r)| cards::release_card(app, t, &format!("release-{n}"), r, SHELF_COL)).collect();
-        body = body.child(shelf(app, t, "artist-shelf", "Discography", list, SHELF_COL));
+        body = body.child(shelf(app, t, "artist-shelf", "Discography", shown.len(), |n| {
+            cards::release_card(app, t, &format!("release-{n}"), &releases[shown[n]], SHELF_COL)
+        }));
     }
     section_with(t, "artist-discography", None, "Discography", action, body, SectionLook::artist()).mt(16.0)
 }
@@ -373,7 +373,7 @@ pub fn view_library(app: &App, t: &Theme, cx: &mut Cx<App>) -> El {
     }
     let look = SectionLook::artist();
     head = head.child(section_head(t, None, "Songs", None, look).key("artist-songs").mt(16.0));
-    let mut list = TrackList::new(TRACKS_LIST, super::detail_rows).queue(super::detail_tracks).head_gap(look.gap);
+    let mut list = TrackList::new(TRACKS_LIST, super::detail_rows).queue(super::detail_queue).head_gap(look.gap);
     if let Some(q) = &query {
         list = list.empty(empty_state(t, None, "No matches.", Some(&format!("Nothing by this artist matches \"{q}\".")), None));
     }
@@ -443,7 +443,7 @@ fn popular_rows(app: &App) -> &[TrackListItem] {
 /// row plays the whole list.
 fn popular(app: &App, t: &Theme, tracks: &[TrackListItem]) -> El {
     let expanded = app.pages.library.detail.popular_expanded;
-    let table = TrackList::new(POPULAR_LIST, popular_rows).queue(super::detail_tracks).headless().not_selectable().no_source_badge().build(app, t);
+    let table = TrackList::new(POPULAR_LIST, |a| crate::ui::track_select::TrackRows::new(popular_rows(a))).queue(super::detail_queue).headless().not_selectable().no_source_badge().build(app, t);
     let mut body = col().w_full().child(table);
     if tracks.len() > logic::ARTIST_POPULAR_PREVIEW_COUNT {
         body = body.child(

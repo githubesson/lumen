@@ -62,6 +62,13 @@ pub struct Published<'a> {
     pub repeat: Repeat,
 }
 
+/// Only an untrimmed window is independent of the current envelope size.
+/// The queue revision is invalidated alongside this cached serialization.
+struct EncodedWindow {
+    key: (usize, bool, Repeat),
+    json: String,
+}
+
 pub struct Session {
     pub device_id: String,
     pub device_name: String,
@@ -73,11 +80,13 @@ pub struct Session {
     server: Option<String>,
     pub connected: bool,
     /// This connection has heard an authoritative device list.
-    pub devices_ready: bool,
-    pub devices: Vec<PlaybackDevice>,
+    devices_ready: bool,
+    devices_revision: u64,
+    devices: Vec<PlaybackDevice>,
     revision: u64,
     published: bool,
     queue_version: Option<(u64, String)>,
+    encoded_window: Option<EncodedWindow>,
     processed: VecDeque<(String, (String, Option<String>))>,
     pending: HashMap<String, Pending>,
     /// Results of this device's commands, for the remote controller.
@@ -102,10 +111,12 @@ impl Session {
             server: None,
             connected: false,
             devices_ready: false,
+            devices_revision: 0,
             devices: Vec::new(),
             revision: 0,
             published: false,
             queue_version: None,
+            encoded_window: None,
             processed: VecDeque::new(),
             pending: HashMap::new(),
             results: Vec::new(),
@@ -174,7 +185,24 @@ impl Session {
         socket.send(Out::Send(text))
     }
 
+    pub(super) fn devices(&self) -> &[PlaybackDevice] {
+        &self.devices
+    }
+
+    pub(super) fn devices_revision(&self) -> Option<u64> {
+        (self.connected && self.devices_ready).then_some(self.devices_revision)
+    }
+
+    pub(super) fn set_devices(&mut self, devices: Vec<PlaybackDevice>) -> bool {
+        if self.devices_ready && self.devices == devices { return false; }
+        self.devices = devices;
+        self.devices_ready = true;
+        self.devices_revision += 1;
+        true
+    }
+
     fn disconnected(&mut self) {
+        self.encoded_window = None;
         self.connected = false;
         self.devices_ready = false;
         self.devices.clear();
@@ -203,9 +231,8 @@ impl Session {
             "volume": p.volume.clamp(0.0, 1.0),
             "muted": p.muted,
         });
-        let nonempty = |s: &Option<String>| s.as_deref().filter(|s| !s.is_empty()).map(str::to_string);
-        for (k, val) in [("artist", nonempty(&track.artist)), ("album", nonempty(&track.album_title)), ("album_id", nonempty(&track.album_id)), ("cover_url", nonempty(&track.cover_url))] {
-            if let Some(val) = val {
+        for (k, val) in [("artist", &track.artist), ("album", &track.album_title), ("album_id", &track.album_id), ("cover_url", &track.cover_url)] {
+            if let Some(val) = val.as_deref().filter(|v| !v.is_empty()) {
                 v[k] = json!(val);
             }
         }
@@ -227,6 +254,7 @@ impl Session {
                 return;
             }
             self.published = false;
+            self.encoded_window = None;
             if !self.send(&self.clear_message(revision)) {
                 self.rest.push(Rest::Clear(self.device_id.clone()));
             }
@@ -234,24 +262,38 @@ impl Session {
         };
         if self.queue_version.as_ref().is_none_or(|(rev, _)| *rev != p.queue_rev) {
             self.queue_version = Some((p.queue_rev, uuid::Uuid::new_v4().to_string()));
+            self.encoded_window = None;
         }
-        let queue_revision = self.queue_version.as_ref().map(|q| q.1.clone()).unwrap_or_default();
-        let mut message = json!({ "type": "activity.update", "protocol": PROTOCOL, "revision": revision, "activity": payload, "queue": null });
-        // The envelope, metadata, key and delimiters count against the budget.
-        let envelope = message.to_string().len().saturating_sub(4);
-        let queue = build_snapshot(p.queue, p.index, p.shuffle, p.repeat, &queue_revision, PLAYBACK_SOCKET_MAX_BYTES.saturating_sub(envelope));
         self.published = true;
-        let sent = match queue {
-            Some(q) => {
-                message["queue"] = q;
-                self.send(&message)
-            }
-            None => false,
-        };
-        if !sent {
-            self.rest.push(Rest::Upsert(message["activity"].take()));
+        if !self.send_activity(p, revision, &payload) {
+            self.rest.push(Rest::Upsert(payload));
         }
         self.next_heartbeat = Some(Instant::now() + if p.playing { PLAYING_HEARTBEAT } else { PAUSED_HEARTBEAT });
+    }
+
+    fn send_activity(&mut self, p: &Published, revision: u64, payload: &Value) -> bool {
+        // REST has no queue field. Don't construct one while disconnected.
+        let Some(socket) = self.socket.as_ref().filter(|_| self.connected) else { return false };
+        let Some((_, queue_revision)) = &self.queue_version else { return false };
+        // Both dynamic JSON values are serialized by serde_json. Account
+        // for every byte including the final brace before choosing a window.
+        let mut text = format!(r#"{{"type":"activity.update","protocol":{PROTOCOL},"revision":{revision},"activity":{payload},"queue":"#);
+        let budget = PLAYBACK_SOCKET_MAX_BYTES.saturating_sub(text.len() + 1);
+        let key = (p.index, p.shuffle, p.repeat);
+        if let Some(cached) = self.encoded_window.as_ref().filter(|c| c.key == key && c.json.len() <= budget) {
+            text.push_str(&cached.json);
+        } else {
+            let Some(queue) = build_snapshot(p.queue, p.index, p.shuffle, p.repeat, queue_revision, budget) else { return false };
+            let json = queue.to_string();
+            text.push_str(&json);
+            let count = queue["tracks"].as_array().map_or(0, Vec::len);
+            // A one-track result may have had optional metadata stripped.
+            if count > 1 && count == p.queue.len().min(super::queue_sync::WINDOW_LEN) {
+                self.encoded_window = Some(EncodedWindow { key, json });
+            }
+        }
+        text.push('}');
+        text.len() <= PLAYBACK_SOCKET_MAX_BYTES && socket.send(Out::Send(text))
     }
 
     /// The queue revision remote jumps must name, while the queue is the one published.
@@ -343,9 +385,7 @@ impl Session {
             }
             Some("devices.snapshot") if msg["devices"].is_array() => {
                 let devices = normalize_devices(&msg["devices"]);
-                if devices != self.devices || !self.devices_ready {
-                    self.devices = devices;
-                    self.devices_ready = true;
+                if self.set_devices(devices) {
                     return vec![SessionWork::Changed];
                 }
                 Vec::new()
@@ -540,3 +580,6 @@ fn command_track(v: &Value, key: &str) -> Result<TrackListItem, String> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod bench;

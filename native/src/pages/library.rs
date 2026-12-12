@@ -23,7 +23,9 @@ pub mod search;
 pub mod sleeve;
 pub mod toolbar;
 
+use std::cell::OnceCell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use rune::{Cx, El, KeyEvent, TextEdit};
 
@@ -150,9 +152,12 @@ pub struct Detail {
     pub search: TextEdit,
     pub album: Option<Rc<Album>>,
     pub artist: Option<Rc<Artist>>,
-    pub tracks: Option<Rc<Vec<TrackListItem>>>,
-    /// Only allocate a separate list for a search that hides rows.
-    filtered: Option<Vec<TrackListItem>>,
+    pub tracks: Option<Arc<Vec<TrackListItem>>>,
+    /// Lazy normalized search keys and indices into the loaded tracks.
+    track_filter: logic::TrackFilter,
+    /// Filtering only changes the view. The complete playable list is
+    /// immutable until the next response.
+    playable: OnceCell<Arc<Vec<TrackListItem>>>,
     pub tidal_album: Option<Rc<TidalAlbum>>,
     pub tidal_artist: Option<Rc<TidalArtist>>,
     /// Worked out by [`landed`] when the data lands rather than each frame:
@@ -189,7 +194,7 @@ pub struct Detail {
 pub struct State {
     pub display: Display,
     pub sort: Sort,
-    pub tracks: Paged<TrackListItem>,
+    pub tracks: Paged<TrackListItem, Arc<Vec<TrackListItem>>>,
     pub albums: Paged<Album>,
     pub artists: Paged<Artist>,
     pub search: Paged<SearchItem, search::Results>,
@@ -545,9 +550,17 @@ pub fn detail_tracks(app: &App) -> &[TrackListItem] {
     }
 }
 
-/// An unfiltered list borrows the same tracks as the page and cache.
-pub fn detail_rows(app: &App) -> &[TrackListItem] {
-    app.pages.library.detail.filtered.as_deref().unwrap_or_else(|| detail_tracks(app))
+pub fn detail_queue(app: &App) -> Arc<Vec<TrackListItem>> {
+    let d = &app.pages.library.detail;
+    d.playable.get_or_init(|| match &d.tracks {
+        Some(tracks) => crate::player::Queue::new(tracks.clone()).into_playable(),
+        None => crate::player::playable_tracks(detail_tracks(app)).into(),
+    }).clone()
+}
+
+/// Filtering changes the displayed order without copying any metadata.
+pub fn detail_rows(app: &App) -> crate::ui::track_select::TrackRows<'_> {
+    app.pages.library.detail.track_filter.rows(detail_tracks(app))
 }
 
 /// The page's search query, if it has one.
@@ -560,6 +573,8 @@ pub fn detail_query(app: &App) -> Option<String> {
 /// lists from it, then [`refilter`] the rows.
 fn landed(app: &mut App) {
     let d = &mut app.pages.library.detail;
+    d.playable.take();
+    d.track_filter = Default::default();
     d.releases = match (&d.tidal_artist, &d.artist, &d.tracks) {
         (Some(a), _, _) => logic::fold_release_versions(&logic::tidal_artist_releases(&a.albums)),
         (None, Some(_), Some(tracks)) => logic::library_artist_releases(tracks),
@@ -620,15 +635,9 @@ fn load_detail<T: Send + 'static>(
 
 /// Recompute the visible subset after a load or an edit of the search.
 pub fn refilter(app: &mut App) {
-    let needle = app.pages.library.detail.search.text.trim().to_lowercase();
-    let tracks = detail_tracks(app);
-    let filtered = if needle.is_empty() {
-        None
-    } else {
-        let matches: Vec<_> = tracks.iter().filter(|t| logic::track_search_key(t).contains(&needle)).collect();
-        (matches.len() < tracks.len()).then(|| matches.into_iter().cloned().collect())
-    };
-    app.pages.library.detail.filtered = filtered;
+    let mut filter = std::mem::take(&mut app.pages.library.detail.track_filter);
+    filter.update(&app.pages.library.detail.search.text, detail_tracks(app));
+    app.pages.library.detail.track_filter = filter;
 }
 
 /// The drill-down pages' track lists (their selections reset with the page).
@@ -676,3 +685,6 @@ pub mod scenes {
         ));
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -180,6 +180,7 @@ fn check_quality(app: &mut App) {
             match result {
                 Ok(check) => {
                     d.settings.check = if check.total == 0 { CheckRequest::Empty } else { CheckRequest::Idle };
+                    d.etag = None;
                     d.download.get_or_insert_default().quality = Some(check);
                     // Poll even if the immediate reload fails. Failed first
                     // downloads can also be due now, even on an empty check.

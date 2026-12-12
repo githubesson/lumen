@@ -44,22 +44,58 @@ impl Shelves {
     }
 }
 
-/// `ShelfScroller`: `cards` in a sideways row, each `col` px wide (168, or
-/// the page's `--shelf-col`), `label` naming the row ("Top artists").
-pub fn shelf(app: &App, t: &Theme, key: &str, label: &str, cards: Vec<El>, col: f32) -> El {
-    shelf_pb(app, t, key, label, cards, col, 8.0)
+// Keep at least a page of cards to either side for arrows, key navigation
+// and momentum. Change the range only on crossing a page boundary. An old
+// scroll position may outlive its artist or a discography filter change.
+fn window(count: usize, stride: f32, [offset, _, width]: [f32; 3]) -> std::ops::Range<usize> {
+    let page = ((width / stride).ceil() as usize).max(8);
+    let first = ((offset / stride) as usize).min(count.saturating_sub(page));
+    let block = first / page * page;
+    block.saturating_sub(page)..(block + 3 * page).min(count)
 }
 
-/// [`shelf`] with the row's bottom padding (`.shelf`'s 8 px, which Replay's
-/// bento sets to 0).
-pub fn shelf_pb(app: &App, t: &Theme, key: &str, label: &str, cards: Vec<El>, col: f32, pad_bottom: f32) -> El {
+/// `ShelfScroller`: the artist's discography can be thousands of cards long.
+/// Preserve its entire scroll extent without building every offscreen card.
+pub fn shelf(app: &App, t: &Theme, key: &str, label: &str, count: usize, build: impl Fn(usize) -> El) -> El {
     let edges = app.widgets.shelves.edges(key);
-    let viewport_key = format!("{key}-shelf");
-    let feed = edges.clone();
+    let stride = SHELF_COL + t.gap();
+    let range = if count > 32 { window(count, stride, edges.pos.get()) } else { 0..count };
+    let mut strip = row().gap(t.gap()).pb(8.0).pl(range.start as f32 * stride).pr((count - range.end) as f32 * stride);
+    for i in range.clone() {
+        let slot = el().w(SHELF_COL).min_w(SHELF_COL);
+        let slot = if count > 32 { slot.key(format!("slot-{i}")) } else { slot };
+        strip = strip.child(slot.child(build(i)));
+    }
+    let watch = || {
+        let pos = edges.pos.clone();
+        let mounted = range.clone();
+        move |_: &mut App, _: [f32; 4], tx: &mut rune::Tx| {
+            // Rune updates the scroll watcher before reporting layout.
+            if mounted == window(count, stride, pos.get()) {
+                tx.live_only();
+            }
+        }
+    };
+    if count > 32 {
+        // The strip moves on scroll, while the viewport changes on resize.
+        strip = strip.on_layout_tx(watch());
+    }
+    let shelf = scroller(t, key, label, strip, SHELF_COL, &edges);
+    if count > 32 { shelf.on_layout_tx(watch()) } else { shelf }
+}
+
+/// Replay's short shelves use a custom card width and bottom padding.
+pub fn shelf_pb(app: &App, t: &Theme, key: &str, label: &str, cards: Vec<El>, col: f32, pad_bottom: f32) -> El {
     let mut strip = row().gap(t.gap()).pb(pad_bottom);
     for c in cards {
         strip = strip.child(el().w(col).min_w(col).child(c));
     }
+    scroller(t, key, label, strip, col, &app.widgets.shelves.edges(key))
+}
+
+fn scroller(t: &Theme, key: &str, label: &str, strip: El, col: f32, edges: &Edges) -> El {
+    let viewport_key = format!("{key}-shelf");
+    let feed = edges.clone();
     let viewport = row()
         .key(viewport_key.clone())
         .w_full()
@@ -108,4 +144,25 @@ pub fn shelf_pb(app: &App, t: &Theme, key: &str, label: &str, cards: Vec<El>, co
         .child(viewport)
         .child(arrow(-1.0, edges.back.clone()).absolute(4.0, top))
         .child(arrow(1.0, edges.forward.clone()).pin(None, Some(top), Some(4.0), None))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::window;
+
+    #[test]
+    fn a_long_shelf_keeps_both_neighboring_pages_and_clamps_stale_offsets() {
+        for width in [460.0, 956.0, 1800.0, 4096.0] {
+            for offset in (0..184_000).step_by(113) {
+                let visible = ((width / 184.0_f32).ceil() as usize).max(1);
+                let mounted = window(1000, 184.0, [offset as f32, 0.0, width]);
+                let first = (offset / 184).min(1000 - visible);
+                assert!(mounted.start <= first.saturating_sub(visible));
+                assert!(mounted.end >= (first + 2 * visible).min(1000));
+                assert!(mounted.len() <= 4 * visible.max(8));
+            }
+        }
+        assert_eq!(window(0, 184.0, [0.0; 3]), 0..0);
+        assert!(window(45, 184.0, [92_000.0, 92_000.0, 900.0]).contains(&44));
+    }
 }

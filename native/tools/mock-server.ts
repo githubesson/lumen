@@ -13,6 +13,24 @@ const args = process.argv.slice(2);
 const port = Number(args[args.indexOf("--port") + 1] || 4791) || 4791;
 let signedIn = !args.includes("--signed-out");
 let routes = apiRoutes(signedIn);
+let largeSearch = false;
+
+// Opt-in stress case for the two grids inside the virtual track list header.
+// The ordinary screenshot fixtures stay unchanged when resetting a session.
+function searchPage() {
+  return {
+    artists: Array.from({ length: 250 }, (_, i) => ({
+      id: `a${i}`, name: `Harbour Music ${i}`, track_count: 2 * i, album_count: i,
+    })),
+    albums: Array.from({ length: 250 }, (_, i) => ({
+      id: `b${i}`, title: `Harbour record ${i}`, artist_name: `Musician ${i}`, has_cover: false,
+    })),
+    tracks: Array.from({ length: 120 }, (_, i) => ({
+      id: `t${i}`, title: `Harbour song ${i}`, artist: "First singer", has_cover: false,
+    })),
+    next_offsets: {},
+  };
+}
 
 type Reply =
   | { json: unknown; status?: number; headers?: Record<string, string> }
@@ -59,7 +77,12 @@ const server = http.createServer((req, res) => {
     if (url.pathname === "/__mock/session") {
       signedIn = url.searchParams.get("signed_in") !== "false";
       routes = apiRoutes(signedIn);
-      res.writeHead(204).end();
+      largeSearch = url.searchParams.get("large_search") === "true";
+      res.writeHead(204, largeSearch ? { "X-Lumen-Search-Cards": "500" } : {}).end();
+      return;
+    }
+    if (largeSearch && signedIn && url.pathname === "/api/search" && req.method === "GET") {
+      send(res, { json: searchPage() });
       return;
     }
     if (url.pathname === "/api/auth/login" && req.method === "POST") {

@@ -3,7 +3,7 @@
 //! (`use-remote-playback-controller.ts`) and the output device
 //! (`audioOutput.ts`).
 
-use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Instant;
 
 use serde_json::{Value, json};
@@ -14,7 +14,11 @@ impl Player {
     // ---- controls: the local player, or the device being controlled ----
 
     /// Play a track with a list that may already be shared with a page.
-    pub fn play(&mut self, track: &TrackListItem, queue: Rc<Vec<TrackListItem>>, options: PlayOptions) -> bool {
+    pub fn play(&mut self, track: &TrackListItem, queue: Arc<Vec<TrackListItem>>, options: PlayOptions) -> bool {
+        self.play_at(track, queue, options, None)
+    }
+
+    fn play_at(&mut self, track: &TrackListItem, queue: Arc<Vec<TrackListItem>>, options: PlayOptions, first: Option<usize>) -> bool {
         if track.unavailable == Some(true) {
             return false;
         }
@@ -27,7 +31,7 @@ impl Player {
             }
             true
         } else {
-            self.local.play_queue(track, Queue::new(queue), options)
+            self.local.play_queue(track, Queue::new(queue), options, first)
         };
         self.refresh();
         ok
@@ -53,16 +57,24 @@ impl Player {
     }
 
     /// Replace the queue with `tracks` and start at `start`.
-    pub fn play_list(&mut self, tracks: impl Into<Rc<Vec<TrackListItem>>>, start: usize) {
+    pub fn play_list(&mut self, tracks: impl Into<Arc<Vec<TrackListItem>>>, start: usize) {
         let tracks = tracks.into();
         if let Some(track) = tracks.get(start) {
             self.play(track, tracks.clone(), PlayOptions::default());
         }
     }
 
+    /// The caller already found the first entry with this id. Preserve
+    /// duplicate-id semantics without scanning the same list a second time.
+    pub fn play_first_at(&mut self, tracks: Arc<Vec<TrackListItem>>, first: usize) {
+        if let Some(track) = tracks.get(first) {
+            self.play_at(track, tracks.clone(), PlayOptions::default(), Some(first));
+        }
+    }
+
     /// Start a list that has already been filtered to playable tracks. A
     /// random starting track and enabling shuffle are independent choices.
-    pub fn start_playable(&mut self, tracks: Rc<Vec<TrackListItem>>, random: bool, options: PlayOptions) -> bool {
+    pub fn start_playable(&mut self, tracks: Arc<Vec<TrackListItem>>, random: bool, options: PlayOptions) -> bool {
         if tracks.is_empty() {
             return false;
         }
@@ -77,8 +89,8 @@ impl Player {
 
     /// `startShuffledListPlayback`: pick a random track and enable shuffle
     /// only when playback is accepted.
-    pub fn start_shuffled_list(&mut self, tracks: &[TrackListItem]) -> bool {
-        self.start_playable(playable_tracks(tracks).into(), true, PlayOptions { shuffle: Some(true), ..Default::default() })
+    pub fn start_shuffled_list(&mut self, playable: Arc<Vec<TrackListItem>>) -> bool {
+        self.start_playable(playable, true, PlayOptions { shuffle: Some(true), ..Default::default() })
     }
 
     pub fn toggle_play(&mut self) {
@@ -206,13 +218,13 @@ impl Player {
 
     /// Other online devices that accept remote control.
     pub fn remote_devices(&self) -> Vec<PlaybackDevice> {
-        remote::filter_remote_devices(&self.session.devices, Some(&self.session.device_id))
+        remote::filter_remote_devices(self.session.devices(), Some(&self.session.device_id))
     }
 
     /// The remote device `id`, if it's one of [`Player::remote_devices`].
     pub(super) fn remote_device(&self, id: &str) -> Option<&PlaybackDevice> {
         let me = Some(self.session.device_id.as_str());
-        self.session.devices.iter().find(|d| d.device_id == id && remote::is_remote_device(d, me))
+        self.session.devices().iter().find(|d| d.device_id == id && remote::is_remote_device(d, me))
     }
 
     /// The device being controlled, or None while playing here.
@@ -239,6 +251,7 @@ impl Player {
         self.remote.controlled = selected.as_ref().map(|d| remote::controlled_state_for_device(Some(d), fallback));
         self.remote.reconciled = None;
         self.remote.selected = selected;
+        self.remote.devices_revision = None;
         self.remote.shown = false;
         self.remote.last_result = None;
         self.generation += 1;

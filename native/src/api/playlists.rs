@@ -77,10 +77,14 @@ pub fn list_playlist_tracks(c: &Client, id: &str) -> ApiResult<PlaylistTracks> {
 /// an unchanged list costs a 304 (`data` is then `None`).
 pub fn list_playlist_tracks_if_changed(c: &Client, id: &str, etag: Option<&str>) -> ApiResult<PlaylistTracksIfChanged> {
     let headers: Vec<(&str, &str)> = etag.filter(|e| !e.is_empty()).map(|e| ("If-None-Match", e)).into_iter().collect();
-    let behavior = Behavior { allow_not_modified: true, ..Default::default() };
+    let behavior = Behavior { allow_not_modified: !headers.is_empty(), ..Default::default() };
     let reply = c.request("GET", &format!("/api/playlists/{}/tracks", seg(id)), Body::None, &headers, &behavior)?;
-    let data = if reply.status == 304 { None } else { Some(reply.json::<PlaylistTracks>()?) };
-    Ok(PlaylistTracksIfChanged { etag: reply.etag, data })
+    if reply.status == 304 {
+        // Some proxies omit ETag on a 304. Only the matching snapshot may
+        // supply a fallback validator, never a new 200 without its own tag.
+        return Ok(PlaylistTracksIfChanged { etag: reply.etag.or_else(|| etag.map(str::to_owned)), data: None });
+    }
+    Ok(PlaylistTracksIfChanged { data: Some(reply.json()?), etag: reply.etag })
 }
 
 /// Add tracks (at most `core::track_menu::PLAYLIST_ADD_BATCH` per request).
@@ -200,6 +204,13 @@ mod tests {
         assert_eq!(data.tidal_quality_check, None);
         assert_eq!(data.tidal_retry_at.as_deref(), Some("2026-10-14T00:00:00Z"));
         assert_eq!(server.requests()[0].header("if-none-match").as_deref(), Some("\"v1\""));
+    }
+
+    #[test]
+    fn rejects_not_modified_without_a_validator() {
+        let server = MockServer::start(vec![Res::new(304)]);
+        let result = list_playlist_tracks_if_changed(&server.client(), "playlist", None);
+        assert_eq!(result.unwrap_err().status, 304);
     }
 
     #[test]

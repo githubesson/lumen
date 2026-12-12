@@ -32,9 +32,10 @@ pub fn view(app: &App, t: &Theme, cx: &mut Cx<App>) -> El {
     let empty = el().w_full().mt(28.0).child(empty_state(t, None, "No playlists yet.", Some("Create one to start collecting tracks."), None));
     let state = data_state(t, rows, error, None, Some((rows.is_some_and(|r| r.is_empty()), empty)), |list| {
         let width = cx.layout_size("playlists-grid").map_or(960.0, |s| s[0]);
-        let cards: Vec<Box<dyn FnOnce(f32) -> El + '_>> =
-            list.iter().map(|p| Box::new(move |w| el().w(w).child(playlist_card(app, t, p))) as Box<dyn FnOnce(f32) -> El + '_>).collect();
-        grid(t, "playlists-grid", width, cards).mt(20.0)
+        grid(app, t, "playlists-grid", width, list.len(), |app, t, i, w| {
+            let Some(p) = app.playlists.data.as_ref().and_then(|list| list.get(i)) else { return el() };
+            el().w(w).child(playlist_card(app, t, p))
+        }).mt(20.0)
     });
     page = page.child(state);
     page

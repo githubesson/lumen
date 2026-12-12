@@ -54,7 +54,7 @@ pub fn is_selecting(app: &App) -> bool {
 pub(super) fn play(app: &mut App, track_id: &str) {
     let queue = queue_source(app);
     let Some(start) = queue.iter().position(|t| t.id == track_id) else { return };
-    app.player.play_list(queue, start);
+    app.player.play_first_at(queue, start);
 }
 
 /// The column widths (`table-layout: fixed`): select, #, art, title, album
@@ -296,7 +296,7 @@ fn on_drag(app: &mut App, g: &mut rune::Drag, tx: &mut Tx, r: Gesture) {
             });
             // Auto-scroll: keep the rows around the gap in view.
             if let Some(slot) = drag.slot {
-                let rows = d.tracks.as_deref().unwrap_or(&[]);
+                let rows = d.rows();
                 for n in [slot.saturating_sub(1), slot] {
                     if let Some(e) = rows.get(n) {
                         tx.scroll_into_view(format!("pl-row-{}-{}", e.position, e.track_id));
@@ -336,7 +336,7 @@ fn shown_entry(d: &Detail, n: usize) -> Option<&PlaylistTrackEntry> {
 /// whole page, whose rows are the content's virtual rows (only those near
 /// the viewport are built), or the empty state.
 pub fn page(app: &App, t: &Theme, cx: &mut Cx<App>, d: &Detail, p: &Playlist, perms: &Permissions, head: El) -> El {
-    let rows = d.tracks.as_deref().unwrap_or(&[]);
+    let rows = d.rows();
     let raw = &app.pages.playlists.fields.search.text;
     let q = raw.trim();
     let padded = |head: El, e: El| col().key("playlist-view").w_full().padding(t.pad()).child(head.child(e));

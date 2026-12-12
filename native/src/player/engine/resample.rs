@@ -105,6 +105,7 @@ pub struct Resampler {
     inner: FftFixedIn<f32>,
     channels: usize,
     pending: Vec<Vec<f32>>,
+    filled: usize,
     out: Vec<Vec<f32>>,
     /// Leading frames still to drop (the filter's delay).
     delay: usize,
@@ -117,11 +118,13 @@ impl Resampler {
     pub fn new(from: u32, to: u32, channels: usize) -> Resampler {
         let inner = FftFixedIn::<f32>::new(from as usize, to as usize, 1024, 2, channels).expect("valid sample rates");
         let delay = inner.output_delay();
+        let pending = vec![vec![0.0; inner.input_frames_next()]; channels];
         let out = vec![vec![0.0; inner.output_frames_max()]; channels];
         Resampler {
             inner,
             channels,
-            pending: vec![Vec::new(); channels],
+            pending,
+            filled: 0,
             out,
             delay,
             in_frames: 0,
@@ -131,42 +134,57 @@ impl Resampler {
     }
 
     pub fn push(&mut self, interleaved: &[f32], dst: &mut Vec<f32>) {
+        // Fill exactly one FFT block at a time. A large decoder packet
+        // never grows the channel buffers or shifts a leftover tail.
         let frames = interleaved.len() / self.channels;
-        for f in interleaved.chunks_exact(self.channels) {
-            for (c, s) in f.iter().enumerate() {
-                self.pending[c].push(*s);
-            }
-        }
+        let mut input = &interleaved[..frames * self.channels];
+        let block = self.pending[0].len();
         self.in_frames += frames as u64;
-        loop {
-            let need = self.inner.input_frames_next();
-            if self.pending[0].len() < need {
-                break;
+        while !input.is_empty() {
+            let n = (block - self.filled).min(input.len() / self.channels);
+            let (part, rest) = input.split_at(n * self.channels);
+            let range = self.filled..self.filled + n;
+            match &mut self.pending[..] {
+                [mono] => mono[range].copy_from_slice(part),
+                [left, right] => {
+                    let l = &mut left[range.clone()];
+                    let r = &mut right[range];
+                    for (i, &[a, b]) in part.as_chunks::<2>().0.iter().enumerate() {
+                        l[i] = a;
+                        r[i] = b;
+                    }
+                }
+                planes => {
+                    for (frame, i) in part.chunks_exact(self.channels).zip(range) {
+                        for (plane, s) in planes.iter_mut().zip(frame) {
+                            plane[i] = *s;
+                        }
+                    }
+                }
             }
-            let Ok((used, written)) = self.inner.process_into_buffer(&self.pending, &mut self.out, None) else { break };
-            for ch in &mut self.pending {
-                ch.drain(..used);
-            }
-            self.emit(written, dst, u64::MAX);
+            self.filled += n;
+            input = rest;
+            if self.filled == block && !self.process_block(dst, u64::MAX) { break; }
         }
+    }
+
+    fn process_block(&mut self, dst: &mut Vec<f32>, limit: u64) -> bool {
+        // FftFixedIn consumes exactly input_frames_next() every call.
+        self.filled = 0;
+        let Ok((used, written)) = self.inner.process_into_buffer(&self.pending, &mut self.out, None) else { return false };
+        debug_assert_eq!(used, self.pending[0].len());
+        self.emit(written, dst, limit);
+        true
     }
 
     pub fn flush(&mut self, dst: &mut Vec<f32>) {
         let expected = (self.in_frames as f64 * self.ratio).round() as u64;
-        let mut guard = 0;
-        while self.out_frames < expected && guard < 64 {
-            guard += 1;
-            let input = (!self.pending[0].is_empty()).then_some(&self.pending[..]);
-            let Ok((used, written)) = self.inner.process_partial_into_buffer(input, &mut self.out, None) else { break };
-            for ch in &mut self.pending {
-                let n = used.min(ch.len());
-                ch.drain(..n);
-            }
-            self.emit(written, dst, expected);
+        for _ in 0..64 {
+            if self.out_frames >= expected { break; }
+            for plane in &mut self.pending { plane[self.filled..].fill(0.0); }
+            if !self.process_block(dst, expected) { break; }
         }
-        for ch in &mut self.pending {
-            ch.clear();
-        }
+        self.filled = 0;
     }
 
     fn emit(&mut self, written: usize, dst: &mut Vec<f32>, limit: u64) {
@@ -174,9 +192,21 @@ impl Resampler {
         self.delay -= skip;
         let room = limit.saturating_sub(self.out_frames) as usize;
         let take = (written - skip).min(room);
-        for i in skip..skip + take {
-            for c in 0..self.channels {
-                dst.push(self.out[c][i]);
+        let range = skip..skip + take;
+        match &self.out[..] {
+            [mono] => dst.extend_from_slice(&mono[range]),
+            [left, right] => {
+                let start = dst.len();
+                dst.resize(start + take * 2, 0.0);
+                for (stereo, i) in dst[start..].as_chunks_mut::<2>().0.iter_mut().zip(range) {
+                    *stereo = [left[i], right[i]];
+                }
+            }
+            planes => {
+                dst.reserve(take * self.channels);
+                for i in range {
+                    for plane in planes { dst.push(plane[i]); }
+                }
             }
         }
         self.out_frames += take as u64;
@@ -186,6 +216,26 @@ impl Resampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resampling_is_independent_of_packet_sizes_and_flush_is_idempotent() {
+        for (from, to, ch) in [(48_000, 44_100, 1), (44_100, 48_000, 2), (96_000, 44_100, 6)] {
+            let samples: Vec<_> = (0..ch * 10_771).map(|i| (i % 317) as f32 / 317.0).collect();
+            let render = |size| {
+                let mut r = Resampler::new(from, to, ch);
+                let mut out = vec![];
+                for chunk in samples.chunks(size * ch) { r.push(chunk, &mut out); }
+                r.flush(&mut out);
+                let n = out.len();
+                r.flush(&mut out);
+                assert_eq!(n, out.len());
+                assert_eq!(n, (10_771. * to as f64 / from as f64).round() as usize * ch);
+                assert!(r.pending.iter().all(|p| p.len() == 1024));
+                out
+            };
+            assert_eq!(render(137), render(10_771));
+        }
+    }
 
     #[test]
     fn maps_channels() {

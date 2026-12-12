@@ -163,7 +163,7 @@ fn add_to_playlist(app: &mut App, playlist: &str) {
 
 /// `runDownload`: the original file into the downloads folder.
 fn download(app: &mut App) {
-    let Some(client) = app.client.clone() else { return };
+    let Some(client) = app.client.as_ref().map(Client::for_session) else { return };
     let Some(m) = app.overlays.track_menu.menu.as_mut() else { return };
     if m.downloading {
         return;
@@ -174,8 +174,9 @@ fn download(app: &mut App) {
     let track = m.track.clone();
     app.net.run(
         move || {
-            let (bytes, name) = fetch_download(&client, &track)?;
-            crate::core::downloads::save_to_downloads(&name, &bytes).map(|_| ()).map_err(|e| api::ApiError::transport(e.to_string()))
+            let prepared = crate::core::audio_format::prepare_track_download(&client, &track);
+            let path = api::media::download_stream_path(&track.id);
+            crate::core::downloads::download(&client, &path, &prepared.filename)
         },
         move |app, result| match result {
             Ok(()) => {
@@ -191,14 +192,6 @@ fn download(app: &mut App) {
             }
         },
     );
-}
-
-/// `prepareTrackDownload` + the stream: the file's bytes and its name
-/// ("Artist - Title.ext").
-fn fetch_download(client: &Client, t: &TrackListItem) -> api::ApiResult<(Vec<u8>, String)> {
-    let prepared = crate::core::audio_format::prepare_track_download(client, t);
-    let (bytes, _) = client.bytes(&client.url(&api::media::download_stream_path(&t.id)))?;
-    Ok((bytes, prepared.filename))
 }
 
 /// `runViewAlbum`: the track's album page (`resolveTrackAlbumTarget`), from

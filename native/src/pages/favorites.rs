@@ -2,7 +2,8 @@
 //! (`core/src/favorites/favorites-core.tsx`): which tracks are hearted, the
 //! list in favourited order, and the heart's optimistic toggle.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use rune::{Cx, El, col};
 
@@ -16,106 +17,216 @@ use crate::ui::kit::{empty_state, error_banner};
 use crate::ui::track_list::TrackList;
 use crate::ui::icons as i;
 
-/// `FavoritesState`; the hearted ids are `Pages::favorite_ids`.
+/// A single ordered list serves Home, Favorites and the player. A mutation
+/// only copies it if an older snapshot is still playing or open in a menu.
 #[derive(Default)]
 pub struct State {
-    /// The server's rows, most recently favourited first.
-    pub rows: Vec<TrackListItem>,
-    /// `tracks`: the rows still hearted (what the page lists).
-    pub tracks: Vec<TrackListItem>,
+    pub tracks: Arc<Vec<TrackListItem>>,
     pub loaded: bool,
     pub loading: bool,
     pub error: Option<String>,
-    /// Toggles in flight (`createToggleGuard`).
-    pending: HashSet<String>,
-    /// Bumped by each refresh: replies to older ones are dropped.
+    /// Token and previous heart state, per in-flight toggle.
+    pending: HashMap<String, (u64, bool)>,
+    /// Removed rows and their positions before optimistic changes. Keep
+    /// these in order so overlapping failures can roll back in either order.
+    removed: Vec<(usize, TrackListItem)>,
+    revision: u64,
     serial: u64,
+    rows_serial: u64,
+    refresh_after_writes: bool,
+    rows_after_writes: bool,
 }
 
-fn sync(app: &mut App) {
-    let ids = &app.pages.favorite_ids;
-    app.pages.favorites.tracks = app.pages.favorites.rows.iter().filter(|t| ids.contains(&t.id)).cloned().collect();
+impl State {
+    fn hide(&mut self, id: &str) {
+        let Some(index) = self.tracks.iter().position(|t| t.id == id) else { return };
+        let row = Arc::make_mut(&mut self.tracks).remove(index);
+        self.revision = crate::resource::ticket();
+        let mut rank = index;
+        let mut at = 0;
+        while at < self.removed.len() && self.removed[at].0 <= rank {
+            rank += 1;
+            at += 1;
+        }
+        self.removed.insert(at, (rank, row));
+    }
+
+    fn restore(&mut self, id: &str) {
+        if let Some(at) = self.removed.iter().position(|(_, t)| t.id == id) {
+            let (rank, row) = self.removed.remove(at);
+            Arc::make_mut(&mut self.tracks).insert(rank - at, row);
+            self.revision = crate::resource::ticket();
+        }
+    }
+
+    /// Keep a refresh from undoing an in-flight toggle. A rows-only
+    /// response can also lag behind successful changes to the IDs.
+    fn replace(&mut self, mut rows: Vec<TrackListItem>, ids: &HashSet<String>) {
+        self.removed.clear();
+        let mut rank = 0;
+        rows.retain_mut(|row| {
+            let shown = ids.contains(&row.id);
+            if !shown && self.pending.contains_key(&row.id) {
+                self.removed.push((rank, std::mem::take(row)));
+                rank += 1;
+            } else if shown {
+                rank += 1;
+            }
+            shown
+        });
+        self.tracks = Arc::new(rows);
+        self.revision = crate::resource::ticket();
+    }
 }
 
 /// `refresh`: reload the list and the hearted ids (at sign-in, on each visit).
 pub fn refresh(app: &mut App) {
-    let Some(client) = app.client.clone() else { return };
+    let Some(client) = app.client.as_ref().map(|c| c.for_session()) else { return };
     let s = &mut app.pages.favorites;
-    s.serial += 1;
+    let old = (s.loaded && s.pending.is_empty() && s.tracks.len() == app.pages.favorite_ids.len()).then(|| s.tracks.clone());
+    let serial = crate::resource::ticket();
+    s.serial = serial;
+    s.rows_serial = serial;
     s.loading = true;
     s.error = None;
-    let serial = s.serial;
     app.net.run(
-        move || list_favorites(&client),
+        move || {
+            let rows = crate::api::favorites::list_if_changed(&client, old.as_deref().map(Vec::as_slice))?;
+            Ok::<_, crate::api::ApiError>(rows.map(|mut rows| {
+                // Inserting a favorite while paging can repeat a row.
+                // Deduplicate and build the heart index off the UI thread.
+                let mut ids = HashSet::with_capacity(rows.len());
+                rows.retain(|t| ids.insert(t.id.clone()));
+                (rows, ids)
+            }))
+        },
         move |app, result| {
-            if app.pages.favorites.serial != serial {
+            let s = &mut app.pages.favorites;
+            if s.serial != serial {
                 return;
             }
-            app.pages.favorites.loading = false;
+            s.loading = false;
             match result {
-                Ok(rows) => {
-                    app.pages.favorite_ids = rows.iter().map(|t| t.id.clone()).collect();
-                    app.pages.favorites.rows = rows;
-                    app.pages.favorites.loaded = true;
-                    sync(app);
+                Ok(None) => {}
+                Ok(Some((rows, mut ids))) => {
+                    if s.pending.is_empty() {
+                        s.tracks = Arc::new(rows);
+                        s.revision = crate::resource::ticket();
+                        s.removed.clear();
+                    } else {
+                        for (id, &(_, had)) in &s.pending {
+                            if had { ids.remove(id); } else { ids.insert(id.clone()); }
+                        }
+                        s.replace(rows, &ids);
+                    }
+                    app.pages.favorite_ids = ids;
+                    s.loaded = true;
                 }
-                Err(_) => app.pages.favorites.error = Some("Could not load favorites.".into()),
+                Err(_) => s.error = Some("Could not load favorites.".into()),
             }
         },
     );
 }
 
-/// `syncRows`: the rows again after a new heart (it goes on top).
-fn sync_rows(app: &mut App) {
-    let Some(client) = app.client.clone() else { return };
-    let serial = app.pages.favorites.serial;
+enum Update {
+    Newest(Box<TrackListItem>),
+    All(Vec<TrackListItem>),
+}
+
+/// A single new heart normally needs only the new first row. Fall back to
+/// the complete list for overlapping changes, a missing row or a different
+/// server order (including a favorite just added on another device).
+fn sync_rows(app: &mut App, added: Option<String>) {
+    let Some(client) = app.client.as_ref().map(|c| c.for_session()) else { return };
+    let s = &mut app.pages.favorites;
+    let single = s.loaded && !s.loading && s.pending.is_empty() && s.tracks.len() + 1 == app.pages.favorite_ids.len();
+    let serial = crate::resource::ticket();
+    s.rows_serial = serial;
     app.net.run(
-        move || list_favorites(&client),
+        move || {
+            if let Some(id) = added.filter(|_| single) {
+                let mut first = crate::api::favorites::newest(&client)?;
+                if first.len() == 1 && first[0].id == id {
+                    return Ok(Update::Newest(Box::new(first.remove(0))));
+                }
+            }
+            let mut rows = list_favorites(&client)?;
+            let mut seen = HashSet::with_capacity(rows.len());
+            rows.retain(|t| seen.insert(t.id.clone()));
+            Ok::<_, crate::api::ApiError>(Update::All(rows))
+        },
         move |app, result| {
-            if let Ok(rows) = result
-                && app.pages.favorites.serial == serial
-            {
-                app.pages.favorites.rows = rows;
-                sync(app);
+            let s = &mut app.pages.favorites;
+            if s.rows_serial != serial { return; }
+            let ids = &app.pages.favorite_ids;
+            match result {
+                Ok(Update::Newest(row)) if ids.contains(&row.id) || s.pending.get(&row.id).is_some_and(|&(_, had)| had) => {
+                    // A second click can unheart the track while this read
+                    // is out. Keep the row for rollback until that write lands.
+                    for (rank, _) in &mut s.removed { *rank += 1; }
+                    if ids.contains(&row.id) {
+                        Arc::make_mut(&mut s.tracks).insert(0, *row);
+                        s.revision = crate::resource::ticket();
+                    } else {
+                        s.removed.insert(0, (0, *row));
+                    }
+                }
+                Ok(Update::All(rows)) => s.replace(rows, ids),
+                _ => {} // A failed background read waits for the next refresh.
             }
         },
     );
 }
 
 /// `toggle(id)`: flip the heart at once, then tell the server; a failure
-/// puts it back.
+/// puts it back. A late reply cannot mutate a new session.
 pub fn toggle(app: &mut App, id: &str) {
-    let Some(client) = app.client.clone() else { return };
-    if !app.pages.favorites.pending.insert(id.to_string()) {
-        return;
-    }
-    let had = app.pages.favorite_ids.contains(id);
+    let Some(client) = app.client.as_ref().map(|c| c.for_session()) else { return };
+    let s = &mut app.pages.favorites;
+    if s.pending.contains_key(id) { return; }
+    let had = app.pages.favorite_ids.remove(id);
+    let token = crate::resource::ticket();
+    s.pending.insert(id.to_string(), (token, had));
     if had {
-        app.pages.favorite_ids.remove(id);
+        s.hide(id);
     } else {
         app.pages.favorite_ids.insert(id.to_string());
     }
-    sync(app);
     let id = id.to_string();
     let track = id.clone();
     app.net.run(
         move || if had { unfavorite(&client, &track) } else { favorite(&client, &track) },
         move |app, result| {
-            app.pages.favorites.pending.remove(&id);
-            match result {
-                Err(_) => {
-                    if had {
-                        app.pages.favorite_ids.insert(id.clone());
-                    } else {
-                        app.pages.favorite_ids.remove(&id);
-                    }
-                    sync(app);
+            let s = &mut app.pages.favorites;
+            if s.pending.get(&id) != Some(&(token, had)) { return; }
+            s.pending.remove(&id);
+            if result.is_err() {
+                if had {
+                    app.pages.favorite_ids.insert(id.clone());
+                    s.restore(&id);
+                } else {
+                    app.pages.favorite_ids.remove(&id);
+                    s.hide(&id);
                 }
-                Ok(()) if !had => sync_rows(app),
-                Ok(()) => {}
+            }
+            // Coalesce overlapping writes. A refresh started before a write
+            // could land last, in which case the heart IDs need refreshing too.
+            s.refresh_after_writes |= s.loading;
+            s.rows_after_writes |= result.is_ok() && !had;
+            if !s.pending.is_empty() { return; }
+            s.removed.clear();
+            let rows = std::mem::take(&mut s.rows_after_writes);
+            if std::mem::take(&mut s.refresh_after_writes) {
+                refresh(app);
+            } else if rows {
+                sync_rows(app, (!had && result.is_ok()).then_some(id));
             }
         },
     );
+}
+
+pub(super) fn queue(app: &App) -> Arc<Vec<TrackListItem>> {
+    crate::player::Queue::new(app.pages.favorites.tracks.clone()).into_playable()
 }
 
 /// Runs on each navigation to the page: refresh behind the list it has.
@@ -145,7 +256,7 @@ pub fn view(app: &App, t: &Theme, cx: &mut Cx<App>) -> El {
             hero: if known { s.tracks.first() } else { None },
             fallback_icon: Some(&i::HEART),
             meta: Some(meta_line(t, &[&count, "most recently favorited first"])),
-            actions: Some(crate::ui::blocks::list_play_actions(t, "favorites", tracks, !playable)),
+            actions: Some(crate::ui::blocks::list_play_actions(t, "favorites", crate::ui::track_row::PlaySource::Shared(queue), !playable)),
             ..Default::default()
         },
     );
@@ -156,8 +267,12 @@ pub fn view(app: &App, t: &Theme, cx: &mut Cx<App>) -> El {
     if !known {
         return col().w_full().padding(t.pad()).child(head);
     }
-    TrackList::new("favorites", tracks)
+    TrackList::new("favorites", |a| crate::ui::track_select::TrackRows::new(tracks(a)).versioned(a.pages.favorites.revision))
+        .queue(queue)
         .view_gap(18.0)
         .empty(empty_state(t, None, "No favorites yet.", Some("Click the heart next to any track to add it here."), None))
         .page(app, t, head, None)
 }
+
+#[cfg(test)]
+mod tests;

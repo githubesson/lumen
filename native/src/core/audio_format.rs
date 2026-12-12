@@ -107,8 +107,7 @@ pub fn extension_from_stream(c: &Client, track_id: &str) -> Option<&'static str>
     if let Ok(r) = c.request("HEAD", &path, Body::None, &[("Accept", "*/*")], &behavior) {
         return extension_for_content_type(Some(&r.content_type));
     }
-    let r = c.request("GET", &path, Body::None, &[("Accept", "*/*"), ("Range", "bytes=0-0")], &behavior).ok()?;
-    extension_for_content_type(Some(&r.content_type))
+    extension_for_content_type(Some(&c.probe_content_type(&path).ok()?))
 }
 
 /// What saving a track's file needs besides the bytes.
@@ -243,5 +242,22 @@ mod tests {
         let c = server.client();
         assert_eq!(extension_from_stream(&c, "t1"), None);
         assert!(!c.take_unauthorized());
+    }
+
+    #[test]
+    fn a_range_probe_needs_no_audio_body_if_the_server_ignores_range() {
+        use std::io::{BufRead, BufReader, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = Client::new(&format!("http://{}", server.local_addr().unwrap()), None);
+        let worker = std::thread::spawn(move || {
+            let (mut socket, _) = server.accept().unwrap();
+            let headers = BufReader::new(&socket).lines().map_while(Result::ok).take_while(|line| !line.is_empty());
+            assert!(headers.into_iter().any(|line| line.eq_ignore_ascii_case("range: bytes=0-0")));
+            // Deliberately omit the body. A client reading the full track
+            // would get a premature EOF here.
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: audio/flac\r\nContent-Length: 134217728\r\n\r\n").unwrap();
+        });
+        assert_eq!(client.probe_content_type("/stream").unwrap(), "audio/flac");
+        worker.join().unwrap();
     }
 }

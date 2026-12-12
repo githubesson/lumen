@@ -2,9 +2,11 @@
 //! `ReleaseCard`, Library's `TracksGrid` card, and the `.grid-cards` grid
 //! they sit in (`cards.css`, `library.css`).
 
+use std::borrow::Cow;
 use std::rc::Rc;
+use std::sync::Arc;
 
-use rune::{El, col, el, row};
+use rune::{El, GrowthSpec, col, el, row};
 
 use crate::api::{Album, Artist, SearchAlbum, SearchArtist, TrackListItem, TrackSource, media};
 use crate::app::App;
@@ -28,20 +30,35 @@ pub fn grid_columns(t: &Theme, width: f32) -> (usize, f32) {
     (n, ((width - gap * (n - 1) as f32) / n as f32).max(0.0))
 }
 
-/// The grid of `cards`, each built at the column width it's given.
-pub fn grid(t: &Theme, key: &str, width: f32, cards: Vec<Box<dyn FnOnce(f32) -> El + '_>>) -> El {
-    let (n, w) = grid_columns(t, width);
-    let gap = t.gap();
-    let mut out = col().key(key).w_full().gap(gap);
-    let mut cards = cards.into_iter().peekable();
-    while cards.peek().is_some() {
-        let mut r = row().gap(gap).items_start();
-        for c in cards.by_ref().take(n) {
-            r = r.child(c(w));
+/// Long grids share their page's scroll viewport, even inside a track
+/// list header. Keep short grids eager and use the same gap in both paths.
+pub fn grid(
+    app: &App, t: &Theme, key: &'static str, width: f32, count: usize,
+    card: impl Fn(&App, &Theme, usize, f32) -> El + 'static,
+) -> El {
+    let (cols, card_w) = grid_columns(t, width);
+    let lines = count.div_ceil(cols);
+    let build = move |app: &App, t: &Theme, i: usize| {
+        let mut line = row().gap(t.gap()).items_start();
+        let first = i * cols;
+        for n in first..(first + cols).min(count) {
+            line = line.child(card(app, t, n, card_w));
         }
-        out = out.child(r);
+        line
+    };
+    let grid = col().key(key).w_full().gap(t.gap());
+    if lines <= 8 {
+        return grid.children((0..lines).map(|i| build(app, t, i)));
     }
-    out
+    let height = crate::ui::cards::media_card_height(t, card_w);
+    grid.growth(GrowthSpec { edge: rune::edge::NO_MASK, ..Default::default() })
+        .virtual_rows(
+            lines,
+            height,
+            |_: &App, i| Cow::Owned(format!("cards-{i}")),
+            move |app: &App, i| build(app, &app.theme(), i),
+        )
+        .virtual_rows_version((count, cols, card_w.to_bits(), t.gap().to_bits()))
 }
 
 /// What a card shows.
@@ -176,7 +193,7 @@ pub fn release_card(app: &App, t: &Theme, key: &str, r: &ArtistRelease, width: f
 /// hover, its title and artist, and a TIDAL badge.
 /// `queue` is read when the card is pressed: a card holding its own copy of
 /// the list made a grid of n tracks keep n² of them.
-pub fn track_card(app: &App, t: &Theme, key: &str, tr: &TrackListItem, queue: crate::ui::track_select::Source, width: f32) -> El {
+pub fn track_card(app: &App, t: &Theme, key: &str, tr: &TrackListItem, queue: fn(&App) -> Arc<Vec<TrackListItem>>, width: f32) -> El {
     let cover = Some(tr.cover_at(Some(384)));
     let id = tr.id.clone();
     let play = card_play(
@@ -184,8 +201,9 @@ pub fn track_card(app: &App, t: &Theme, key: &str, tr: &TrackListItem, queue: cr
         &format!("{key}-play"),
         &format!("Play {}", tr.title),
         Rc::new(move |app: &mut App| {
-            if let Some(tr) = queue(app).iter().find(|t| t.id == id).cloned() {
-                crate::ui::track_row::play_row(app, &tr, queue)
+            let tracks = queue(app);
+            if let Some(start) = tracks.iter().position(|t| t.id == id) {
+                app.player.play_first_at(tracks, start);
             }
         }),
     );
@@ -209,7 +227,7 @@ pub fn track_card(app: &App, t: &Theme, key: &str, tr: &TrackListItem, queue: cr
     .focusable(false)
     .role("group")
     .on_secondary_press(move |app: &mut App, at: rune::PointerPress, _tx: &mut rune::Tx| {
-        let ctx = crate::overlays::track_menu::MenuContext::bind(&menu_track, queue(app).to_vec());
+        let ctx = crate::overlays::track_menu::MenuContext::bind(&menu_track, crate::player::Queue::new(queue(app)));
         crate::overlays::track_menu::open(app, menu_track.clone(), [at.x, at.y], ctx)
     })
 }

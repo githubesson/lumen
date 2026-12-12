@@ -3,6 +3,7 @@
 //! `useReleaseVersions.ts` and `AlbumDownloadControl.tsx`.
 
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use rune::{Cursor, Cx, El, col, el, row, text};
@@ -61,7 +62,7 @@ fn load_library(app: &mut App, quiet: bool) {
         |app, (album, mut tracks)| {
             let s = &mut app.pages.library;
             tracks.shrink_to_fit();
-            let (album, tracks) = (Rc::new(album), Rc::new(tracks));
+            let (album, tracks) = (Rc::new(album), Arc::new(tracks));
             app.pages.cache.insert(s.detail.key.clone(), Resource::Album(album.clone(), tracks.clone()));
             let queued = album.queued_count.unwrap_or(0);
             s.detail.album = Some(album);
@@ -224,7 +225,7 @@ pub const TRACKS_LIST: &str = "album-tracks";
 /// matches; a row plays the whole album.
 fn album_tracks(app: &App, t: &Theme, credits: Vec<String>) -> TrackList {
     let mut list = TrackList::new(TRACKS_LIST, super::detail_rows)
-        .queue(super::detail_tracks)
+        .queue(super::detail_queue)
         .no_cover()
         .no_album()
         .omit_artists(credits)

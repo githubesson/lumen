@@ -224,9 +224,12 @@ impl RuntimeCore {
         k.on = key.is_some() && key == k.key && !second && !std::mem::take(&mut k.off_once) && !k.prev.is_empty();
         k.key = key;
         let n = self.tree.nodes.len();
-        k.verify.clear();
-        k.verify.resize(n, NONE);
-        k.verify_span = (0, 0);
+        // Lumen patch: the verification pass only runs in debug builds.
+        if cfg!(debug_assertions) {
+            k.verify.clear();
+            k.verify.resize(n, NONE);
+            k.verify_span = (0, 0);
+        }
         if !k.recording {
             return;
         }

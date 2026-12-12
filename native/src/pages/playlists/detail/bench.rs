@@ -52,6 +52,12 @@ fn large_library() {
     median("title sort", || {
         black_box(logic::sort_for_display(detail.tracks.as_deref().unwrap(), SortKey::Title, true));
     });
+    detail.set_sort(SortKey::Title, true);
+    median("reverse title sort", || {
+        detail.set_sort(SortKey::Title, !detail.sort_asc);
+        black_box(&detail.shown_idx);
+    });
+    detail.set_sort(SortKey::Custom, true);
     median("filter 4 keystrokes and clear", || {
         for q in ["1", "12", "123", "1234", ""] {
             black_box(detail.derive(q.into()));
@@ -98,4 +104,75 @@ fn large_library() {
             tx = rune::Tx::default();
         }
     });
+}
+
+#[test]
+#[ignore = "release workload"]
+fn perf_playlist_edits() {
+    // Remove 16 tracks in quick succession while the first write is out.
+    // Time the immediate UI updates separately from the reconciled snapshot.
+    use crate::api::testing::{MockServer, Res};
+    let row = |i| {
+        let mut row = logic::entry(i, &format!("t{i}"));
+        row.title = format!("Title {i}");
+        row.artist = Some(format!("Artist {}", i % 200));
+        row.album_title = Some(format!("Record {}", i / 12));
+        row
+    };
+    let rows: Vec<_> = (0..10_000).map(row).collect();
+    let mut final_rows: Vec<_> = (0..10_000).filter(|i| !(5000..5016).contains(i)).map(row).collect();
+    for (i, row) in final_rows.iter_mut().enumerate() { row.position = i as u32; }
+    let body = serde_json::to_string(&PlaylistTracks { tracks: final_rows, ..Default::default() }).unwrap();
+    let server = MockServer::with_handler(move |r| match r.method.as_str() {
+        "DELETE" => Res::new(204),
+        _ => Res::json(&body),
+    });
+    let mut app = App::for_tests(Some(server.client()));
+    app.history.replace(crate::route::Location::parse("/playlists/p"));
+    let mut d = Detail::new("p", 1, None, None);
+    d.loaded = Some(serde_json::from_str(r#"{"id":"p","name":"Playlist"}"#).unwrap());
+    d.full_load_done = true;
+    d.set_tracks(Some(rows.into()));
+    app.pages.playlists.detail = Some(d);
+    write_cache(&mut app);
+    let start = Instant::now();
+    for _ in 0..16 { super::super::edits::remove(&mut app, 5000); }
+    eprintln!("work_ns={}", start.elapsed().as_nanos());
+    assert_eq!(detail(&app).unwrap().tracks.as_ref().unwrap()[5000].track_id, "t5016");
+    app.settle_sync();
+    let d = detail(&app).unwrap();
+    assert_eq!(d.shown_idx.len(), 9984);
+    assert_eq!(d.tracks.as_ref().unwrap()[5000].track_id, "t5016");
+    assert_eq!(server.requests().len(), 17);
+}
+
+#[test]
+#[ignore = "release workload"]
+fn perf_playlist_selection() {
+    // Open a playlist and select a range without playing anything. Changing
+    // the filter must keep using the positions in the currently shown rows.
+    let rows: Vec<_> = (0..10_000).map(|i| {
+        let mut row = logic::entry(i, &format!("track-{i:05}"));
+        row.title = format!("Track {i} · Édition");
+        row.artist = Some(format!("Artist {}", i % 200));
+        row.album_title = Some(format!("Record {}", i / 12));
+        row
+    }).collect();
+    let mut app = App::for_tests(None);
+    let mut d = Detail::new("bench", 1, None, None);
+    d.set_tracks(Some(rows.into()));
+    app.pages.playlists.detail = Some(d);
+    let start = Instant::now();
+    track_select::toggle_row(&mut app, TRACKS_LIST, shown_source, "track-05000", 5000, false);
+    track_select::toggle_row(&mut app, TRACKS_LIST, shown_source, "track-05012", 5012, true);
+    let range = start.elapsed();
+    assert_eq!(app.widgets.lists.selection(TRACKS_LIST).ids.len(), 13);
+    let start = Instant::now();
+    for q in ["t", "tr", "tra", "trac", "track", "track 1"] {
+        detail_mut(&mut app).unwrap().derive(q.into());
+        let selected = app.widgets.lists.selection(TRACKS_LIST);
+        assert!(selected.all_some(shown_source(&app)).1 || q == "track 1");
+    }
+    assert_eq!(shown_source(&app).len(), 1111);
+    eprintln!("range_ns={} filter_ns={}", range.as_nanos(), start.elapsed().as_nanos());
 }

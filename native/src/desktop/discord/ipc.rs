@@ -421,8 +421,9 @@ mod tests {
 
     #[test]
     fn passes_over_dead_and_silent_sockets_to_a_live_one() {
-        let dir = crate::api::testing::temp_path("discord-ipc");
-        let _ = std::fs::remove_dir_all(&dir);
+        // Unix socket names include the checkout path and have a fixed
+        // byte limit. Bind relative to the test process in deep worktrees.
+        let dir = std::path::Path::new("target/test-tmp").join(format!("discord-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = |id: u8| dir.join(format!("discord-ipc-{id}"));
         // 0: left behind by a Discord that quit; nothing listens.

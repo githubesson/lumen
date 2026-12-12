@@ -3,6 +3,7 @@
 //! and tiles panels list. Every row is one click from playing or opening.
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use rune::{Cursor, El, TextStyle, col, el, row, text};
 
@@ -200,8 +201,10 @@ pub fn status_height(error: &str, content: f32) -> f32 {
 pub enum Queue {
     /// One of Home's lists, found again in the state.
     Of(Rc<dyn Fn(&App) -> &[TrackListItem]>),
+    /// Resolve the shared collection on press, after any changes.
+    Favorites,
     /// Rows a panel worked out (On repeat's).
-    Rows(Rc<Vec<TrackListItem>>),
+    Rows(Arc<Vec<TrackListItem>>),
 }
 
 impl Queue {
@@ -209,10 +212,11 @@ impl Queue {
         Queue::Of(Rc::new(f))
     }
 
-    pub fn read<'a>(&'a self, app: &'a App) -> &'a [TrackListItem] {
+    pub fn playable(&self, app: &App) -> Arc<Vec<TrackListItem>> {
         match self {
-            Queue::Of(f) => f(app),
-            Queue::Rows(rows) => rows,
+            Queue::Of(f) => Arc::new(rows::playable(f(app))),
+            Queue::Favorites => crate::pages::favorites::queue(app),
+            Queue::Rows(rows) => crate::player::Queue::new(rows.clone()).into_playable(),
         }
     }
 }
@@ -297,7 +301,7 @@ pub fn track_row(app: &App, t: &Theme, key: String, track: &TrackListItem, o: Tr
     let queue = o.queue.clone();
     let menu_track = track.clone();
     r = r.on_secondary_press(move |app: &mut App, at, _| {
-        let ctx = crate::overlays::track_menu::MenuContext::bind(&menu_track, queue.read(app).to_vec());
+        let ctx = crate::overlays::track_menu::MenuContext::bind(&menu_track, crate::player::Queue::new(queue.playable(app)));
         crate::overlays::track_menu::open(app, menu_track.clone(), [at.x, at.y], ctx)
     });
     if unavailable {
@@ -311,8 +315,7 @@ pub fn track_row(app: &App, t: &Theme, key: String, track: &TrackListItem, o: Tr
         .cursor(Cursor::Pointer)
         .focusable(true)
         .on_press(move |app: &mut App| {
-            let list = rows::playable(queue.read(app));
-            rows::play_from_queue(app, &tr, list.into());
+            rows::play_from_queue(app, &tr, queue.playable(app));
         })
 }
 

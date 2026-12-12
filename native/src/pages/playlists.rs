@@ -39,8 +39,6 @@ pub struct State {
     /// The page's text fields, outside the visit so a field's binding never
     /// finds it gone; a new visit starts them over.
     pub(super) fields: Fields,
-    /// Mount counter: responses for an earlier visit are dropped.
-    pub(super) mounts: u64,
 }
 
 /// The text fields of the playlist page and its dialog.
