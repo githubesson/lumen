@@ -29,6 +29,7 @@ type LinkedFile struct {
 	FilePath   string
 	Format     string
 	Bitrate    int // bits per second
+	BitDepth   int
 	SampleRate int
 	Channels   int
 	DurationMS int
@@ -95,7 +96,7 @@ const hasLinkedSQL = `(t.linked_to IS NOT NULL OR EXISTS (
 func (s *Store) linkedFiles(ctx context.Context, id uuid.UUID) ([]LinkedFile, error) {
 	rows, err := s.db.Query(ctx, `
 		SELECT f.id, f.linked_to IS NULL, f.file_path, f.format,
-		       COALESCE(f.bitrate, 0), COALESCE(f.sample_rate, 0), COALESCE(f.channels, 0),
+		       COALESCE(f.bitrate, 0), COALESCE(f.bit_depth, 0), COALESCE(f.sample_rate, 0), COALESCE(f.channels, 0),
 		       f.duration_ms, f.file_size, f.created_at`+linkedGroupFrom, id)
 	if err != nil {
 		return nil, err
@@ -103,7 +104,7 @@ func (s *Store) linkedFiles(ctx context.Context, id uuid.UUID) ([]LinkedFile, er
 	files, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (LinkedFile, error) {
 		var f LinkedFile
 		err := row.Scan(&f.TrackID, &f.Shown, &f.FilePath, &f.Format,
-			&f.Bitrate, &f.SampleRate, &f.Channels, &f.DurationMS, &f.FileSize, &f.CreatedAt)
+			&f.Bitrate, &f.BitDepth, &f.SampleRate, &f.Channels, &f.DurationMS, &f.FileSize, &f.CreatedAt)
 		return f, err
 	})
 	if err != nil {
@@ -129,7 +130,7 @@ type LinkedTrack struct {
 func (s *Store) LinkedTracks(ctx context.Context, trackID uuid.UUID) ([]LinkedTrack, error) {
 	rows, err := s.db.Query(ctx, `
 		SELECT f.id, f.linked_to IS NULL, f.file_path, f.format,
-		       COALESCE(f.bitrate, 0), COALESCE(f.sample_rate, 0), COALESCE(f.channels, 0),
+		       COALESCE(f.bitrate, 0), COALESCE(f.bit_depth, 0), COALESCE(f.sample_rate, 0), COALESCE(f.channels, 0),
 		       f.duration_ms, f.file_size, f.created_at, f.title,
 		       COALESCE((SELECT STRING_AGG(ar.name, ', ' ORDER BY ta.position, ar.name)
 		                 FROM track_artists ta JOIN artists ar ON ar.id = ta.artist_id
@@ -141,7 +142,7 @@ func (s *Store) LinkedTracks(ctx context.Context, trackID uuid.UUID) ([]LinkedTr
 	tracks, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (LinkedTrack, error) {
 		var l LinkedTrack
 		err := row.Scan(&l.TrackID, &l.Shown, &l.FilePath, &l.Format,
-			&l.Bitrate, &l.SampleRate, &l.Channels, &l.DurationMS, &l.FileSize, &l.CreatedAt,
+			&l.Bitrate, &l.BitDepth, &l.SampleRate, &l.Channels, &l.DurationMS, &l.FileSize, &l.CreatedAt,
 			&l.Title, &l.ArtistNames, &l.AlbumTitle)
 		return l, err
 	})

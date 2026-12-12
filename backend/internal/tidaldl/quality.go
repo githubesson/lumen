@@ -250,10 +250,10 @@ func (w *Worker) installUpgrade(ctx context.Context, job qualityJob, current Loc
 	}
 	_, err = tx.Exec(ctx, `
 		UPDATE tracks SET file_path = $2, file_size = $3, format = $4, audio_sha256 = $5,
-			duration_ms = $6, bitrate = NULLIF($7, 0), sample_rate = $8, channels = $9, updated_at = NOW(),
+			duration_ms = $6, bitrate = NULLIF($7, 0), sample_rate = $8, channels = $9, bit_depth = $11, updated_at = NOW(),
 			ingested_file_path = $2, ingested_file_size = $3, ingested_mtime_ns = $10
 		WHERE id = $1`,
-		current.ID, path, stat.Size(), strings.TrimPrefix(tagged.Ext, "."), hash, next.DurationMS, next.Bitrate, next.SampleRate, next.Channels, stat.ModTime().UnixNano())
+		current.ID, path, stat.Size(), strings.TrimPrefix(tagged.Ext, "."), hash, next.DurationMS, next.Bitrate, next.SampleRate, next.Channels, stat.ModTime().UnixNano(), next.BitDepth)
 	if err != nil {
 		return false, err
 	}

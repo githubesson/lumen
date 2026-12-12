@@ -162,6 +162,11 @@ func main() {
 	}
 
 	startWorker(func() { runOrphanCoverSweep(ctx, logger, ingestSvc) })
+	startWorker(func() {
+		if err := ingestSvc.BackfillBitDepth(ctx); err != nil && ctx.Err() == nil {
+			logger.Warn("track bit depth backfill failed", "err", err)
+		}
+	})
 
 	previewBuilder := &preview.Builder{CacheDir: cfg.PreviewCacheDir}
 	startWorker(func() { runPreviewCachePrune(ctx, logger, previewBuilder) })

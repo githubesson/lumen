@@ -800,6 +800,7 @@ export interface TrackLinkedFile {
   album_title?: string;
   format?: string;
   bitrate?: number;
+  bit_depth?: number;
   sample_rate?: number;
   duration_ms: number;
   file_size: number;
@@ -825,6 +826,7 @@ export interface TrackDetail {
   comments?: string;
   format: string;
   bitrate?: number;
+  bit_depth?: number;
   sample_rate?: number;
   channels?: number;
   file_size: number;

@@ -53,7 +53,12 @@ func TestPlaylistQualityCheck(t *testing.T) {
 	original := filepath.Join(root, "original.m4a")
 	generate := func(path, format, depth, rate string) []byte {
 		t.Helper()
-		out, err := exec.Command("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anoisesrc=duration=1:sample_rate="+rate, "-c:a", "flac", "-bits_per_raw_sample", depth, "-strict", "-2", "-f", format, path).CombinedOutput()
+		// The FLAC encoder can otherwise choose 24-bit for both noise sources.
+		sampleFormat := "s32"
+		if depth == "16" {
+			sampleFormat = "s16"
+		}
+		out, err := exec.Command("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anoisesrc=duration=1:sample_rate="+rate, "-c:a", "flac", "-sample_fmt", sampleFormat, "-bits_per_raw_sample", depth, "-strict", "-2", "-f", format, path).CombinedOutput()
 		if err != nil {
 			t.Fatalf("%v: %s", err, out)
 		}
@@ -63,7 +68,7 @@ func TestPlaylistQualityCheck(t *testing.T) {
 		}
 		return data
 	}
-	generate(original, "mp4", "16", "44100")
+	originalBytes := generate(original, "mp4", "16", "44100")
 	replacement := generate(filepath.Join(t.TempDir(), "next.flac"), "flac", "24", "48000")
 	hash, err := ingest.AudioSHA256(ctx, original)
 	if err != nil {
@@ -83,7 +88,7 @@ func TestPlaylistQualityCheck(t *testing.T) {
 	run("INSERT INTO users(id,username,password_hash,role) VALUES($1,$2,'test','admin')", owner, tid)
 	defer run("DELETE FROM users WHERE id=$1", owner)
 	run(`INSERT INTO tracks(id,title,duration_ms,format,file_path,file_size,audio_sha256)
-	  VALUES($1,'My edited title',1000,'m4a',$2,123,$3)`, local, original, sha)
+	  VALUES($1,'My edited title',1000,'m4a',$2,$3,$4)`, local, original, len(originalBytes), sha)
 	defer run("DELETE FROM tracks WHERE id=$1", local)
 	run(`INSERT INTO tidal_downloads(tidal_id,status,local_track_id,file_path,tidal_album_id)
 	  VALUES($1,'downloaded',$2,$3,'-'),($4,'existing',$2,'','-')`, tid, local, original, tid+"-other")
@@ -116,7 +121,14 @@ func TestPlaylistQualityCheck(t *testing.T) {
 	queue()
 	enable(false)
 	src := &fakeSource{tracks: map[string]tidal.Track{tid: {ID: tid, Title: "Track", MaxQuality: "HI_RES_LOSSLESS"}}, errs: map[string]error{}}
-	worker := Worker{Store: store, Library: library.NewStore(pool), Ingest: &ingest.Service{MusicRoot: root}, source: src}
+	worker := Worker{Store: store, Library: library.NewStore(pool), Ingest: &ingest.Service{DB: pool, MusicRoot: root}, source: src}
+	// The existing M4A predates the bit_depth column.
+	if err := worker.Ingest.BackfillBitDepth(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if detail, err := worker.Library.GetTrack(ctx, local, owner); err != nil || detail.BitDepth != 16 {
+		t.Fatalf("original track detail %+v, %v", detail, err)
+	}
 	result := func(want playlists.QualityCheck) {
 		t.Helper()
 		worker.drain(ctx)
@@ -167,6 +179,10 @@ func TestPlaylistQualityCheck(t *testing.T) {
 	}
 	if _, err := os.Stat(original); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("old file still present: %v", err)
+	}
+	detail, err := worker.Library.GetTrack(ctx, local, owner)
+	if err != nil || detail.BitDepth != 24 || detail.SampleRate != 48000 {
+		t.Fatalf("upgraded track detail %+v, %v", detail, err)
 	}
 	audio, err := ingest.ProbeAudioStream(ctx, path)
 	if err != nil || audio.BitDepth != 24 || audio.SampleRate != 48000 {

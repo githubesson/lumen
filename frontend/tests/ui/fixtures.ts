@@ -378,15 +378,16 @@ function linkedStudioBounce(track: TrackRow, base: string): Partial<TrackDetail>
   return {
     format: "WAV",
     bitrate: 2_116_800,
+    bit_depth: 24,
     file_size: Math.round((track.duration_ms / 1000) * 264_600),
     file_name: wav,
     tags_file_name: flac,
     linked: [
       { id: track.id, file_name: flac, title: track.title, artist_names: track.artist, album_title: track.album_title,
-        format: "flac", bitrate: 1_024_000, sample_rate: 44_100, duration_ms: track.duration_ms,
+        format: "flac", bitrate: 1_024_000, bit_depth: 16, sample_rate: 44_100, duration_ms: track.duration_ms,
         file_size: Math.round((track.duration_ms / 1000) * 128_000), shown: true },
       { id: `${track.id}-wav`, file_name: wav, title: `${track.artist} - ${base.toLowerCase()}`, album_title: "Others",
-        format: "WAV", bitrate: 2_116_800, sample_rate: 44_100, duration_ms: track.duration_ms - 412,
+        format: "WAV", bitrate: 2_116_800, bit_depth: 24, sample_rate: 44_100, duration_ms: track.duration_ms - 412,
         file_size: Math.round((track.duration_ms / 1000) * 264_600), plays: true },
     ],
   };
@@ -409,6 +410,7 @@ export function trackDetail(track: TrackRow): TrackDetail {
     composer: "M. Lindqvist, A. Okafor",
     format: "flac",
     bitrate: 1_024_000,
+    bit_depth: 16,
     sample_rate: 44_100,
     channels: 2,
     file_size: Math.round((track.duration_ms / 1000) * 128_000),

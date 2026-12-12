@@ -69,6 +69,7 @@ type trackDetailResp struct {
 	Comments      string            `json:"comments,omitempty"`
 	Format        string            `json:"format"`
 	Bitrate       int               `json:"bitrate,omitempty"`
+	BitDepth      int               `json:"bit_depth,omitempty"`
 	SampleRate    int               `json:"sample_rate,omitempty"`
 	Channels      int               `json:"channels,omitempty"`
 	FileSize      int64             `json:"file_size"`
@@ -133,6 +134,7 @@ type trackLinkedResp struct {
 	AlbumTitle  string `json:"album_title,omitempty"`
 	Format      string `json:"format,omitempty"`
 	Bitrate     int    `json:"bitrate,omitempty"`
+	BitDepth    int    `json:"bit_depth,omitempty"`
 	SampleRate  int    `json:"sample_rate,omitempty"`
 	DurationMS  int    `json:"duration_ms"`
 	FileSize    int64  `json:"file_size"`
@@ -406,6 +408,7 @@ func (h *Tracks) trackDetail(ctx context.Context, id, viewerID uuid.UUID) (track
 				AlbumTitle:  l.AlbumTitle,
 				Format:      l.Format,
 				Bitrate:     l.Bitrate,
+				BitDepth:    l.BitDepth,
 				SampleRate:  l.SampleRate,
 				DurationMS:  l.DurationMS,
 				FileSize:    l.FileSize,
@@ -453,6 +456,7 @@ func makeTrackDetailResp(t *library.TrackDetail, isFav bool, viewerID uuid.UUID)
 		Comments:      t.Comments,
 		Format:        t.Format,
 		Bitrate:       t.Bitrate,
+		BitDepth:      t.BitDepth,
 		SampleRate:    t.SampleRate,
 		Channels:      t.Channels,
 		FileSize:      t.FileSize,
