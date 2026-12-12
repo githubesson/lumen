@@ -90,6 +90,7 @@ pub struct LocalPlayer {
     /// Bumped when `current` becomes another object (React's identity).
     current_rev: u64,
     queue: Queue,
+    station: Option<radio::Station>,
     /// Bumped whenever the queue is replaced (its identity, for the activity
     /// snapshot's revision).
     pub queue_rev: u64,
@@ -137,6 +138,7 @@ impl LocalPlayer {
             ended_track: None,
             current_rev: 0,
             queue: Queue::default(),
+            station: None,
             queue_rev: 0,
             index: 0,
             is_playing: false,
@@ -466,11 +468,31 @@ impl LocalPlayer {
         if !can_start_track(track) {
             return false;
         }
+        self.station = None;
         let base = if queue.is_empty() { vec![track.clone()].into() } else { queue };
         self.shuffle = options.shuffle.unwrap_or(self.shuffle);
         let next_index = if self.shuffle { 0 } else { base.iter().position(|t| t.id == track.id).unwrap_or(0) };
         self.set_queue(if self.shuffle { base.shuffled(Some(&track.id)) } else { base });
         self.select(next_index, track.clone(), false);
+        self.commit();
+        true
+    }
+
+    /// Joining a paused room should never call the adapter's play method,
+    /// even briefly. Load the source and commit the paused selection together.
+    pub(super) fn load_paused(&mut self, track: &TrackListItem) -> bool {
+        if !can_start_track(track) {
+            return false;
+        }
+        self.station = None;
+        self.set_queue(vec![track.clone()].into());
+        self.index = 0;
+        self.reset_clock_for_track_change(&track.id);
+        self.clear_playback_error();
+        self.ended_track = None;
+        self.playback_reported = None;
+        self.is_playing = false;
+        self.set_current(track.clone(), false);
         self.commit();
         true
     }
@@ -689,6 +711,7 @@ impl LocalPlayer {
         }
         self.current = None;
         self.current_rev += 1;
+        self.station = None;
         self.set_queue(Queue::default());
         self.index = 0;
         self.is_playing = false;
@@ -704,6 +727,7 @@ impl LocalPlayer {
 }
 
 mod events;
+pub(super) mod radio;
 
 #[cfg(test)]
 mod tests;

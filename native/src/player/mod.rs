@@ -291,6 +291,9 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
     let smooth_mix = app.tweaks.smooth_mix.unwrap_or(0.0);
     app.player.sync_env(app.client.as_ref(), enabled, smooth_mix);
     let changed = app.player.poll(tx);
+    if enabled {
+        local::radio::poll(app);
+    }
     if std::mem::take(&mut app.player.output_lost) {
         // The saved device is gone: the web forgets it.
         app.config.audio_sink_id = None;

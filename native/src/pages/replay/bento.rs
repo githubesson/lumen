@@ -228,6 +228,7 @@ fn peak_label(start: &str, bucket: ReplayBucket, spans_years: bool) -> (String, 
 fn open_menu(app: &mut App, track: &TrackListItem, at: [f32; 2]) {
     let ctx = MenuContext {
         queue: track_row::playable(&app.pages.replay.queue).into(),
+        play: None,
         edit: false,
         move_to_album: false,
         info: true,

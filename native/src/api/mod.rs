@@ -9,6 +9,7 @@
 //! | [`admin`] | users, invites, music roots, ingest errors, rescan, global track tools |
 //! | [`sources`] | tracker / Filen / API-tracker pins and their downloads |
 //! | [`library`] | tracks, albums, artists, track and album edits, recent |
+//! | [`discovery`] | daily mixes, Release Radar and paginated song radio |
 //! | [`search`] | search, searchPage, searchTracks, nextPageParam |
 //! | [`playlists`] | playlists, tracks (ETag reads), collaborators, invites |
 //! | [`favorites`] | favorite, unfavorite, listFavorites |
@@ -25,6 +26,7 @@ pub mod admin;
 pub mod auth;
 pub mod client;
 pub mod de;
+pub mod discovery;
 pub mod favorites;
 pub mod lastfm;
 pub mod library;

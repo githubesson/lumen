@@ -235,6 +235,51 @@ pub fn rescan_status(c: &Client) -> ApiResult<RescanStatus> {
     c.get("/api/admin/library/rescan")
 }
 
+// ── Audio analysis ─────────────────────────────────────────────────────────
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AnalysisMode {
+    Off,
+    Sample,
+    Running,
+    Paused,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AnalysisAction {
+    Sample,
+    Enable,
+    Pause,
+    Retry,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct AnalysisStatus {
+    pub ffmpeg: bool,
+    pub mode: AnalysisMode,
+    pub total: u64,
+    pub completed: u64,
+    pub failed: u64,
+    pub sample_limit: u64,
+    pub sample_left: u64,
+    pub estimate_seconds: u64,
+}
+
+/// Older servers have no analysis route. Keep their Folders page usable
+/// without advertising controls they cannot serve.
+pub fn analysis_status(c: &Client) -> ApiResult<Option<AnalysisStatus>> {
+    match c.get("/api/admin/analysis") {
+        Err(err) if err.has_status(404) || err.has_status(405) => Ok(None),
+        result => result.map(Some),
+    }
+}
+
+pub fn control_analysis(c: &Client, action: AnalysisAction) -> ApiResult<AnalysisStatus> {
+    c.post("/api/admin/analysis", json!({ "action": action }))
+}
+
 // ── Shared-library tracks ──────────────────────────────────────────────────
 
 /// Remove a shared-library track for everyone, unlinking its file(s) so a

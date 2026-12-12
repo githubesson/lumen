@@ -3,6 +3,7 @@
 pub mod admin;
 pub mod auth;
 mod cache;
+pub mod discover;
 pub mod favorites;
 pub mod home;
 pub mod invites;
@@ -28,6 +29,7 @@ pub struct Pages {
     cache: cache::Cache,
     pub favorite_ids: std::collections::HashSet<String>,
     pub home: home::State,
+    pub discover: discover::State,
     pub library: library::State,
     pub favorites: favorites::State,
     pub recent: recent::State,
@@ -55,6 +57,7 @@ pub fn enter(app: &mut App, loc: &Location) {
     app.pages.admin.leave();
     match p {
         "/" => home::enter(app, loc),
+        "/discover" => discover::enter(app, loc),
         "/library" => library::enter(app, loc),
         "/favorites" => favorites::enter(app, loc),
         "/recent" => recent::enter(app, loc),
@@ -89,10 +92,11 @@ pub fn library_settled(app: &mut App) {
 
 /// The pages other than the Library that show what's in it.
 fn library_changed_beyond_library(app: &mut App) {
+    admin::library_changed(app);
     playlists::library_changed(app);
     home::library_changed(app);
     let loc = app.location().clone();
-    if loc.is("/favorites") || loc.is("/recent") {
+    if loc.is("/favorites") || loc.is("/recent") || loc.is("/discover") {
         enter(app, &loc);
     }
 }
@@ -103,6 +107,7 @@ pub fn view(app: &App, t: &Theme, cx: &mut Cx<App>) -> El {
     let p = loc.path.as_str();
     match p {
         "/" => home::view(app, t, cx),
+        "/discover" => discover::view(app, t, cx),
         "/library" => library::view(app, t, cx),
         "/favorites" => favorites::view(app, t, cx),
         "/recent" => recent::view(app, t, cx),

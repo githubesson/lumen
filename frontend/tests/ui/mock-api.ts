@@ -67,6 +67,18 @@ export async function mockApi(page: Page, { signedIn }: MockOptions): Promise<vo
     },
   );
 
+  await page.routeWebSocket(/\/api\/rooms\/ws/, (ws) => {
+    ws.onMessage((frame) => {
+      const msg = JSON.parse(String(frame));
+      if (msg.type !== "create" && msg.type !== "join") return;
+      ws.send(JSON.stringify({
+        type: "state", code: "LUMEN234", count: msg.type === "create" ? 1 : 2,
+        hostOnline: true, trackId: data.tracks[1].id, playing: true, position: 40,
+        secret: msg.type === "create" ? "mock" : undefined,
+      }));
+    });
+  });
+
   // The player's device socket: answer the hello with this device alone, so
   // the device picker shows a settled list.
   await page.routeWebSocket(/\/api\/activity\/ws/, (ws) => {
@@ -136,6 +148,10 @@ const notFound: Reply = { status: 404, text: "not found" };
 const noContent: Reply = { status: 204 };
 
 export function apiRoutes(signedIn: boolean): [string, RegExp, Handler][] {
+  const analysis = {
+    ffmpeg: true, mode: "off", total: 22000, completed: 0, failed: 0,
+    sample_limit: 16, sample_left: 0, estimate_seconds: 0,
+  };
   const id = "([^/]+)";
   const track = (raw: string) => data.tracks.find((t) => t.id === decodeURIComponent(raw));
   const playlist = (raw: string): Playlist | undefined => data.playlists.find((p) => p.id === raw);
@@ -172,6 +188,25 @@ export function apiRoutes(signedIn: boolean): [string, RegExp, Handler][] {
     }],
     ["DELETE", new RegExp(`^/api/auth/api-keys/${id}$`), () => noContent],
 
+    ["GET", /^\/api\/discovery$/, () => ({
+      json: {
+        mixes: [1, 2, 3].map((n) => ({
+          id: `daily-${n}`, title: `Daily Mix ${n}`, subtitle: "Songs from your library",
+          tracks: data.recent.slice(n, n + 8),
+        })),
+        release_radar: { id: "release-radar", title: "Release Radar", subtitle: "New releases by artists you play", tracks: data.recent.slice(0, 8) },
+      },
+    })],
+    ["GET", /^\/api\/discovery\/releases$/, () => ({
+      json: { tracks: [data.recent[0], data.recent[9]], warnings: [] },
+    })],
+    ["GET", /^\/api\/discovery\/radio$/, (_m, url) => {
+      const seed = track(url.searchParams.get("seed") ?? "");
+      return seed ? { json: {
+        id: "radio", title: seed.title, subtitle: "Based on this song",
+        tracks: [seed, ...data.tracks.filter((t) => t.id !== seed.id).slice(0, 12)].map(data.listItem),
+      } } : notFound;
+    }],
     // Library
     ["GET", /^\/api\/tracks$/, (_m, url) => {
       const q = url.searchParams.get("q")?.trim().toLowerCase();
@@ -179,9 +214,21 @@ export function apiRoutes(signedIn: boolean): [string, RegExp, Handler][] {
       return paged(q ? rows.filter((t) => t.title.toLowerCase().includes(q)) : rows, url);
     }],
     ["GET", new RegExp(`^/api/tracks/${id}/cover$`), (m) => cover(m[1])],
-    ["GET", new RegExp(`^/api/tracks/${id}/stream$`), (m) => {
+    ["GET", new RegExp(`^/api/tracks/${id}/stream$`), (m, _url, route) => {
       const t = track(m[1]);
-      return t ? { body: silentWav(t.duration_ms / 1000), contentType: "audio/wav" } : notFound;
+      if (!t) return notFound;
+      // Seekable like the real stream, including when joining a room mid-song.
+      const body = silentWav(t.duration_ms / 1000);
+      const range = route.request().headers().range?.match(/^bytes=(\d+)-(\d*)$/);
+      const headers = { "Accept-Ranges": "bytes" };
+      if (!range) return { body, contentType: "audio/wav", headers };
+      const start = Number(range[1]);
+      const end = Math.min(body.length - 1, range[2] ? Number(range[2]) : Infinity);
+      if (start > end) return { status: 416 };
+      return {
+        body: body.subarray(start, end + 1), contentType: "audio/wav", status: 206,
+        headers: { ...headers, "Content-Range": `bytes ${start}-${end}/${body.length}` },
+      };
     }],
     ["GET", new RegExp(`^/api/tracks/${id}$`), (m) => {
       const t = track(m[1]);
@@ -270,6 +317,17 @@ export function apiRoutes(signedIn: boolean): [string, RegExp, Handler][] {
     ["DELETE", new RegExp(`^/api/admin/tracks/${id}/links$`), (m) => {
       const t = track(m[1].replace(/-wav$/, ""));
       return t ? { json: { ...data.trackDetail(t), linked: undefined } } : notFound;
+    }],
+    ["GET", /^\/api\/admin\/analysis$/, () => ({ json: analysis })],
+    ["POST", /^\/api\/admin\/analysis$/, (_, __, route) => {
+      const { action } = route.request().postDataJSON();
+      if (action === "sample") {
+        analysis.completed = 16;
+        analysis.estimate_seconds = 6780;
+      }
+      if (action === "enable") analysis.mode = "running";
+      if (action === "pause") analysis.mode = "paused";
+      return { json: analysis };
     }],
     ["GET", /^\/api\/admin\/users$/, () => ({ json: data.adminUsers })],
     ["GET", /^\/api\/admin\/invites$/, () => ({ json: data.invites })],

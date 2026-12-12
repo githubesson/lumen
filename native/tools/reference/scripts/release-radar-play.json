@@ -1,0 +1,6 @@
+{"events": [
+  {"t": 0.1, "type": "tap", "key": "discover-release-radar"},
+  {"t": 0.45, "type": "tap", "key": "discover-check"},
+  {"t": 0.75, "type": "tap", "key": "discover-start"},
+  {"t": 1.0, "type": "move", "x": -10, "y": -10}
+]}

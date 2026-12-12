@@ -59,7 +59,7 @@ pub fn art_label(t: &TrackListItem) -> String {
 
 /// `PlayingBars`: three 2 px bars on a 14 px square.
 pub fn playing_bars(t: &Theme) -> El {
-    let mut bars = row().size(14.0, 14.0).gap(2.0).items_end().label("now playing");
+    let mut bars = row().size(14.0, 14.0).gap(2.0).items_end().role("img").label("now playing");
     for rest in [0.4f32, 0.8, 0.6] {
         // Keep the staggered silhouette without subscribing the whole window
         // to a 20 fps live animation. A playing indicator is still visible,
@@ -156,11 +156,19 @@ pub fn action_button(t: &Theme, key: &str, label: &str) -> El {
         .focusable(true)
 }
 
+/// A single-track action shared by the row and its context menu.
+#[derive(Clone, Copy)]
+pub struct RowPlay {
+    pub action: fn(&mut App, usize),
+    pub index: usize,
+}
+
 /// Where a row sits and what it shows, from its list.
 pub struct RowSpec<'a> {
     pub list: &'a str,
     pub source: Source,
     pub queue: Source,
+    pub play: Option<RowPlay>,
     pub index: usize,
     pub track: &'a TrackListItem,
     pub cover: bool,
@@ -188,6 +196,14 @@ pub fn track_row(app: &App, t: &Theme, spec: RowSpec) -> El {
     let cell_ink = if lit { t.c.foreground } else { t.c.muted_foreground };
     let title = display_text(Some(&tr.title), "");
     let (list, source, queue, index) = (spec.list.to_string(), spec.source, spec.queue, spec.index);
+    let play = spec.play;
+    let start = move |app: &mut App, track: &TrackListItem| {
+        if let Some(handler) = play {
+            (handler.action)(app, handler.index);
+        } else {
+            play_row(app, track, queue);
+        }
+    };
     // One copy of the track for the row's handlers to share.
     let shared = Rc::new(tr.clone());
 
@@ -228,11 +244,9 @@ pub fn track_row(app: &App, t: &Theme, spec: RowSpec) -> El {
 
     // `.col-idx`.
     let play_btn = {
-        let (tr2, q) = (shared.clone(), queue);
+        let tr2 = shared.clone();
         idx_play(t, &format!("{key}-play"), &format!("Play {}", tr.title))
-            .on_press(move |app: &mut App| {
-                play_row(app, &tr2, q)
-            })
+            .on_press(move |app: &mut App| start(app, &tr2))
     };
     r = r.child(
         row().w(40.0).h_full().px(8.0).items_center().justify_end().child(index_cell(
@@ -288,7 +302,7 @@ pub fn track_row(app: &App, t: &Theme, spec: RowSpec) -> El {
             if app.widgets.lists.is_selecting(&l) {
                 track_select::toggle_row(app, &l, source, &id, index, tx.mods().shift);
             } else {
-                play_row(app, &tr2, queue);
+                start(app, &tr2);
             }
         });
     }
@@ -347,14 +361,14 @@ pub fn track_row(app: &App, t: &Theme, spec: RowSpec) -> El {
         let (l, tr2) = (list.clone(), shared.clone());
         r = r.on_double_press(move |app: &mut App| {
             if !app.widgets.lists.is_selecting(&l) {
-                play_row(app, &tr2, queue);
+                start(app, &tr2);
             }
         });
     }
     {
         let (l, tr2) = (list.clone(), shared);
         r = r.on_secondary_press(move |app: &mut App, at: rune::PointerPress, _tx| {
-            crate::ui::track_list::open_menu(app, &l, source, queue, &tr2, [at.x, at.y]);
+            crate::ui::track_list::open_menu(app, &l, source, queue, &tr2, [at.x, at.y], play);
         });
     }
     if unavailable {

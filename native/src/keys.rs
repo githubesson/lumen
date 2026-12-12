@@ -20,6 +20,7 @@ pub fn modal_open(app: &App) -> bool {
     app.ui.settings_open
         || app.ui.palette_open
         || app.ui.upload_open
+        || app.rooms.open
         || app.ui.mobile_nav_open
         || app.select.is_some()
         || app.overlays.confirm.is_open()

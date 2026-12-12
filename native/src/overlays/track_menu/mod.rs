@@ -51,6 +51,7 @@ pub struct MenuSelection {
 pub struct MenuContext {
     /// Play's queue: the row's list (empty plays the track alone).
     pub queue: crate::player::Queue,
+    pub play: Option<track_row::RowPlay>,
     /// `onEdit` / `onMoveToAlbum` / `onInfo` / `onShare` are wired.
     pub edit: bool,
     pub move_to_album: bool,
@@ -187,6 +188,7 @@ enum Item {
     Share,
     Download,
     Export,
+    Radio,
     ViewAlbum,
     Info,
     Retry,
@@ -227,7 +229,7 @@ impl Item {
         match self {
             Item::Play | Item::Fav | Item::Share | Item::Download | Item::Export => 0,
             Item::Edit | Item::Move | Item::Delete | Item::Remove => 1,
-            Item::ViewAlbum | Item::Info | Item::Retry | Item::Playlist(_) => 2,
+            Item::Radio | Item::ViewAlbum | Item::Info | Item::Retry | Item::Playlist(_) => 2,
         }
     }
 
@@ -239,6 +241,7 @@ impl Item {
             Item::Share => Meta::new(&i::SHARE_2, "Share"),
             Item::Download => Meta::new(&i::DOWNLOAD, if m.downloading { "Preparing…" } else { "Download" }),
             Item::Export => Meta::new(&i::DOWNLOAD, "Export"),
+            Item::Radio => Meta::new(&i::RADIO, "Go to song radio"),
             Item::ViewAlbum => Meta::new(&i::DISC_3, if m.viewing_album { "Opening album..." } else { "View album" }),
             Item::Info => Meta::new(&i::INFO, "Song info"),
             Item::Retry => Meta { glyph: None, label: "Retry playlists", aria: None, danger: false },
@@ -282,6 +285,9 @@ fn plan<'a>(app: &'a App, m: &Menu) -> Plan<'a> {
     }
     let mut rows = Vec::new();
     if m.many.is_none() {
+        if acts.play {
+            rows.push((Item::Radio, true));
+        }
         if acts.view_album {
             rows.push((Item::ViewAlbum, !m.viewing_album));
         }
@@ -394,6 +400,29 @@ pub fn on_key(app: &mut App, ev: &KeyEvent) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn song_radio_is_for_one_playable_track_and_preserves_its_reference() {
+        use crate::player::core::track;
+
+        let mut app = App::for_tests(None);
+        let seed = track("tidal:123");
+        let has_radio = |a: &App| items(a, a.overlays.track_menu.menu.as_ref().unwrap()).contains(&Item::Radio);
+        open(&mut app, seed.clone(), [0.0; 2], MenuContext::default());
+        assert!(has_radio(&app));
+        actions::run(&mut app, Item::Radio);
+        assert!(app.location().is("/discover"));
+        assert_eq!(app.location().get("seed"), Some("tidal:123"));
+        assert!(!app.overlays.track_menu.is_open());
+
+        let mut unavailable = seed.clone();
+        unavailable.unavailable = Some(true);
+        open(&mut app, unavailable, [0.0; 2], MenuContext::default());
+        assert!(!has_radio(&app));
+        let selection = MenuSelection { tracks: vec![seed.clone(), track("second")], list: None, export_disabled_reason: None };
+        open(&mut app, seed, [0.0; 2], MenuContext { selection: Some(selection), ..Default::default() });
+        assert!(!has_radio(&app));
+    }
 
     #[test]
     fn arrows_move_by_rows() {

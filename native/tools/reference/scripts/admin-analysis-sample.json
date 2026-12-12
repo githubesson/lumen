@@ -1,0 +1,5 @@
+{"events": [
+  {"t": 0.1, "type": "scroll", "x": 760, "y": 450, "dx": 0, "dy": -600, "dur": 0.2},
+  {"t": 0.8, "type": "tap", "key": "analysis-sample"},
+  {"t": 1.0, "type": "move", "x": -10, "y": -10}
+]}

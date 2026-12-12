@@ -117,6 +117,7 @@ pub fn mount(app: &mut App, section: Section) {
         reload_usage(app);
     }
     reload_errors(app);
+    super::analysis::mount(app);
     // An idle status still carries the last scan's counts; only a scan
     // running now (another admin's, say) is followed.
     let s = st(app);
@@ -334,6 +335,9 @@ pub fn view(app: &App, t: &Theme, width: f32) -> El {
     c = c.child(folders(app, t, width));
     if let Some(scan) = s.rescan.as_ref().filter(|r| !r.running && (r.processed.unwrap_or(0) > 0 || r.pruned.unwrap_or(0) > 0)) {
         c = c.child(last_scan(app, t, scan, width));
+    }
+    if let Some(card) = super::analysis::view(app, t, width) {
+        c = c.child(card);
     }
     c
 }

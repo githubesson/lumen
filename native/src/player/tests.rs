@@ -246,3 +246,19 @@ fn shuffle_play_turns_shuffle_on_and_play_all_leaves_it() {
     assert!(!p.shuffle);
     assert_eq!(p.current().unwrap().id, "a");
 }
+
+#[test]
+fn loading_a_paused_room_does_not_start_audio() {
+    let (mut p, a) = player();
+    p.play_list(list(&["previous"]), 0);
+    a.calls();
+    assert!(p.load_room_track(&track("room"), false));
+    assert!(!p.playing);
+    assert_eq!(p.current().unwrap().id, "room");
+    assert_eq!(p.queue.len(), 1);
+    let calls = a.calls();
+    assert!(calls.iter().any(|c| c.starts_with("load ")));
+    assert!(calls.iter().all(|c| c != "play"));
+    p.resume();
+    assert!(a.calls().iter().any(|c| c == "play"));
+}

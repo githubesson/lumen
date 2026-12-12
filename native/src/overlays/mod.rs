@@ -77,6 +77,7 @@ fn dialogs(app: &App, t: &Theme, cx: &mut Cx<App>) -> Vec<El> {
         toast::view(app, t, cx),
         settings::view(app, t, cx),
         upload::view(app, t, cx),
+        crate::rooms::view(app, t, cx),
         edit::view(app, t, cx),
         share::view(app, t, cx),
         track_info::view(app, t, cx),

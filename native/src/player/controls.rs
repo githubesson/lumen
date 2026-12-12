@@ -33,6 +33,24 @@ impl Player {
         ok
     }
 
+    /// Listening rooms use the local, unquantized playhead for drift correction.
+    pub(crate) fn room_position(&self) -> f64 {
+        self.local.engine_time().0
+    }
+
+    pub(crate) fn load_room_track(&mut self, track: &TrackListItem, playing: bool) -> bool {
+        if self.controlling() {
+            return false;
+        }
+        let accepted = if playing {
+            self.local.play(track, &[], PlayOptions::default())
+        } else {
+            self.local.load_paused(track)
+        };
+        self.refresh();
+        accepted
+    }
+
     /// Replace the queue with `tracks` and start at `start`.
     pub fn play_list(&mut self, tracks: impl Into<Rc<Vec<TrackListItem>>>, start: usize) {
         let tracks = tracks.into();

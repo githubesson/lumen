@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use crate::net::LateWaker;
 
-pub(super) enum Out {
+pub(crate) enum Out {
     Send(String),
     Close,
 }
@@ -50,6 +50,11 @@ impl Drop for SocketHandle {
 
 /// `ws(s)://host/api/activity/ws?device_id=…` for the server at `base`.
 pub fn socket_url(base: &str, device_id: &str) -> Option<String> {
+    endpoint(base, &format!("/api/activity/ws?device_id={}", urlencoding::encode(device_id)))
+}
+
+/// Both authenticated sockets use the same origin and TLS policy.
+pub(crate) fn endpoint(base: &str, path: &str) -> Option<String> {
     let (scheme, rest) = base.split_once("://")?;
     let ws = match scheme.to_ascii_lowercase().as_str() {
         "https" => "wss",
@@ -57,7 +62,7 @@ pub fn socket_url(base: &str, device_id: &str) -> Option<String> {
         _ => return None,
     };
     let host = rest.split('/').next()?;
-    Some(format!("{ws}://{host}/api/activity/ws?device_id={}", urlencoding::encode(device_id)))
+    Some(format!("{ws}://{host}{path}"))
 }
 
 /// A TCP or TLS stream whose read timeouts read as "would block", so the
@@ -176,6 +181,32 @@ pub(super) fn run_socket(
     stop: Arc<AtomicBool>,
     poller: Option<Arc<polling::Poller>>,
 ) {
+    run_transport((url, cookie), out, events, waker, stop, poller, true)
+}
+
+/// Rooms manage retries in the UI session, so each attempt gets its own
+/// channels and one handshake. Close via Out::Close to drain queued writes.
+pub(crate) fn run_once(
+    url: String,
+    cookie: Option<String>,
+    out: Receiver<Out>,
+    events: Sender<SocketEvent>,
+    waker: LateWaker,
+    poller: Option<Arc<polling::Poller>>,
+) {
+    run_transport((url, cookie), out, events, waker, Arc::default(), poller, false)
+}
+
+fn run_transport(
+    server: (String, Option<String>),
+    out: Receiver<Out>,
+    events: Sender<SocketEvent>,
+    waker: LateWaker,
+    stop: Arc<AtomicBool>,
+    poller: Option<Arc<polling::Poller>>,
+    reconnect: bool,
+) {
+    let (url, cookie) = server;
     let notify = |e: SocketEvent| {
         let _ = events.send(e);
         waker.wake();
@@ -283,8 +314,10 @@ pub(super) fn run_socket(
                 let _ = p.delete(socket.get_ref().tcp());
             }
             notify(SocketEvent::Closed);
+        } else if !reconnect {
+            notify(SocketEvent::Closed);
         }
-        if stop.load(Ordering::Acquire) {
+        if !reconnect || stop.load(Ordering::Acquire) {
             return;
         }
         // Back off, with jitter; what's sent meanwhile is dropped (REST covers it).

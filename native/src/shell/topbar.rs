@@ -26,6 +26,13 @@ fn crumbs(app: &App, loc: &Location) -> Vec<Crumb> {
     if p == "/" {
         return vec![crumb("Home", None, true)];
     }
+    if p == "/discover" {
+        if loc.has("seed") || loc.has("mix") {
+            let kind = if loc.has("seed") { "Song radio" } else { "Made for you" };
+            return vec![crumb("Discover", Some("/discover"), false), crumb(kind, None, true)];
+        }
+        return vec![crumb("Discover", None, true)];
+    }
     if p.starts_with("/library") {
         if crate::pages::library_drill::has_drill(loc) {
             let rest = crate::pages::library_drill::without_drill(loc);
@@ -213,6 +220,7 @@ pub fn view(app: &App, t: &Theme, window_w: f32, bp: super::Bp) -> El {
         narrow && app.ui.mobile_nav_open,
         app.ui.lyrics_open,
         app.ui.settings_open,
+        (app.rooms.open, crate::rooms::button_title(app)),
     );
     rune::memo("topbar", ver, || {
         let compact = t.layout == Layout::Compact;
@@ -267,6 +275,7 @@ pub fn view(app: &App, t: &Theme, window_w: f32, bp: super::Bp) -> El {
                     }),
             );
         }
+        bar = bar.child(crate::rooms::button(app, t));
         bar = bar.child(
             iconbtn(t, "toggle-lyrics", &i::MIC_VOCAL, 16.0, BtnState { active: app.ui.lyrics_open, disabled: false })
                 .label("Toggle lyrics panel")

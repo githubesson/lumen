@@ -139,6 +139,7 @@ pub fn view(app: &App, t: &Theme, drawer: bool) -> El {
     let mut nav = col().key("nav").padding(nav_pad);
     nav = nav.child(section_title(t, "Browse", None));
     nav = nav.child(nav_item(t, "nav-home", &i::HOUSE, "Home", loc.is("/"), None, "/"));
+    nav = nav.child(nav_item(t, "nav-discover", &i::COMPASS, "Discover", loc.is("/discover"), None, "/discover"));
     for (label, to, glyph, view) in [
         ("Tracks", "/library", &i::MUSIC, "tracks"),
         ("Albums", "/library?view=albums", &i::DISC_3, "albums"),

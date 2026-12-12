@@ -59,6 +59,7 @@ pub struct App {
     pub pending_invites: usize,
     pub ui: Ui,
     pub player: crate::player::Player,
+    pub rooms: crate::rooms::Rooms,
     pub pages: crate::pages::Pages,
     pub overlays: crate::overlays::Overlays,
     /// The open `<Select>` listbox, if any.
@@ -104,6 +105,7 @@ impl App {
             ui: Ui::default(),
             player: crate::player::Player::new(waker.clone(), config.audio_sink_id.clone()),
             pages: crate::pages::Pages::default(),
+            rooms: Default::default(),
             overlays: crate::overlays::Overlays::default(),
             select: None,
             widgets: crate::ui::Widgets::default(),
@@ -139,6 +141,7 @@ impl App {
             ui: Ui::default(),
             player: Default::default(),
             pages: Default::default(),
+            rooms: Default::default(),
             overlays: Default::default(),
             select: None,
             widgets: Default::default(),
@@ -311,6 +314,7 @@ impl App {
 
     /// `logout()` (`pages::auth::session`).
     pub fn sign_out(&mut self) {
+        crate::rooms::reset(self);
         self.player.stop();
         crate::pages::auth::session::logout(self);
     }
@@ -344,6 +348,7 @@ impl App {
     /// the shell's data, every page's state, and the history (which starts
     /// again at `at`).
     fn forget_session(&mut self, at: &str) {
+        crate::rooms::reset(self);
         crate::overlays::upload::session_ended(self);
         crate::ui::entity_links::overtake(self);
         self.player.stop();
@@ -379,6 +384,8 @@ fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
     // A cover arrived: the view swaps its placeholder for it.
     changed |= app.images.take_arrived();
     changed |= crate::player::poll(app, tx);
+    changed |= crate::rooms::poll(app, tx);
+    changed |= crate::pages::discover::poll(app, tx);
     changed |= crate::ui::poll(app, clock, tx);
     changed |= crate::pages::playlists::sync(app);
     changed |= crate::desktop::poll(app);
@@ -473,6 +480,14 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("library", |a| scene(a, "/library")),
     ("albums", |a| scene(a, "/library?view=albums")),
     ("artists", |a| scene(a, "/library?view=artists")),
+    ("discover", |a| scene(a, "/discover")),
+    ("daily-mix", |a| scene(a, "/discover?mix=daily-1")),
+    ("release-radar", |a| scene(a, "/discover?mix=release-radar")),
+    ("song-radio", |a| scene(a, "/discover?seed=t-al-weather-1")),
+    ("listening-room", |a| {
+        scene(a, "/library");
+        crate::rooms::open(a);
+    }),
     ("favorites", |a| scene(a, "/favorites")),
     ("recent", |a| scene(a, "/recent")),
     ("playlists", |a| scene(a, "/playlists")),

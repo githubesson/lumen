@@ -53,6 +53,15 @@ impl Queue {
         Rc::new(self.iter().filter(|t| super::core::can_start_track(t)).cloned().collect())
     }
 
+    /// Extend both orders without reshuffling the already buffered tracks.
+    pub(super) fn extend(&mut self, tracks: Vec<TrackListItem>) {
+        let start = self.len();
+        if let Some(order) = &mut self.order {
+            Rc::make_mut(order).extend(start..start + tracks.len());
+        }
+        Rc::make_mut(&mut self.source).extend(tracks);
+    }
+
     pub fn original(&self) -> Self {
         Self::new(self.source.clone())
     }

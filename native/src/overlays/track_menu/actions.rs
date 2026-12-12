@@ -35,6 +35,11 @@ pub(super) fn run(app: &mut App, item: Item) {
                 crate::ui::track_select::export_selected(app, &key, source);
             }
         }
+        Item::Radio => {
+            if let Some(m) = take(app) {
+                app.navigate(crate::route::Location::parse("/discover").with("seed", Some(&m.track.id)));
+            }
+        }
         Item::ViewAlbum => view_album(app),
         Item::Info => {
             if let Some(m) = take(app) {
@@ -75,7 +80,11 @@ fn play(app: &mut App, m: Menu) {
             track_row::start_list(app, tracks, shuffle);
         }
         None if m.track.unavailable != Some(true) => {
-            track_row::play_from_queue(app, &m.track, m.ctx.queue.into_playable());
+            if let Some(play) = m.ctx.play {
+                (play.action)(app, play.index);
+            } else {
+                track_row::play_from_queue(app, &m.track, m.ctx.queue.into_playable());
+            }
         }
         None => {}
     }

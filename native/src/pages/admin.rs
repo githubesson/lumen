@@ -3,6 +3,7 @@
 //! Forms and pin timers belong to one tab. A library rescan and a TIDAL
 //! sign-in belong to the whole Admin visit, including history navigation.
 
+mod analysis;
 mod auto_download;
 mod delete_user;
 mod format;
@@ -29,6 +30,7 @@ pub use navigation::Section;
 pub struct State {
     pub section: Section,
     pub library: library::State,
+    analysis: analysis::State,
     pub tidal: tidal::State,
     pub auto: auto_download::State,
     pub pins: pins::State,
@@ -45,6 +47,7 @@ impl Default for State {
         State {
             section: Section::Library,
             library: Default::default(),
+            analysis: Default::default(),
             tidal: Default::default(),
             auto: Default::default(),
             pins: Default::default(),
@@ -174,6 +177,13 @@ pub fn enter(app: &mut App, loc: &Location) {
         Section::Library | Section::Tidal | Section::Imports => library::mount(app, section),
         Section::Users => users::mount(app),
         Section::Invites => invites::mount(app),
+    }
+}
+
+/// Analysis counts follow uploads, rescans and removed tracks while Folders is open.
+pub fn library_changed(app: &mut App) {
+    if app.pages.admin.visit.is_some() && app.pages.admin.section == Section::Library {
+        analysis::library_changed(app);
     }
 }
 

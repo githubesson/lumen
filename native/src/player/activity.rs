@@ -26,7 +26,7 @@ pub const PAUSED_HEARTBEAT: Duration = Duration::from_secs(30);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(12);
 const CAPABILITIES: [&str; 4] = ["playback", "seek", "volume", "queue"];
 
-mod socket;
+pub(crate) mod socket;
 
 use socket::{Out, SocketEvent, SocketHandle, run_socket, socket_url};
 

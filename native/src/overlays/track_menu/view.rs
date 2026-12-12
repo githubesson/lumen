@@ -87,7 +87,7 @@ pub fn view(app: &App, t: &Theme, cx: &mut Cx<App>) -> Option<El> {
     }
     panel = panel.child(tiles);
 
-    // Album and info.
+    // Song radio, album and info.
     if !p.rows.is_empty() {
         panel = panel.child(crate::ui::kit::menu_sep(t));
         for (item, on) in &p.rows {

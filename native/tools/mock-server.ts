@@ -72,6 +72,7 @@ const server = http.createServer((req, res) => {
       request: () => ({
         url: () => url.toString(),
         method: () => method,
+        headers: () => req.headers,
         postDataJSON: () => (body ? JSON.parse(body) : null),
         postData: () => body,
       }),

@@ -33,6 +33,7 @@ fn app(server: &MockServer, sync: bool) -> App {
         ui: Default::default(),
         player: Default::default(),
         pages: Default::default(),
+        rooms: Default::default(),
         overlays: Default::default(),
         select: None,
         widgets: Default::default(),

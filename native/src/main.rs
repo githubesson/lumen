@@ -15,6 +15,7 @@ mod overlays;
 mod pages;
 mod player;
 mod resource;
+mod rooms;
 mod route;
 mod shell;
 mod theme;

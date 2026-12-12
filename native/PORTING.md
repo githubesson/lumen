@@ -148,6 +148,29 @@ Rune renders headless with `--tree out.json` (element tree, rects) and `--script
 (scripted input: clicks, keys, typing) — see Rune's README "Agent tooling". Use them to test
 interactions (hover states, menus, dialogs) in both the reference and the port.
 
+## Discovery, analysis and listening rooms
+
+The desktop client needs a server with `/api/discovery`, `/api/admin/analysis`
+and WebSocket upgrades for `/api/rooms/ws`. Audio analysis runs on the server.
+An older server without the analysis endpoint omits those controls in Folders.
+
+For headless checks against the mock API, render `discover`, `daily-mix`,
+`release-radar`, `song-radio`, `listening-room` and `admin`. These scripts
+exercise the controls at 1280×820. Use `--at 1.3` and pass the script from
+`tools/reference/scripts/` to `--script`.
+
+| Starting scene | Script | Expected result |
+| --- | --- | --- |
+| `discover` | `release-radar-play.json` | Check TIDAL adds one release and Play mix starts its track. |
+| `library` | `song-radio-play.json` | The first song’s context menu opens its station and Start radio plays the seed. |
+| `admin` | `admin-analysis-sample.json` | Test sample finishes with 16 analyzed and 21,984 remaining. |
+
+The HTTP fixture covers the room dialog. Run `cargo test --locked rooms::`
+for socket, host and guest behavior. To check sync with audio, connect two
+clients to the same server, start a room from the top bar and enter its code
+on the other client. Seek on the host, pause locally on the guest, then
+choose **Catch up**. Ending the room should pause the guest.
+
 ## Rune
 
 Docs: `~/src/rune/crates/rune/README.md` (core) and `crates/rune-kit/README.md`; the pinned rev

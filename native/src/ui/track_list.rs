@@ -41,6 +41,7 @@ pub struct TrackList {
     key: String,
     source: Source,
     queue: Option<Source>,
+    on_play: Option<fn(&mut App, usize)>,
     cover: bool,
     album: bool,
     header: bool,
@@ -67,6 +68,7 @@ impl TrackList {
             key: key.into(),
             source,
             queue: None,
+            on_play: None,
             cover: true,
             album: true,
             header: true,
@@ -94,6 +96,12 @@ impl TrackList {
         self.head_gap = Some(gap);
         self
     }
+    /// `onPlayTrack`: override single-song playback, including the menu's Play.
+    pub fn on_play(mut self, action: fn(&mut App, usize)) -> Self {
+        self.on_play = Some(action);
+        self
+    }
+
     /// `queueSource`: what plays when a row does (defaults to the rows).
     pub fn queue(mut self, queue: Source) -> Self {
         self.queue = Some(queue);
@@ -299,6 +307,7 @@ impl TrackList {
                 list: &self.key,
                 source: self.source,
                 queue: self.queue.unwrap_or(self.source),
+                play: self.on_play.map(|action| track_row::RowPlay { action, index }),
                 index,
                 track: tr,
                 cover: self.cover,
@@ -440,13 +449,14 @@ pub fn virtual_page(
 
 /// A row's right-click: the track menu at the pointer, for the selection
 /// when the row is part of one of two or more (`useMenuSelection`).
-pub fn open_menu(app: &mut App, list: &str, source: Source, queue: Source, tr: &TrackListItem, at: [f32; 2]) {
+pub fn open_menu(app: &mut App, list: &str, source: Source, queue: Source, tr: &TrackListItem, at: [f32; 2], play: Option<track_row::RowPlay>) {
     use crate::overlays::track_menu::{self, MenuContext};
     let selection = menu_selection(app, list, source, tr);
     let is_admin = app.me().is_some_and(|m| m.is_admin());
     let acts = track_row::actions(tr, is_admin);
     let ctx = MenuContext {
         queue: track_row::playable(queue(app)).into(),
+        play,
         edit: acts.edit_metadata,
         move_to_album: acts.move_to_album,
         info: true,
