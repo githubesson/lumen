@@ -28,9 +28,11 @@ export function LibraryAdminSection({ section, scan, tidal }: {
   const [actionError, setActionError] = useState<string | null>(null);
   const error = actionError ?? (section === "library" ? scan.error : null) ?? loadError;
 
+  const { clearError: clearScanError } = scan;
   const onError = useCallback((message: string) => {
+    if (!message && section === "library") clearScanError();
     setActionError(message || null);
-  }, []);
+  }, [clearScanError, section]);
 
   const rootOptions = useMemo(
     () =>
