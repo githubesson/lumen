@@ -7,11 +7,15 @@ import { APITrackerPinsSection } from "./admin/APITrackerPinsSection";
 import { ArtistGridPinsSection } from "./admin/ArtistGridPinsSection";
 import { FilenPinsSection } from "./admin/FilenPinsSection";
 import { MusicRootsSection } from "./admin/MusicRootsSection";
-import { TidalSection } from "./admin/TidalSection";
+import type { useAdminRescan } from "./admin/useAdminRescan";
+import { TidalSection, type useTidalAccounts } from "./admin/TidalSection";
 
-/** All three music sections use the configured folders. Only the selected
- * section mounts its own requests, forms and background work. */
-export function LibraryAdminSection({ section }: { section: "library" | "tidal" | "imports" }) {
+/** Share the folder list, but give each section fresh forms and action errors. */
+export function LibraryAdminSection({ section, scan, tidal }: {
+  section: "library" | "tidal" | "imports";
+  scan: ReturnType<typeof useAdminRescan>;
+  tidal: ReturnType<typeof useTidalAccounts>;
+}) {
   const {
     data: roots,
     error: loadError,
@@ -22,7 +26,7 @@ export function LibraryAdminSection({ section }: { section: "library" | "tidal" 
     { cacheKey: "admin:roots" },
   );
   const [actionError, setActionError] = useState<string | null>(null);
-  const error = actionError ?? loadError;
+  const error = actionError ?? (section === "library" ? scan.error : null) ?? loadError;
 
   const onError = useCallback((message: string) => {
     setActionError(message || null);
@@ -46,9 +50,9 @@ export function LibraryAdminSection({ section }: { section: "library" | "tidal" 
     <AdminPanel>
       {error && <ErrorBanner message={error} />}
       {section === "library" && (
-        <MusicRootsSection roots={roots} reloadRoots={reloadRoots} onError={onError} />
+        <MusicRootsSection roots={roots} scan={scan} reloadRoots={reloadRoots} onError={onError} />
       )}
-      {section === "tidal" && <TidalSection roots={roots} />}
+      {section === "tidal" && <TidalSection roots={roots} tidal={tidal} />}
       {section === "imports" && (
         <>
           <APITrackerPinsSection {...sources} />
