@@ -155,11 +155,15 @@ pub fn reset(app: &mut App) {
 }
 
 fn leave(app: &mut App) {
-    stop(app, None);
+    let interrupted = app.rooms.session.as_ref().is_some_and(|s| s.role == Role::Host && s.status == Status::Reconnecting);
+    stop(app, interrupted.then_some("The room closes 45 seconds after the server detects the disconnect."));
 }
 
 fn stop(app: &mut App, error: Option<&'static str>) {
     if let Some(room) = app.rooms.session.take() {
+        if room.role == Role::Guest {
+            app.player.set_following_room(false);
+        }
         if room.status == Status::Connected {
             room.send(json!({"type":"leave"}));
             if room.role == Role::Guest && app.player.target_device().is_none() {
@@ -270,6 +274,7 @@ fn receive(app: &mut App, message: &str, now: Instant) {
     room.status = Status::Connected;
     room.state = state;
     if room.role == Role::Guest {
+        app.player.set_following_room(true);
         if changed {
             room.loaded = None;
             room.was_playing = false;
@@ -339,12 +344,14 @@ fn align(app: &mut App, now: Instant, force: bool) {
     if room.paused_locally || player.target_device().is_some() {
         return;
     }
-    let playing = room.state.playing;
-    if (player.current().is_none_or(|t| t.id != track.id) || player.queue.len() != 1) && !player.load_room_track(track, playing) {
+    let replace = player.current().is_none_or(|t| t.id != track.id) || player.queue.len() != 1;
+    if (replace || (force && player.error.is_some())) && !player.load_room_track(track) {
         app.rooms.error = Some("This track cannot be played here.");
         return;
     }
-    let position = room.state.position + if playing { now.saturating_duration_since(room.received).as_secs_f64() } else { 0.0 };
+    app.rooms.error = None;
+    let position = room.state.position + if room.state.playing { now.saturating_duration_since(room.received).as_secs_f64() } else { 0.0 };
+    let playing = room.state.playing && !player.duration.is_some_and(|d| d > 0.0 && position >= d);
     if force || (player.room_position() - position).abs() > if playing { 0.6 } else { 0.1 } {
         player.seek(position.max(0.0));
     }

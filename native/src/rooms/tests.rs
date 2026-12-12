@@ -72,6 +72,18 @@ fn unavailable_recovery_depends_on_the_room_role() {
 }
 
 #[test]
+fn joining_seeks_before_starting_the_engine() {
+    let server = MockServer::start(vec![track("a")]);
+    let (mut app, adapter) = guest(&server);
+    receive(&mut app, &state("a", 42.0, true), Instant::now());
+    Net::drain(&mut app);
+    let calls = adapter.calls();
+    let seek = calls.iter().position(|c| c.starts_with("seek ")).unwrap();
+    let play = calls.iter().position(|c| c == "play").unwrap();
+    assert!(seek < play);
+}
+
+#[test]
 fn joins_paused_follows_seek_and_honors_a_local_pause_until_catch_up() {
     let server = MockServer::start(vec![track("a"), track("b")]);
     let (mut app, adapter) = guest(&server);

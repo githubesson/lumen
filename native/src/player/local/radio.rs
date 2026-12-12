@@ -12,6 +12,8 @@ use crate::player::{PlayOptions, Player, core::can_start_track};
 pub(crate) struct Continuation {
     seed: String,
     next_page: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    station: Option<String>,
 }
 
 impl Continuation {
@@ -19,16 +21,18 @@ impl Continuation {
         serde_json::from_value::<Self>(value.clone())
             .ok()
             .filter(|r| !r.seed.trim().is_empty() && r.seed.len() <= 500 && (1..=i32::MAX as u32).contains(&r.next_page))
+            .filter(|r| r.station.as_deref().is_none_or(|id| id.len() == 36 && uuid::Uuid::parse_str(id).is_ok()))
             .ok_or_else(|| "invalid radio continuation".into())
     }
 
     pub(super) fn start(self, start: u64) -> Station {
-        Station { seed: self.seed, start, next: self.next_page, pending: false, failed_at: None }
+        Station { seed: self.seed, station: self.station, start, next: self.next_page, pending: false, failed_at: None }
     }
 }
 
 pub(super) struct Station {
     seed: String,
+    station: Option<String>,
     /// Queue revision at the start, even if shuffle later changes the order.
     start: u64,
     next: u32,
@@ -37,8 +41,8 @@ pub(super) struct Station {
 }
 
 impl Player {
-    pub fn play_radio(&mut self, track: &TrackListItem, tracks: Rc<Vec<TrackListItem>>, seed: &str, next_page: Option<u32>) -> bool {
-        let radio = next_page.filter(|n| *n > 0).map(|next_page| Continuation { seed: seed.to_owned(), next_page });
+    pub fn play_radio(&mut self, track: &TrackListItem, tracks: Rc<Vec<TrackListItem>>, seed: &str, next_page: Option<u32>, station: Option<&str>) -> bool {
+        let radio = next_page.filter(|n| *n > 0).map(|next_page| Continuation { seed: seed.to_owned(), next_page, station: station.map(str::to_owned) });
         self.play(track, tracks, PlayOptions { shuffle: Some(false), radio })
     }
 }
@@ -55,9 +59,10 @@ pub(in crate::player) fn poll(app: &mut App) {
     }
     let Some(client) = app.client.clone() else { return };
     let (seed, page, start, current) = (station.seed.clone(), station.next, station.start, local.current_rev);
+    let cursor = station.station.clone();
     station.pending = true;
     app.net.run(
-        move || discovery::get_song_radio(&client, &seed, page),
+        move || discovery::get_song_radio(&client, &seed, page, cursor.as_deref()),
         move |app, result| {
             let local = &mut app.player.local;
             let Some(station) = local.station.as_mut().filter(|s| s.start == start && s.next == page) else { return };
@@ -97,7 +102,7 @@ mod tests {
 
     fn start(app: &mut App, ids: &[&str]) {
         let tracks: Vec<_> = ids.iter().map(|id| track(id)).collect();
-        assert!(app.player.play_radio(&tracks[0], Rc::new(tracks.clone()), ids[0], Some(1)));
+        assert!(app.player.play_radio(&tracks[0], Rc::new(tracks.clone()), ids[0], Some(1), None));
     }
 
     fn page() -> Res {
@@ -119,9 +124,10 @@ mod tests {
         let local = &mut app.player.local;
         local.set_shuffle(true);
         let tracks = [track("a"), track("b")];
-        let radio = Continuation { seed: "tidal:9".into(), next_page: 2 };
+        let id = "8e92dcd7-f5d9-4ad6-a793-82706bc2470a";
+        let radio = Continuation { seed: "tidal:9".into(), next_page: 2, station: Some(id.into()) };
         let args = remote::play_track_args(&tracks[1], &tracks, &PlayOptions { shuffle: Some(false), radio: Some(radio) });
-        assert_eq!(args["radio"], json!({ "seed": "tidal:9", "next_page": 2 }));
+        assert_eq!(args["radio"], json!({ "seed": "tidal:9", "next_page": 2, "station": id }));
         let mut cmd = json!({ "action": "play_track", "args": args });
         assert_eq!(activity::execute(&cmd, local, None).0, "applied");
         assert!(!local.shuffle());
@@ -130,7 +136,7 @@ mod tests {
         assert_eq!(activity::execute(&cmd, local, None).0, "rejected");
         poll(&mut app);
         Net::drain(&mut app);
-        assert_eq!(server.requests()[0].path, "/api/discovery/radio?seed=tidal%3A9&page=2");
+        assert_eq!(server.requests()[0].path, format!("/api/discovery/radio?seed=tidal%3A9&page=2&station={id}"));
         assert_eq!(app.player.queue.len(), 4);
     }
 

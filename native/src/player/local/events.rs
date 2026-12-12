@@ -28,7 +28,10 @@ impl LocalPlayer {
                 {
                     return;
                 }
-                if self.repeat == Repeat::One {
+                if self.following_room {
+                    self.ended_track = self.current.as_ref().map(|t| t.id.clone());
+                    self.is_playing = false;
+                } else if self.repeat == Repeat::One {
                     // Each loop is a fresh play and listen.
                     self.playback_reported = None;
                     self.reset_listening();

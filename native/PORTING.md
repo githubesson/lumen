@@ -163,7 +163,7 @@ exercise the controls at 1280×820. Use `--at 1.3` and pass the script from
 | --- | --- | --- |
 | `discover` | `release-radar-play.json` | Check TIDAL adds one release and Play mix starts its track. |
 | `library` | `song-radio-play.json` | The first song’s context menu opens its station and Start radio plays the seed. |
-| `admin` | `admin-analysis-sample.json` | Test sample finishes with 16 analyzed and 21,984 remaining. |
+| `admin` | `admin-analysis-sample.json` | Test sample enters the testing state and shows Stop test. The synchronous scene omits the polling timer. |
 
 The HTTP fixture covers the room dialog. Run `cargo test --locked rooms::`
 for socket, host and guest behavior. To check sync with audio, connect two

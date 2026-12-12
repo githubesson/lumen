@@ -12,6 +12,7 @@ pub struct DiscoveryMix {
     #[serde(default, deserialize_with = "nullable")]
     pub tracks: Vec<TrackListItem>,
     pub next_page: Option<u32>,
+    pub station: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -37,8 +38,9 @@ pub fn check_releases(c: &Client) -> ApiResult<ReleaseCheck> {
     c.get("/api/discovery/releases")
 }
 
-pub fn get_song_radio(c: &Client, seed: &str, page: u32) -> ApiResult<DiscoveryMix> {
-    c.get(&format!("/api/discovery/radio?seed={}&page={page}", seg(seed)))
+pub fn get_song_radio(c: &Client, seed: &str, page: u32, station: Option<&str>) -> ApiResult<DiscoveryMix> {
+    let cursor = station.map(|id| format!("&station={}", seg(id))).unwrap_or_default();
+    c.get(&format!("/api/discovery/radio?seed={}&page={page}{cursor}", seg(seed)))
 }
 
 #[cfg(test)]
@@ -59,7 +61,7 @@ mod tests {
         assert_eq!(home.release_radar.next_page, None);
         assert_eq!(server.requests().len(), 1);
         assert_eq!(check_releases(&client).unwrap().warnings, ["One search failed."]);
-        let radio = get_song_radio(&client, "tidal:1&x", 0).unwrap();
+        let radio = get_song_radio(&client, "tidal:1&x", 0, None).unwrap();
         assert_eq!(radio.next_page, Some(1));
         assert_eq!(radio.tracks[0].id, "tidal:1");
         let reqs = server.requests();

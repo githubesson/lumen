@@ -135,6 +135,22 @@ fn repeat_one_restarts_the_track_at_its_end() {
 }
 
 #[test]
+fn room_waits_at_the_end_without_changing_repeat_preferences() {
+    for repeat in [Repeat::One, Repeat::All] {
+        let mut r = rig();
+        r.start(&["solo"], 0, 100.0);
+        r.p.set_repeat(repeat);
+        r.p.set_following_room(true);
+        r.a.calls();
+        r.p.handle(AdapterEvent::Ended);
+        assert!(r.p.queue_ended());
+        assert!(!r.a.calls().iter().any(|c| c == "play"));
+        r.p.set_following_room(false);
+        assert_eq!(r.p.repeat(), repeat);
+    }
+}
+
+#[test]
 fn ended_moves_on_and_a_single_track_repeat_all_seeks_back() {
     let mut r = rig();
     r.start(&["a", "b"], 0, 100.0);

@@ -22,6 +22,7 @@ fn cmd(action: &str, args: Value) -> Value {
 fn socket_urls_follow_the_server() {
     assert_eq!(socket_url("https://music.example", "d 1").as_deref(), Some("wss://music.example/api/activity/ws?device_id=d%201"));
     assert_eq!(socket_url("http://127.0.0.1:4791/", "x").as_deref(), Some("ws://127.0.0.1:4791/api/activity/ws?device_id=x"));
+    assert_eq!(socket_url("https://music.example/lumen/", "x").as_deref(), Some("wss://music.example/lumen/api/activity/ws?device_id=x"));
     assert_eq!(socket_url("ftp://h", "x"), None);
 }
 

@@ -38,15 +38,16 @@ impl Player {
         self.local.engine_time().0
     }
 
-    pub(crate) fn load_room_track(&mut self, track: &TrackListItem, playing: bool) -> bool {
+    pub(crate) fn set_following_room(&mut self, following: bool) {
+        self.local.set_following_room(following);
+    }
+
+    pub(crate) fn load_room_track(&mut self, track: &TrackListItem) -> bool {
         if self.controlling() {
             return false;
         }
-        let accepted = if playing {
-            self.local.play(track, &[], PlayOptions::default())
-        } else {
-            self.local.load_paused(track)
-        };
+        // Queue the room seek before the engine starts output.
+        let accepted = self.local.load_paused(track);
         self.refresh();
         accepted
     }

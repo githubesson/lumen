@@ -17,6 +17,7 @@ pub(super) struct State {
     /// A successful read of None is an older server without audio analysis.
     status: Res<Option<Status>>,
     busy: bool,
+    awaiting_status: bool,
     failure: Option<String>,
     timer: Option<u64>,
 }
@@ -42,9 +43,9 @@ fn reload(app: &mut App) {
     section_call(app, api::analysis_status, move |app, result| {
         let state = st(app);
         if state.status.settle(read, result, "Couldn’t load audio analysis.") {
-            // After a rejected control, wait for the fresh state before
-            // allowing another action against the running job.
-            if state.failure.is_some() {
+            // Only a read started after the POST can unlock the controls.
+            if state.awaiting_status {
+                state.awaiting_status = false;
                 state.busy = false;
             }
             schedule(app);
@@ -100,18 +101,11 @@ fn control(app: &mut App, action: Action) {
         move |client| api::control_analysis(client, action),
         |app, result| {
             let state = st(app);
-            match result {
-                Ok(status) => {
-                    state.busy = false;
-                    // Outdate a poll that was already in flight.
-                    state.status.set(Some(status));
-                    schedule(app);
-                }
-                Err(err) => {
-                    state.failure = Some(super::error_message(&err, "Couldn’t update audio analysis."));
-                    reload(app);
-                }
+            if let Err(err) = result {
+                state.failure = Some(super::error_message(&err, "Couldn’t update audio analysis."));
             }
+            state.awaiting_status = true;
+            reload(app);
         },
     );
 }
@@ -313,12 +307,20 @@ mod tests {
 
     #[test]
     fn control_posts_once_and_a_conflict_refreshes_the_actual_state() {
-        let server = MockServer::with_handler(|req| match req.path.as_str() {
-            ROUTE if req.method == "POST" => match req.json()["action"].as_str() {
-                Some("pause") => Reply::new(409).body("Analysis already stopped."),
-                Some("sample") => Reply::json(&OFF.replace("\"off\"", "\"sample\"")),
-                _ => Reply::json(OFF),
-            },
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let sampling = AtomicBool::new(false);
+        let server = MockServer::with_handler(move |req| match req.path.as_str() {
+            ROUTE if req.method == "POST" => {
+                let body = req.json();
+                let action = body["action"].as_str();
+                sampling.store(action == Some("sample"), Ordering::SeqCst);
+                if action == Some("pause") {
+                    Reply::new(409).body("Analysis already stopped.")
+                } else {
+                    Reply::new(204)
+                }
+            }
+            ROUTE if sampling.load(Ordering::SeqCst) => Reply::json(&OFF.replace("off", "sample")),
             ROUTE => Reply::json(OFF),
             "/api/admin/library/roots" => Reply::json("[]"),
             _ => Reply::json("{}"),

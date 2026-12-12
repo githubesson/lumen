@@ -165,7 +165,7 @@ fn load_station(app: &mut App, id: String) {
     resource::load(
         app,
         |a| Some(&mut a.pages.discover.station),
-        move |c| discovery::get_song_radio(c, &id, 0),
+        move |c| discovery::get_song_radio(c, &id, 0, None),
         "Could not load song radio.",
         |_| {},
     );
@@ -210,7 +210,7 @@ fn play_radio(app: &mut App, index: usize) {
     let Some(seed) = seed(app.history.current()) else { return };
     let Some(mix) = app.pages.discover.station.data.as_ref() else { return };
     if let Some(track) = mix.tracks.get(index).filter(|t| t.unavailable != Some(true)) {
-        app.player.play_radio(track, playable(&mix.tracks).into(), seed, mix.next_page);
+        app.player.play_radio(track, playable(&mix.tracks).into(), seed, mix.next_page, mix.station.as_deref());
     }
 }
 

@@ -103,6 +103,7 @@ pub struct LocalPlayer {
     muted: bool,
     shuffle: bool,
     repeat: Repeat,
+    following_room: bool,
     error: Option<PlaybackError>,
 
     failure: Option<Failure>,
@@ -149,6 +150,7 @@ impl LocalPlayer {
             muted: false,
             shuffle: false,
             repeat: Repeat::Off,
+            following_room: false,
             error: None,
             failure: None,
             next_token: 0,
@@ -348,9 +350,16 @@ impl LocalPlayer {
         matches!((&self.failure, &self.current), (Some(f), Some(c)) if f.track_id == c.id)
     }
 
+    pub(super) fn set_following_room(&mut self, following: bool) {
+        if self.following_room != following {
+            self.following_room = following;
+            self.commit();
+        }
+    }
+
     /// `nextTrackToPrepare`, as its place in the queue.
     fn next_to_prepare(&self) -> Option<usize> {
-        if self.current.is_none() || self.repeat == Repeat::One || self.queue.is_empty() {
+        if self.following_room || self.current.is_none() || self.repeat == Repeat::One || self.queue.is_empty() {
             return None;
         }
         let len = self.queue.len();
@@ -488,6 +497,9 @@ impl LocalPlayer {
         self.station = None;
         self.set_queue(vec![track.clone()].into());
         self.index = 0;
+        if self.failure.as_ref().is_some_and(|failure| failure.track_id == track.id) {
+            self.loaded_track_id = None;
+        }
         self.reset_clock_for_track_change(&track.id);
         self.clear_playback_error();
         self.ended_track = None;

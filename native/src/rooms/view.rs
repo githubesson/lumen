@@ -125,6 +125,8 @@ fn active_room(app: &App, t: &Theme, s: &Session, body: El) -> El {
     }
     let label = if s.status == Status::Connecting {
         "Cancel"
+    } else if host && s.status == Status::Reconnecting {
+        "Stop reconnecting"
     } else if host {
         "End room"
     } else {

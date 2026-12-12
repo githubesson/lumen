@@ -276,8 +276,8 @@ pub fn analysis_status(c: &Client) -> ApiResult<Option<AnalysisStatus>> {
     }
 }
 
-pub fn control_analysis(c: &Client, action: AnalysisAction) -> ApiResult<AnalysisStatus> {
-    c.post("/api/admin/analysis", json!({ "action": action }))
+pub fn control_analysis(c: &Client, action: AnalysisAction) -> ApiResult<()> {
+    c.post_void("/api/admin/analysis", Some(json!({ "action": action })))
 }
 
 // ── Shared-library tracks ──────────────────────────────────────────────────

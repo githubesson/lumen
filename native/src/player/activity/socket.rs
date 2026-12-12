@@ -61,8 +61,8 @@ pub(crate) fn endpoint(base: &str, path: &str) -> Option<String> {
         "http" => "ws",
         _ => return None,
     };
-    let host = rest.split('/').next()?;
-    Some(format!("{ws}://{host}{path}"))
+    let base = rest.trim_end_matches('/');
+    Some(format!("{ws}://{base}{path}"))
 }
 
 /// A TCP or TLS stream whose read timeouts read as "would block", so the
