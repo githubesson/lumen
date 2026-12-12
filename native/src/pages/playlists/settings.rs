@@ -6,6 +6,7 @@ use rune::{El, col, row};
 
 use crate::api::{Playlist, Visibility};
 use crate::app::App;
+use crate::core::playlist_tracks::tidal_quality_summary;
 use crate::theme::Theme;
 use crate::ui::forms::{Desc, SelectOption, setting_row, setting_select};
 use crate::ui::kit::{error_banner, switch};
@@ -25,9 +26,28 @@ pub struct State {
     pub edited: bool,
     pub busy: bool,
     pub error: Option<String>,
+    check: CheckRequest,
+}
+
+/// The POST's state. Progress comes from the playlist tracks snapshot.
+#[derive(Default)]
+enum CheckRequest {
+    #[default]
+    Idle,
+    Starting,
+    Empty,
+    Failed(String),
 }
 
 impl State {
+    pub(super) fn starting_check(&self) -> bool {
+        matches!(self.check, CheckRequest::Starting)
+    }
+
+    pub(super) fn reset_check(&mut self) {
+        self.check = CheckRequest::Idle;
+    }
+
     pub fn new(p: Option<&Playlist>) -> State {
         State { visibility: p.map(|p| p.visibility).unwrap_or_default(), ..State::default() }
     }
@@ -135,6 +155,80 @@ fn visibility_select(app: &App, t: &Theme, value: Visibility) -> El {
     setting_select(app, t, "playlist-visibility", options, value, false, set_visibility).label("Visibility")
 }
 
+fn checking(d: &Detail) -> bool {
+    d.settings.starting_check() || d.quality_check().is_some_and(|q| q.pending > 0)
+}
+
+fn check_quality(app: &mut App) {
+    let Some(d) = detail::detail(app) else { return };
+    let Some(p) = detail::playlist(app, d) else { return };
+    if d.saving_auto || checking(d) || p.tidal_auto_download != Some(true)
+        || !super::logic::permissions(Some(p), app.me()).can_toggle_tidal_auto_download
+    {
+        return;
+    }
+    let Some(client) = app.client.clone() else { return };
+    let (id, mount) = (d.id.clone(), d.mount);
+    detail_mut(app).unwrap().settings.check = CheckRequest::Starting;
+    app.net.run(
+        move || crate::api::playlists::check_playlist_tidal_quality(&client, &id),
+        move |app, result| {
+            if !detail::on_screen(app, mount) {
+                return;
+            }
+            let d = detail_mut(app).unwrap();
+            match result {
+                Ok(check) => {
+                    d.settings.check = if check.total == 0 { CheckRequest::Empty } else { CheckRequest::Idle };
+                    d.download.get_or_insert_default().quality = Some(check);
+                    // Poll even if the immediate reload fails. Failed first
+                    // downloads can also be due now, even on an empty check.
+                    detail::arm_poll(app);
+                    detail::load(app, None);
+                }
+                Err(e) => {
+                    d.settings.check = CheckRequest::Failed(if e.status == 404 {
+                        "Quality checks are unavailable. Update the server and try again.".into()
+                    } else {
+                        crate::api::error_message(&e, "Couldn’t start the quality check. Try again.")
+                    });
+                }
+            }
+        },
+    );
+}
+
+fn quality_row(t: &Theme, d: &Detail) -> El {
+    let busy = checking(d);
+    let disabled = busy || d.saving_auto;
+    let button = Btn::new("playlist-quality", if busy { "Checking…" } else { "Check for upgrades" })
+        .small()
+        .disabled(disabled)
+        .build(t);
+    let mut desc = "Retry failed downloads and upgrade saved tracks when the server can get better audio.".to_string();
+    let mut error = None;
+    match &d.settings.check {
+        CheckRequest::Starting => desc.push_str("\nStarting check…"),
+        CheckRequest::Failed(message) => error = Some(message.as_str()),
+        request => {
+            let check = d.quality_check().or_else(|| matches!(request, CheckRequest::Empty).then(Default::default));
+            if let Some(check) = check {
+                desc.push('\n');
+                desc.push_str(&tidal_quality_summary(check));
+            }
+        }
+    }
+    setting_row(
+        t,
+        "TIDAL audio quality",
+        Some(Desc::Text(desc)),
+        Some(if disabled { button } else { button.on_press(check_quality) }),
+        None,
+        error,
+        true,
+    )
+}
+
 /// `.surface.playlist-settings-card`.
 fn card(t: &Theme, rows: El) -> El {
     surface(t, col().w_full().px(16.0).child(rows))
@@ -224,8 +318,10 @@ pub fn view(app: &App, t: &Theme, d: &Detail, p: &Playlist, perms: &Permissions,
         if auto && queued > 0 {
             desc.push_str(&format!(" {} still queued.", pluralize(queued as usize, "track")));
         }
-        let toggle = switch(t, "playlist-tidal", auto, d.saving_auto, detail::toggle_auto_download);
-        let body = setting_row(t, "Save TIDAL tracks to the library", Some(Desc::Text(desc)), Some(toggle), None, None, true);
+        let label = "Save TIDAL tracks to the library";
+        let toggle = switch(t, "playlist-tidal", auto, d.saving_auto || s.starting_check(), detail::toggle_auto_download).label(label);
+        let save = setting_row(t, label, Some(Desc::Text(desc)), Some(toggle), None, None, !auto);
+        let body = if auto { col().w_full().child(save).child(quality_row(t, d)) } else { save };
         panel = add(panel, "Downloads", card(t, body));
     }
     if perms.can_delete {
@@ -238,4 +334,76 @@ pub fn view(app: &App, t: &Theme, d: &Detail, p: &Playlist, perms: &Permissions,
         panel = add(panel, "Danger zone", card(t, setting_row(t, "Delete playlist", Some(Desc::Text(desc.into())), Some(delete), None, None, true)));
     }
     panel
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::testing::{MockServer, Res};
+    use crate::api::{Me, Role};
+    use crate::app::Session;
+
+    fn open(server: &MockServer) -> App {
+        let mut app = App::for_tests(Some(server.client()));
+        app.session = Session::SignedIn(Me {
+            id: "a".into(), username: "A".into(), role: Role::Admin, must_reset_password: false,
+        });
+        app.navigate_to("/playlists/p");
+        app.settle_sync();
+        app
+    }
+
+    #[test]
+    fn quality_checks_require_auto_download_and_prevent_duplicate_requests() {
+        let server = MockServer::with_handler(|req| match req.path.as_str() {
+            "/api/playlists/p" => Res::json(r#"{"id":"p","name":"Mix","effective_role":"owner","tidal_auto_download":true}"#),
+            "/api/playlists/p/tracks" => Res::json(r#"{"tracks":[]}"#),
+            "/api/playlists/p/tidal-auto-download/check-quality" => {
+                Res::json(r#"{"total":0,"pending":0,"upgraded":0,"failed":0}"#).status(202)
+            }
+            _ => Res::json("[]"),
+        });
+        let mut app = open(&server);
+        let d = detail_mut(&mut app).unwrap();
+        d.download.as_mut().unwrap().quality = Some(crate::api::TidalQualityCheck {
+            total: 3, pending: 1, upgraded: 1, failed: 0,
+        });
+        check_quality(&mut app);
+        let d = detail_mut(&mut app).unwrap();
+        assert!(!d.settings.starting_check());
+        d.download.as_mut().unwrap().quality = None;
+        d.loaded.as_mut().unwrap().tidal_auto_download = Some(false);
+        check_quality(&mut app);
+        assert!(!checking(detail::detail(&app).unwrap()));
+        detail_mut(&mut app).unwrap().loaded.as_mut().unwrap().tidal_auto_download = Some(true);
+        check_quality(&mut app);
+        check_quality(&mut app);
+        assert!(checking(detail::detail(&app).unwrap()));
+        app.settle_sync();
+        let d = detail::detail(&app).unwrap();
+        assert!(!checking(d));
+        assert!(matches!(d.settings.check, CheckRequest::Empty));
+        assert_eq!(server.requests().iter().filter(|r| r.method == "POST").count(), 1);
+    }
+
+    #[test]
+    fn errors_stay_with_the_visit_that_started_the_check() {
+        let server = MockServer::with_handler(|req| match req.path.as_str() {
+            "/api/playlists/p" => Res::json(r#"{"id":"p","name":"Mix","effective_role":"owner","tidal_auto_download":true}"#),
+            "/api/playlists/p/tracks" => Res::json(r#"{"tracks":[]}"#),
+            _ => Res::new(404),
+        });
+        let mut app = open(&server);
+        check_quality(&mut app);
+        app.settle_sync();
+        assert!(matches!(&detail::detail(&app).unwrap().settings.check,
+            CheckRequest::Failed(message) if message.contains("Update the server")));
+        check_quality(&mut app);
+        app.navigate_to("/playlists/other");
+        app.back();
+        app.settle_sync();
+        let d = detail::detail(&app).unwrap();
+        assert!(matches!(d.settings.check, CheckRequest::Idle));
+        assert!(!checking(d));
+    }
 }

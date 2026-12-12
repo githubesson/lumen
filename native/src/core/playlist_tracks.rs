@@ -6,7 +6,7 @@
 //! have gaps: the server numbers rows it leaves out of what it sends
 //! (other users' personal uploads, deleted tracks).
 
-use crate::api::{PlaylistTrackEntry, TrackSource};
+use crate::api::{PlaylistTrackEntry, TidalQualityCheck, TrackSource};
 use crate::core::dates;
 
 /// While TIDAL tracks are queued, refetch so rows flip to their library copies.
@@ -34,16 +34,34 @@ pub fn playlist_tidal_queued(tracks: &[PlaylistTrackEntry], tidal_queued: Option
     tidal_queued.unwrap_or_else(|| tracks.iter().filter(|t| t.source == Some(TrackSource::Tidal)).count() as u32)
 }
 
-/// `playlistAutoDownloadRefetchMs`: every 20 s while entries are queued,
+/// `tidalQualitySummary` in the playlist's Downloads settings.
+pub fn tidal_quality_summary(check: TidalQualityCheck) -> String {
+    let TidalQualityCheck { total, pending, upgraded, failed } = check;
+    if total == 0 {
+        return "No saved TIDAL downloads to check.".into();
+    }
+    if pending > 0 {
+        return format!("Checking quality… {} of {total} checked.", total.saturating_sub(pending));
+    }
+    let tracks = crate::format::pluralize(total.into(), "track");
+    let mut result = format!("Last check · {tracks} · {upgraded} upgraded");
+    if failed > 0 {
+        result.push_str(&format!(" · {failed} failed. Try again."));
+    }
+    result
+}
+
+/// `playlistAutoDownloadRefetchMs`: every 20 s during downloads or checks,
 /// otherwise once the next failed download's retry is due (never sooner
 /// than 20 s), otherwise not at all (`None`).
 pub fn playlist_auto_download_refetch_ms(
     tracks: &[PlaylistTrackEntry],
     tidal_queued: Option<u32>,
     tidal_retry_at: Option<&str>,
+    quality: Option<TidalQualityCheck>,
     now_ms: i64,
 ) -> Option<u64> {
-    if playlist_tidal_queued(tracks, tidal_queued) > 0 {
+    if playlist_tidal_queued(tracks, tidal_queued) > 0 || quality.is_some_and(|q| q.pending > 0) {
         return Some(PLAYLIST_AUTO_DOWNLOAD_REFRESH_MS);
     }
     let retry_at = dates::parse(tidal_retry_at?)?;
@@ -147,6 +165,7 @@ mod tests {
                 .map(|s| PlaylistTrackEntry { source: *s, ..serde_json::from_str(r#"{"position":0,"track_id":"t","title":"x"}"#).unwrap() })
                 .collect(),
             tidal_queued: queued,
+            tidal_quality_check: None,
             tidal_retry_at: retry.map(Into::into),
         }
     }
@@ -158,7 +177,7 @@ mod tests {
     }
 
     fn refetch(d: &PlaylistTracks, now: i64) -> Option<u64> {
-        playlist_auto_download_refetch_ms(&d.tracks, d.tidal_queued, d.tidal_retry_at.as_deref(), now)
+        playlist_auto_download_refetch_ms(&d.tracks, d.tidal_queued, d.tidal_retry_at.as_deref(), d.tidal_quality_check, now)
     }
 
     #[test]
@@ -169,6 +188,25 @@ mod tests {
         assert_eq!(queued(&data(&[T, Some(TrackSource::Local), None, T], None, None)), 2);
         assert_eq!(queued(&data(&[], None, None)), 0);
         assert_eq!(playlist_tidal_queued(&[], None), 0);
+    }
+
+    #[test]
+    fn quality_checks_poll_until_finished_even_when_no_downloads_are_queued() {
+        let mut d = data(&[], Some(0), None);
+        let mut check = TidalQualityCheck::default();
+        assert_eq!(tidal_quality_summary(check), "No saved TIDAL downloads to check.");
+        check.total = 3;
+        check.pending = 2;
+        d.tidal_quality_check = Some(check);
+        assert_eq!(queued(&d), 0);
+        assert_eq!(refetch(&d, 0), Some(20_000));
+        assert_eq!(tidal_quality_summary(check), "Checking quality… 1 of 3 checked.");
+        check.pending = 0;
+        check.upgraded = 1;
+        check.failed = 1;
+        d.tidal_quality_check = Some(check);
+        assert_eq!(refetch(&d, 0), None);
+        assert_eq!(tidal_quality_summary(check), "Last check · 3 tracks · 1 upgraded · 1 failed. Try again.");
     }
 
     #[test]
@@ -184,6 +222,6 @@ mod tests {
             Some(20_000)
         );
         assert_eq!(refetch(&data(&[], Some(0), None), now), None);
-        assert_eq!(playlist_auto_download_refetch_ms(&[], None, None, now), None);
+        assert_eq!(playlist_auto_download_refetch_ms(&[], None, None, None, now), None);
     }
 }

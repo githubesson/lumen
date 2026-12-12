@@ -19,7 +19,7 @@ use crate::ui::icons as i;
 
 use crate::overlays::confirm::{self, Art, ConfirmSpec, Subject};
 use super::logic::{self, Details, SortKey, error_message, pluralize};
-use crate::api::{Collaborator, PlaylistTracksIfChanged};
+use crate::api::{Collaborator, PlaylistTracks, PlaylistTracksIfChanged, TidalQualityCheck};
 use super::edits::pending;
 use super::{add_tracks, collaborators, header, settings, tracks, update_playlists};
 
@@ -44,6 +44,7 @@ pub enum Tab {
 pub struct Download {
     pub queued: Option<u32>,
     pub retry_at: Option<String>,
+    pub quality: Option<TidalQualityCheck>,
 }
 
 /// One visit to a playlist (`PlaylistDetailView`, keyed on the id).
@@ -105,6 +106,21 @@ pub struct Detail {
 }
 
 impl Detail {
+    /// Every tracks response carries the same download state, including
+    /// reads after edits and conditional refreshes.
+    pub(super) fn snapshot_rows(&mut self, data: PlaylistTracks) -> Vec<PlaylistTrackEntry> {
+        self.download = Some(Download {
+            queued: data.tidal_queued,
+            retry_at: data.tidal_retry_at,
+            quality: data.tidal_quality_check,
+        });
+        data.tracks
+    }
+
+    pub(super) fn quality_check(&self) -> Option<TidalQualityCheck> {
+        self.download.as_ref()?.quality
+    }
+
     fn new(id: &str, mount: u64, cached: Option<Rc<Cached>>, listed: Option<&Playlist>) -> Detail {
         let shown = cached.as_ref().map(|c| &c.playlist).or(listed);
         let settings = settings::State::new(shown);
@@ -430,10 +446,7 @@ fn loaded(
             let cover = cover_for(t.data.as_ref().map_or(&[][..], |x| &x.tracks));
             if !busy {
                 d.etag = t.etag;
-                let rows = t.data.map(|x| {
-                    d.download = Some(Download { queued: x.tidal_queued, retry_at: x.tidal_retry_at });
-                    x.tracks
-                }).unwrap_or_default();
+                let rows = t.data.map(|x| d.snapshot_rows(x)).unwrap_or_default();
                 d.set_tracks(Some(rows.into()));
             }
             if let Some(c) = collabs {
@@ -499,7 +512,7 @@ pub(super) fn arm_poll(app: &mut App) {
     let auto = playlist(app, d).is_some_and(|p| p.tidal_auto_download == Some(true));
     let delay = match (&d.download, &d.tracks) {
         (Some(dl), Some(rows)) if auto => {
-            logic::auto_download_refetch_ms(rows, dl.queued, dl.retry_at.as_deref(), logic::now_ms())
+            logic::auto_download_refetch_ms(rows, dl.queued, dl.retry_at.as_deref(), dl.quality, logic::now_ms())
         }
         _ => None,
     };
@@ -540,8 +553,8 @@ fn refresh(app: &mut App, mount: u64, token: u64) {
             {
                 d.etag = r.etag;
                 if let Some(x) = r.data {
-                    d.download = Some(Download { queued: x.tidal_queued, retry_at: x.tidal_retry_at });
-                    d.set_tracks(Some(x.tracks.into()));
+                    let rows = d.snapshot_rows(x);
+                    d.set_tracks(Some(rows.into()));
                 }
                 write_cache(app);
             }
@@ -569,9 +582,10 @@ pub(super) fn set_sort(app: &mut App, value: &str) {
 /// Admin: save this playlist's TIDAL tracks to the library.
 pub fn toggle_auto_download(app: &mut App) {
     let Some(d) = detail(app) else { return };
-    if d.saving_auto {
+    if d.saving_auto || d.settings.starting_check() {
         return;
     }
+    let mount = d.mount;
     let next = !playlist(app, d).is_some_and(|p| p.tidal_auto_download == Some(true));
     let id = d.id.clone();
     let Some(client) = app.client.clone() else { return };
@@ -579,18 +593,26 @@ pub fn toggle_auto_download(app: &mut App) {
     detail_mut(app).unwrap().saving_auto = true;
     app.net.run(
         move || crate::api::playlists::set_tidal_auto_download(&client, &id, next),
-        move |app, result| match result {
-            Ok(()) => {
-                if let Some(d) = detail_mut(app) {
+        move |app, result| {
+            if !on_screen(app, mount) {
+                return;
+            }
+            match result {
+                Ok(()) => {
+                    let d = detail_mut(app).unwrap();
                     d.saving_auto = false;
                     if let Some(p) = d.loaded.as_mut() {
                         p.tidal_auto_download = Some(next);
                     }
+                    if !next {
+                        d.settings.reset_check();
+                        d.download = None;
+                    }
+                    // The load this may have overtaken still has to happen.
+                    load(app, None);
                 }
-                // The load this may have overtaken still has to happen.
-                load(app, None);
+                Err(e) => fail_action(app, error_message(&e, "Failed to update TIDAL auto-download."), |d| d.saving_auto = false),
             }
-            Err(e) => fail_action(app, error_message(&e, "Failed to update TIDAL auto-download."), |d| d.saving_auto = false),
         },
     );
 }

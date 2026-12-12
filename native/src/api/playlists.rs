@@ -5,7 +5,7 @@ use serde_json::json;
 
 use super::client::{ApiResult, Behavior, Body, Client, query, seg};
 use super::types::{
-    Collaborator, CollaboratorRole, PendingInvite, Playlist, PlaylistTracks, PlaylistTracksIfChanged, Visibility,
+    Collaborator, CollaboratorRole, PendingInvite, Playlist, PlaylistTracks, PlaylistTracksIfChanged, TidalQualityCheck, Visibility,
 };
 
 /// `listPlaylists`: every playlist the user owns or collaborates on. With
@@ -62,6 +62,11 @@ pub fn remove_playlist_cover(c: &Client, id: &str) -> ApiResult<Playlist> {
 /// Admin: save the playlist's TIDAL tracks into the server library.
 pub fn set_tidal_auto_download(c: &Client, id: &str, enabled: bool) -> ApiResult<()> {
     c.put_void(&format!("/api/playlists/{}/tidal-auto-download", seg(id)), json!({ "enabled": enabled }))
+}
+
+/// Admin: retry failed downloads and check the playlist's saved TIDAL files.
+pub fn check_playlist_tidal_quality(c: &Client, id: &str) -> ApiResult<TidalQualityCheck> {
+    c.post_empty(&format!("/api/playlists/{}/tidal-auto-download/check-quality", seg(id)))
 }
 
 pub fn list_playlist_tracks(c: &Client, id: &str) -> ApiResult<PlaylistTracks> {
@@ -167,6 +172,23 @@ mod tests {
     }
 
     #[test]
+    fn checks_quality_for_one_playlist_and_reads_progress_from_tracks() {
+        let server = MockServer::start(vec![
+            Res::json(r#"{"total":3,"pending":3,"upgraded":0,"failed":0}"#).status(202),
+            Res::json(r#"{"tracks":[],"tidal_quality_check":{"total":3,"pending":0,"upgraded":2,"failed":1}}"#),
+        ]);
+        let c = server.client();
+        let check = check_playlist_tidal_quality(&c, "a/b").unwrap();
+        assert_eq!((check.total, check.pending), (3, 3));
+        let req = &server.requests()[0];
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.path, "/api/playlists/a%2Fb/tidal-auto-download/check-quality");
+        assert!(req.body.is_empty());
+        let snapshot = list_playlist_tracks_if_changed(&c, "a/b", None).unwrap().data.unwrap();
+        assert_eq!(snapshot.tidal_quality_check, Some(TidalQualityCheck { total: 3, pending: 0, upgraded: 2, failed: 1 }));
+    }
+
+    #[test]
     fn returns_the_whole_snapshot_with_its_etag() {
         let body = r#"{"tracks":[{"position":0,"track_id":"t1","title":"A","duration_ms":1,"source":"tidal"}],"tidal_queued":0,"tidal_retry_at":"2026-10-14T00:00:00Z"}"#;
         let server = MockServer::start(vec![Res::json(body).header("ETag", "\"v2\"")]);
@@ -175,6 +197,7 @@ mod tests {
         let data = got.data.unwrap();
         assert_eq!(data.tracks[0].track_id, "t1");
         assert_eq!(data.tidal_queued, Some(0));
+        assert_eq!(data.tidal_quality_check, None);
         assert_eq!(data.tidal_retry_at.as_deref(), Some("2026-10-14T00:00:00Z"));
         assert_eq!(server.requests()[0].header("if-none-match").as_deref(), Some("\"v1\""));
     }

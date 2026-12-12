@@ -309,12 +309,23 @@ impl PlaylistTrackEntry {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub struct PlaylistTracks {
+    /// Absent before the first check and on servers without this feature.
+    #[serde(default)]
+    pub tidal_quality_check: Option<TidalQualityCheck>,
     #[serde(default, deserialize_with = "nullable")]
     pub tracks: Vec<PlaylistTrackEntry>,
     #[serde(default)]
     pub tidal_queued: Option<u32>,
     #[serde(default)]
     pub tidal_retry_at: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TidalQualityCheck {
+    pub total: u32,
+    pub pending: u32,
+    pub upgraded: u32,
+    pub failed: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use crate::api::{ApiResult, Client, PlaylistTrackEntry};
 use crate::app::App;
 
-use super::detail::{Download, arm_poll, cover_for, current, detail, detail_mut, invalidate_loads, load, on_screen, write_cache};
+use super::detail::{arm_poll, cover_for, current, detail, detail_mut, invalidate_loads, load, on_screen, write_cache};
 use super::logic::{self, error_message};
 use super::update_playlists;
 
@@ -161,10 +161,7 @@ fn finish(app: &mut App, mount: u64, id: String, next: Arc<[PlaylistTrackEntry]>
                     return;
                 }
                 d.etag = fresh.etag;
-                let rows = fresh.data.map_or(next, |x| {
-                    d.download = Some(Download { queued: x.tidal_queued, retry_at: x.tidal_retry_at });
-                    x.tracks.into()
-                });
+                let rows = fresh.data.map_or(next, |x| d.snapshot_rows(x).into());
                 let cover = cover_for(&rows);
                 d.set_tracks(Some(rows));
                 d.error = None;
