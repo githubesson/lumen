@@ -577,7 +577,7 @@ fn pins_table(t: &Theme, kind: PinKind, s: &Kind, width: f32) -> El {
             status.push(Part::Line(Line::new(p.last_error.clone(), err, t.c.destructive)));
         } else if let Some(c) = download_counts(s.downloads.get(&id)) {
             status.push(Part::Line(Line::new(c, tnum(err), t.c.muted_foreground)));
-        } else if p.enabled {
+        } else if p.enabled && p.root_exists {
             status.push(Part::Line(Line::new("Scheduled", font(14.0, 400.0), t.c.muted_foreground)));
         }
         let history_open = has_id && s.history.as_deref() == Some(id.as_str());
@@ -683,7 +683,7 @@ fn history(t: &Theme, kind: PinKind, title: &str, rows: Option<&Vec<PinDownload>
         _ => None,
     };
     let cols = [Col::auto("Status"), Col::auto("File"), Col::auto("Source"), Col::auto("Updated")];
-    parts::surface(t, 16.0).child(head).child(table::table(t, &format!("admin-pin-{}-history", kind.index()), &cols, list, empty, width - 34.0, table::Kind::Standard))
+    parts::surface(t, 16.0).child(head).child(table::table(t, &format!("admin-pin-{}-history", kind.index()), &cols, list, empty, width - 34.0, table::Kind::Inset { pane_width: width }))
 }
 
 /// Scene: the ArtistGrid pin with a real id, its download history open.

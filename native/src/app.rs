@@ -349,6 +349,7 @@ impl App {
         self.player.stop();
         self.playlists = Res::default();
         self.pending_invites = 0;
+        self.pages.admin.leave();
         self.pages = Default::default();
         self.history = History::new(Location::parse(at));
     }

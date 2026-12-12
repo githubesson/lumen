@@ -8,7 +8,7 @@ use std::time::Duration;
 use rune::{El, TextEdit, col, el, row, text};
 
 use super::table::{self, Action, Cell, Col, Empty, Line, Part};
-use super::{Section, call_long, format, parts, pins, remove_folder, section_call, still_mounted, tidal};
+use super::{Section, call_long, format, parts, pins, remove_folder, section_call, tidal, visit_call};
 use crate::api::Cancel;
 use crate::api::admin::{self as api, IngestErrors, MusicRoot, MusicRootUsage, RescanStatus};
 use crate::app::App;
@@ -29,8 +29,10 @@ pub struct State {
     pub ingest: Res<IngestErrors>,
     pub show_errors: bool,
     pub rescan: Option<RescanStatus>,
-    /// A running scan is being followed.
-    pub watching: bool,
+    /// Status discovery must not overwrite a scan started in the meantime.
+    discovery: Option<u64>,
+    starting: bool,
+    scan_error: Option<String>,
     /// The watch under way: its ticket, and what stops it.
     watch: Option<(u64, Cancel)>,
     pub path: TextEdit,
@@ -50,7 +52,9 @@ impl Default for State {
             ingest: Res::default(),
             show_errors: false,
             rescan: None,
-            watching: false,
+            discovery: None,
+            starting: false,
+            scan_error: None,
             watch: None,
             path: TextEdit::new(""),
             label: TextEdit::new(""),
@@ -84,11 +88,9 @@ fn label_edit(app: &mut App) -> &mut TextEdit {
 /// The section mounts: fresh forms, then everything it shows loads.
 pub fn mount(app: &mut App, section: Section) {
     let s = st(app);
-    stop_watch(s);
     s.action_error = None;
     s.show_form = false;
     s.show_errors = false;
-    s.rescan = None;
     s.path = TextEdit::new("");
     s.label = TextEdit::new("");
     s.adding = false;
@@ -107,11 +109,18 @@ pub fn mount(app: &mut App, section: Section) {
     reload_errors(app);
     // An idle status still carries the last scan's counts; only a scan
     // running now (another admin's, say) is followed.
-    section_call(app, api::rescan_status, |app, r| {
+    let s = st(app);
+    if s.watch.is_some() || s.starting || s.discovery.is_some() {
+        return;
+    }
+    let id = resource::ticket();
+    s.discovery = Some(id);
+    visit_call(app, api::rescan_status, move |app, r| {
+        if st(app).discovery != Some(id) {
+            return;
+        }
+        st(app).discovery = None;
         if let Ok(status) = r {
-            if st(app).watch.is_some() {
-                return;
-            }
             let running = status.running;
             st(app).rescan = Some(status);
             if running {
@@ -139,25 +148,25 @@ pub fn on_error(app: &mut App, message: &str) {
     st(app).action_error = (!message.is_empty()).then(|| message.to_string());
 }
 
-fn stop_watch(s: &mut State) {
+pub(super) fn leave(s: &mut State) {
     if let Some((_, cancel)) = s.watch.take() {
         cancel.cancel();
     }
-    s.watching = false;
+    s.discovery = None;
+    s.starting = false;
+    s.scan_error = None;
+    s.rescan = None;
 }
 
 /// Follow a scan known to be running until it finishes (`watchRescan`,
 /// reading every second); then the folder sizes and the import errors catch
 /// up. The reads run on a thread of their own for as long as the scan does.
 fn watch(app: &mut App) {
-    let mount = app.pages.admin.mount_id;
     let s = st(app);
-    stop_watch(s);
+    s.scan_error = None;
     let (ticket, cancel) = (resource::ticket(), Cancel::new());
     s.watch = Some((ticket, cancel.clone()));
-    s.watching = true;
     let sender = app.net.sender();
-    let stopped = cancel.clone();
     call_long(
         app,
         "lumen-rescan-watch",
@@ -169,13 +178,8 @@ fn watch(app: &mut App) {
                 }
                 let (cancel, status) = (cancel.clone(), status.clone());
                 sender.send(move |app| {
-                    if cancel.is_cancelled() {
-                        return;
-                    }
-                    if still_mounted(app, Section::Library, mount) {
+                    if !cancel.is_cancelled() && st(app).watch.as_ref().is_some_and(|(t, _)| *t == ticket) {
                         st(app).rescan = Some(status);
-                    } else {
-                        cancel.cancel();
                     }
                 });
             };
@@ -187,11 +191,8 @@ fn watch(app: &mut App) {
                 return;
             }
             s.watch = None;
-            s.watching = false;
             match finished {
-                // The section went away.
-                None if stopped.is_cancelled() => {}
-                None => on_error(app, "Lost track of the rescan: the server stopped answering. It may still be running."),
+                None => s.scan_error = Some("Lost track of the rescan: the server stopped answering. It may still be running.".into()),
                 Some(status) => {
                     let changed = roots::rescan_changed_library(Some(&status));
                     st(app).rescan = Some(status);
@@ -199,8 +200,10 @@ fn watch(app: &mut App) {
                         crate::pages::library_changed(app);
                     }
                     st(app).refresh_usage = true;
-                    reload_usage(app);
-                    reload_errors(app);
+                    if app.pages.admin.section == Section::Library {
+                        reload_usage(app);
+                        reload_errors(app);
+                    }
                 }
             }
         },
@@ -209,12 +212,21 @@ fn watch(app: &mut App) {
 
 fn start_rescan(app: &mut App) {
     on_error(app, "");
-    section_call(app, api::start_rescan, |app, r| match r {
-        Err(e) => on_error(app, &super::error_message(&e, "Failed to start rescan.")),
-        Ok(()) => {
-            // Running until a status read says otherwise.
-            st(app).rescan = Some(RescanStatus { running: true, ..Default::default() });
-            watch(app);
+    let s = st(app);
+    if s.starting || s.watch.is_some() {
+        return;
+    }
+    s.discovery = None;
+    s.starting = true;
+    s.scan_error = None;
+    visit_call(app, api::start_rescan, |app, result| {
+        st(app).starting = false;
+        match result {
+            Err(e) => st(app).scan_error = Some(super::error_message(&e, "Failed to start rescan.")),
+            Ok(()) => {
+                st(app).rescan = Some(RescanStatus { running: true, ..Default::default() });
+                watch(app);
+            }
         }
     });
 }
@@ -280,7 +292,8 @@ pub fn removed(app: &mut App) {
 
 pub fn view(app: &App, t: &Theme, width: f32) -> El {
     let s = &app.pages.admin.library;
-    let error = s.action_error.as_deref().or(s.roots.error.as_deref());
+    let scan_error = if app.pages.admin.section == Section::Library { s.scan_error.as_deref() } else { None };
+    let error = s.action_error.as_deref().or(scan_error).or(s.roots.error.as_deref());
     let mut c = col().gap(20.0);
     if let Some(e) = error {
         c = c.child(parts::banner(t, e));
@@ -319,13 +332,13 @@ fn add_form(app: &App, t: &Theme, width: f32) -> El {
 
 fn folders(app: &App, t: &Theme, width: f32) -> El {
     let s = &app.pages.admin.library;
-    let progress = if s.watching { roots::rescan_progress(s.rescan.as_ref()).map(|p| p.count) } else { None };
+    let progress = if s.watch.is_some() { roots::rescan_progress(s.rescan.as_ref()).map(|p| p.count) } else { None };
     let label = match &progress {
         Some(count) => format!("Scanning {count}"),
         None => "Rescan all folders".into(),
     };
-    let mut rescan = Btn::new("admin-rescan", label).icon(&i::REFRESH_CW).icon_size(16.0).disabled(progress.is_some()).build(t);
-    if progress.is_none() {
+    let mut rescan = Btn::new("admin-rescan", label).icon(&i::REFRESH_CW).icon_size(16.0).disabled(s.starting || progress.is_some()).build(t);
+    if !s.starting && progress.is_none() {
         rescan = rescan.on_press(start_rescan);
     }
     let mut toggle_form = if s.show_form {
@@ -496,7 +509,7 @@ fn last_scan(app: &App, t: &Theme, r: &RescanStatus, width: f32) -> El {
         let value_el = if link {
             let ink = crate::theme::color_mix(t.c.destructive, 0.85, t.c.foreground);
             parts::stat_link("admin-errored-link", &formatted, vstyle, ink, Some("Show the files that failed"), open_errors)
-                .label(format!("{value} failed. Show files that failed to import"))
+                .label(format!("{formatted} {}. Show the files that failed", label.to_lowercase()))
         } else {
             text(formatted).font(vstyle).color(t.c.foreground)
         };
@@ -527,5 +540,38 @@ pub fn scene_errors_open(app: &mut App) {
 pub fn scene_remove_folder(app: &mut App) {
     if let Some(r) = app.pages.admin.library.roots.data.as_ref().and_then(|r| r.get(1)).cloned() {
         remove_folder::open(app, r);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::testing::{MockServer, Res as Reply};
+
+    #[test]
+    fn a_scan_started_before_switching_tabs_remeasures_once_on_return() {
+        let server = MockServer::with_handler(|req| match req.path.as_str() {
+            "/api/admin/library/rescan" if req.method == "POST" => Reply::new(204),
+            "/api/admin/library/rescan" => Reply::json(r#"{"running":false,"pruned":2}"#),
+            "/api/admin/library/roots" => Reply::json("[]"),
+            _ => Reply::json("{}"),
+        });
+        let mut app = App::for_tests(Some(server.client()));
+        app.navigate_to("/admin");
+        start_rescan(&mut app);
+        // Neither the initial status nor the start reply has landed.
+        app.navigate_to("/admin?section=tidal");
+        app.settle_sync();
+        let refreshes = || server.requests().iter().filter(|r| r.path.ends_with("/usage?refresh=1")).count();
+        assert_eq!(refreshes(), 0);
+        assert!(st(&mut app).refresh_usage);
+        assert_eq!(st(&mut app).rescan.as_ref().unwrap().pruned, Some(2));
+        app.back();
+        app.settle_sync();
+        assert_eq!(refreshes(), 1);
+        app.navigate_to("/admin?section=users");
+        app.back();
+        app.settle_sync();
+        assert_eq!(refreshes(), 1);
     }
 }

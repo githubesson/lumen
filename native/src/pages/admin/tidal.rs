@@ -4,7 +4,7 @@
 
 use rune::{Color, El, col, el, row, text};
 
-use super::{Section, call, call_long, parts, still_mounted};
+use super::{Section, call_long, parts, visit_call};
 use crate::api::tidal::{self as api, TidalAccount, TidalStatus};
 use crate::app::App;
 use crate::core::dates;
@@ -34,7 +34,6 @@ fn status_res(app: &mut App) -> Option<&mut Res<TidalStatus>> {
 }
 
 pub fn mount(app: &mut App) {
-    st(app).login.reset();
     reload(app, |_| {});
 }
 
@@ -45,7 +44,11 @@ fn reload(app: &mut App, then: impl FnOnce(&mut App) + Send + 'static) {
 /// The device login's page in the browser (`openExternal`), from the next
 /// frame (opening needs the window's `Tx`).
 fn open(app: &mut App, url: String) {
+    let visit = app.pages.admin.visit;
     crate::overlays::later(app, move |app: &mut App, tx: &mut rune::Tx| {
+        if app.pages.admin.visit != visit {
+            return;
+        }
         if crate::desktop::open_external(tx, &url).is_err() {
             st(app).login.open_failed(None);
         }
@@ -57,13 +60,7 @@ fn start(app: &mut App) {
     if !st(app).login.start() {
         return;
     }
-    let mount = app.pages.admin.mount_id;
-    call(app, api::start_tidal_auth, move |app, r| {
-        // Nothing would wait for a login started from a screen that has closed.
-        if r.is_ok() && !still_mounted(app, Section::Tidal, mount) {
-            st(app).login.starting = false;
-            return;
-        }
+    visit_call(app, api::start_tidal_auth, |app, r| {
         let Some(started) = st(app).login.started(r, dates::now_ms()) else { return };
         wait(app, started.poll);
         open(app, started.url);
@@ -73,9 +70,13 @@ fn start(app: &mut App) {
 /// `waitForTidalAuthorization`: read the login's state every 2.5 s until
 /// it's no longer pending, on a thread of its own (it can take minutes).
 fn wait(app: &mut App, job: PollJob) {
+    let visit = app.pages.admin.visit;
     let ticket = job.ticket;
     call_long(app, "lumen-tidal-signin", move |c| job.run(c), move |app, r| {
-        if st(app).login.poll_finished(ticket, r) == PollOutcome::Linked {
+        if app.pages.admin.visit == visit
+            && st(app).login.poll_finished(ticket, r) == PollOutcome::Linked
+            && app.pages.admin.section == Section::Tidal
+        {
             reload(app, |_| {});
         }
     });
@@ -92,13 +93,22 @@ fn unlink(app: &mut App, account: TidalAccount) {
     if !st(app).login.unlink(&account.id) {
         return;
     }
-    call(
+    visit_call(
         app,
         move |c| api::remove_tidal_account(c, &account.id),
         |app, r| {
             if st(app).login.unlinked(r) {
                 // The row stays busy until the refreshed list drops the account.
-                reload(app, |app| st(app).login.unlink_settled());
+                if app.pages.admin.section == Section::Tidal {
+                    let visit = app.pages.admin.visit;
+                    reload(app, move |app| {
+                        if app.pages.admin.visit == visit {
+                            st(app).login.unlink_settled();
+                        }
+                    });
+                } else {
+                    st(app).login.unlink_settled();
+                }
             }
         },
     );

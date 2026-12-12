@@ -438,6 +438,7 @@ fn records(t: &Theme, key: &str, cols: &[Col], rows: Vec<Row>, width: f32) -> El
 /// Import sources have extra columns and need more room. Match `admin.css`.
 pub enum Kind {
     Standard,
+    Inset { pane_width: f32 },
     Pins,
 }
 
@@ -445,6 +446,7 @@ impl Kind {
     fn stacked(&self, width: f32) -> bool {
         match self {
             Self::Standard => width < 640.0,
+            Self::Inset { pane_width } => *pane_width < 640.0,
             Self::Pins => width < 820.0,
         }
     }
@@ -640,6 +642,8 @@ mod tests {
     fn tables_stack_by_available_width_and_purpose() {
         assert!(Kind::Standard.stacked(639.0));
         assert!(!Kind::Standard.stacked(640.0));
+        assert!(Kind::Inset { pane_width: 639.0 }.stacked(605.0));
+        assert!(!Kind::Inset { pane_width: 640.0 }.stacked(606.0));
         assert!(Kind::Pins.stacked(819.0));
         assert!(!Kind::Pins.stacked(820.0));
     }

@@ -280,14 +280,14 @@ pub fn view(app: &App, t: &Theme, width: f32) -> El {
             toggle_downloads,
         ));
         if s.downloads_open {
-            d = d.child(downloads(t, recent, inner));
+            d = d.child(downloads(t, recent, width));
         }
         card = card.child(d);
     }
     card
 }
 
-fn downloads(t: &Theme, recent: &[TidalDownload], width: f32) -> El {
+fn downloads(t: &Theme, recent: &[TidalDownload], pane_width: f32) -> El {
     let rows = recent
         .iter()
         .map(|r| {
@@ -318,7 +318,7 @@ fn downloads(t: &Theme, recent: &[TidalDownload], width: f32) -> El {
         })
         .collect();
     let cols = [Col::auto("Status"), Col::auto("Track"), Col::auto("File"), Col::auto("Updated")];
-    table::table(t, "admin-auto-dl", &cols, rows, None, width, table::Kind::Standard)
+    table::table(t, "admin-auto-dl", &cols, rows, None, pane_width - 34.0, table::Kind::Inset { pane_width })
 }
 
 /// Scene: the recent downloads shown.
