@@ -54,6 +54,24 @@ fn codes_and_host_capability() {
 }
 
 #[test]
+fn unavailable_recovery_depends_on_the_room_role() {
+    let mut app = App::for_tests(None);
+    let now = Instant::now();
+    for (role, secret, hint) in [
+        (Role::Host, Some("secret"), "Start a new room"),
+        (Role::Host, None, "try again later"),
+        (Role::Guest, None, "Check the code"),
+    ] {
+        let mut room = Session::new(role, "MUSIC234".into(), now);
+        room.state.secret = secret.map(str::to_owned);
+        app.rooms.session = Some(room);
+        receive(&mut app, r#"{"type":"unavailable"}"#, now);
+        assert!(app.rooms.session.is_none());
+        assert!(app.rooms.error.unwrap().contains(hint));
+    }
+}
+
+#[test]
 fn joins_paused_follows_seek_and_honors_a_local_pause_until_catch_up() {
     let server = MockServer::start(vec![track("a"), track("b")]);
     let (mut app, adapter) = guest(&server);

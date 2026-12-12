@@ -69,15 +69,16 @@ pub(in crate::player) fn poll(app: &mut App) {
             };
             let mut seen: HashSet<_> = local.queue.iter().map(|t| t.id.as_str()).collect();
             let extra: Vec<_> = mix.tracks.iter().filter(|t| can_start_track(t) && seen.insert(&t.id)).cloned().collect();
-            if extra.is_empty() {
-                local.station = None;
-                return;
-            }
             if let Some(next) = mix.next_page.filter(|n| *n > page) {
                 station.next = next;
                 station.failed_at = None;
             } else {
                 local.station = None;
+            }
+            // The queue may already contain the entire page. Keep advancing
+            // the station without publishing a spurious queue change.
+            if extra.is_empty() {
+                return;
             }
             local.queue.extend(extra);
             local.queue_rev += 1;
@@ -157,7 +158,40 @@ mod tests {
         app.player.jump_to(7);
         poll(&mut app);
         Net::drain(&mut app);
-        assert!(app.player.local.station.is_none(), "stop on a page of repeats");
+        assert!(
+            app.player.local.station.is_none(),
+            "stop when the cursor no longer advances"
+        );
+    }
+
+    #[test]
+    fn skips_duplicates_and_unavailable_pages_until_new_music_arrives() {
+        let server = MockServer::start(vec![
+            page(),
+            Res::json(
+                r#"{"id":"radio","title":"A","subtitle":"","tracks":[{"id":"i","title":"New"}]}"#,
+            ),
+        ]);
+        let mut app = App::for_tests(Some(server.client()));
+        start(&mut app, &["a", "g", "h"]);
+        poll(&mut app);
+        Net::drain(&mut app);
+        assert_eq!(app.player.queue.len(), 3);
+        assert_eq!(app.player.local.station.as_ref().unwrap().next, 2);
+        poll(&mut app);
+        Net::drain(&mut app);
+        assert_eq!(
+            server.requests()[1].path,
+            "/api/discovery/radio?seed=a&page=2"
+        );
+        assert!(
+            app.player
+                .queue
+                .iter()
+                .map(|t| t.id.as_str())
+                .eq(["a", "g", "h", "i"])
+        );
+        assert!(app.player.local.station.is_none());
     }
 
     #[test]

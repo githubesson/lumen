@@ -241,7 +241,24 @@ fn receive(app: &mut App, message: &str, now: Instant) {
         Some("ended") => return stop(app, Some("The host ended the room.")),
         Some("unauthorized") => return stop(app, Some("Sign in again to listen together.")),
         Some("state") => {}
-        _ => return stop(app, Some("Room unavailable. Check the code or ask the host for a new one.")),
+        Some("unavailable") => {
+            let message = match app
+                .rooms
+                .session
+                .as_ref()
+                .map(|room| (room.role, room.state.secret.is_some()))
+            {
+                Some((Role::Host, true)) => {
+                    "Couldn’t reconnect to your room. Start a new room to keep listening together."
+                }
+                Some((Role::Host, false)) => {
+                    "Couldn’t start a room. End another room or try again later."
+                }
+                _ => "Room unavailable. Check the code or ask the host for a new one.",
+            };
+            return stop(app, Some(message));
+        }
+        _ => return stop(app, Some("Unexpected room response.")),
     }
     let Ok(state) = serde_json::from_value::<Snapshot>(data) else {
         return stop(app, Some("Unexpected room response."));
