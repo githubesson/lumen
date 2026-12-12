@@ -325,3 +325,44 @@ func TestLocalPauseCancelsInFlightDecoder(t *testing.T) {
 		t.Fatalf("interrupt recorded as a failure: %+v %v", s, err)
 	}
 }
+
+func TestPendingPausePreventsAnotherDecode(t *testing.T) {
+	pool, _ := analysisPool(t)
+	w := testWorker(pool)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := w.Control(ctx, "enable"); err != nil {
+		t.Fatal(err)
+	}
+	// Delay the pause write while the previously buffered wake is consumed.
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(context.Background())
+	if _, err := tx.Exec(ctx, "SELECT 1 FROM audio_analysis_job FOR UPDATE"); err != nil {
+		t.Fatal(err)
+	}
+	interrupted := make(chan struct{})
+	w.cancel = func() { close(interrupted) }
+	done := make(chan error, 1)
+	go func() { done <- w.Control(ctx, "pause") }()
+	select {
+	case <-interrupted:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	w.decode = func(context.Context, []string, string, int) (features, error) {
+		t.Error("started another decoder while pausing")
+		return features{}, errFileUnavailable
+	}
+	if id, _, err := w.step(ctx, uuid.Nil); err != nil || id != uuid.Nil {
+		t.Fatalf("step during pause: %s %v", id, err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}

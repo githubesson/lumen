@@ -34,6 +34,7 @@ type Worker struct {
 	wake   chan struct{}
 	mu     sync.Mutex
 	cancel context.CancelFunc // local in-flight decode, protected by mu
+	pauses int                // pending pause writes, protected by mu
 	decode func(context.Context, []string, string, int) (features, error)
 }
 
@@ -86,6 +87,7 @@ func (w *Worker) Control(ctx context.Context, action string) error {
 	case "pause":
 		// Also interrupt local FFmpeg, even with a one-connection pool.
 		w.mu.Lock()
+		w.pauses++
 		if w.cancel != nil {
 			w.cancel()
 		}
@@ -102,6 +104,11 @@ func (w *Worker) Control(ctx context.Context, action string) error {
 		return ErrUnavailable
 	}
 	tag, err := w.pool.Exec(ctx, sql, args...)
+	if action == "pause" {
+		w.mu.Lock()
+		w.pauses--
+		w.mu.Unlock()
+	}
 	if err != nil {
 		return err
 	}
@@ -161,8 +168,14 @@ func (w *Worker) step(ctx context.Context, after uuid.UUID) (uuid.UUID, time.Dur
 			return err
 		}
 
-		work, cancel := context.WithCancel(ctx)
 		w.mu.Lock()
+		// A buffered wake can start a step after cancellation but before
+		// the pause commits. Don't launch a replacement decoder in that gap.
+		if w.pauses > 0 {
+			w.mu.Unlock()
+			return nil
+		}
+		work, cancel := context.WithCancel(ctx)
 		w.cancel = cancel
 		w.mu.Unlock()
 		defer func() {
