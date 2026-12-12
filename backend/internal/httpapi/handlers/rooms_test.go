@@ -221,6 +221,35 @@ func TestRoomsLimitsAndHostSeat(t *testing.T) {
 	})
 }
 
+func TestRoomsKeepPublicTrackAcrossVisibilityRefresh(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		id := uuid.New()
+		lib := &roomCatalog{shared: id}
+		h := &Rooms{Library: lib}
+		host := roomPeer()
+		r := h.enter(uuid.New(), roomMessage{Type: "create"}, host)
+		// A slightly early heartbeat lands just before the 15-second
+		// expiry. A guest can join at any point between two updates.
+		const beat = 2995 * time.Millisecond
+		for i := range 20 {
+			if !h.update(t.Context(), r, host, roomPlayback{TrackID: id.String(), Playing: true}) {
+				t.Fatal("heartbeat rejected")
+			}
+			time.Sleep(beat / 2)
+			guest := roomPeer()
+			h.enter(uuid.New(), roomMessage{Type: "join", Code: r.code}, guest)
+			if got := h.snapshot(r, guest); got.TrackID != id.String() || !got.Playing {
+				t.Fatalf("heartbeat %d: interrupted public track: %+v", i, got)
+			}
+			h.exit(r, guest, true)
+			time.Sleep(beat - beat/2)
+		}
+		if lib.lookups < 2 || lib.lookups >= 20 {
+			t.Fatalf("expected periodic visibility checks, got %d", lib.lookups)
+		}
+	})
+}
+
 func TestRoomsCanonicalTrackAndVisibility(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		id := uuid.New()

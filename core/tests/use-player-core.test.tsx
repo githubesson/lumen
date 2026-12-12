@@ -1349,6 +1349,17 @@ describe("song radio continuation", () => {
     expect(ids(result.current.state.queue)).toEqual(["a", "b", "c", "d", "x", "y", "e"]);
   });
 
+  it("follows advancing pages past repeats and unavailable songs, then stops at a repeated cursor", async () => {
+    const { result } = await setup();
+    vi.mocked(api.getSongRadio)
+      .mockResolvedValueOnce({ ...page, tracks: [t("c"), { ...t("x"), unavailable: true }], next_page: 2 })
+      .mockResolvedValueOnce({ ...page, next_page: 2 });
+    await act(async () => { result.current.controls.play(t("a"), queue4(), options); });
+    expect(vi.mocked(api.getSongRadio).mock.calls.map(([seed, cursor]) => [seed, cursor]))
+      .toEqual([["a", 1], ["a", 2]]);
+    expect(ids(result.current.state.queue)).toEqual(["a", "b", "c", "d", "e"]);
+  });
+
   it("drops late pages after a new selection", async () => {
     const { result } = await setup();
     let finish!: (value: typeof page) => void;

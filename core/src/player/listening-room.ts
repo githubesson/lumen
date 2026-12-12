@@ -148,7 +148,9 @@ class Session {
       if (msg.type !== "state") {
         this.stop(msg.type === "ended" ? "The host ended the room."
           : msg.type === "unauthorized" ? "Sign in again to listen together."
-          : "Room unavailable. Check the code or ask the host for a new one.");
+          : this.view.role === "guest" ? "Room unavailable. Check the code or ask the host for a new one."
+          : this.secret ? "Couldn’t reconnect to your room. Start a new room to keep listening together."
+          : "Couldn’t start a room. End another room or try again later.");
         return;
       }
       this.receivedAt = Date.now();

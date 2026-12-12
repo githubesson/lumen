@@ -104,6 +104,28 @@ it("publishes host transport changes, withholds personal tracks and restores the
   expect(result.current.state.isPlaying).toBe(true);
 });
 
+it("gives hosts and guests different ways to recover from an unavailable room", async () => {
+  const { result } = await setup();
+  act(() => result.current.room.create());
+  const first = Socket.instances[0];
+  act(() => first.open());
+  act(() => first.receive({ secret: "private" }));
+  act(() => first.close());
+  act(() => vi.advanceTimersByTime(500));
+  const fail = () => {
+    const socket = Socket.instances.at(-1)!;
+    act(() => socket.open());
+    act(() => socket.receive({ type: "unavailable" }));
+    expect(result.current.room.status).toBe("idle");
+    return result.current.room.error;
+  };
+  expect(fail()).toContain("Start a new room");
+  act(() => result.current.room.create());
+  expect(fail()).toContain("try again later");
+  act(() => result.current.room.join("MUSIC234"));
+  expect(fail()).toContain("Check the code");
+});
+
 it("joins paused, follows host seeks and skips, and respects a local interruption until catch-up", async () => {
   const { result, events, adapter, getTrack } = await setup();
   act(() => result.current.room.join("music-234"));

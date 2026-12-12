@@ -450,7 +450,8 @@ export function usePlayerCore({
         setSourceQueue(updated.sourceQueue);
       }
       const next = page.next_page;
-      station.current = next && next > radio.nextPage && extra.length
+      // Even a page full of repeats or unavailable songs can lead to new music.
+      station.current = next && next > radio.nextPage
         ? { seed: radio.seed, nextPage: next } : undefined;
       setRadio(station.current);
     }).catch(() => {

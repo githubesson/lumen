@@ -80,6 +80,7 @@ const (
 	roomGrace         = 45 * time.Second
 	roomTimeout       = 8 * time.Second
 	roomVisibilityTTL = 15 * time.Second
+	roomRefreshAhead  = 6 * time.Second // two host heartbeats
 	maxOwnerRooms     = 3
 	maxRoomUpdates    = 20
 	maxListeners      = 64
@@ -249,7 +250,9 @@ func (h *Rooms) update(ctx context.Context, r *room, p *listener, playback roomP
 	if local == uuid.Nil {
 		p.checked, p.checkedUntil = uuid.Nil, time.Time{}
 	} else {
-		if p.checked != local || !time.Now().Before(p.checkedUntil) {
+		// Refresh before the hard expiry so a join between slightly early
+		// heartbeats cannot momentarily clear an actively playing track.
+		if p.checked != local || time.Until(p.checkedUntil) <= roomRefreshAhead {
 			call, done := context.WithTimeout(ctx, roomTimeout)
 			public, err := h.Library.TrackIsPublic(call, local)
 			done()
