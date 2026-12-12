@@ -48,7 +48,7 @@ function PinStatusCell({
         >
           {counts}
         </span>
-      ) : pin.enabled ? (
+      ) : pin.enabled && pin.root_exists ? (
         <span>Scheduled</span>
       ) : null}
     </div>

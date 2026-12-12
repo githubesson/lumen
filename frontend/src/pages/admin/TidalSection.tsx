@@ -56,32 +56,27 @@ const cardTitleStyle = {
   margin: 0,
 } as const;
 
-export function TidalSection({ roots }: { roots: MusicRoot[] | null }) {
-  const confirm = useConfirm();
-  const {
-    data: status,
-    error: loadError,
-    loading,
-    reload,
-  } = useApiResource<TidalStatus>(
+/** The login belongs to the Admin visit. Only the visible tab reads status. */
+export function useTidalAccounts(active: boolean) {
+  const status = useApiResource<TidalStatus>(
     () => api.tidalStatus(),
     "Failed to load TIDAL status.",
-    { cacheKey: "admin:tidal" },
+    { cacheKey: "admin:tidal", enabled: active },
   );
-  const {
-    flow,
-    starting,
-    unlinkingId,
-    error: actionError,
-    notice,
-    start,
-    reopen,
-    unlink,
-    clearError,
-  } = useTidalDeviceLogin<Window | null>({
+  const login = useTidalDeviceLogin<Window | null>({
     openVerification: (url, reservedWindow) => openExternal(url, reservedWindow),
-    onAccountsChanged: reload,
+    onAccountsChanged: status.reload,
   });
+  return { status, login };
+}
+
+export function TidalSection({ roots, tidal }: {
+  roots: MusicRoot[] | null;
+  tidal: ReturnType<typeof useTidalAccounts>;
+}) {
+  const confirm = useConfirm();
+  const { data: status, error: loadError, loading, reload } = tidal.status;
+  const { flow, starting, unlinkingId, error: actionError, notice, start, reopen, unlink, clearError } = tidal.login;
   const busy = starting || unlinkingId !== null;
   const canLink = canLinkTidalAccount(status, { starting, unlinkingId, flow });
   const errors = tidalStatusErrors(actionError ?? loadError, status);

@@ -3,6 +3,8 @@ import { Link, useSearchParams } from "react-router-dom";
 import { LibraryAdminSection } from "./AdminLibrary";
 import { InvitesAdminSection } from "./AdminInvites";
 import { UsersAdminSection } from "./AdminUsers";
+import { useTidalAccounts } from "./admin/TidalSection";
+import { useAdminRescan } from "./admin/useAdminRescan";
 
 const SECTIONS = [
   { id: "library", label: "Folders", icon: FolderOpen },
@@ -15,6 +17,10 @@ const SECTIONS = [
 export default function Admin() {
   const [params] = useSearchParams();
   const section = SECTIONS.find((s) => s.id === params.get("section"))?.id ?? "library";
+
+  // Keep the two long-running jobs alive while tab-local forms unmount.
+  const scan = useAdminRescan(section === "library");
+  const tidal = useTidalAccounts(section === "tidal");
 
   return (
     <div className="view admin-view">
@@ -36,7 +42,7 @@ export default function Admin() {
       ) : section === "invites" ? (
         <InvitesAdminSection />
       ) : (
-        <LibraryAdminSection key={section} section={section} />
+        <LibraryAdminSection key={section} section={section} scan={scan} tidal={tidal} />
       )}
     </div>
   );
