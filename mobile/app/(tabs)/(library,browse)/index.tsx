@@ -29,7 +29,9 @@ import { ResumeCard } from "../../../components/library/resume-card";
 import { AlbumTile, TrackTile } from "../../../components/library/shelf-tiles";
 import { WelcomeCard } from "../../../components/library/welcome-card";
 import { useFavoritesQuery } from "../../../context/favorites";
-import { usePlayTrack } from "../../../context/player";
+import { MixShelf, useDiscovery } from "../../../components/library/discovery";
+import { useIsOffline } from "../../../lib/offline-mode";
+import { useRoom, usePlayTrack } from "../../../context/player";
 import { subscribeAppActive } from "../../../lib/app-resume";
 import { qk } from "../../../lib/query-keys";
 import { QUERY_STALE_TIME } from "../../../lib/query-policy";
@@ -95,6 +97,9 @@ export default function HomeScreen() {
   const { me } = useAuth();
   const userId = me?.id;
   const play = usePlayTrack();
+  const room = useRoom();
+  const offline = useIsOffline();
+  const { data: discovery, refetch: refetchDiscovery, isError: discoveryFailed } = useDiscovery();
   // Greeting is fixed for the lifetime of the screen so the large title
   // doesn't flip mid-session while the user is looking at it.
   const [greeting] = useState(greetingForNow);
@@ -247,12 +252,13 @@ export default function HomeScreen() {
   const refetchAll = useCallback(
     () =>
       Promise.allSettled([
+        offline ? undefined : refetchDiscovery(),
         refetchRecent(),
         refetchFavorites(),
         refetchReplay(),
         refetchRediscover(),
       ]),
-    [refetchRecent, refetchFavorites, refetchReplay, refetchRediscover],
+    [refetchRecent, refetchFavorites, refetchReplay, refetchRediscover, offline, refetchDiscovery],
   );
   const { refreshing, onRefresh } = usePullToRefresh(refetchAll);
 
@@ -306,8 +312,30 @@ export default function HomeScreen() {
 
             {lastPlayed && <ResumeCard track={lastPlayed} onPress={onRecentPress} />}
 
+            {(!offline || room.role) && (
+              <Section
+                title="Made for you"
+                actionLabel={room.role ? "Return to room" : "Listen together"}
+                onAction={() => router.push("/(tabs)/room")}
+              >
+                {discovery ? (
+                  <MixShelf mixes={[...discovery.mixes, discovery.release_radar]} />
+                ) : discoveryFailed ? (
+                  <EmptyState
+                    style={{ paddingVertical: theme.space.sm }}
+                    message="Could not load your mixes."
+                    action={{ label: "Retry", onPress: () => void refetchDiscovery() }}
+                  />
+                ) : !offline ? <EmptyState loading style={{ paddingVertical: theme.space.sm }} /> : null}
+              </Section>
+            )}
+
             {recentShelf.length > 0 && (
-              <Section title="Recently played">
+              <Section
+                title="Recently played"
+                actionLabel={lastPlayed && !offline ? "Song radio" : undefined}
+                onAction={() => router.push({ pathname: "/(tabs)/radio/[id]", params: { id: lastPlayed.id } })}
+              >
                 <HorizontalShelf>
                   {recentShelf.map((t) => (
                     <TrackTile key={t.id} track={t} onPress={onRecentPress} />

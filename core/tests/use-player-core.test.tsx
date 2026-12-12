@@ -13,6 +13,7 @@ import {
 // use-player-core only touches the network through these; keep them silent.
 vi.mock("../src/api", () => ({
   api: {
+    getSongRadio: vi.fn(),
     updateNowPlaying: vi.fn(() => Promise.resolve()),
     recordPlay: vi.fn(() => Promise.resolve()),
     scrobbleTrack: vi.fn(() => Promise.resolve()),
@@ -1326,5 +1327,35 @@ describe("usePlayerCore playNext", () => {
     act(() => result.current.controls.next());
     act(() => result.current.controls.playNext([t("x")]));
     expect(result.current.controls.playNext).toBe(playNext);
+  });
+});
+
+describe("song radio continuation", () => {
+  const options = { radio: { seed: "a", nextPage: 1 } };
+  const page = { id: "radio", title: "Radio", subtitle: "", tracks: [t("c"), t("e"), t("e")] };
+
+  it("appends unseen songs as the queue runs low and keeps the current song", async () => {
+    const { result } = await setup();
+    vi.mocked(api.getSongRadio).mockResolvedValueOnce(page);
+    const queue = [...queue4(), t("x"), t("y")];
+    act(() => result.current.controls.play(queue[0], queue, options));
+    expect(api.getSongRadio).not.toHaveBeenCalled();
+    await act(async () => { result.current.controls.next(); });
+    expect(api.getSongRadio).toHaveBeenCalledWith("a", 1, expect.objectContaining({ signal: expect.anything() }));
+    expect(ids(result.current.state.queue)).toEqual(["a", "b", "c", "d", "x", "y", "e"]);
+    expect(result.current.state.current?.id).toBe("b");
+    act(() => result.current.controls.setShuffle(true));
+    act(() => result.current.controls.setShuffle(false));
+    expect(ids(result.current.state.queue)).toEqual(["a", "b", "c", "d", "x", "y", "e"]);
+  });
+
+  it("drops late pages after a new selection", async () => {
+    const { result } = await setup();
+    let finish!: (value: typeof page) => void;
+    vi.mocked(api.getSongRadio).mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    act(() => result.current.controls.play(t("a"), queue4(), options));
+    act(() => result.current.controls.play(t("z")));
+    await act(async () => { finish(page); });
+    expect(ids(result.current.state.queue)).toEqual(["z"]);
   });
 });

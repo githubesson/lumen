@@ -117,7 +117,7 @@ server {
                application/xml+rss application/atom+xml image/svg+xml;
 
     # Backend — API, streaming, cover art.
-    location = /api/activity/ws {
+    location ~ ^/api/(activity|rooms)/ws$ {
         proxy_pass http://music_library_backend;
         # proxy_set_header inheritance is all-or-nothing in nginx. Because
         # this location overrides Upgrade/Connection, repeat the common

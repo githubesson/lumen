@@ -21,6 +21,7 @@ import {
   withPlayNext,
   type PlaybackError,
   type PlaybackErrorDetails,
+  type PlayOptions,
   type PlayerControls,
   type PlayerState,
   type RepeatMode,
@@ -419,11 +420,52 @@ export function usePlayerCore({
     queueStateRef.current = { current, queue, sourceQueue, index, shuffle };
   }, [current, queue, sourceQueue, index, shuffle]);
 
+  // Keep the station with the queue, not its screen. A Play Next or shuffle
+  // can change either order during a fetch. Append to the latest orders, and
+  // discard late replies from a station the listener has already left.
+  const [radio, setRadio] = useState<PlayOptions["radio"]>();
+  const station = useRef<PlayOptions["radio"]>(undefined);
+  const low = queue.length - index <= 5;
+  useEffect(() => {
+    if (!radio || !low || !isPlaying) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    void api.getSongRadio(radio.seed, radio.nextPage, { signal }).then((page) => {
+      if (signal.aborted || station.current !== radio) return;
+      const latest = queueStateRef.current;
+      const seen = new Set(latest.queue.map((track) => track.id));
+      const extra = page.tracks.filter((track) => {
+        if (track.unavailable || seen.has(track.id)) return false;
+        seen.add(track.id);
+        return true;
+      });
+      if (extra.length) {
+        const updated = {
+          ...latest,
+          queue: latest.queue.concat(extra),
+          sourceQueue: latest.sourceQueue.concat(extra),
+        };
+        queueStateRef.current = updated;
+        setQueue(updated.queue);
+        setSourceQueue(updated.sourceQueue);
+      }
+      const next = page.next_page;
+      station.current = next && next > radio.nextPage && extra.length
+        ? { seed: radio.seed, nextPage: next } : undefined;
+      setRadio(station.current);
+    }).catch(() => {
+      // The buffered queue stays playable. A later advance retries this page.
+    });
+    return () => controller.abort();
+  }, [radio, low, isPlaying, index]);
+
   const play = useCallback<PlayerControls["play"]>(
     (track, q, options) => {
       if (!canStartTrack(track, isTrackPlayable)) return false;
       notePick();
       playNextRunRef.current = null;
+      station.current = options?.radio;
+      setRadio(options?.radio);
       const base = q && q.length ? q : [track];
       // Set here, with the queue, rather than through setShuffle: that
       // reorders the queue this render has, not the one starting now.
@@ -444,11 +486,16 @@ export function usePlayerCore({
         index: nextIndex,
         shuffle: shuffled,
       };
-      startTrack(track);
+      if (options?.paused) {
+        clearPlaybackError();
+        setIsPlaying(false);
+      } else {
+        startTrack(track);
+      }
       resetClockForTrackChange(track.id);
       playbackReportedRef.current = null;
     },
-    [isTrackPlayable, notePick, resetClockForTrackChange, shuffle, startTrack],
+    [clearPlaybackError, isTrackPlayable, notePick, resetClockForTrackChange, shuffle, startTrack],
   );
 
   const playRef = useRef(play);

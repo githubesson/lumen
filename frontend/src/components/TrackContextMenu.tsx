@@ -19,6 +19,7 @@ import {
   SquarePen as PencilSquareIcon,
   Play as PlayIcon,
   Plus as PlusIcon,
+  Radio as RadioIcon,
   Share2 as ShareIcon,
   Trash2 as TrashIcon,
 } from "lucide-react";
@@ -447,7 +448,7 @@ export default function TrackContextMenu({
   const showMove = !many && actions.moveToAlbum && !!onMoveToAlbum;
   const showDelete = !many && actions.deleteOwnUpload;
   const showRemove = !many && actions.adminRemove;
-  const showRows = !many && (actions.viewAlbum || !!onInfo);
+  const showRows = !many && (actions.play || actions.viewAlbum || !!onInfo);
 
   return createPortal(
     <div
@@ -553,6 +554,20 @@ export default function TrackContextMenu({
       {showRows && (
         <>
           <div className="ctx-sep" />
+          {actions.play && (
+            <button
+              type="button"
+              role="menuitem"
+              className="ctx-item"
+              onClick={() => {
+                onClose();
+                navigate(`/discover?seed=${encodeURIComponent(track.id)}`);
+              }}
+            >
+              <RadioIcon className="size-3.5" />
+              <span>Go to song radio</span>
+            </button>
+          )}
           {actions.viewAlbum && (
             <button
               type="button"

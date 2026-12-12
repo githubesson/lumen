@@ -248,6 +248,18 @@ test("admin library", async ({ page }, testInfo) => {
   await checkUI(page, testInfo);
 });
 
+test("admin audio analysis estimates a run before opting in", async ({ page }) => {
+  await go(page, "/admin");
+  const section = page.getByRole("region", { name: "Audio analysis" });
+  await expect(section.getByRole("status")).toContainText("Test up to 16 tracks");
+  await section.getByRole("button", { name: "Test sample" }).click();
+  await expect(section.getByRole("status")).toContainText("1 hr 53 min");
+  await section.getByRole("button", { name: "Enable analysis" }).click();
+  await expect(section.getByRole("status")).toContainText("1 hr 53 min left");
+  await section.getByRole("button", { name: "Pause analysis" }).click();
+  await expect(section.getByRole("button", { name: "Resume analysis" })).toBeVisible();
+});
+
 test("admin TIDAL", async ({ page }, testInfo) => {
   await go(page, "/admin?section=tidal");
   await ready(page, page.getByText("proxy online"));

@@ -1,6 +1,6 @@
 # Playback WebSocket protocol
 
-Lumen uses one authenticated endpoint and one additive protocol:
+Playback across one account’s devices uses the following endpoint. For shared playback across accounts, see [Listening rooms](listening-rooms.md).
 
 ```text
 GET /api/activity/ws?device_id=<stable-device-id>

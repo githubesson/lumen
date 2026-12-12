@@ -12,7 +12,7 @@ import TrackCheckbox from "./TrackCheckbox";
 /** The three animated "now playing" bars. */
 export function PlayingBars({ className }: { className?: string }) {
   return (
-    <span className={clsx("playing-bars", className)} aria-label="now playing">
+    <span className={clsx("playing-bars", className)} role="img" aria-label="now playing">
       <span />
       <span />
       <span />

@@ -54,6 +54,7 @@ make more keys or change its owner's password:
 - `POST /api/auth/logout`
 - `GET /api/activity/ws` (the playback socket; see
   [playback-websocket.md](playback-websocket.md))
+- `GET /api/rooms/ws` ([listening rooms](listening-rooms.md))
 
 An admin's key can do everything else an admin can, including inviting new
 admins and disabling or deleting accounts. Someone holding a leaked admin key

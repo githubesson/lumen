@@ -54,6 +54,19 @@ export function errorMessage(err: unknown, fallback: string): string {
   return err instanceof ApiError && err.message ? err.message : fallback;
 }
 
+export type AnalysisAction = "sample" | "enable" | "pause" | "retry";
+
+export interface AnalysisStatus {
+  ffmpeg: boolean;
+  mode: "off" | "sample" | "running" | "paused";
+  total: number;
+  completed: number;
+  failed: number;
+  sample_limit: number;
+  sample_left: number;
+  estimate_seconds: number;
+}
+
 export type TrackSource = "local" | "tidal";
 export type SearchType = "all" | "track" | "album" | "artist";
 export const SEARCH_TYPE_OPTIONS: { value: SearchType; label: string }[] = [
@@ -134,6 +147,14 @@ export const api = {
     }),
   deleteApiKey: (id: string) =>
     requestVoid(`/api/auth/api-keys/${pathID(id)}`, { method: "DELETE" }),
+
+  analysisStatus: (options: RequestOptions = {}) =>
+    request<AnalysisStatus>("/api/admin/analysis", options),
+  controlAnalysis: (action: AnalysisAction) =>
+    request<AnalysisStatus>("/api/admin/analysis", {
+      method: "POST",
+      body: JSON.stringify({ action }),
+    }),
 
   listAdminUsers: (options: RequestOptions = {}) =>
     request<AdminUser[]>("/api/admin/users", options),
@@ -485,6 +506,13 @@ export const api = {
       if (page.length < limit) return tracks;
     }
   },
+  getDiscovery: (options: RequestOptions = {}) =>
+    request<DiscoveryHome>("/api/discovery", options),
+  checkReleases: (options: RequestOptions = {}) =>
+    request<ReleaseCheck>("/api/discovery/releases", options),
+  getSongRadio: (seed: string, page = 0, options: RequestOptions = {}) =>
+    request<DiscoveryMix>(`/api/discovery/radio?seed=${encodeURIComponent(seed)}&page=${page}`, options),
+
   listRecent: (limit = 100, options: RequestOptions = {}) =>
     request<TrackListItem[]>(`/api/recent?limit=${limit}`, options),
 
@@ -690,6 +718,24 @@ export const api = {
       options,
     ),
 };
+
+export interface DiscoveryMix {
+  id: string;
+  title: string;
+  subtitle: string;
+  tracks: TrackListItem[];
+  next_page?: number;
+}
+
+export interface ReleaseCheck {
+  tracks: TrackListItem[];
+  warnings: string[];
+}
+
+export interface DiscoveryHome {
+  mixes: DiscoveryMix[];
+  release_radar: DiscoveryMix;
+}
 
 export interface TrackListItem {
   id: string;

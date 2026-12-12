@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { useLocalDay } from "../src/replay/use-local-day";
+import { useLocalDay, useUtcDay } from "../src/replay/use-local-day";
 
 afterEach(() => {
   vi.useRealTimers();
@@ -46,4 +46,15 @@ describe("useLocalDay", () => {
     unmount();
     expect(unsubscribe).toHaveBeenCalledTimes(1);
   });
+});
+
+it("rolls discovery over at midnight UTC", () => {
+  vi.useFakeTimers({
+    now: new Date("2026-12-31T23:59:59Z"),
+    toFake: ["setTimeout", "clearTimeout", "Date"],
+  });
+  const { result } = renderHook(() => useUtcDay());
+  expect(result.current).toBe("2026-12-31");
+  act(() => { vi.advanceTimersByTime(2100); });
+  expect(result.current).toBe("2027-01-01");
 });

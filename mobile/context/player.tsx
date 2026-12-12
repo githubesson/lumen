@@ -28,6 +28,7 @@ import {
   type TrackListItem,
   type TimeState,
 } from "@music-library/core";
+import { useListeningRoom, type ListeningRoom } from "@music-library/core/player/listening-room";
 import { useExpoAudioAdapter } from "../adapters/expo-audio-adapter";
 import { asyncStorageAdapter } from "../adapters/async-storage-adapter";
 import { LOCAL_DEVICE_NAME } from "../lib/device-name";
@@ -97,6 +98,7 @@ const [PlayerPlaybackCtx, usePlayerPlaybackCtx] =
   createRequiredContext<PlayerPlaybackState>("usePlayerPlayback");
 const [PlayerVolumeCtx, usePlayerVolumeCtx] =
   createRequiredContext<PlayerVolumeState>("usePlayerVolume");
+const [RoomCtx, useRoomCtx] = createRequiredContext<ListeningRoom>("useRoom");
 const [RemotePlaybackCtx, useRemotePlaybackCtx] =
   createRequiredContext<RemotePlaybackContextValue>("useRemotePlayback");
 
@@ -111,6 +113,7 @@ export const usePlayerQueue = usePlayerQueueCtx;
 export const usePlayerPlayback = usePlayerPlaybackCtx;
 export const usePlayerVolume = usePlayerVolumeCtx;
 export const useRemotePlayback = useRemotePlaybackCtx;
+export const useRoom = useRoomCtx;
 
 /** Why `track` stopped playing, if it's the current track and failed. */
 export function usePlaybackErrorMessage(track: TrackListItem | null): string | null {
@@ -232,6 +235,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   });
   const { targetDevice } = remote;
   const remoteTarget = targetDevice != null;
+  const room = useListeningRoom({ state, controls, adapter, enabled: !remoteTarget });
   useEffect(() => {
     playingRemotely = remoteTarget;
     return () => {
@@ -373,7 +377,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
                       <PlayerControlsCtx.Provider value={routedControls}>
                         <PlayerTimeCtx.Provider value={displayedTime}>
                           <PlayerErrorCtx.Provider value={displayedState.playbackError}>
-                            {children}
+                            <RoomCtx.Provider value={room}>{children}</RoomCtx.Provider>
                           </PlayerErrorCtx.Provider>
                         </PlayerTimeCtx.Provider>
                       </PlayerControlsCtx.Provider>

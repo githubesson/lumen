@@ -17,6 +17,7 @@ const Welcome = lazy(() => import("./pages/Welcome"));
 const loadHome = () => import("./pages/Home");
 const Home = lazy(loadHome);
 const Library = lazy(() => import("./pages/Library"));
+const Discover = lazy(() => import("./pages/Discover"));
 const Favorites = lazy(() => import("./pages/Favorites"));
 const Recent = lazy(() => import("./pages/Recent"));
 const Replay = lazy(() => import("./pages/Replay"));
@@ -112,6 +113,7 @@ export default function App() {
           />
           <Route path="/reset-password" element={<ForceReset />} />
           <Route path="/library" element={<Suspense fallback={<PageFallback />}><Library /></Suspense>} />
+          <Route path="/discover" element={<Suspense fallback={<PageFallback />}><Discover /></Suspense>} />
           <Route path="/favorites" element={<Suspense fallback={<PageFallback />}><Favorites /></Suspense>} />
           <Route path="/recent" element={<Suspense fallback={<PageFallback />}><Recent /></Suspense>} />
           <Route path="/replay" element={<Suspense fallback={<PageFallback />}><Replay /></Suspense>} />

@@ -1,0 +1,334 @@
+package handlers
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/base32"
+	"net/http"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/coder/websocket/wsjson"
+	"github.com/google/uuid"
+
+	"github.com/githubesson/lumen/internal/httpapi/middleware"
+	"github.com/githubesson/lumen/internal/safego"
+	"github.com/githubesson/lumen/internal/trackref"
+)
+
+// Rooms are short-lived sessions on a single server. Only a track reference
+// crosses accounts. Each listener fetches metadata and audio as themselves.
+type Rooms struct {
+	Library interface {
+		TrackIsPublic(context.Context, uuid.UUID) (bool, error)
+	}
+	Sessions   playbackSessionStore
+	Background context.Context
+
+	mu    sync.Mutex
+	rooms map[string]*room
+}
+
+type room struct {
+	code    string
+	owner   uuid.UUID
+	secret  string
+	host    *listener
+	members map[*listener]struct{}
+	last    roomPlayback
+	at      time.Time
+	expiry  *time.Timer
+}
+
+// A slow listener only needs the latest snapshot. Never block another
+// member on a network write or accumulate a backlog of obsolete seeks.
+type listener struct {
+	changed chan struct{}
+
+	// Only the socket's reader accesses the visibility cache.
+	checked uuid.UUID
+	public  bool
+}
+
+type roomPlayback struct {
+	TrackID  string  `json:"trackId"`
+	Position float64 `json:"position"`
+	Playing  bool    `json:"playing"`
+}
+
+type roomMessage struct {
+	Type   string `json:"type"`
+	Code   string `json:"code,omitempty"`
+	Secret string `json:"secret,omitempty"`
+	roomPlayback
+}
+
+type roomSnapshot struct {
+	Type       string `json:"type"`
+	Code       string `json:"code"`
+	Secret     string `json:"secret,omitempty"`
+	HostOnline bool   `json:"hostOnline"`
+	Count      int    `json:"count"`
+	roomPlayback
+}
+
+const (
+	roomGrace    = 45 * time.Second
+	roomTimeout  = 8 * time.Second
+	maxListeners = 64
+	maxRooms     = 1024
+)
+
+func (r *room) notify() {
+	for p := range r.members {
+		select {
+		case p.changed <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// An 8-character invite is enough to join. Reclaiming the host socket also
+// requires its unshared random capability and the original signed-in account.
+func (h *Rooms) enter(user uuid.UUID, msg roomMessage, p *listener) *room {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	r := h.rooms[msg.Code]
+	switch msg.Type {
+	case "create":
+		if len(h.rooms) >= maxRooms {
+			return nil
+		}
+		if h.rooms == nil {
+			h.rooms = make(map[string]*room)
+		}
+		var entropy [5]byte
+		rand.Read(entropy[:])
+		code := base32.StdEncoding.EncodeToString(entropy[:])
+		if h.rooms[code] != nil {
+			return nil
+		}
+		r = &room{
+			code: code, owner: user, secret: rand.Text(), host: p,
+			members: make(map[*listener]struct{}),
+		}
+		h.rooms[code] = r
+	case "restore":
+		if r == nil || r.owner != user || r.secret != msg.Secret {
+			return nil
+		}
+		if r.expiry != nil {
+			r.expiry.Stop()
+			r.expiry = nil
+		}
+		// The old TCP connection might still be half-open.
+		if r.host != nil {
+			delete(r.members, r.host)
+			close(r.host.changed)
+		}
+		r.host = p
+	case "join":
+		if r == nil || len(r.members) >= maxListeners {
+			return nil
+		}
+	default:
+		return nil
+	}
+	r.members[p] = struct{}{}
+	r.notify()
+	return r
+}
+
+func (h *Rooms) end(r *room) {
+	delete(h.rooms, r.code)
+	for p := range r.members {
+		close(p.changed)
+	}
+	clear(r.members)
+}
+
+func (h *Rooms) exit(r *room, p *listener, explicit bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if _, ok := r.members[p]; !ok {
+		return
+	}
+	delete(r.members, p)
+	if r.host == p {
+		if explicit {
+			h.end(r)
+			return
+		}
+		r.host = nil
+		r.last.Playing = false
+		// A temporary outage pauses guests. End an abandoned room even
+		// when there are no other connections to drive cleanup.
+		var expiry *time.Timer
+		expiry = time.AfterFunc(roomGrace, func() {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			if h.rooms[r.code] == r && r.host == nil && r.expiry == expiry {
+				h.end(r)
+			}
+		})
+		r.expiry = expiry
+	}
+	r.notify()
+}
+
+func (h *Rooms) update(ctx context.Context, r *room, p *listener, playback roomPlayback) bool {
+	if playback.Position < 0 || playback.Position > 7*24*60*60 || len(playback.TrackID) > 80 {
+		return false
+	}
+	if playback.TrackID != "" {
+		ref, err := trackref.Parse(playback.TrackID)
+		if err != nil {
+			return false
+		}
+		if ref.Source == trackref.SourceTIDAL {
+			if _, err := strconv.ParseUint(ref.ID, 10, 64); err != nil {
+				return false
+			}
+		} else {
+			// A playlist entry can omit the personal-upload flag. Check
+			// before publishing even its ID. Never hold the room lock
+			// during a query or repeat a lookup on every heartbeat.
+			if p.checked != ref.LocalID {
+				call, done := context.WithTimeout(ctx, roomTimeout)
+				public, err := h.Library.TrackIsPublic(call, ref.LocalID)
+				done()
+				if err != nil {
+					return false
+				}
+				p.checked, p.public = ref.LocalID, public
+			}
+			if !p.public {
+				playback = roomPlayback{}
+			}
+		}
+	} else {
+		playback = roomPlayback{}
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if r.host != p || h.rooms[r.code] != r {
+		return false
+	}
+	r.last, r.at = playback, time.Now()
+	r.notify()
+	return true
+}
+
+func (h *Rooms) snapshot(r *room, p *listener) roomSnapshot {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if _, ok := r.members[p]; !ok {
+		return roomSnapshot{Type: "ended"}
+	}
+	out := roomSnapshot{
+		Type: "state", Code: r.code, Count: len(r.members), HostOnline: r.host != nil,
+		roomPlayback: r.last,
+	}
+	if p == r.host {
+		out.Secret = r.secret
+	}
+	if out.Playing {
+		out.Position += time.Since(r.at).Seconds()
+	}
+	return out
+}
+
+func (h *Rooms) Socket(w http.ResponseWriter, req *http.Request) {
+	u, ok := requireUser(w, req)
+	if !ok {
+		return
+	}
+	token, ok := middleware.SessionTokenFromContext(req.Context())
+	if !ok {
+		http.Error(w, "session required", http.StatusUnauthorized)
+		return
+	}
+	c, err := websocket.Accept(w, req, nil)
+	if err != nil {
+		return
+	}
+	defer c.CloseNow()
+	c.SetReadLimit(1024)
+	bg := h.Background
+	if bg == nil {
+		bg = context.Background()
+	}
+	ctx, cancel := context.WithCancel(bg)
+	defer cancel()
+	write := func(msg roomSnapshot) error {
+		call, done := context.WithTimeout(ctx, roomTimeout)
+		defer done()
+		return wsjson.Write(call, c, msg)
+	}
+	var hello roomMessage
+	start, done := context.WithTimeout(ctx, roomTimeout)
+	err = wsjson.Read(start, c, &hello)
+	done()
+	if err != nil {
+		return
+	}
+	p := &listener{changed: make(chan struct{}, 1)}
+	r := h.enter(u.ID, hello, p)
+	if r == nil {
+		_ = write(roomSnapshot{Type: "unavailable"})
+		return
+	}
+	defer h.exit(r, p, false)
+
+	// A reader must run alongside Ping to process the peer's pong.
+	safego.Go("listening room reader", func() {
+		defer cancel()
+		window, n := time.Now(), 0
+		for {
+			var msg roomMessage
+			if wsjson.Read(ctx, c, &msg) != nil {
+				return
+			}
+			if msg.Type == "leave" {
+				h.exit(r, p, true)
+				return
+			}
+			if time.Since(window) >= time.Second {
+				window, n = time.Now(), 0
+			}
+			n++
+			if n > 20 || hello.Type == "join" || msg.Type != "update" || !h.update(ctx, r, p, msg.roomPlayback) {
+				return
+			}
+		}
+	})
+	ticker := time.NewTicker(playbackSocketPingInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-p.changed:
+			msg := h.snapshot(r, p)
+			if write(msg) != nil || msg.Type == "ended" {
+				return
+			}
+		case <-ticker.C:
+			call, done := context.WithTimeout(ctx, roomTimeout)
+			_, current, err := h.Sessions.LookupUser(call, token)
+			done()
+			if err != nil || current == nil || current.ID != u.ID || current.Disabled || current.MustResetPassword {
+				_ = write(roomSnapshot{Type: "unauthorized"})
+				return
+			}
+			ping, done := context.WithTimeout(ctx, roomTimeout)
+			err = c.Ping(ping)
+			done()
+			if err != nil {
+				return
+			}
+		}
+	}
+}

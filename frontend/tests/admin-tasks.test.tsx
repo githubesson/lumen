@@ -34,6 +34,10 @@ function tab(name: string) {
 }
 
 beforeEach(() => {
+  vi.spyOn(api, "analysisStatus").mockResolvedValue({
+    ffmpeg: true, mode: "off", total: 100, completed: 0, failed: 0,
+    sample_limit: 16, sample_left: 0, estimate_seconds: 0,
+  });
   vi.spyOn(api, "listMusicRoots").mockResolvedValue([]);
   vi.spyOn(api, "musicRootUsage").mockResolvedValue({ roots: [], measured_at: "" });
   vi.spyOn(api, "listIngestErrors").mockResolvedValue({ errors: [], total: 0 });

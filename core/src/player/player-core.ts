@@ -44,6 +44,10 @@ export interface PlayerState {
 
 /** How `play` starts its queue. */
 export interface PlayOptions {
+  /** Load a local selection silently, e.g. when joining a paused listening room. */
+  paused?: boolean;
+  /** Continue a song radio station as its queue runs low. */
+  radio?: { seed: string; nextPage: number };
   /**
    * Set shuffle mode with this start. On shuffles the new queue with the
    * started track first and keeps the list's order for when shuffle goes off.
