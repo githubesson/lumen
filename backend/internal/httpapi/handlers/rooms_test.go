@@ -275,7 +275,14 @@ func TestRoomsCanonicalTrackAndVisibility(t *testing.T) {
 			t.Fatalf("repeated visibility lookup on heartbeat: %d calls", lib.lookups)
 		}
 		lib.shared = uuid.Nil
+		<-guest.changed // consume the last heartbeat
 		time.Sleep(roomVisibilityTTL - 3*time.Second)
+		synctest.Wait()
+		select {
+		case <-guest.changed:
+		default:
+			t.Fatal("idle host left existing guests playing after the visibility check expired")
+		}
 		if got := h.snapshot(r, guest).roomPlayback; got != (roomPlayback{}) {
 			t.Fatalf("expired visibility still sent to listeners: %+v", got)
 		}
@@ -289,6 +296,13 @@ func TestRoomsCanonicalTrackAndVisibility(t *testing.T) {
 		lib.shared = id
 		check("", "")
 		check(id.String(), id.String())
+		check("tidal:321", "tidal:321")
+		<-guest.changed
+		time.Sleep(roomVisibilityTTL)
+		synctest.Wait()
+		if got := h.snapshot(r, guest); got.TrackID != "tidal:321" || len(guest.changed) != 0 {
+			t.Fatalf("old visibility timer interrupted a later track: %+v", got)
+		}
 		for _, invalid := range []string{"tidal:foo", "tidal:0", uuid.Nil.String()} {
 			if h.update(t.Context(), r, host, roomPlayback{TrackID: invalid}) {
 				t.Fatalf("accepted invalid track %q", invalid)
@@ -309,8 +323,10 @@ func TestRoomsSocketCutoff(t *testing.T) {
 			sessions := &activitySocketSessions{cookieName: "session", user: &models.User{ID: uuid.New()}}
 			h := &Rooms{Sessions: revokedRoomSessions{}, Background: t.Context()}
 			ticks := make(chan time.Time, 1)
+			// Keep every update in the same rate window even on slow runners.
+			now := func() time.Time { return time.Unix(1, 0) }
 			handler := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-				h.socket(w, req, ticks)
+				h.socket(w, req, ticks, now)
 			})
 			server := httptest.NewServer(middleware.Authenticate(sessions)(middleware.RequireUser(handler)))
 			defer server.Close()

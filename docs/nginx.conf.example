@@ -40,6 +40,12 @@ upstream music_library_frontend {
     keepalive 32;
 }
 
+# Preserve a non-default browser port for the WebSocket Origin check.
+map $http_host $lumen_ws_authority {
+    default $http_host;
+    ""      $host;
+}
+
 map $http_upgrade $connection_upgrade {
     default upgrade;
     ''      close;
@@ -123,8 +129,8 @@ server {
         # this location overrides Upgrade/Connection, repeat the common
         # forwarding headers as well or Host becomes the upstream name and
         # the backend's WebSocket Origin check rejects the handshake.
-        proxy_set_header Host              $host;
-        proxy_set_header X-Forwarded-Host  $host;
+        proxy_set_header Host              $lumen_ws_authority;
+        proxy_set_header X-Forwarded-Host  $lumen_ws_authority;
         proxy_set_header X-Real-IP         $remote_addr;
         proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;

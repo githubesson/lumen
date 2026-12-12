@@ -32,15 +32,16 @@ type Rooms struct {
 }
 
 type room struct {
-	code         string
-	owner        uuid.UUID
-	secret       string
-	host         *listener
-	members      map[*listener]struct{}
-	last         roomPlayback
-	at           time.Time
-	visibleUntil time.Time
-	expiry       *time.Timer
+	code            string
+	owner           uuid.UUID
+	secret          string
+	host            *listener
+	members         map[*listener]struct{}
+	last            roomPlayback
+	at              time.Time
+	visibleUntil    time.Time
+	visibilityTimer *time.Timer
+	expiry          *time.Timer
 }
 
 // A slow listener only needs the latest snapshot. Never block another
@@ -167,6 +168,9 @@ func (h *Rooms) enter(user uuid.UUID, msg roomMessage, p *listener) *room {
 
 func (h *Rooms) end(r *room) {
 	delete(h.rooms, r.code)
+	if r.visibilityTimer != nil {
+		r.visibilityTimer.Stop()
+	}
 	for p := range r.members {
 		close(p.changed)
 	}
@@ -215,6 +219,33 @@ func (r *room) playbackNow() roomPlayback {
 		v.Position += now.Sub(r.at).Seconds()
 	}
 	return v
+}
+
+// Caller holds the room lock. If the host stays connected but stops
+// publishing, guests must still stop when the last visibility check expires.
+func (h *Rooms) setVisibilityDeadline(r *room, until time.Time) {
+	if until.Equal(r.visibleUntil) {
+		return
+	}
+	if r.visibilityTimer != nil {
+		r.visibilityTimer.Stop()
+		r.visibilityTimer = nil
+	}
+	r.visibleUntil = until
+	if until.IsZero() {
+		return
+	}
+	r.visibilityTimer = time.AfterFunc(time.Until(until), func() {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if h.rooms[r.code] != r || !r.visibleUntil.Equal(until) {
+			return
+		}
+		r.visibilityTimer = nil
+		r.visibleUntil = time.Time{}
+		r.last = roomPlayback{}
+		r.notify()
+	})
 }
 
 func (h *Rooms) update(ctx context.Context, r *room, p *listener, playback roomPlayback) bool {
@@ -270,7 +301,12 @@ func (h *Rooms) update(ctx context.Context, r *room, p *listener, playback roomP
 	if r.host != p || h.rooms[r.code] != r {
 		return false
 	}
-	r.last, r.at, r.visibleUntil = playback, time.Now(), p.checkedUntil
+	r.last, r.at = playback, time.Now()
+	var until time.Time
+	if playback.TrackID != "" {
+		until = p.checkedUntil
+	}
+	h.setVisibilityDeadline(r, until)
 	r.notify()
 	return true
 }
@@ -294,10 +330,10 @@ func (h *Rooms) snapshot(r *room, p *listener) roomSnapshot {
 func (h *Rooms) Socket(w http.ResponseWriter, req *http.Request) {
 	ticker := time.NewTicker(playbackSocketPingInterval)
 	defer ticker.Stop()
-	h.socket(w, req, ticker.C)
+	h.socket(w, req, ticker.C, time.Now)
 }
 
-func (h *Rooms) socket(w http.ResponseWriter, req *http.Request, ticks <-chan time.Time) {
+func (h *Rooms) socket(w http.ResponseWriter, req *http.Request, ticks <-chan time.Time, now func() time.Time) {
 	u, ok := requireUser(w, req)
 	if !ok {
 		return
@@ -342,7 +378,7 @@ func (h *Rooms) socket(w http.ResponseWriter, req *http.Request, ticks <-chan ti
 	// A reader must run alongside Ping to process the peer's pong.
 	safego.Go("listening room reader", func() {
 		defer cancel()
-		window, n := time.Now(), 0
+		window, n := now(), 0
 		for {
 			var msg roomMessage
 			if wsjson.Read(ctx, c, &msg) != nil {
@@ -352,8 +388,8 @@ func (h *Rooms) socket(w http.ResponseWriter, req *http.Request, ticks <-chan ti
 				h.exit(r, p, true)
 				return
 			}
-			if time.Since(window) >= time.Second {
-				window, n = time.Now(), 0
+			if at := now(); at.Sub(window) >= time.Second {
+				window, n = at, 0
 			}
 			n++
 			if n > maxRoomUpdates || hello.Type == "join" || msg.Type != "update" || !h.update(ctx, r, p, msg.roomPlayback) {
