@@ -467,7 +467,9 @@ pub fn execute(msg: &Value, local: &mut LocalPlayer, queue_revision: Option<&str
                 let track = command_track(&args["track"], "track")?;
                 let queue = args["queue"].as_array().ok_or("queue must be an array")?;
                 let queue = queue.iter().enumerate().map(|(i, t)| command_track(t, &format!("queue[{i}]"))).collect::<Result<Vec<_>, _>>()?;
-                if !can_start_track(&track) || !local.play(&track, &queue, PlayOptions::default()) {
+                let radio = args.get("radio").map(super::local::radio::Continuation::from_command).transpose()?;
+                let options = PlayOptions { shuffle: radio.as_ref().map(|_| false), radio };
+                if !can_start_track(&track) || !local.play(&track, &queue, options) {
                     return Err("track is not available for local playback".into());
                 }
             }

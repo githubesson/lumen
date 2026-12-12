@@ -8,6 +8,25 @@ use crate::api::{TrackListItem, discovery};
 use crate::app::App;
 use crate::player::{PlayOptions, Player, core::can_start_track};
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Continuation {
+    seed: String,
+    next_page: u32,
+}
+
+impl Continuation {
+    pub(in crate::player) fn from_command(value: &serde_json::Value) -> Result<Self, String> {
+        serde_json::from_value::<Self>(value.clone())
+            .ok()
+            .filter(|r| !r.seed.trim().is_empty() && r.seed.len() <= 500 && (1..=i32::MAX as u32).contains(&r.next_page))
+            .ok_or_else(|| "invalid radio continuation".into())
+    }
+
+    pub(super) fn start(self, start: u64) -> Station {
+        Station { seed: self.seed, start, next: self.next_page, pending: false, failed_at: None }
+    }
+}
+
 pub(super) struct Station {
     seed: String,
     /// Queue revision at the start, even if shuffle later changes the order.
@@ -19,19 +38,8 @@ pub(super) struct Station {
 
 impl Player {
     pub fn play_radio(&mut self, track: &TrackListItem, tracks: Rc<Vec<TrackListItem>>, seed: &str, next_page: Option<u32>) -> bool {
-        if !self.play(track, tracks, PlayOptions { shuffle: Some(false) }) {
-            return false;
-        }
-        if !self.controlling() {
-            self.local.station = next_page.filter(|n| *n > 0).map(|next| Station {
-                seed: seed.to_owned(),
-                start: self.local.queue_rev,
-                next,
-                pending: false,
-                failed_at: None,
-            });
-        }
-        true
+        let radio = next_page.filter(|n| *n > 0).map(|next_page| Continuation { seed: seed.to_owned(), next_page });
+        self.play(track, tracks, PlayOptions { shuffle: Some(false), radio })
     }
 }
 
@@ -98,6 +106,31 @@ mod tests {
             {"id":"g","title":"New"},{"id":"g","title":"Twice"},{"id":"h","title":"More"}
         ]}"#,
         )
+    }
+
+    #[test]
+    fn remote_start_continues_the_original_seed_from_a_different_row() {
+        use crate::player::{activity, remote};
+        use serde_json::json;
+
+        let server = MockServer::start(vec![page()]);
+        let mut app = App::for_tests(Some(server.client()));
+        let local = &mut app.player.local;
+        local.set_shuffle(true);
+        let tracks = [track("a"), track("b")];
+        let radio = Continuation { seed: "tidal:9".into(), next_page: 2 };
+        let args = remote::play_track_args(&tracks[1], &tracks, &PlayOptions { shuffle: Some(false), radio: Some(radio) });
+        assert_eq!(args["radio"], json!({ "seed": "tidal:9", "next_page": 2 }));
+        let mut cmd = json!({ "action": "play_track", "args": args });
+        assert_eq!(activity::execute(&cmd, local, None).0, "applied");
+        assert!(!local.shuffle());
+        assert_eq!(local.current().unwrap().id, "b");
+        cmd["args"]["radio"]["next_page"] = json!(0);
+        assert_eq!(activity::execute(&cmd, local, None).0, "rejected");
+        poll(&mut app);
+        Net::drain(&mut app);
+        assert_eq!(server.requests()[0].path, "/api/discovery/radio?seed=tidal%3A9&page=2");
+        assert_eq!(app.player.queue.len(), 4);
     }
 
     #[test]

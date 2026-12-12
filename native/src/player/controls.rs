@@ -20,7 +20,7 @@ impl Player {
         }
         let ok = if self.controlling() {
             // Shuffle the whole list before limiting it to the device's window.
-            let args = remote::play_track_args(track, &queue, options.shuffle == Some(true));
+            let args = remote::play_track_args(track, &queue, &options);
             let id = self.command("play_track", args);
             if let (Some(id), Some(shuffle)) = (id, options.shuffle) {
                 self.remote.follow_ups.insert(id, ("set_shuffle".into(), json!({ "shuffle": shuffle })));
@@ -77,7 +77,7 @@ impl Player {
     /// `startShuffledListPlayback`: pick a random track and enable shuffle
     /// only when playback is accepted.
     pub fn start_shuffled_list(&mut self, tracks: &[TrackListItem]) -> bool {
-        self.start_playable(playable_tracks(tracks).into(), true, PlayOptions { shuffle: Some(true) })
+        self.start_playable(playable_tracks(tracks).into(), true, PlayOptions { shuffle: Some(true), ..Default::default() })
     }
 
     pub fn toggle_play(&mut self) {

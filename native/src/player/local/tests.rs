@@ -188,7 +188,7 @@ fn unplayable_tracks_are_skipped() {
 fn shuffle_pins_the_current_track_and_turning_it_off_restores_the_list() {
     let mut r = rig();
     let tracks = list(&["a", "b", "c", "d", "e"]);
-    r.p.play(&tracks[2], &tracks, PlayOptions { shuffle: Some(true) });
+    r.p.play(&tracks[2], &tracks, PlayOptions { shuffle: Some(true), ..Default::default() });
     assert!(r.p.shuffle());
     assert_eq!(r.p.index(), 0);
     assert_eq!(queue_ids(&r.p)[0], "c");

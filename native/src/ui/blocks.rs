@@ -381,7 +381,7 @@ pub fn shuffle_list_button(t: &Theme, key: &str, source: Source, disabled: bool)
     shuffle_button(t, key, disabled)
         .on_press(move |app: &mut App| {
             let tracks = crate::player::playable_tracks(source(app));
-            app.player.start_playable(tracks.into(), true, crate::player::PlayOptions { shuffle: Some(true) });
+            app.player.start_playable(tracks.into(), true, crate::player::PlayOptions { shuffle: Some(true), ..Default::default() });
         })
 }
 

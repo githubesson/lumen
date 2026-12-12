@@ -12,6 +12,7 @@ use crate::format::display_text;
 
 use super::core::{Repeat, clamp_volume, extrapolate_position, quantize_time};
 use super::queue_sync::QueueSnapshot;
+use super::PlayOptions;
 
 /// `PlaybackDevice`: a device in the playback session.
 #[derive(Clone, Debug, PartialEq)]
@@ -233,17 +234,21 @@ pub fn remote_queue(device: &PlaybackDevice) -> (Vec<TrackListItem>, usize) {
 }
 
 /// The args of `play_track` (`useRoutedPlayerControls.play`).
-pub fn play_track_args(track: &TrackListItem, queue: &[TrackListItem], shuffle: bool) -> Value {
-    let tracks = if shuffle {
+pub fn play_track_args(track: &TrackListItem, queue: &[TrackListItem], options: &PlayOptions) -> Value {
+    let tracks = if options.shuffle == Some(true) {
         let order = super::queue::shuffle_order(queue, Some(&track.id), super::core::random_below);
         build_remote_queue(track, order.into_iter().map(|i| &queue[i]))
     } else {
         build_remote_queue(track, queue)
     };
-    json!({
+    let mut args = json!({
         "track": super::queue_sync::compact_track(track),
         "queue": tracks.into_iter().map(super::queue_sync::compact_track).collect::<Vec<_>>(),
-    })
+    });
+    if let Some(radio) = &options.radio {
+        args["radio"] = json!(radio);
+    }
+    args
 }
 
 /// A server timestamp (RFC 3339, as `updated_at`) in ms since the epoch.
@@ -358,7 +363,7 @@ mod tests {
                 assert_eq!(actual, playable[queue_window(index, playable.len())]);
             }
         }
-        let args = play_track_args(&list[88], &list, true);
+        let args = play_track_args(&list[88], &list, &PlayOptions { shuffle: Some(true), ..Default::default() });
         assert_eq!(args["queue"][0]["id"], "t88");
         assert_eq!(args["queue"].as_array().unwrap().len(), 50);
     }

@@ -54,8 +54,9 @@ pub enum Effect {
 }
 
 /// `PlayOptions`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PlayOptions {
+    pub(crate) radio: Option<radio::Continuation>,
     /// Set shuffle mode with this start: on shuffles the new queue with the
     /// started track first. Only changes when the start is accepted.
     pub shuffle: Option<bool>,
@@ -468,11 +469,11 @@ impl LocalPlayer {
         if !can_start_track(track) {
             return false;
         }
-        self.station = None;
         let base = if queue.is_empty() { vec![track.clone()].into() } else { queue };
         self.shuffle = options.shuffle.unwrap_or(self.shuffle);
         let next_index = if self.shuffle { 0 } else { base.iter().position(|t| t.id == track.id).unwrap_or(0) };
         self.set_queue(if self.shuffle { base.shuffled(Some(&track.id)) } else { base });
+        self.station = options.radio.map(|radio| radio.start(self.queue_rev));
         self.select(next_index, track.clone(), false);
         self.commit();
         true

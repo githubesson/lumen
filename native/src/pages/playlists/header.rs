@@ -136,7 +136,7 @@ pub fn view(app: &App, t: &Theme, cx: &mut Cx<App>, h: Props) -> El {
         app.player.start_playable(detail::queue_source(app), app.player.shuffle, Default::default());
     });
     let shuffle = shuffle_button(t, "playlist-shuffle", disabled).on_press(|app: &mut App| {
-        app.player.start_playable(detail::queue_source(app), true, crate::player::PlayOptions { shuffle: Some(true) });
+        app.player.start_playable(detail::queue_source(app), true, crate::player::PlayOptions { shuffle: Some(true), ..Default::default() });
     });
     let mut actions = row().gap(8.0).items_center().flex_wrap().child(play).child(shuffle);
     if h.perms.can_edit_tracks {
