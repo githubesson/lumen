@@ -243,7 +243,7 @@ describe("TIDAL device login", () => {
       await unlinking;
     });
     expect(result.current.unlinkingId).toBeNull();
-    act(() => result.current.clearNotice());
+    act(() => result.current.clearMessages());
     expect(result.current.notice).toBeNull();
   });
 

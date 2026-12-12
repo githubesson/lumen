@@ -76,6 +76,23 @@ it("finishes a TIDAL sign-in across tab switches, including a late start reply",
   expect(screen.queryByText("TIDAL account linked.")).toBeNull();
 });
 
+it("shows a sign-in failure that arrived off-tab only on the first return", async () => {
+  const poll = deferred<TidalAuthPoll>();
+  vi.spyOn(api, "startTidalAuth").mockResolvedValue(flow);
+  vi.spyOn(api, "waitForTidalAuthorization").mockReturnValue(poll.promise);
+  openAdmin("/admin?section=tidal");
+  await screen.findByText("proxy online");
+  fireEvent.click(screen.getByRole("button", { name: "Link account" }));
+  await screen.findByText(flow.user_code);
+  tab("Folders");
+  await act(async () => { poll.resolve({ state: "expired" }); });
+  tab("TIDAL");
+  await screen.findByText("TIDAL sign-in expired.");
+  tab("Folders");
+  tab("TIDAL");
+  expect(screen.queryByText("TIDAL sign-in expired.")).toBeNull();
+});
+
 it("drops a removed account before a slow status read on returning to TIDAL", async () => {
   const account = { id: "a", user_id: "1", removable: true };
   const other = { id: "b", user_id: "2", removable: true };

@@ -77,10 +77,10 @@ export function useTidalAccounts(active: boolean) {
       return status.reload();
     },
   });
-  // Clear a notice when leaving the tab. A later off-tab completion still
+  // Clear messages when leaving the tab. A later off-tab completion still
   // gets shown once when the user returns.
-  const { clearNotice } = login;
-  useEffect(() => active ? clearNotice : undefined, [active, clearNotice]);
+  const { clearMessages } = login;
+  useEffect(() => active ? clearMessages : undefined, [active, clearMessages]);
   return { status, login };
 }
 
