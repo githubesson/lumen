@@ -162,6 +162,11 @@ pub fn enter(app: &mut App, loc: &Location) {
     if st.visit.is_some() && st.section == section {
         return;
     }
+    // Dismiss a notice the user has seen. An off-tab result is still shown
+    // when they first return to TIDAL.
+    if st.section == Section::Tidal {
+        st.tidal.login.notice = None;
+    }
     st.visit.get_or_insert_with(crate::resource::ticket);
     st.section = section;
     st.mount_id = crate::resource::ticket();

@@ -93,12 +93,14 @@ fn unlink(app: &mut App, account: TidalAccount) {
     if !st(app).login.unlink(&account.id) {
         return;
     }
+    let id = account.id.clone();
     visit_call(
         app,
         move |c| api::remove_tidal_account(c, &account.id),
-        |app, r| {
+        move |app, r| {
             if st(app).login.unlinked(r) {
-                // The row stays busy until the refreshed list drops the account.
+                // Drop the cached row even when the status read is deferred.
+                st(app).status.update(|status| status.accounts.retain(|a| a.id != id));
                 if app.pages.admin.section == Section::Tidal {
                     let visit = app.pages.admin.visit;
                     reload(app, move |app| {
@@ -346,5 +348,40 @@ pub fn scene_flow(app: &mut App) {
 pub fn scene_unlink(app: &mut App) {
     if let Some(a) = app.pages.admin.tidal.status.data.as_ref().and_then(|s| s.accounts.first()).cloned() {
         ask_unlink(app, a);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::testing::{MockServer, Res as Reply};
+
+    #[test]
+    fn off_tab_unlink_removes_the_cached_row_and_shows_its_notice_once() {
+        let server = MockServer::with_handler(|req| match req.path.as_str() {
+            "/api/admin/tidal/status" => Reply::json(r#"{"accounts":[{"id":"a","removable":true},{"id":"b"}]}"#),
+            "/api/admin/tidal/accounts/a" if req.method == "DELETE" => Reply::new(204),
+            "/api/admin/library/roots" => Reply::json("[]"),
+            _ => Reply::json("{}"),
+        });
+        let mut app = App::for_tests(Some(server.client()));
+        app.navigate_to("/admin?section=tidal");
+        app.settle_sync();
+        let account = st(&mut app).status.data.as_ref().unwrap().accounts[0].clone();
+        unlink(&mut app, account);
+        app.navigate_to("/admin");
+        app.settle_sync();
+        app.back();
+        // Inspect the cached rows before the new status reply lands.
+        let s = st(&mut app);
+        let accounts = &s.status.data.as_ref().unwrap().accounts;
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].id, "b");
+        assert!(s.login.unlinking_id.is_none());
+        assert_eq!(s.login.notice.as_deref(), Some("TIDAL account unlinked."));
+        app.navigate_to("/admin");
+        app.back();
+        assert!(st(&mut app).login.notice.is_none());
+        app.settle_sync();
     }
 }

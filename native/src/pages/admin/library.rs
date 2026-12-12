@@ -1,5 +1,5 @@
 //! `AdminLibrary.tsx` (`LibraryAdminSection`), `MusicRootsSection.tsx` and
-//! `IngestErrorsList.tsx`: the watched folders with their sizes, the
+//! `IngestErrorsList.tsx`: the configured folders with their sizes, the
 //! full-library rescan and its progress, the files that failed to import,
 //! plus the separate TIDAL and Imports destinations.
 
@@ -19,13 +19,20 @@ use crate::theme::Theme;
 use crate::ui::tooltip::TipExt;
 use crate::ui::{Btn, font, icons as i, tnum};
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum UsageRefresh {
+    Idle,
+    Pending,
+    Running,
+}
+
 pub struct State {
     pub roots: Res<Vec<MusicRoot>>,
     /// The section's own error (a failed action), over the roots' load error.
     pub action_error: Option<String>,
     pub usage: Res<MusicRootUsage>,
-    /// The next usage read asks the server to walk the folders again.
-    refresh_usage: bool,
+    /// Keep a forced measurement alive across tab changes.
+    refresh_usage: UsageRefresh,
     pub ingest: Res<IngestErrors>,
     pub show_errors: bool,
     pub rescan: Option<RescanStatus>,
@@ -48,7 +55,7 @@ impl Default for State {
             roots: Res::default(),
             action_error: None,
             usage: Res::default(),
-            refresh_usage: false,
+            refresh_usage: UsageRefresh::Idle,
             ingest: Res::default(),
             show_errors: false,
             rescan: None,
@@ -105,7 +112,10 @@ pub fn mount(app: &mut App, section: Section) {
         pins::mount(app);
         return;
     }
-    reload_usage(app);
+    // A normal read can return cached counts while a forced walk is running.
+    if st(app).refresh_usage != UsageRefresh::Running {
+        reload_usage(app);
+    }
     reload_errors(app);
     // An idle status still carries the last scan's counts; only a scan
     // running now (another admin's, say) is followed.
@@ -122,6 +132,7 @@ pub fn mount(app: &mut App, section: Section) {
         st(app).discovery = None;
         if let Ok(status) = r {
             let running = status.running;
+            st(app).scan_error = None;
             st(app).rescan = Some(status);
             if running {
                 watch(app);
@@ -135,8 +146,18 @@ pub fn reload_roots(app: &mut App, then: impl FnOnce(&mut App) + Send + 'static)
 }
 
 fn reload_usage(app: &mut App) {
-    let refresh = std::mem::take(&mut st(app).refresh_usage);
-    load(app, usage_res, move |c| api::music_root_usage(c, refresh), "Couldn't measure the folders.", |_| {});
+    let refresh = st(app).refresh_usage != UsageRefresh::Idle;
+    if refresh {
+        st(app).refresh_usage = UsageRefresh::Running;
+    }
+    load(app, usage_res, move |c| api::music_root_usage(c, refresh), "Couldn't measure the folders.", move |app| {
+        let s = st(app);
+        // `load` runs this callback even for a superseded request. A newer
+        // scan may also have queued its own measurement while on another tab.
+        if refresh && !s.usage.loading && s.refresh_usage == UsageRefresh::Running {
+            s.refresh_usage = if s.usage.error.is_some() { UsageRefresh::Pending } else { UsageRefresh::Idle };
+        }
+    });
 }
 
 fn reload_errors(app: &mut App) {
@@ -145,6 +166,9 @@ fn reload_errors(app: &mut App) {
 
 /// `onError`: the banner the folders and the pinned sources share ("" clears).
 pub fn on_error(app: &mut App, message: &str) {
+    if message.is_empty() && app.pages.admin.section == Section::Library {
+        st(app).scan_error = None;
+    }
     st(app).action_error = (!message.is_empty()).then(|| message.to_string());
 }
 
@@ -199,7 +223,7 @@ fn watch(app: &mut App) {
                     if changed {
                         crate::pages::library_changed(app);
                     }
-                    st(app).refresh_usage = true;
+                    st(app).refresh_usage = UsageRefresh::Pending;
                     if app.pages.admin.section == Section::Library {
                         reload_usage(app);
                         reload_errors(app);
@@ -360,7 +384,7 @@ fn folders(app: &App, t: &Theme, width: f32) -> El {
         .child(parts::title(t, "Music folders"))
         .child(row().gap(8.0).flex_wrap().child(rescan).child(toggle_form));
     let (intro, spans) = parts::with_code(
-        "Lumen watches these folders for new music. Uploads go to the primary folder set by MUSIC_PATH.",
+        "Enabled folders are included in library scans. Uploads go to the primary folder set by MUSIC_PATH.",
         &["MUSIC_PATH"],
     );
     let mut sec = col().child(head).child(parts::intro(t, &intro, spans, width).mt(6.0).mb(14.0));
@@ -378,11 +402,11 @@ fn folders(app: &App, t: &Theme, width: f32) -> El {
         let mut statuses = Vec::new();
         if r.exists && (r.primary || r.enabled) {
             let style = font(13.0, 400.0);
-            let w = 13.0 + table::advance("Watching", style);
-            let watching = row().items_center().gap(6.0)
+            let w = 13.0 + table::advance("Enabled", style);
+            let enabled = row().items_center().gap(6.0)
                 .child(el().size(7.0, 7.0).radius(3.5).fill(t.c.success))
-                .child(text("Watching").font(style).color(t.c.foreground));
-            statuses.push((watching, w, w));
+                .child(text("Enabled").font(style).color(t.c.foreground));
+            statuses.push((enabled, w, w));
         }
         if !r.primary && !r.enabled {
             let (badge, w) = table::badge(t, "Paused", false);
@@ -421,7 +445,7 @@ fn folders(app: &App, t: &Theme, width: f32) -> El {
     }
     let empty = match &s.roots.data {
         None => Some(Empty { label: "Loading…".into(), mono: true }),
-        Some(v) if v.is_empty() => Some(Empty { label: "No folders yet. Choose Add folder to start watching one.".into(), mono: false }),
+        Some(v) if v.is_empty() => Some(Empty { label: "No folders yet. Choose Add folder to include one in your library.".into(), mono: false }),
         _ => None,
     };
     let cols = [Col::auto("Folder"), Col::auto("Status"), Col::num("Files"), Col::num("Size"), Col::acts()];
@@ -564,7 +588,7 @@ mod tests {
         app.settle_sync();
         let refreshes = || server.requests().iter().filter(|r| r.path.ends_with("/usage?refresh=1")).count();
         assert_eq!(refreshes(), 0);
-        assert!(st(&mut app).refresh_usage);
+        assert_eq!(st(&mut app).refresh_usage, UsageRefresh::Pending);
         assert_eq!(st(&mut app).rescan.as_ref().unwrap().pruned, Some(2));
         app.back();
         app.settle_sync();
@@ -573,5 +597,29 @@ mod tests {
         app.back();
         app.settle_sync();
         assert_eq!(refreshes(), 1);
+    }
+
+    #[test]
+    fn remount_during_a_forced_walk_keeps_the_fresh_usage_reply() {
+        let server = MockServer::with_handler(|req| match req.path.as_str() {
+            "/api/admin/library/roots/usage?refresh=1" => Reply::json(r#"{"measured_at":"fresh"}"#),
+            "/api/admin/library/roots/usage" => Reply::json(r#"{"measured_at":"cached"}"#),
+            "/api/admin/library/roots" => Reply::json("[]"),
+            _ => Reply::json("{}"),
+        });
+        let mut app = App::for_tests(Some(server.client()));
+        app.navigate_to("/admin");
+        app.settle_sync();
+        st(&mut app).refresh_usage = UsageRefresh::Pending;
+        reload_usage(&mut app);
+        st(&mut app).scan_error = Some("old error".into());
+        app.navigate_to("/admin?section=tidal");
+        app.back();
+        app.settle_sync();
+        let s = st(&mut app);
+        assert_eq!(s.usage.data.as_ref().unwrap().measured_at, "fresh");
+        assert_eq!(s.refresh_usage, UsageRefresh::Idle);
+        assert!(s.scan_error.is_none());
+        assert_eq!(server.requests().iter().filter(|r| r.path.contains("/usage")).count(), 2);
     }
 }
