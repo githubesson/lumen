@@ -165,6 +165,7 @@ func (c *Client) Status(ctx context.Context) (Status, error) {
 }
 
 type Track struct {
+	MaxQuality  string `json:"-"` // catalog tier capped by server configuration, when known
 	ID          string
 	Title       string
 	DurationMS  int
@@ -384,14 +385,20 @@ func (c *Client) Track(ctx context.Context, id string) (Track, error) {
 	q.Set("id", id)
 	u.RawQuery = q.Encode()
 	var out struct {
-		Version string   `json:"version"`
-		Data    apiTrack `json:"data"`
+		Version string          `json:"version"`
+		Data    apiTrackDetails `json:"data"`
 	}
 	slog.Debug("tidal hifi track request", "track", id, "url", logSafeURL(u.String()))
 	if err := c.doHifiJSON(ctx, u.String(), &out); err != nil {
 		return Track{}, err
 	}
 	track := out.Data.track()
+	available := availableQuality(out.Data.MediaMetadata.Tags, out.Data.AudioQuality)
+	if available == "" {
+		// With no catalog hint only the server ceiling is known.
+		available = "HI_RES_LOSSLESS"
+	}
+	track.MaxQuality = streamQuality(c.cfg.Quality, available)
 	if track.ID == "" {
 		return Track{}, errors.New("hifi-api track response did not include a track")
 	}

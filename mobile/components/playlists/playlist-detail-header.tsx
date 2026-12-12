@@ -401,7 +401,13 @@ export function PlaylistMoreMenu({
   onOpenCollaborators: () => void;
   onDelete: () => void;
   /** Admin-only: save the playlist's TIDAL tracks into the server library. */
-  serverSave?: { enabled: boolean; pending: boolean; onToggle: () => void };
+  serverSave?: {
+    enabled: boolean;
+    pending: boolean;
+    onToggle: () => void;
+    checking: boolean;
+    onCheck: () => void;
+  };
   trigger: ReactNode;
 }) {
   const swiftUI = getOptionalSwiftUI();
@@ -500,6 +506,9 @@ export function PlaylistMoreMenu({
             ...(canSeeCollaborators
               ? [{ text: "Collaborators", onPress: onOpenCollaborators }]
               : []),
+            ...(serverSave?.enabled && !serverSave.pending && !serverSave.checking
+              ? [{ text: "Check for TIDAL upgrades", onPress: serverSave.onCheck }]
+              : []),
             ...(serverSave && !serverSave.pending
               ? [
                   {
@@ -571,6 +580,14 @@ export function PlaylistMoreMenu({
             label="Collaborators"
             systemImage="person.2"
             onPress={onOpenCollaborators}
+          />
+        ) : null}
+        {serverSave?.enabled ? (
+          <swiftUI.Button
+            label={serverSave.checking ? "Checking quality…" : "Check for TIDAL upgrades"}
+            systemImage="arrow.clockwise"
+            modifiers={[swiftDisabled(serverSave.pending || serverSave.checking)]}
+            onPress={serverSave.onCheck}
           />
         ) : null}
         {serverSave ? (

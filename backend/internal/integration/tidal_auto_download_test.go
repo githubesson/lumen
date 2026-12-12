@@ -91,6 +91,13 @@ func TestTIDALAutoDownloadAPI(t *testing.T) {
 	}
 
 	toggle := "/api/playlists/" + playlist.ID.String() + "/tidal-auto-download"
+	check := toggle + "/check-quality"
+	if rec := do(member, http.MethodPost, check, ""); rec.Code != http.StatusForbidden {
+		t.Fatalf("non-admin check: %d", rec.Code)
+	}
+	if rec := do(admin, http.MethodPost, check, ""); rec.Code != http.StatusConflict {
+		t.Fatalf("disabled check: %d", rec.Code)
+	}
 	if rec := do(member, http.MethodPut, toggle, `{"enabled":true}`); rec.Code != http.StatusForbidden {
 		t.Fatalf("owner without admin: %d %s", rec.Code, rec.Body)
 	}
@@ -150,8 +157,8 @@ func TestTIDALAutoDownloadAPI(t *testing.T) {
 		VALUES($1, 'Saved', 1000, $2, 5, 'flac', $3)`, local, savedPath, local[:]); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pool.Exec(ctx, `INSERT INTO tidal_downloads(tidal_id, status, local_track_id) VALUES($1, 'downloaded', $2)`,
-		tidalID, local); err != nil {
+	if _, err := pool.Exec(ctx, `INSERT INTO tidal_downloads(tidal_id, status, local_track_id, file_path) VALUES($1, 'downloaded', $2, $3)`,
+		tidalID, local, savedPath); err != nil {
 		t.Fatal(err)
 	}
 	if rec := do(member, http.MethodPost, "/api/playlists/"+playlist.ID.String()+"/tracks",
@@ -161,6 +168,9 @@ func TestTIDALAutoDownloadAPI(t *testing.T) {
 	entries, _, err := pls.TracksWithQueue(ctx, playlist.ID, member)
 	if err != nil || len(entries) != 1 || entries[0].TrackID != local {
 		t.Fatalf("entries = %+v, %v", entries, err)
+	}
+	if rec := do(admin, http.MethodPost, check, ""); rec.Code != http.StatusAccepted || !strings.Contains(rec.Body.String(), `"pending":1`) {
+		t.Fatalf("admin check: %d %s", rec.Code, rec.Body)
 	}
 	// It remembers which TIDAL track it stands for, to fall back to later.
 	var origin *string

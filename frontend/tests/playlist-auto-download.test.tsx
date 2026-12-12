@@ -1,4 +1,4 @@
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { PlaylistTrackEntry } from "../src/api";
@@ -8,6 +8,7 @@ import { clearResourceCache } from "../src/lib/resourceCache";
 
 const mock = vi.hoisted(() => ({
   getPlaylist: vi.fn(),
+  checkPlaylistTidalQuality: vi.fn(),
   listPlaylistTracksIfChanged: vi.fn(),
   listCollaborators: vi.fn(),
 }));
@@ -129,4 +130,33 @@ it("stops polling when the page goes away mid-read", async () => {
   await act(async () => {});
   for (let i = 0; i < 6; i++) await act(async () => { vi.advanceTimersByTime(20_000); });
   expect(mock.listPlaylistTracksIfChanged).toHaveBeenCalledTimes(2);
+});
+
+it("checks saved tracks from Settings and polls until the server reports the upgrades", async () => {
+  const check = { total: 2, pending: 2, upgraded: 0, failed: 0 };
+  mock.checkPlaylistTidalQuality.mockResolvedValue(check);
+  mock.listPlaylistTracksIfChanged.mockResolvedValueOnce({
+    etag: "v1", data: { tracks: [], tidal_queued: 0 },
+  }).mockResolvedValueOnce({
+    etag: "v2", data: { tracks: [], tidal_queued: 0, tidal_quality_check: check },
+  }).mockResolvedValue({
+    etag: "v3", data: { tracks: [], tidal_queued: 0, tidal_quality_check: { ...check, pending: 0, upgraded: 1 } },
+  });
+  await renderPage();
+  fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Check for upgrades" })); });
+  expect(mock.checkPlaylistTidalQuality).toHaveBeenCalledWith("p1");
+  expect(screen.getByRole("button", { name: "Checking…" }).hasAttribute("disabled")).toBe(true);
+  await act(async () => { vi.advanceTimersByTime(20_000); });
+  expect(screen.getByText(/1 upgraded/)).toBeTruthy();
+  await act(async () => { vi.advanceTimersByTime(20_000); });
+  expect(mock.listPlaylistTracksIfChanged).toHaveBeenCalledTimes(3);
+});
+
+it("hides quality checks until server auto-download is enabled", async () => {
+  mock.getPlaylist.mockResolvedValue({ id: "p1", name: "Mix", effective_role: "owner", owner_id: "u1" });
+  mock.listPlaylistTracksIfChanged.mockResolvedValue({ data: { tracks: [] } });
+  await renderPage();
+  fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
+  expect(screen.queryByText("Check for upgrades")).toBeNull();
 });

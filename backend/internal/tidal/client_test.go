@@ -752,3 +752,16 @@ func TestDateInYear(t *testing.T) {
 		t.Fatal("DateInYear disagrees with the date's own year")
 	}
 }
+
+func TestTrackQualityCeilingForDownloads(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"data":{"id":123,"audioQuality":"LOSSLESS","mediaMetadata":{"tags":["HIRES_LOSSLESS"]}}}`)
+	}))
+	defer srv.Close()
+	for _, quality := range []string{"LOSSLESS", "HI_RES_LOSSLESS", "HIGH"} {
+		track, err := NewClient(Config{HifiAPIURL: srv.URL, Quality: quality}).Track(t.Context(), "123")
+		if err != nil || track.MaxQuality != quality {
+			t.Errorf("%s: got %q, %v", quality, track.MaxQuality, err)
+		}
+	}
+}

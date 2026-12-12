@@ -268,14 +268,19 @@ func (s *Store) Update(ctx context.Context, id uuid.UUID, name, description stri
 // enforced by the caller. It leaves updated_at alone: the playlist's contents
 // have not changed, and bumping it would reorder everyone's playlist list.
 func (s *Store) SetTIDALAutoDownload(ctx context.Context, id uuid.UUID, enabled bool) error {
-	tag, err := s.db.Exec(ctx, `UPDATE playlists SET tidal_auto_download = $2 WHERE id = $1`, id, enabled)
-	if err != nil {
+	return dbutil.WithTx(ctx, s.db, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `UPDATE playlists SET tidal_auto_download = $2 WHERE id = $1`, id, enabled)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrNotFound
+		}
+		if !enabled {
+			_, err = tx.Exec(ctx, `DELETE FROM tidal_quality_checks WHERE playlist_id = $1`, id)
+		}
 		return err
-	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return nil
+	})
 }
 
 // SetCover points the playlist at an uploaded cover; an empty key goes back
@@ -337,6 +342,7 @@ type TrackDetail struct {
 // TIDALQueue is where a playlist's auto-download stands, for clients that
 // poll for saved copies.
 type TIDALQueue struct {
+	Quality QualityCheck
 	// Queued entries are waiting for a download the worker will attempt now:
 	// a first attempt, or a failed one whose backoff has run out (the same
 	// rule as tidaldl's Pending).
@@ -379,17 +385,20 @@ func (s *Store) TracksWithQueue(ctx context.Context, id, viewerID uuid.UUID) ([]
 func tidalQueue(ctx context.Context, db queryer, playlistID uuid.UUID) (TIDALQueue, error) {
 	var q TIDALQueue
 	err := db.QueryRow(ctx, `
-		SELECT
-			COUNT(*) FILTER (WHERE d.status IS DISTINCT FROM 'failed'
-			                    OR d.next_attempt_at IS NULL
-			                    OR d.next_attempt_at <= NOW()),
-			MIN(d.next_attempt_at) FILTER (WHERE d.status = 'failed' AND d.next_attempt_at > NOW())
-		FROM playlist_tracks pt
-		JOIN playlists p ON p.id = pt.playlist_id AND p.tidal_auto_download
-		JOIN tracks t ON t.id = pt.track_id
-		 AND t.source = 'tidal' AND t.external_id <> '' AND t.deleted_at IS NULL
-		LEFT JOIN tidal_downloads d ON d.tidal_id = t.external_id
-		WHERE pt.playlist_id = $1`, playlistID).Scan(&q.Queued, &q.RetryAt)
+		SELECT downloads.*, checks.*
+		FROM (
+			SELECT COUNT(*) FILTER (WHERE d.status IS DISTINCT FROM 'failed'
+									   OR d.next_attempt_at IS NULL
+									   OR d.next_attempt_at <= NOW()),
+				   MIN(d.next_attempt_at) FILTER (WHERE d.status = 'failed' AND d.next_attempt_at > NOW())
+			FROM playlist_tracks pt
+			JOIN playlists p ON p.id = pt.playlist_id AND p.tidal_auto_download
+			JOIN tracks t ON t.id = pt.track_id
+			 AND t.source = 'tidal' AND t.external_id <> '' AND t.deleted_at IS NULL
+			LEFT JOIN tidal_downloads d ON d.tidal_id = t.external_id
+			WHERE pt.playlist_id = $1
+		) downloads CROSS JOIN (`+qualityCounts+`) checks`, playlistID).Scan(
+		&q.Queued, &q.RetryAt, &q.Quality.Total, &q.Quality.Pending, &q.Quality.Upgraded, &q.Quality.Failed)
 	return q, err
 }
 

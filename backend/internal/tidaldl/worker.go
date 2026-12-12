@@ -168,6 +168,10 @@ func (w *Worker) drain(ctx context.Context) {
 			return
 		}
 		if len(pending) == 0 {
+			// Look for new first downloads between batches of upgrades.
+			if w.drainQualityChecks(ctx) {
+				continue
+			}
 			return
 		}
 		failed := 0
@@ -202,6 +206,8 @@ func (w *Worker) drain(ctx context.Context) {
 		// bad time, and errors that could not be recorded would hand the same
 		// rows straight back. Leave the rest for the next wake.
 		if failed == len(pending) {
+			// Failed first downloads need not block an unrelated check.
+			w.drainQualityChecks(ctx)
 			return
 		}
 	}
@@ -502,6 +508,27 @@ func (w *Worker) fail(ctx context.Context, c Candidate, meta tidal.Track, cause 
 
 // download writes a tagged copy of the track under dest and returns its path.
 func (w *Worker) download(ctx context.Context, meta tidal.Track, dest string) (string, error) {
+	tagged, err := w.fetchTagged(ctx, meta)
+	if err != nil {
+		return "", err
+	}
+	defer tagged.Cleanup()
+
+	// Never reuse a file already at the target: two releases can share
+	// artist/album/number/title, and adopting the other file would repoint
+	// the playlist at different audio.
+	target := filepath.Join(dest, TrackPath(meta)+tagged.Ext)
+	path, err := downloadfile.SaveNew(tagged.File, target)
+	if err != nil {
+		return path, fmt.Errorf("save: %w", err)
+	}
+	if w.saved != nil {
+		w.saved(path)
+	}
+	return path, nil
+}
+
+func (w *Worker) fetchTagged(ctx context.Context, meta tidal.Track) (*mediaembed.Result, error) {
 	timeout := w.FileTimeout
 	if timeout <= 0 {
 		timeout = defaultFileTimeout
@@ -511,11 +538,11 @@ func (w *Worker) download(ctx context.Context, meta tidal.Track, dest string) (s
 
 	tag, err := w.tagger()
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	resp, err := w.src().FileResponse(ctx, meta.ID, nil)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	// Cap the stream before tagging: the tagger spools it to temp files, which
 	// may sit on a different (smaller) filesystem than the destination.
@@ -540,22 +567,9 @@ func (w *Worker) download(ctx context.Context, meta tidal.Track, dest string) (s
 		ISRC:        meta.ISRC,
 	}, mediaembed.HintFromContentType(resp.Header.Get("Content-Type")))
 	if err != nil {
-		return "", fmt.Errorf("tag: %w", err)
+		return nil, fmt.Errorf("tag: %w", err)
 	}
-	defer tagged.Cleanup()
-
-	// Never reuse a file already at the target: two releases can share
-	// artist/album/number/title, and adopting the other file would repoint
-	// the playlist at different audio.
-	target := filepath.Join(dest, TrackPath(meta)+tagged.Ext)
-	path, err := downloadfile.SaveNew(tagged.File, target)
-	if err != nil {
-		return path, fmt.Errorf("save: %w", err)
-	}
-	if w.saved != nil {
-		w.saved(path)
-	}
-	return path, nil
+	return tagged, nil
 }
 
 // applyTIDALMetadata files a saved track by TIDAL's metadata rather than

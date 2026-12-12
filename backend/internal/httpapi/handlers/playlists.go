@@ -374,7 +374,8 @@ func (h *Playlists) writePlaylist(w http.ResponseWriter, r *http.Request, pid uu
 // --- Tracks ---
 
 type tracksResp struct {
-	Tracks []trackItem `json:"tracks"`
+	TIDALQuality *playlists.QualityCheck `json:"tidal_quality_check,omitempty"`
+	Tracks       []trackItem             `json:"tracks"`
 	// TIDALQueued is how many TIDAL entries auto-download will save next
 	// (failed ones only once their retry is due). Always sent, so clients can
 	// tell an older server, which lacks it, from zero.
@@ -444,6 +445,9 @@ func (h *Playlists) ListTracks(w http.ResponseWriter, r *http.Request) {
 		out.Tracks = append(out.Tracks, ti)
 	}
 	out.TIDALQueued = queue.Queued
+	if queue.Quality.Total > 0 {
+		out.TIDALQuality = &queue.Quality
+	}
 	if queue.RetryAt != nil {
 		out.TIDALRetryAt = queue.RetryAt.UTC().Format(time.RFC3339)
 	}
@@ -547,6 +551,26 @@ func (h *Playlists) SetTIDALAutoDownload(w http.ResponseWriter, r *http.Request)
 		h.AutoDownload.Kick()
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *Playlists) CheckTIDALQuality(w http.ResponseWriter, r *http.Request) {
+	pid, ok := pathUUID(w, r, "id")
+	if !ok {
+		return
+	}
+	check, err := h.Store.CheckTIDALQuality(r.Context(), pid)
+	if errors.Is(err, playlists.ErrAutoDownloadDisabled) {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	if h.AutoDownload != nil {
+		h.AutoDownload.Kick()
+	}
+	writeJSON(w, http.StatusAccepted, check)
 }
 
 func (h *Playlists) RemoveTrack(w http.ResponseWriter, r *http.Request) {
