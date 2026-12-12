@@ -68,6 +68,13 @@ pub(in crate::player) fn poll(app: &mut App) {
             let Some(station) = local.station.as_mut().filter(|s| s.start == start && s.next == page) else { return };
             station.pending = false;
             let Ok(mix) = result else {
+                // If browsing evicted this order, the next poll can fetch
+                // the same page from the live catalog without its old ID.
+                if station.station.is_some() && result.is_err_and(|e| e.has_status(404)) {
+                    station.station = None;
+                    station.failed_at = None;
+                    return;
+                }
                 // Preserve buffered music and retry after the next selection.
                 station.failed_at = Some(current);
                 return;
@@ -215,6 +222,24 @@ mod tests {
         Net::drain(&mut app);
         assert_eq!(app.player.queue.len(), 1);
         assert!(app.player.local.station.is_none());
+    }
+
+    #[test]
+    fn evicted_station_continues_from_the_same_page_without_its_id() {
+        let server = MockServer::start(vec![Res::new(404), page(), page()]);
+        let mut app = App::for_tests(Some(server.client()));
+        start(&mut app, &["a", "b"]);
+        let id = "8e92dcd7-f5d9-4ad6-a793-82706bc2470a";
+        app.player.local.station.as_mut().unwrap().station = Some(id.into());
+        for _ in 0..3 {
+            poll(&mut app);
+            Net::drain(&mut app);
+        }
+        let requests = server.requests();
+        assert_eq!(requests[0].path, format!("/api/discovery/radio?seed=a&page=1&station={id}"));
+        assert_eq!(requests[1].path, "/api/discovery/radio?seed=a&page=1");
+        assert_eq!(requests[2].path, "/api/discovery/radio?seed=a&page=2");
+        assert_eq!(app.player.queue.len(), 4);
     }
 
     #[test]
