@@ -111,6 +111,8 @@ pub struct TrackLinkedFile {
     #[serde(default)]
     pub bitrate: Option<u64>,
     #[serde(default)]
+    pub bit_depth: Option<u32>,
+    #[serde(default)]
     pub sample_rate: Option<u64>,
     #[serde(default)]
     pub duration_ms: u64,
@@ -156,6 +158,8 @@ pub struct TrackDetail {
     pub format: String,
     #[serde(default)]
     pub bitrate: Option<u64>,
+    #[serde(default)]
+    pub bit_depth: Option<u32>,
     #[serde(default)]
     pub sample_rate: Option<u64>,
     #[serde(default)]

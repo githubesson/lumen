@@ -419,6 +419,7 @@ pub fn track_info_rows(
         [
             row("Format", &track.format, false),
             row("Bitrate", &format_bitrate(track.bitrate.map(|b| b as f64)), false),
+            track.bit_depth.filter(|&bits| bits > 0).and_then(|bits| row("Bit depth", &format!("{bits}-bit"), false)),
             row("Sample rate", &format_sample_rate(track.sample_rate.map(|s| s as f64)), false),
             row("Channels", &count(track.channels), false),
             duration,

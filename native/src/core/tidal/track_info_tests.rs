@@ -281,6 +281,7 @@ fn lists_a_files_rows() {
             t.track_no = Some(3);
             t.comments = Some("Live take".into());
             t.bitrate = Some(900_000);
+            t.bit_depth = Some(24);
             t.sample_rate = Some(44_100);
             t.channels = Some(2);
             t.file_name = Some("song.flac".into());
@@ -304,6 +305,7 @@ fn lists_a_files_rows() {
         [
             r("Format", "FLAC"),
             r("Bitrate", "900 kbps"),
+            r("Bit depth", "24-bit"),
             r("Sample rate", "44.1 kHz"),
             r("Channels", "2"),
             r("Duration", "3:05"),
@@ -311,6 +313,22 @@ fn lists_a_files_rows() {
             wide("File", "song.flac"),
         ]
     );
+}
+
+#[test]
+fn bit_depth_is_independent_of_sample_rate() {
+    for bits in [None, Some(0), Some(16), Some(24)] {
+        let view = track_info_rows(
+            &file(|t| {
+                t.bit_depth = bits;
+                t.sample_rate = Some(48_000);
+            }),
+            None,
+            None,
+        );
+        let depth = rows_of(&view, SectionKey::Audio).into_iter().find(|row| row.label == "Bit depth");
+        assert_eq!(depth.map(|r| r.value), bits.filter(|&b| b > 0).map(|b| format!("{b}-bit")));
+    }
 }
 
 #[test]
