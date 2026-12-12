@@ -1,65 +1,49 @@
-import { useSearchParams } from "react-router-dom";
-import SegmentedControl from "../components/SegmentedControl";
+import { Download, FolderOpen, Music, Ticket, Users } from "lucide-react";
+import { Link, useSearchParams } from "react-router-dom";
 import { LibraryAdminSection } from "./AdminLibrary";
 import { InvitesAdminSection } from "./AdminInvites";
 import { UsersAdminSection } from "./AdminUsers";
+import { useTidalAccounts } from "./admin/TidalSection";
+import { useAdminRescan } from "./admin/useAdminRescan";
 
 const SECTIONS = [
-  { id: "library", label: "Library", Component: LibraryAdminSection },
-  { id: "users", label: "Users", Component: UsersAdminSection },
-  { id: "invites", label: "Invites", Component: InvitesAdminSection },
+  { id: "library", label: "Folders", icon: FolderOpen },
+  { id: "tidal", label: "TIDAL", icon: Music },
+  { id: "imports", label: "Imports", icon: Download },
+  { id: "users", label: "Users", icon: Users },
+  { id: "invites", label: "Invites", icon: Ticket },
 ] as const;
 
-type Section = (typeof SECTIONS)[number]["id"];
-
-function isSection(v: string | null): v is Section {
-  return SECTIONS.some((s) => s.id === v);
-}
-
-/**
- * Unified admin page — a single sidebar tab that owns both the library/root
- * management UI and invite management UI. The active section lives in the
- * URL (`?section=library|invites`) so links and back/forward work.
- */
 export default function Admin() {
-  const [params, setParams] = useSearchParams();
-  const raw = params.get("section");
-  const section: Section = isSection(raw) ? raw : "library";
+  const [params] = useSearchParams();
+  const section = SECTIONS.find((s) => s.id === params.get("section"))?.id ?? "library";
 
-  const setSection = (s: Section) => {
-    const next = new URLSearchParams(params);
-    if (s === "library") next.delete("section");
-    else next.set("section", s);
-    setParams(next, { replace: true });
-  };
-
-  const ActiveComponent =
-    SECTIONS.find((s) => s.id === section)?.Component ?? LibraryAdminSection;
+  // Keep the two long-running jobs alive while tab-local forms unmount.
+  const scan = useAdminRescan(section === "library");
+  const tidal = useTidalAccounts(section === "tidal");
 
   return (
-    <div className="view" style={{ display: "grid", gap: 18 }}>
-      <header>
-        <h1
-          style={{
-            fontSize: 30,
-            fontWeight: 600,
-            letterSpacing: "-0.02em",
-            margin: 0,
-          }}
-        >
-          Admin
-        </h1>
-      </header>
-
-      <SegmentedControl
-        aria-label="Admin section"
-        style={{ justifySelf: "start" }}
-        value={section}
-        onChange={setSection}
-        options={SECTIONS.map((s) => ({ value: s.id, label: s.label }))}
-      />
-
-      <ActiveComponent />
+    <div className="view admin-view">
+      <h1>Admin</h1>
+      <nav className="admin-nav" aria-label="Admin section">
+        {SECTIONS.map(({ id, label, icon: Icon }) => (
+          <Link
+            key={id}
+            to={id === "library" ? "/admin" : `/admin?section=${id}`}
+            aria-current={section === id ? "page" : undefined}
+          >
+            <Icon className="size-4" aria-hidden="true" />
+            {label}
+          </Link>
+        ))}
+      </nav>
+      {section === "users" ? (
+        <UsersAdminSection />
+      ) : section === "invites" ? (
+        <InvitesAdminSection />
+      ) : (
+        <LibraryAdminSection key={section} section={section} scan={scan} tidal={tidal} />
+      )}
     </div>
   );
 }

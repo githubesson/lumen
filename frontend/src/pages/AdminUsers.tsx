@@ -1,7 +1,6 @@
 import { useMemo, useState } from "react";
 import {
   RefreshCw as ArrowPathIcon,
-  UserCheck as UserCheckIcon,
   Users as UserGroupIcon,
   UserX as UserXIcon,
   Trash2 as TrashIcon,
@@ -189,29 +188,23 @@ export function UsersAdminSection() {
                         )}
                       </div>
                     </td>
-                    <td className="mono" style={{ color: "var(--muted-foreground)" }}>
+                    <td data-label="Created" className="mono" style={{ color: "var(--muted-foreground)" }}>
                       {fmtDate(user.created_at)}
                     </td>
-                    <td className="mono" style={{ color: "var(--muted-foreground)" }}>
+                    <td data-label="Last login" className="mono" style={{ color: "var(--muted-foreground)" }}>
                       {user.last_login_at ? fmtDateTime(user.last_login_at) : "Never"}
                     </td>
                     <td className="col-acts">
                       {!isMe && (
                         <div className="admin-actions">
-                          <button
-                            type="button"
-                            className="iconbtn"
-                            onClick={() => void toggleDisabled(user)}
+                          <Button
+                            size="sm"
                             disabled={rowBusy}
+                            onClick={() => void toggleDisabled(user)}
                             aria-label={`${user.disabled ? "Enable" : "Disable"} ${user.username}`}
-                            title={user.disabled ? "Enable account" : "Disable account"}
                           >
-                            {user.disabled ? (
-                              <UserCheckIcon className="size-4" aria-hidden="true" />
-                            ) : (
-                              <UserXIcon className="size-4" aria-hidden="true" />
-                            )}
-                          </button>
+                            {user.disabled ? "Enable" : "Disable"}
+                          </Button>
                           <button
                             type="button"
                             className="iconbtn iconbtn-danger"

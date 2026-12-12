@@ -4,7 +4,7 @@
 
 use rune::{Color, El, col, el, row, text};
 
-use super::{Section, call, call_long, parts, still_mounted};
+use super::{Section, call_long, parts, visit_call};
 use crate::api::tidal::{self as api, TidalAccount, TidalStatus};
 use crate::app::App;
 use crate::core::dates;
@@ -34,7 +34,6 @@ fn status_res(app: &mut App) -> Option<&mut Res<TidalStatus>> {
 }
 
 pub fn mount(app: &mut App) {
-    st(app).login.reset();
     reload(app, |_| {});
 }
 
@@ -45,7 +44,11 @@ fn reload(app: &mut App, then: impl FnOnce(&mut App) + Send + 'static) {
 /// The device login's page in the browser (`openExternal`), from the next
 /// frame (opening needs the window's `Tx`).
 fn open(app: &mut App, url: String) {
+    let visit = app.pages.admin.visit;
     crate::overlays::later(app, move |app: &mut App, tx: &mut rune::Tx| {
+        if app.pages.admin.visit != visit {
+            return;
+        }
         if crate::desktop::open_external(tx, &url).is_err() {
             st(app).login.open_failed(None);
         }
@@ -57,13 +60,7 @@ fn start(app: &mut App) {
     if !st(app).login.start() {
         return;
     }
-    let mount = app.pages.admin.mount_id;
-    call(app, api::start_tidal_auth, move |app, r| {
-        // Nothing would wait for a login started from a screen that has closed.
-        if r.is_ok() && !still_mounted(app, Section::Library, mount) {
-            st(app).login.starting = false;
-            return;
-        }
+    visit_call(app, api::start_tidal_auth, |app, r| {
         let Some(started) = st(app).login.started(r, dates::now_ms()) else { return };
         wait(app, started.poll);
         open(app, started.url);
@@ -73,9 +70,13 @@ fn start(app: &mut App) {
 /// `waitForTidalAuthorization`: read the login's state every 2.5 s until
 /// it's no longer pending, on a thread of its own (it can take minutes).
 fn wait(app: &mut App, job: PollJob) {
+    let visit = app.pages.admin.visit;
     let ticket = job.ticket;
     call_long(app, "lumen-tidal-signin", move |c| job.run(c), move |app, r| {
-        if st(app).login.poll_finished(ticket, r) == PollOutcome::Linked {
+        if app.pages.admin.visit == visit
+            && st(app).login.poll_finished(ticket, r) == PollOutcome::Linked
+            && app.pages.admin.section == Section::Tidal
+        {
             reload(app, |_| {});
         }
     });
@@ -92,13 +93,24 @@ fn unlink(app: &mut App, account: TidalAccount) {
     if !st(app).login.unlink(&account.id) {
         return;
     }
-    call(
+    let id = account.id.clone();
+    visit_call(
         app,
         move |c| api::remove_tidal_account(c, &account.id),
-        |app, r| {
+        move |app, r| {
             if st(app).login.unlinked(r) {
-                // The row stays busy until the refreshed list drops the account.
-                reload(app, |app| st(app).login.unlink_settled());
+                // Drop the cached row even when the status read is deferred.
+                st(app).status.update(|status| status.accounts.retain(|a| a.id != id));
+                if app.pages.admin.section == Section::Tidal {
+                    let visit = app.pages.admin.visit;
+                    reload(app, move |app| {
+                        if app.pages.admin.visit == visit {
+                            st(app).login.unlink_settled();
+                        }
+                    });
+                } else {
+                    st(app).login.unlink_settled();
+                }
             }
         },
     );
@@ -122,9 +134,9 @@ fn refresh(app: &mut App) {
     reload(app, |_| {});
 }
 
-/// A card's 14 px semibold title.
+/// A card's 16 px semibold title.
 fn card_title(t: &Theme, s: &str) -> El {
-    let style = font(14.0, 600.0).tracking(-0.14);
+    let style = font(16.0, 600.0).tracking(-0.16);
     parts::line_box(text(s.to_string()).font(style).color(t.c.card_foreground), style)
 }
 
@@ -135,7 +147,7 @@ fn accent_box(t: &Theme, border: Color) -> El {
 
 pub fn view(app: &App, t: &Theme, width: f32) -> El {
     let s = &app.pages.admin.tidal;
-    let card_w = ((width - 14.0) / 2.0).max(0.0);
+    let (_, card_w) = parts::fit_columns(width, 320.0, 14.0, 2);
     let status = s.status.data.as_ref();
     let mut sec = col().key("admin-tidal");
     // The screen's own error, then the proxy's, each once.
@@ -157,7 +169,7 @@ pub fn view(app: &App, t: &Theme, width: f32) -> El {
                 .child(text(n.clone()).font(font(14.0, 400.0)).color(t.c.foreground).wrap()),
         );
     }
-    sec = sec.child(row().gap(14.0).items_start().child(connection(app, t).w(card_w)).child(accounts(app, t, card_w - 38.0).w(card_w)));
+    sec = sec.child(row().flex_wrap().gap(14.0).items_start().child(connection(app, t).w(card_w)).child(accounts(app, t, card_w - 38.0).w(card_w)));
     sec.child(super::auto_download::view(app, t, width).mt(14.0))
 }
 
@@ -198,7 +210,7 @@ fn connection(app: &App, t: &Theme) -> El {
         .py(17.0)
         .gap(14.0)
         .child(
-            row()
+            row().flex_wrap()
                 .gap(10.0)
                 .items_center()
                 .justify_between()
@@ -231,7 +243,7 @@ fn accounts(app: &App, t: &Theme, inner: f32) -> El {
         .py(17.0)
         .gap(14.0)
         .child(
-            row()
+            row().flex_wrap()
                 .gap(10.0)
                 .items_center()
                 .justify_between()
@@ -281,7 +293,7 @@ fn accounts(app: &App, t: &Theme, inner: f32) -> El {
                 );
             if a.removable {
                 let label = if login.unlinking_id.as_deref() == Some(a.id.as_str()) { "Unlinking..." } else { "Unlink" };
-                let mut b = Btn::new(format!("admin-tidal-unlink-{}", a.id), label).small().danger().icon(&i::TRASH_2).disabled(busy).build(t);
+                let mut b = Btn::new(format!("admin-tidal-unlink-{}", a.id), label).small().icon(&i::TRASH_2).disabled(busy).build(t);
                 if !busy {
                     let acct = a.clone();
                     b = b.label(format!("Unlink {}", tidal_account_label(a))).on_press(move |app: &mut App| ask_unlink(app, acct.clone()));
@@ -336,5 +348,40 @@ pub fn scene_flow(app: &mut App) {
 pub fn scene_unlink(app: &mut App) {
     if let Some(a) = app.pages.admin.tidal.status.data.as_ref().and_then(|s| s.accounts.first()).cloned() {
         ask_unlink(app, a);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::testing::{MockServer, Res as Reply};
+
+    #[test]
+    fn off_tab_unlink_removes_the_cached_row_and_shows_its_notice_once() {
+        let server = MockServer::with_handler(|req| match req.path.as_str() {
+            "/api/admin/tidal/status" => Reply::json(r#"{"accounts":[{"id":"a","removable":true},{"id":"b"}]}"#),
+            "/api/admin/tidal/accounts/a" if req.method == "DELETE" => Reply::new(204),
+            "/api/admin/library/roots" => Reply::json("[]"),
+            _ => Reply::json("{}"),
+        });
+        let mut app = App::for_tests(Some(server.client()));
+        app.navigate_to("/admin?section=tidal");
+        app.settle_sync();
+        let account = st(&mut app).status.data.as_ref().unwrap().accounts[0].clone();
+        unlink(&mut app, account);
+        app.navigate_to("/admin");
+        app.settle_sync();
+        app.back();
+        // Inspect the cached rows before the new status reply lands.
+        let s = st(&mut app);
+        let accounts = &s.status.data.as_ref().unwrap().accounts;
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].id, "b");
+        assert!(s.login.unlinking_id.is_none());
+        assert_eq!(s.login.notice.as_deref(), Some("TIDAL account unlinked."));
+        app.navigate_to("/admin");
+        app.back();
+        assert!(st(&mut app).login.notice.is_none());
+        app.settle_sync();
     }
 }

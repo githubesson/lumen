@@ -98,3 +98,28 @@ it("drops a read that started before update() and still settles its reload", asy
   expect(result.current.data).toEqual(["kept"]);
   expect(result.current.loading).toBe(false);
 });
+
+it("defers reads while disabled and settles reloads when a tab closes", async () => {
+  const calls: AbortSignal[] = [];
+  const { result, rerender } = renderHook(
+    (enabled) => useApiResource(async (signal) => {
+      calls.push(signal);
+      return calls.length === 2 ? deferred<number>().promise : calls.length;
+    }, "load failed", { enabled }),
+    { initialProps: false },
+  );
+  expect(result.current.loading).toBe(false);
+  let reload!: Promise<void>;
+  act(() => { reload = result.current.reload(); });
+  await reload;
+  expect(calls).toHaveLength(0);
+  rerender(true);
+  await waitFor(() => expect(result.current.data).toBe(1));
+  act(() => { reload = result.current.reload(); });
+  rerender(false);
+  await reload;
+  expect(calls[1].aborted).toBe(true);
+  expect(result.current.data).toBe(1);
+  rerender(true);
+  await waitFor(() => expect(result.current.data).toBe(3));
+});

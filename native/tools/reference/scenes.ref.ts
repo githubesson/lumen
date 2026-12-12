@@ -772,7 +772,7 @@ const SCENES: Scene[] = [
   { name: "toast", bridge: { update: updateAvailable }, wait: rows, act: (p) => p.locator(".update-toast").waitFor() },
 ];
 
-/** The admin page: each section, the library section scrolled, every dialog. */
+/** Admin tabs and dialogs. */
 function adminScenes(): Scene[] {
   const lib = (p: Page) => ready(p, p.locator(".admin-section-wrap tbody tr"));
   const scroll = (y: number) => async (p: Page) => {
@@ -782,10 +782,8 @@ function adminScenes(): Scene[] {
     await p.getByRole("button", { name: label, exact: true }).click();
   };
   return [
-    { name: "admin-lib-2", path: "/admin", wait: lib, act: scroll(600) },
-    { name: "admin-lib-3", path: "/admin", wait: lib, act: scroll(1200) },
-    { name: "admin-lib-4", path: "/admin", wait: lib, act: scroll(1800) },
-    { name: "admin-lib-5", path: "/admin", wait: lib, act: scroll(2400) },
+    { name: "admin-imports", path: "/admin?section=imports", wait: lib },
+    { name: "admin-tidal", path: "/admin?section=tidal", wait: (p) => ready(p, p.getByText("proxy online")) },
     {
       name: "admin-errors",
       path: "/admin",
@@ -797,22 +795,21 @@ function adminScenes(): Scene[] {
     },
     {
       name: "admin-downloads",
-      path: "/admin",
-      wait: lib,
+      path: "/admin?section=tidal",
+      wait: (p) => ready(p, p.getByText("proxy online")),
       act: async (p) => {
         await p.getByRole("button", { name: /Recent downloads/ }).click();
         await scroll(1200)(p);
       },
     },
     { name: "admin-remove-folder", path: "/admin", wait: lib, act: press("Remove /mnt/nas/uploads/lossless") },
-    { name: "admin-unlink", path: "/admin", wait: lib, act: async (p) => {
-      await scroll(600)(p);
+    { name: "admin-unlink", path: "/admin?section=tidal", wait: (p) => ready(p, p.getByText("proxy online")), act: async (p) => {
       await press("Unlink")(p);
     } },
     {
       name: "admin-link-flow",
-      path: "/admin",
-      wait: lib,
+      path: "/admin?section=tidal",
+      wait: (p) => ready(p, p.getByText("proxy online")),
       act: async (p) => {
         await p.evaluate(() => {
           (window as unknown as { electron: Record<string, unknown> }).electron.openExternal = async () => ({ ok: true });
@@ -828,22 +825,16 @@ function adminScenes(): Scene[] {
           }),
         );
         await p.route("**/api/admin/tidal/auth/flow-1", (r) => r.fulfill({ json: { state: "pending" } }));
-        await scroll(600)(p);
         await press("Link account")(p);
         await p.getByText("Finish signing in to TIDAL").waitFor();
       },
     },
     {
-      // The fixtures' pin ids aren't UUIDs, so their actions stay disabled:
-      // give the ArtistGrid pin a real one and open its history.
       name: "admin-pin-history",
-      path: "/admin",
+      path: "/admin?section=imports",
       wait: lib,
       act: async (p) => {
-        const id = "3f1c9a2e-77b4-4c1e-9d0a-5be1f2c8a901";
-        await p.route("**/api/admin/library/artistgrid/pins", (r) =>
-          r.fulfill({ json: artistGridPins.map((pin) => ({ ...pin, id })) }),
-        );
+        const id = artistGridPins[0].id;
         await p.route(`**/api/admin/library/artistgrid/pins/${id}/downloads*`, (r) =>
           r.fulfill({
             json: [
@@ -852,12 +843,9 @@ function adminScenes(): Scene[] {
             ],
           }),
         );
-        // Remount the section so the pins load through the override.
-        await p.locator(".segmented button", { hasText: "Users" }).click();
-        await p.locator(".segmented button", { hasText: "Library" }).click();
         await p.getByRole("button", { name: "Download history for Velvet Meridian demos" }).click();
         await p.getByText("No download records yet.").or(p.getByText("Demo 1.flac", { exact: false })).first().waitFor();
-        await scroll(1900)(p);
+        await scroll(0)(p);
       },
     },
     {
@@ -896,6 +884,12 @@ function adminScenes(): Scene[] {
       name: "admin-invites",
       path: "/admin?section=invites",
       wait: (p) => ready(p, p.locator(".admin-section-wrap tbody tr")),
+    },
+    {
+      name: "admin-invites-narrow",
+      path: "/admin?section=invites",
+      size: { width: 660, height: 820 },
+      wait: (p) => ready(p, p.getByRole("button", { name: /^Revoke / })),
     },
     {
       name: "admin-invites-past",

@@ -49,6 +49,10 @@ impl Pages {
 pub fn enter(app: &mut App, loc: &Location) {
     crate::overlays::collection_play::close(app);
     let p = loc.path.as_str();
+    if matches!(p, "/admin" | "/admin/invites" | "/admin/users" | "/admin/library") {
+        return admin::enter(app, loc);
+    }
+    app.pages.admin.leave();
     match p {
         "/" => home::enter(app, loc),
         "/library" => library::enter(app, loc),
@@ -56,7 +60,6 @@ pub fn enter(app: &mut App, loc: &Location) {
         "/recent" => recent::enter(app, loc),
         "/replay" => replay::enter(app, loc),
         "/invites" => invites::enter(app, loc),
-        "/admin" | "/admin/invites" | "/admin/users" | "/admin/library" => admin::enter(app, loc),
         "/login" | "/register" | "/reset-password" => auth::enter(app, loc),
         _ if p.starts_with("/playlists") => playlists::enter(app, loc),
         _ if p.starts_with("/shared/") => share_preview::enter(app, loc),

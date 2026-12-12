@@ -136,8 +136,7 @@ export function InvitesAdminSection() {
           maxWidth: "60ch",
         }}
       >
-        Generate single-use registration links. The token appears once, right
-        after creation — copy it then.
+        Set the role and usage limit. Copy the invite link when you create it.
       </p>
 
       <AdminSection
@@ -314,32 +313,30 @@ function InviteTable({
             <td style={{ color: "var(--foreground)" }}>
               {inviteRoleLabel(inv.target_role)}
             </td>
-            <td className="mono" style={{ color: "var(--muted-foreground)" }}>
+            <td data-label="Uses" className="mono" style={{ color: "var(--muted-foreground)" }}>
               {inviteUsage(inv)}
             </td>
-            <td className="mono" style={{ color: "var(--muted-foreground)" }}>
+            <td data-label="Expires" className="mono" style={{ color: "var(--muted-foreground)" }}>
               {inv.expires_at ? fmtDateTime(inv.expires_at) : "—"}
             </td>
             {showStatus && (
-              <td>
+              <td data-label="Status">
                 <span className="badge">{inviteStatus(inv)}</span>
               </td>
             )}
-            <td className="mono" style={{ color: "var(--muted-foreground)" }}>
+            <td data-label="Created" className="mono" style={{ color: "var(--muted-foreground)" }}>
               {fmtDate(inv.created_at)}
             </td>
             {onRevoke && (
               <td className="col-acts">
                 <div className="admin-actions">
-                  <button
-                    type="button"
-                    className="iconbtn iconbtn-danger"
+                  <Button
+                    size="sm"
                     onClick={() => onRevoke(inv)}
                     aria-label={`Revoke ${inv.target_role} invite created ${fmtDate(inv.created_at)}`}
-                    title="Revoke"
                   >
-                    <TrashIcon className="size-4" aria-hidden="true" />
-                  </button>
+                    Revoke
+                  </Button>
                 </div>
               </td>
             )}

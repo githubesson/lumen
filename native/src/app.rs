@@ -349,6 +349,7 @@ impl App {
         self.player.stop();
         self.playlists = Res::default();
         self.pending_invites = 0;
+        self.pages.admin.leave();
         self.pages = Default::default();
         self.history = History::new(Location::parse(at));
     }
@@ -509,8 +510,15 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
         scene(a, "/admin");
         crate::pages::admin::scenes::ready(a);
     }),
-    // The admin page's sections and dialogs (scroll the library ones with
-    // a `--script` wheel, as the reference scrolls `.content`).
+    // The admin tabs and dialogs.
+    ("admin-tidal", |a| {
+        scene(a, "/admin?section=tidal");
+        crate::pages::admin::scenes::ready(a);
+    }),
+    ("admin-imports", |a| {
+        scene(a, "/admin?section=imports");
+        crate::pages::admin::scenes::ready(a);
+    }),
     ("admin-users", |a| {
         scene(a, "/admin?section=users");
         crate::pages::admin::scenes::ready(a);
@@ -525,12 +533,12 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
         crate::pages::admin::scenes::errors_open(a);
     }),
     ("admin-downloads", |a| {
-        scene(a, "/admin");
+        scene(a, "/admin?section=tidal");
         crate::pages::admin::scenes::ready(a);
         crate::pages::admin::scenes::downloads_open(a);
     }),
     ("admin-pin-history", |a| {
-        scene(a, "/admin");
+        scene(a, "/admin?section=imports");
         crate::pages::admin::scenes::ready(a);
         crate::pages::admin::scenes::pin_history(a);
     }),
@@ -540,12 +548,12 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
         crate::pages::admin::scenes::remove_folder(a);
     }),
     ("admin-unlink", |a| {
-        scene(a, "/admin");
+        scene(a, "/admin?section=tidal");
         crate::pages::admin::scenes::ready(a);
         crate::pages::admin::scenes::tidal_unlink(a);
     }),
     ("admin-link-flow", |a| {
-        scene(a, "/admin");
+        scene(a, "/admin?section=tidal");
         crate::pages::admin::scenes::ready(a);
         crate::pages::admin::scenes::tidal_flow(a);
     }),

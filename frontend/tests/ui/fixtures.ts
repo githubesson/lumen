@@ -620,7 +620,7 @@ export const tidalAutoDownload: TidalAutoDownloadStatus = {
 
 export const apiTrackerPins: APITrackerPin[] = [
   {
-    id: "atp-1",
+    id: "3f1c9a2e-77b4-4c1e-9d0a-5be1f2c8a902",
     root_id: "root-1",
     root_path: "/music",
     destination_subdir: "trackers/kestrel-bay",
@@ -644,7 +644,7 @@ export const apiTrackerPins: APITrackerPin[] = [
 
 export const artistGridPins: ArtistGridPin[] = [
   {
-    id: "agp-1",
+    id: "3f1c9a2e-77b4-4c1e-9d0a-5be1f2c8a901",
     root_id: "root-1",
     root_path: "/music",
     destination_subdir: "artistgrid/velvet-meridian",
@@ -667,7 +667,7 @@ export const artistGridPins: ArtistGridPin[] = [
 
 export const filenPins: FilenPin[] = [
   {
-    id: "fp-1",
+    id: "3f1c9a2e-77b4-4c1e-9d0a-5be1f2c8a903",
     root_id: "root-2",
     root_path: "/mnt/nas/uploads/lossless",
     destination_subdir: "filen/okoro-stems",

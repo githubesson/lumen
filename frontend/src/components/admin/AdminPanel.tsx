@@ -12,12 +12,5 @@ interface AdminPanelProps {
  * UsersAdminSection, and InvitesAdminSection.
  */
 export default function AdminPanel({ children, className }: AdminPanelProps) {
-  return (
-    <div
-      className={clsx("admin-section-wrap", className)}
-      style={{ display: "grid", gap: 20 }}
-    >
-      {children}
-    </div>
-  );
+  return <div className={clsx("admin-section-wrap", className)}>{children}</div>;
 }

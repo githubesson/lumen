@@ -38,24 +38,17 @@ pub fn para(s: &str, spans: Vec<Span>, style: TextStyle, color: Color, width: f3
         .child(text(s.to_string()).spans(spans).font(style).color(color).wrap().w(width))
 }
 
-/// `AdminSectionTitle`: the 12 px eyebrow, in its 17.39 px line box.
-pub fn eyebrow(t: &Theme, s: &str) -> El {
-    line_box(kit::eyebrow(t, s), font(12.0, 500.0))
+/// `AdminSectionTitle`: a sentence-case heading, distinct from table labels.
+pub fn title(t: &Theme, s: &str) -> El {
+    let style = font(16.0, 600.0).tracking(-0.16);
+    line_box(text(s.to_string()).font(style).color(t.c.foreground), style)
 }
 
-pub use crate::ui::ch;
 pub use crate::ui::kit::surface;
 
 /// A muted 14 px paragraph `width` wide.
 pub fn intro(t: &Theme, s: &str, spans: Vec<Span>, width: f32) -> El {
     para(s, spans, font(14.0, 400.0), t.c.muted_foreground, width)
-}
-
-/// `AdminSectionIntro`: the eyebrow title over a muted description at most
-/// 72 ch wide.
-pub fn section_intro(t: &Theme, title: &str, description: &str, width: f32) -> El {
-    let w = width.min(ch(72.0, font(14.0, 400.0)));
-    col().w_full().gap(6.0).child(eyebrow(t, title)).child(intro(t, description, Vec::new(), w))
 }
 
 /// Text with `code` runs (`<code>`) in the mono face.
@@ -143,19 +136,20 @@ pub fn skeleton(t: &Theme, w: f32, font_size: f32) -> El {
     el().w(w).h(font_size * 0.75).radius(t.radius_sm()).fill(t.c.muted).label("Measuring").role("img")
 }
 
-/// A `.input` text field bound to the edit `lens` reaches; Return runs
-/// `submit` (the form's submit).
+/// Use the same name for the visible label and the editable control.
 pub fn text_field(
     t: &Theme,
     key: &str,
+    label: &str,
     edit: &TextEdit,
     placeholder: &str,
     lens: impl for<'a> Fn(&'a mut App) -> &'a mut TextEdit + 'static,
     submit: impl Fn(&mut App) + 'static,
 ) -> El {
-    crate::ui::input_with(t, key, edit, placeholder, move |e| {
-        e.on_edit(lens).on_submit(move |app: &mut App, _tx: &mut rune::Tx| submit(app))
-    })
+    let input = crate::ui::input_with(t, key, edit, placeholder, |e| {
+        e.label(label).on_edit(lens).on_submit(move |app: &mut App, _tx: &mut rune::Tx| submit(app))
+    });
+    field(t, label, input)
 }
 
 /// `Field` with a 14 px medium label (`.field-label`, line-height 1).

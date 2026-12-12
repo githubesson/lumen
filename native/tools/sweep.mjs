@@ -56,15 +56,9 @@ const VARIANTS = {
   "favorites-menu": { scene: "favorites", script: "favorites-menu" },
   "favorites-menu-many": { scene: "favorites", script: "favorites-menu-many" },
   tooltip: { scene: "favorites", script: "tooltip" },
-  "admin-lib-2": { scene: "admin", scroll: 600 },
-  "admin-lib-3": { scene: "admin", scroll: 1200 },
-  "admin-lib-4": { scene: "admin", scroll: 1800 },
-  "admin-lib-5": { scene: "admin", scroll: 2400 },
+  "admin-invites-narrow": { scene: "admin-invites" },
   "admin-errors": { scene: "admin-errors", scroll: 300 },
   "admin-downloads": { scene: "admin-downloads", scroll: 1200 },
-  // The dialog opens over the scrolled page: scroll, then press Unlink.
-  "admin-unlink": { scene: "admin", script: "admin-unlink", at: 1.5 },
-  "admin-link-flow": { scene: "admin-link-flow", scroll: 600 },
 };
 
 const out = path.join(root, "out/sweep");

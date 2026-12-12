@@ -83,7 +83,9 @@ export function ArtistGridPinsSection({
       <AdminSectionIntro
         id="artistgrid-pins"
         title="ArtistGrid trackers"
-        description="Pin trackers to folders that are already configured as sources. Scans download only missing files; existing files are recorded and ingested in place."
+        description="Download missing files from ArtistGrid and import existing files in place."
+        action="Add ArtistGrid tracker"
+        form={form}
       />
 
       <PinCreateForm

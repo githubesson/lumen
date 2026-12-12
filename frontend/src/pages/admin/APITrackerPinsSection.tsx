@@ -82,7 +82,9 @@ export function APITrackerPinsSection({
       <AdminSectionIntro
         id="api-tracker-pins"
         title="API trackers"
-        description="Pin Tracker API catalogs to configured sources. Scans pull linked audio from tracker entries and ingest downloaded files into the library."
+        description="Download audio from a Tracker API catalog on a schedule."
+        action="Add API tracker"
+        form={form}
       />
 
       <PinCreateForm

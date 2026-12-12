@@ -4,7 +4,7 @@
 
 use rune::{El, TextEdit, col, el, row};
 
-use super::table::{self, Action, Cell, Col, Empty, Line};
+use super::table::{self, Cell, Col, Empty, Line};
 use super::{call, format, parts};
 use crate::api::Role;
 use crate::api::admin::{self as api, InviteCreate};
@@ -159,19 +159,18 @@ const CALENDAR: rune::Icon = rune::Icon {
 /// "mm/dd/yyyy, --:-- --" until filled; a picker glyph sits at the end.
 fn datetime_field(t: &Theme, s: &State) -> El {
     crate::ui::input_with(t, "admin-invite-expires", &s.expires, "mm/dd/yyyy, --:-- --", |e| {
-        e.on_edit(expires_edit).on_submit(|app: &mut App, _tx: &mut rune::Tx| create(app)).placeholder("mm/dd/yyyy, --:-- --", t.c.foreground)
+        e.label("Expires (optional)").on_edit(expires_edit).on_submit(|app: &mut App, _tx: &mut rune::Tx| create(app)).placeholder("mm/dd/yyyy, --:-- --", t.c.foreground)
     })
     .child(el().absolute(0.0, 0.0).w_full().h_full().items_center().justify_end().pr(10.0).inert().child(ico(&CALENDAR, 14.0, t.c.foreground)))
 }
 
 pub fn view(app: &App, t: &Theme, width: f32) -> El {
     let s = &app.pages.admin.invites;
-    // `max-width: 60ch` loses to the wrap's `min-width: 720px`.
     let mut panel = col().gap(20.0).child(parts::intro(
         t,
-        "Generate single-use registration links. The token appears once, right after creation — copy it then.",
+        "Set the role and usage limit. Copy the invite link when you create it.",
         Vec::new(),
-        720.0,
+        width.min(crate::ui::ch(60.0, font(14.0, 400.0))),
     ));
 
     let v = validate_invite_creation_with_date(&s.max_uses.text, &s.expires.text, now_ms());
@@ -193,7 +192,9 @@ pub fn view(app: &App, t: &Theme, width: f32) -> El {
     );
     let max_uses = field(
         "Max uses",
-        parts::text_field(t, "admin-invite-max-uses", &s.max_uses, "", max_uses_edit, create),
+        crate::ui::input_with(t, "admin-invite-max-uses", &s.max_uses, "", |e| {
+            e.label("Max uses").on_edit(max_uses_edit).on_submit(|app: &mut App, _tx: &mut rune::Tx| create(app))
+        }),
         v.max_uses_error,
     );
     let expires = field("Expires (optional)", datetime_field(t, s), v.expires_error);
@@ -208,7 +209,7 @@ pub fn view(app: &App, t: &Theme, width: f32) -> El {
         btn = btn.on_press(create);
     }
     panel = panel.child(
-        parts::surface(t, 20.0).gap(14.0).child(parts::eyebrow(t, "New invite")).child(
+        parts::surface(t, 20.0).gap(14.0).child(parts::title(t, "New invite")).child(
             row()
                 .flex_wrap()
                 .gap(12.0)
@@ -271,7 +272,7 @@ pub fn view(app: &App, t: &Theme, width: f32) -> El {
     let empty = if s.rows.data.is_none() { "Loading…" } else { "No active invites. Create one above to get started." };
     let mut section = col()
         .gap(14.0)
-        .child(parts::eyebrow(t, "Active invites"))
+        .child(parts::title(t, "Active invites"))
         .child(invite_table(t, "admin-invites-active", &active, Some(empty), false, true, now, width));
     if !past.is_empty() {
         let count = past.len().to_string();
@@ -313,20 +314,17 @@ fn invite_table(t: &Theme, key: &str, rows: &[&Invite], empty: Option<&str>, sho
             cells.push(Cell::text(Line::new(fmt_date(&inv.created_at), dim, t.c.muted_foreground)));
             if revocable {
                 let inv2 = (*inv).clone();
-                cells.push(table::actions(vec![Action::new(
-                    format!("admin-invite-revoke-{}", inv.id),
-                    &i::TRASH_2,
+                cells.push(table::named_action(
+                    t, Btn::new(format!("admin-invite-revoke-{}", inv.id), "Revoke").small(),
                     format!("Revoke {} invite created {}", inv.target_role.as_str(), fmt_date(&inv.created_at)),
-                    "Revoke",
-                )
-                .danger()
-                .build(t, move |app| revoke(app, &inv2))]));
+                    move |app| revoke(app, &inv2), None,
+                ));
             }
             table::Row { key: format!("{key}-{}", inv.id), cells }
         })
         .collect();
     let empty = empty.map(|e| Empty { label: e.into(), mono: false });
-    table::table(t, key, &cols, list, empty, width)
+    table::table(t, key, &cols, list, empty, width, table::Kind::Standard)
 }
 
 /// Scene: an invite just made, its link shown once.
