@@ -65,6 +65,7 @@ it("reports a failed status refresh separately from a committed analysis action"
   });
   fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
   expect(await screen.findByRole("button", { name: "Pause analysis" })).toBeTruthy();
+  expect(screen.getByText("Analyzing one track at a time…")).toBeTruthy();
   expect(screen.queryByText("Couldn’t load audio analysis.")).toBeNull();
   expect(post).toHaveBeenCalledTimes(1);
 });

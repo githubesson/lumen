@@ -13,12 +13,13 @@ import (
 )
 
 type Config struct {
-	HTTPAddr       string
-	DatabaseURL    string
-	MusicPath      string
-	TranscodeCache string
-	AdminUsername  string
-	AdminPassword  string
+	HTTPAddr                 string
+	DatabaseURL              string
+	MusicPath                string
+	TranscodeCache           string
+	AudioAnalysisConcurrency int
+	AdminUsername            string
+	AdminPassword            string
 	// AdminPasswordFile is ADMIN_PASSWORD_FILE as set; see
 	// AdminPasswordFiles for where a generated password actually goes.
 	AdminPasswordFile string
@@ -128,7 +129,12 @@ func FromEnv() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	parallel, err := nonnegintenv("AUDIO_ANALYSIS_CONCURRENCY", 4)
+	if err != nil || parallel < 1 || parallel > 8 {
+		return nil, fmt.Errorf("AUDIO_ANALYSIS_CONCURRENCY must be an integer from 1 to 8")
+	}
 	c := &Config{
+		AudioAnalysisConcurrency:   int(parallel),
 		HTTPAddr:                   getenv("HTTP_ADDR", ":8080"),
 		DatabaseURL:                os.Getenv("DATABASE_URL"),
 		MusicPath:                  getenv("MUSIC_PATH", "/music"),

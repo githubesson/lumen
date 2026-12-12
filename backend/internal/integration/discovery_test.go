@@ -25,7 +25,7 @@ func TestDiscoveryRoutes(t *testing.T) {
 	sessions := auth.NewSessionStore(pool, "session", false, time.Hour)
 	router := httpapi.NewRouter(httpapi.Deps{
 		DB: pool, Sessions: sessions, Library: library.NewStore(pool),
-		Analysis: analysis.NewWorker(pool, nil), CoverSignKey: []byte("test-key"),
+		Analysis: analysis.NewWorker(pool, nil, 4), CoverSignKey: []byte("test-key"),
 	})
 	token, _, err := sessions.Create(ctx, member, httptest.NewRequest(http.MethodGet, "/", nil))
 	if err != nil {

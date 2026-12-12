@@ -53,3 +53,20 @@ func TestNonnegintenv(t *testing.T) {
 		}
 	}
 }
+
+func TestAudioAnalysisConcurrency(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://localhost/test")
+	for raw, want := range map[string]int{"": 4, "1": 1, "8": 8, "0": 0, "9": 0, "-1": 0, "2.5": 0} {
+		t.Setenv("AUDIO_ANALYSIS_CONCURRENCY", raw)
+		cfg, err := FromEnv()
+		if want == 0 {
+			if err == nil || !strings.Contains(err.Error(), "AUDIO_ANALYSIS_CONCURRENCY") {
+				t.Errorf("expected invalid concurrency %q, got %v", raw, err)
+			}
+		} else if err != nil {
+			t.Errorf("concurrency %q: %v", raw, err)
+		} else if cfg.AudioAnalysisConcurrency != want {
+			t.Errorf("concurrency %q: got %d, want %d", raw, cfg.AudioAnalysisConcurrency, want)
+		}
+	}
+}

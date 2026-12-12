@@ -160,8 +160,11 @@ retries timed-out reads on later passes. After three timeouts for the same
 recording, use **Requeue failed** to try again. A test sample can finish
 early if it can't reach the files.
 
-Lumen runs one FFmpeg process at a time, reads up to 30 seconds of each
-local track and waits 250 ms between files. Results include energy, brightness
+By default Lumen analyzes up to four local tracks at once. Each FFmpeg
+process reads up to 30 seconds of audio. The server waits 250 ms between
+batches. To adjust CPU and disk use, set `AUDIO_ANALYSIS_CONCURRENCY` to
+a value from 1 to 8 in `.env` and recreate the backend container. Existing
+results are preserved. Results include energy, brightness
 and an estimated tempo when there's a clear beat. Recommendations use these
 values as they become available. Lumen only stores measurements in PostgreSQL
 and leaves the original audio and tags unchanged.

@@ -150,7 +150,7 @@ const noContent: Reply = { status: 204 };
 export function apiRoutes(signedIn: boolean): [string, RegExp, Handler][] {
   const analysis = {
     ffmpeg: true, mode: "off", total: 22000, completed: 0, failed: 0,
-    sample_limit: 16, sample_left: 0, estimate_seconds: 0,
+    concurrency: 4, sample_limit: 16, sample_left: 0, estimate_seconds: 0,
   };
   const id = "([^/]+)";
   const track = (raw: string) => data.tracks.find((t) => t.id === decodeURIComponent(raw));
