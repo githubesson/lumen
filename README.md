@@ -112,8 +112,12 @@ docker compose exec backend cat /mnt/music/.initial-admin-password
 
 Delete that file once you've logged in and set a new password.
 
-The admin is forced to set a new password on first login. From the admin UI
-you can add music roots and create invites — registration is invite-only.
+The admin must set a new password on first login. In the web and desktop
+clients, use **Admin → Folders** to add music folders and **Admin → Invites**
+to create sign-up links. Registration is invite-only.
+
+The **TIDAL**, **Imports** and **Users** tabs manage streaming accounts,
+import sources and user access. Each tab has a URL you can bookmark.
 
 Re-run `docker compose up -d --build` any time you pull new source.
 
@@ -200,7 +204,7 @@ Start (or recreate) the stack:
 docker compose up -d --build
 ```
 
-Then link a subscribed account from **Admin → Library → TIDAL accounts** in the
+Then link a subscribed account from **Admin → TIDAL → Linked accounts** in the
 web/desktop client, or **Settings → Admin → TIDAL** in the mobile client. Lumen
 opens TIDAL's device sign-in page and updates the panel as soon as approval
 finishes. Accounts can be added, replaced, or unlinked there without restarting
@@ -248,7 +252,7 @@ downloads the playlist's TIDAL tracks, plus any added later, into the library:
 
 - Files are tagged with ffmpeg (title, artists, album, track number, ISRC, and
   cover) and written to `<music folder>/<subfolder>/Artist/Album/NN - Title.ext`.
-  The default is `MUSIC_PATH/TIDAL`; change it under **Admin → Library → TIDAL**.
+  The default is `MUSIC_PATH/TIDAL`; change it under **Admin → TIDAL**.
 - A track whose ISRC already matches a library track is linked to that track
   instead of being downloaded again.
 - Once a track is saved, every playlist entry, favorite, play count, and play

@@ -32,11 +32,30 @@ export function usePinForm({
   const [destinationSubdir, setDestinationSubdir] = useState("");
   const [label, setLabel] = useState("");
   const [scanMinutes, setScanMinutes] = useState("60");
+  const [open, setOpen] = useState(false);
   const [adding, setAdding] = useState(false);
   const effectiveRootPath = rootPath || defaultRootPath;
 
+  const close = () => {
+    reset();
+    setOpen(false);
+    setDestinationSubdir("");
+    setLabel("");
+    setScanMinutes("60");
+  };
+
+  const toggle = () => {
+    if (open) {
+      close();
+      setRootPath("");
+    } else {
+      setOpen(true);
+    }
+  };
+
   const submit = async (event: FormEvent) => {
     event.preventDefault();
+    if (adding) return;
     onError("");
     setAdding(true);
     try {
@@ -47,10 +66,7 @@ export function usePinForm({
         scan_interval_seconds:
           Math.max(5, Number.parseInt(scanMinutes, 10) || 60) * 60,
       });
-      reset();
-      setDestinationSubdir("");
-      setLabel("");
-      setScanMinutes("60");
+      close();
       await reload();
     } catch (error) {
       onError(errorMessage(error, failureMessage));
@@ -60,6 +76,8 @@ export function usePinForm({
   };
 
   return {
+    open,
+    toggle,
     effectiveRootPath,
     setRootPath,
     destinationSubdir,
@@ -92,6 +110,7 @@ export function PinCreateForm({
   hasSource: boolean;
   fieldMinWidth?: number;
 }) {
+  if (!form.open) return null;
   return (
     <form
       onSubmit={form.submit}
@@ -101,7 +120,7 @@ export function PinCreateForm({
       <div
         style={{
           display: "grid",
-          gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))",
+          gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 240px), 1fr))",
           gap: 12,
         }}
       >

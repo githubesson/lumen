@@ -74,7 +74,9 @@ export function FilenPinsSection({
       <AdminSectionIntro
         id="filen-pins"
         title="Filen shares"
-        description="Pin Filen file or folder links to configured sources. Passwords are optional and only used by the backend scanner."
+        description="Import files from a public or password-protected Filen link."
+        action="Add Filen share"
+        form={form}
       />
 
       <PinCreateForm

@@ -12,9 +12,8 @@ interface AdminSectionProps {
 }
 
 /**
- * Reusable admin section wrapper: optional mono title + consistent vertical
- * rhythm. Use `surface` when the section needs the elevated panel background
- * (e.g. forms); leave it off for tables/lists.
+ * Admin sections share a heading style and spacing. Use `surface` for forms
+ * that need a separate background.
  */
 export default function AdminSection({
   title,

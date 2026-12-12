@@ -48,6 +48,8 @@ function PinStatusCell({
         >
           {counts}
         </span>
+      ) : pin.enabled ? (
+        <span>Scheduled</span>
       ) : null}
     </div>
   );
@@ -145,7 +147,7 @@ export function PinTable<Pin extends PinLike, Download extends DownloadLike>({
 }) {
   const { pins, busyPins, downloadsByPin } = manager;
   return (
-    <table className="table table-static">
+    <table className="table table-static admin-pins">
       <thead>
         <tr>
           <th>{nameHeader}</th>
@@ -181,9 +183,9 @@ export function PinTable<Pin extends PinLike, Download extends DownloadLike>({
           return (
             <tr key={rowKey(pin)}>
               {renderLead(pin)}
-              <td className="mono">{formatInterval(pin.scan_interval_seconds)}</td>
-              <td className="mono">{formatDate(pin.last_scan_at)}</td>
-              <td>
+              <td data-label="Schedule" className="mono">{formatInterval(pin.scan_interval_seconds)}</td>
+              <td data-label="Last scan" className="mono">{formatDate(pin.last_scan_at)}</td>
+              <td data-label="Status">
                 <PinStatusCell pin={pin} hasPinID={hasPinID} counts={counts} />
               </td>
               <td className="col-acts">
@@ -249,7 +251,7 @@ export function DownloadHistoryTable<Download extends DownloadLike & {
           Refresh
         </Button>
       </div>
-      <table className="table">
+      <table className="table table-static">
         <thead>
           <tr>
             <th>Status</th>
@@ -298,13 +300,13 @@ export function DownloadHistoryTable<Download extends DownloadLike & {
                   </div>
                 )}
               </td>
-              <td className="font-mono" style={{ wordBreak: "break-all" }}>
+              <td data-label="File" className="font-mono" style={{ wordBreak: "break-all" }}>
                 {row.file_path || "-"}
               </td>
-              <td className="font-mono" style={{ wordBreak: "break-all" }}>
+              <td data-label="Source" className="font-mono" style={{ wordBreak: "break-all" }}>
                 {row[sourceField]}
               </td>
-              <td className="mono">{formatDate(row.updated_at)}</td>
+              <td data-label="Updated" className="mono">{formatDate(row.updated_at)}</td>
             </tr>
           ))}
         </tbody>
@@ -315,7 +317,7 @@ export function DownloadHistoryTable<Download extends DownloadLike & {
 
 export function PinDestinationCell({ path, rootExists }: { path: string; rootExists: boolean }) {
   return (
-    <td className="font-mono" style={{ wordBreak: "break-all" }}>
+    <td data-label="Destination" className="font-mono" style={{ wordBreak: "break-all" }}>
       {path}
       {!rootExists && (
         <span title="The pinned source root does not exist on the server"
