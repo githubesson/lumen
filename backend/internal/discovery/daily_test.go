@@ -92,11 +92,22 @@ func TestHomeFreezesOnlyTheDailyOrder(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM daily_mixes WHERE user_id=$1 AND mix_day='2026-01-02'`, viewer).Scan(&count); err != nil || count != 1 {
 		t.Fatalf("late query overwrote new day: %d %v", count, err)
 	}
+	stale, err := catalog(ctx, pool, viewer, uuid.Nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	exec(t, pool, `UPDATE tracks SET library_visible=false WHERE owner_id=$1`, viewer)
 	fresh := add()
 	replaced, _ := read(next)
 	if len(replaced) != 1 || !slices.Equal(ids(replaced[0]), []uuid.UUID{fresh}) || !strings.Contains(replaced[0].Subtitle, fresh.String()) {
 		t.Fatalf("unusable snapshot blocked a replacement library: %v", replaced)
+	}
+	// A second request read the old catalog but only looks up the
+	// same-day snapshot now, after the new catalog won.
+	a, g := affinities(stale, next)
+	winner, err := dailySnapshot(ctx, pool, viewer, next.UTC(), stale, a, g)
+	if err != nil || !reflect.DeepEqual(winner, [][]uuid.UUID{{fresh}}) {
+		t.Fatalf("stale catalog displaced newer snapshot: %v, %v", winner, err)
 	}
 }
 

@@ -66,7 +66,7 @@ func TestValidatePlaybackCommand(t *testing.T) {
 
 func TestPlayTrackRadioContinuation(t *testing.T) {
 	const prefix = `{"track":{"id":"b","title":"B","duration_ms":1000},"queue":[{"id":"b","title":"B","duration_ms":1000}],"radio":`
-	const radio = `{"seed":"tidal:9","next_page":2}`
+	const radio = `{"seed":"tidal:9","next_page":2,"station":"8e92dcd7-f5d9-4ad6-a793-82706bc2470a"}`
 	raw, _, err := validatePlaybackCommandArgs("play_track", json.RawMessage(prefix+radio+"}"))
 	var args struct {
 		Radio json.RawMessage `json:"radio"`
@@ -75,7 +75,7 @@ func TestPlayTrackRadioContinuation(t *testing.T) {
 		t.Fatalf("radio continuation lost: %s (%v)", raw, err)
 	}
 	for _, bad := range []string{
-		`{"seed":"invalid","next_page":1}`, `{"seed":"tidal:9","next_page":0}`,
+		`{"seed":"tidal:9","next_page":1,"station":"bad"}`, `{"seed":"invalid","next_page":1}`, `{"seed":"tidal:9","next_page":0}`,
 		`{"seed":"tidal:9","next_page":2147483648}`, `{"seed":"tidal:9","next_page":1.5}`, `{"seed":"tidal:9"}`,
 	} {
 		if _, _, err := validatePlaybackCommandArgs("play_track", json.RawMessage(prefix+bad+"}")); err == nil {

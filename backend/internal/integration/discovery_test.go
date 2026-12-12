@@ -51,13 +51,34 @@ func TestDiscoveryRoutes(t *testing.T) {
 		t.Fatalf("unexpected discovery response: %s", home)
 	}
 	call("GET", "/api/discovery/radio?seed="+trackref.Local(private), "", http.StatusNotFound)
-	radio := call("GET", "/api/discovery/radio?seed="+trackref.Local(shared), "", http.StatusOK)
+	for range 30 {
+		redteamTrack(t, ctx, pool, &member, nil)
+	}
+	endpoint := "/api/discovery/radio?seed=" + trackref.Local(shared)
+	radio := call("GET", endpoint, "", http.StatusOK)
 	var got struct {
-		Tracks []struct {
+		Station string `json:"station"`
+		Next    int    `json:"next_page"`
+		Tracks  []struct {
 			ID string `json:"id"`
 		} `json:"tracks"`
 	}
-	if err := json.Unmarshal([]byte(radio), &got); err != nil || len(got.Tracks) == 0 || got.Tracks[0].ID != trackref.Local(shared) || strings.Contains(radio, private.String()) {
+	if err := json.Unmarshal([]byte(radio), &got); err != nil || len(got.Tracks) != 25 || got.Next != 1 || got.Station == "" || got.Tracks[0].ID != trackref.Local(shared) || strings.Contains(radio, private.String()) {
 		t.Fatalf("unexpected station: %s (%v)", radio, err)
+	}
+	call("GET", endpoint+"&page=1&station=bad", "", http.StatusBadRequest)
+	call("GET", endpoint+"&station="+got.Station, "", http.StatusBadRequest)
+	call("GET", "/api/discovery/radio?seed=tidal:1&page=1&station="+got.Station, "", http.StatusNotFound)
+	if _, err := pool.Exec(ctx, "UPDATE tracks SET deleted_at=NOW() WHERE id=$1", shared); err != nil {
+		t.Fatal(err)
+	}
+	page := call("GET", endpoint+"&page=1&station="+got.Station, "", http.StatusOK)
+	if !strings.Contains(page, got.Station) || strings.Contains(page, private.String()) || strings.Contains(page, `"tracks":[]`) {
+		t.Fatalf("unexpected continuation: %s", page)
+	}
+	for _, track := range got.Tracks {
+		if strings.Contains(page, track.ID) {
+			t.Fatalf("replayed track %s after seed disappeared", track.ID)
+		}
 	}
 }

@@ -10,6 +10,7 @@ import (
 
 	"github.com/githubesson/lumen/internal/library"
 	"github.com/githubesson/lumen/internal/tidal"
+	"github.com/githubesson/lumen/internal/trackref"
 )
 
 // Track carries the remote album id as well as the library row's album id.
@@ -22,6 +23,7 @@ type Mix struct {
 	ID, Title, Subtitle string
 	Tracks              []Track
 	NextPage            int
+	Station             string
 }
 
 // Catalog candidates are visible library tracks plus TIDAL rows the listener
@@ -32,9 +34,12 @@ func catalog(ctx context.Context, db *pgxpool.Pool, viewer, seed uuid.UUID) ([]*
 	rows, err := db.Query(ctx, `
 		SELECT t.id, COALESCE(t.album_id,'00000000-0000-0000-0000-000000000000'),
 		       COALESCE(ar.name,''), LOWER(TRIM(COALESCE(t.genre,''))),
-		       COALESCE(NULLIF(t.year,0), a.release_year, 0),
+		       CASE WHEN t.source='tidal' AND t.id=$2 THEN COALESCE(t.year,0)
+		            ELSE COALESCE(NULLIF(t.year,0), a.release_year, 0) END,
 		       CASE WHEN t.source='local' THEN t.created_at ELSE 'epoch' END,
-		       COALESCE(NULLIF(t.external_meta->>'album_id',''), a.tidal_album_id, ''), COALESCE(rel.title,''),
+		       CASE WHEN t.source='tidal' AND t.id=$2 THEN COALESCE(t.external_meta->>'album_id','')
+		            ELSE COALESCE(NULLIF(t.external_meta->>'album_id',''), a.tidal_album_id, '') END,
+		       COALESCE(rel.title,''),
 		       COALESCE(rel.release_date, ''), COALESCE(s.play_count,0),
 		       COALESCE(s.favorited,FALSE), COALESCE(s.last_played_at,'epoch'),
 		       COALESCE(aa.bpm,t.bpm,0), COALESCE(aa.energy,-1), COALESCE(aa.brightness,-1)
@@ -145,13 +150,23 @@ func Home(ctx context.Context, db *pgxpool.Pool, viewer uuid.UUID, now time.Time
 	return out, radar.mix(byID), nil
 }
 
-// Seed is a resolved local row or an unsaved TIDAL search result. Keep
-// the original TIDAL id so recording the first play (which materializes a
-// previously unsaved TIDAL track) doesn't reshuffle subsequent pages.
+// Seed carries the original reference as well as today's resolved row.
+// Playing or downloading a TIDAL track can change which row it resolves to.
 type Seed struct {
-	ID      uuid.UUID
-	TIDALID string
-	Remote  *tidal.Track
+	ID         uuid.UUID
+	OriginalID uuid.UUID
+	TIDALID    string
+	Remote     *tidal.Track
+}
+
+func (s Seed) origin() string {
+	if s.TIDALID != "" {
+		return trackref.Remote(trackref.SourceTIDAL, s.TIDALID)
+	}
+	if s.OriginalID != uuid.Nil {
+		return trackref.Local(s.OriginalID)
+	}
+	return trackref.Local(s.ID)
 }
 
 func Radio(ctx context.Context, db *pgxpool.Pool, viewer uuid.UUID, input Seed, page int) (Mix, error) {
@@ -165,6 +180,12 @@ func Radio(ctx context.Context, db *pgxpool.Pool, viewer uuid.UUID, input Seed, 
 		seed = &song{year: remote.Year, energy: -1, tidalAlbum: remote.AlbumID}
 		if len(remote.Artists) > 0 {
 			seed.artist = remote.Artists[0]
+		}
+		// Match UpsertRemoteTrack's fallback for a missing primary credit.
+		if seed.artist == "" && remote.AlbumTitle != "" && !strings.EqualFold(remote.AlbumArtist, "Various Artists") {
+			seed.artist = remote.AlbumArtist
+		}
+		if seed.artist != "" {
 			for i := range songs {
 				if strings.EqualFold(songs[i].artist, seed.artist) {
 					seed.artist = songs[i].artist
@@ -185,9 +206,13 @@ func Radio(ctx context.Context, db *pgxpool.Pool, viewer uuid.UUID, input Seed, 
 	}
 	salt := key(id)
 	if input.TIDALID != "" {
-		salt = key(uuid.NewSHA1(uuid.NameSpaceURL, []byte("tidal:"+input.TIDALID)))
+		salt = key(uuid.NewSHA1(uuid.NameSpaceURL, []byte(input.origin())))
+		// An unsaved seed had no library album ID. Don't start matching
+		// other versions of a compilation after its first play.
+		seed.album = uuid.Nil
 	}
-	list := radio(songs, seed, key(viewer)^salt, page)
+	order := radioOrder(songs, seed, key(viewer)^salt)
+	list := radioPage(order, page)
 	byID, err := tracks(ctx, db, viewer, id, list, selection{ids: []uuid.UUID{id}})
 	if err != nil {
 		return Mix{}, err
@@ -203,5 +228,9 @@ func Radio(ctx context.Context, db *pgxpool.Pool, viewer uuid.UUID, input Seed, 
 	}
 	list.title = byID[id].Title + " Radio"
 	list.subtitle = byID[id].Artist
-	return list.mix(byID), nil
+	mix := list.mix(byID)
+	if page == 0 && list.next != 0 {
+		mix.Station, err = saveStation(ctx, db, viewer, input.origin(), order[pageSize:])
+	}
+	return mix, err
 }

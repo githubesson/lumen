@@ -713,6 +713,7 @@ func validatePlaybackCommandArgs(
 			Radio *struct {
 				Seed     string `json:"seed"`
 				NextPage int32  `json:"next_page"`
+				Station  string `json:"station,omitempty"`
 			} `json:"radio,omitempty"`
 		}
 		if err := decodeStrictArgs(raw, &args); err != nil ||
@@ -720,6 +721,9 @@ func validatePlaybackCommandArgs(
 			return nil, "", errors.New("play_track requires a valid track and queue of 1 to 50 tracks")
 		}
 		if r := args.Radio; r != nil {
+			if r.Station != "" && (len(r.Station) != 36 || uuid.Validate(r.Station) != nil) {
+				return nil, "", errors.New("play_track requires a valid radio station")
+			}
 			if _, err := trackref.Parse(r.Seed); err != nil || len(r.Seed) > 500 || r.NextPage <= 0 {
 				return nil, "", errors.New("play_track requires a valid radio seed and positive next_page")
 			}

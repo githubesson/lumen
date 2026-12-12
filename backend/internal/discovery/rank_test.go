@@ -120,7 +120,7 @@ func TestRadioPages(t *testing.T) {
 		seed := songs[0]
 		seen := make(map[uuid.UUID]bool)
 		for page := 0; ; page++ {
-			m := radio(songs, seed, 42, page)
+			m := radioPage(radioOrder(songs, seed, 42), page)
 			if page == 0 && m.ids[0] != seed.id {
 				t.Fatal("first track must be the seed")
 			}
@@ -149,7 +149,7 @@ func TestRadioPages(t *testing.T) {
 		if len(seen) != n {
 			t.Fatalf("%d of %d songs", len(seen), n)
 		}
-		if len(radio(songs, seed, 42, 1<<30).ids) != 0 {
+		if len(radioPage(radioOrder(songs, seed, 42), 1<<30).ids) != 0 {
 			t.Error("page past the end should be empty")
 		}
 	}
@@ -159,14 +159,14 @@ func TestRadioSimilarity(t *testing.T) {
 	songs := sample(3)
 	seed, match, other := songs[0], songs[1], songs[2]
 	match.artist = seed.artist
-	if radio(songs, seed, 0, 0).ids[1] != match.id {
+	if radioOrder(songs, seed, 0)[1] != match.id {
 		t.Fatal("artist affinity lost")
 	}
 	match.artist = "unknown"
 	seed.energy, seed.brightness, seed.bpm = .3, .2, 105
 	match.energy, match.brightness, match.bpm = .31, .22, 106
 	other.energy, other.brightness, other.bpm = .9, .95, 165
-	if radio(songs, seed, 0, 0).ids[1] != match.id {
+	if radioOrder(songs, seed, 0)[1] != match.id {
 		t.Fatal("audio similarity lost")
 	}
 }
@@ -201,5 +201,33 @@ func TestDailyMixVariety(t *testing.T) {
 	picks := interleave(songs[0], []ranked{{s: songs[2]}, {s: songs[1]}, {s: songs[3]}}, 4)
 	if !slices.Equal(picks, songs[:4]) {
 		t.Fatal("expected a familiar song followed by an unplayed one")
+	}
+}
+
+func TestDailyMixAlternatesAfterUnplayedSeed(t *testing.T) {
+	songs := sample(4)
+	songs[1].plays = 1
+	songs[3].favorite = true
+	got := interleave(songs[0], []ranked{{s: songs[2]}, {s: songs[1]}, {s: songs[3]}}, 4)
+	if !slices.Equal(got, songs) {
+		t.Fatal("expected an unfamiliar seed followed by a familiar song")
+	}
+}
+
+func TestDistinctTIDALAlbumsSharingLibraryAlbum(t *testing.T) {
+	songs := sample(3)
+	album := uuid.New()
+	for i, s := range songs {
+		s.album = album
+		s.tidalAlbum = fmt.Sprint(i)
+		s.released = "2026-03-16"
+	}
+	songs[2].tidalAlbum = songs[1].tidalAlbum
+	if similarity(songs[0], songs[1]) != 0 || similarity(songs[1], songs[2]) != 1 {
+		t.Fatal("album similarity must respect distinct TIDAL IDs")
+	}
+	r := releaseRadar(songs, map[string]float64{"Artist 0": 1, "Artist 1": 1, "Artist 2": 1}, time.Date(2026, 3, 17, 0, 0, 0, 0, time.UTC))
+	if len(r.ids) != 2 || !slices.Contains(r.ids, songs[0].id) {
+		t.Fatalf("distinct releases collapsed by library album: %v", r.ids)
 	}
 }

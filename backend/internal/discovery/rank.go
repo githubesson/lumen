@@ -47,6 +47,20 @@ func key(id uuid.UUID) uint64 {
 	return binary.LittleEndian.Uint64(id[:8]) ^ binary.LittleEndian.Uint64(id[8:])
 }
 
+// Distinct TIDAL releases (especially compilations) can share the same
+// library album, which is keyed by title and album artist.
+type albumKey struct {
+	tidal string
+	local uuid.UUID
+}
+
+func (s song) albumKey() albumKey {
+	if s.tidalAlbum != "" {
+		return albumKey{tidal: s.tidalAlbum}
+	}
+	return albumKey{local: s.album}
+}
+
 // Missing analysis is neutral. Some tracks have no confident tempo estimate
 // but still have usable energy and spectral brightness measurements.
 func similarity(a, b *song) float64 {
@@ -57,7 +71,7 @@ func similarity(a, b *song) float64 {
 	if a.genre != "" && a.genre == b.genre {
 		score += 2
 	}
-	if (a.album != uuid.Nil && a.album == b.album) || (a.tidalAlbum != "" && a.tidalAlbum == b.tidalAlbum) {
+	if album := a.albumKey(); album != (albumKey{}) && album == b.albumKey() {
 		score += 1
 	}
 	if a.year > 0 && b.year > 0 {
@@ -91,13 +105,13 @@ func sortScores(list []ranked) {
 func diversify(list []ranked) {
 	sortScores(list)
 	artists := make(map[string]int)
-	albums := make(map[uuid.UUID]int)
+	albums := make(map[albumKey]int)
 	for i, r := range list {
 		if name := r.s.artist; name != "" {
 			list[i].score -= float64(artists[name]) * .85
 			artists[name]++
 		}
-		if album := r.s.album; album != uuid.Nil {
+		if album := r.s.albumKey(); album != (albumKey{}) {
 			list[i].score -= float64(albums[album]) * 1.35
 			albums[album]++
 		}
@@ -111,11 +125,7 @@ type selection struct {
 	next                int
 }
 
-func radio(songs []*song, seed *song, salt uint64, page int) selection {
-	out := selection{id: "radio", title: "Song Radio"}
-	if page > len(songs)/pageSize {
-		return out
-	}
+func radioOrder(songs []*song, seed *song, salt uint64) []uuid.UUID {
 	list := make([]ranked, 0, len(songs))
 	for _, s := range songs {
 		if s.id == seed.id {
@@ -126,15 +136,22 @@ func radio(songs []*song, seed *song, salt uint64, page int) selection {
 		list = append(list, ranked{s, similarity(seed, s) + random(s.id, salt)*1.5})
 	}
 	diversify(list)
-	if page == 0 {
-		out.ids = append(out.ids, seed.id)
+	order := make([]uuid.UUID, 1, len(list)+1)
+	order[0] = seed.id
+	for _, r := range list {
+		order = append(order, r.s.id)
 	}
-	from := max(0, page*pageSize-1)
-	end := (page+1)*pageSize - 1
-	for i := from; i < min(end, len(list)); i++ {
-		out.ids = append(out.ids, list[i].s.id)
+	return order
+}
+
+func radioPage(order []uuid.UUID, page int) selection {
+	out := selection{id: "radio", title: "Song Radio"}
+	if page < 0 || page > len(order)/pageSize {
+		return out
 	}
-	if len(list) > end {
+	end := min((page+1)*pageSize, len(order))
+	out.ids = order[page*pageSize : end]
+	if end < len(order) {
 		out.next = page + 1
 	}
 	return out
@@ -282,7 +299,7 @@ func interleave(seed *song, list []ranked, size int) []*song {
 	}
 	selected := []*song{seed}
 	for len(selected) < size && (len(known) > 0 || len(fresh) > 0) {
-		if len(fresh) == 0 || len(known) > 0 && len(selected)%2 == 0 {
+		if len(fresh) == 0 || len(known) > 0 && !selected[len(selected)-1].familiar() {
 			selected = append(selected, known[0])
 			known = known[1:]
 		} else {
@@ -329,17 +346,16 @@ func releaseRadar(songs []*song, artists map[string]float64, today time.Time) se
 	// A materialized TIDAL track can lack a library album id. Group those
 	// by remote album too, and collapse alternate versions when the cached
 	// artist, title and full date agree.
-	albums := make(map[uuid.UUID]bool)
-	remote := make(map[string]bool)
+	albums := make(map[albumKey]bool)
 	versions := make(map[string]bool)
 	for _, r := range releases {
 		s := r.s
 		version := s.artist + "\x00" + strings.ToLower(s.releaseTitle) + "\x00" + s.released
-		if (s.album != uuid.Nil && albums[s.album]) || (s.tidalAlbum != "" && remote[s.tidalAlbum]) || (s.releaseTitle != "" && s.released != "" && versions[version]) {
+		album := s.albumKey()
+		if (album != (albumKey{}) && albums[album]) || (s.releaseTitle != "" && s.released != "" && versions[version]) {
 			continue
 		}
-		albums[s.album] = true
-		remote[s.tidalAlbum] = true
+		albums[album] = true
 		versions[version] = true
 		out.ids = append(out.ids, r.s.id)
 		if len(out.ids) == pageSize {

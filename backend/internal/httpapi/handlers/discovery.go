@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/githubesson/lumen/internal/dbtext"
 	"github.com/githubesson/lumen/internal/discovery"
 	"github.com/githubesson/lumen/internal/library"
 	"github.com/githubesson/lumen/internal/tidal"
@@ -28,6 +29,7 @@ type discoveryMixResp struct {
 	Subtitle string              `json:"subtitle"`
 	Tracks   []trackListItemResp `json:"tracks"`
 	NextPage int                 `json:"next_page,omitempty"`
+	Station  string              `json:"station,omitempty"`
 }
 
 type discoveryHomeResp struct {
@@ -36,7 +38,7 @@ type discoveryHomeResp struct {
 }
 
 func discoveryMix(m discovery.Mix) discoveryMixResp {
-	resp := discoveryMixResp{ID: m.ID, Title: m.Title, Subtitle: m.Subtitle, Tracks: make([]trackListItemResp, 0, len(m.Tracks)), NextPage: m.NextPage}
+	resp := discoveryMixResp{ID: m.ID, Title: m.Title, Subtitle: m.Subtitle, Tracks: make([]trackListItemResp, 0, len(m.Tracks)), NextPage: m.NextPage, Station: m.Station}
 	for _, t := range m.Tracks {
 		it := makeTrackListItemResp(t.TrackListItem, t.Favorited, true)
 		it.SourceAlbumID = t.SourceAlbumID
@@ -83,8 +85,19 @@ func (h *Discovery) Radio(w http.ResponseWriter, r *http.Request) {
 	}
 	raw := q.Get("seed")
 	ref, err := trackref.Parse(raw)
-	if err != nil {
+	if err != nil || !dbtext.Valid(ref.ID) {
 		http.Error(w, "bad track id", http.StatusBadRequest)
+		return
+	}
+	if q.Has("station") {
+		station, err := uuid.Parse(q.Get("station"))
+		if err != nil || page == 0 {
+			http.Error(w, "bad station", http.StatusBadRequest)
+			return
+		}
+		origin := trackref.Canonical(ref.Source, ref.LocalID, ref.ID)
+		m, err := discovery.ContinueRadio(r.Context(), h.DB, u.ID, origin, station, page)
+		writeRadio(w, m, err)
 		return
 	}
 	id, err := resolveSongRowID(r.Context(), h.Library, h.TIDAL, u.ID, raw, false)
@@ -104,11 +117,15 @@ func (h *Discovery) Radio(w http.ResponseWriter, r *http.Request) {
 		writeTrackResolveError(w, err)
 		return
 	}
-	seed := discovery.Seed{ID: id, Remote: remote}
+	seed := discovery.Seed{ID: id, OriginalID: ref.LocalID, Remote: remote}
 	if ref.Source == trackref.SourceTIDAL {
 		seed.TIDALID = ref.ID
 	}
 	m, err := discovery.Radio(r.Context(), h.DB, u.ID, seed, page)
+	writeRadio(w, m, err)
+}
+
+func writeRadio(w http.ResponseWriter, m discovery.Mix, err error) {
 	if err != nil {
 		writeStoreError(w, err)
 		return

@@ -15,6 +15,7 @@ import (
 	"github.com/githubesson/lumen/internal/library"
 	"github.com/githubesson/lumen/internal/testdb"
 	"github.com/githubesson/lumen/internal/tidal"
+	"github.com/githubesson/lumen/internal/trackref"
 )
 
 func database(t testing.TB) *pgxpool.Pool {
@@ -141,6 +142,9 @@ func BenchmarkLibrary22000(b *testing.B) {
 	exec(b, db, `INSERT INTO track_artists (track_id,artist_id) SELECT t.id,a.album_artist_id FROM tracks t JOIN albums a ON t.album_id=a.id WHERE t.owner_id=$1`, viewer)
 	exec(b, db, `INSERT INTO user_track_stats (track_id,user_id,play_count,last_played_at)
 		SELECT id,owner_id,2,NOW() FROM tracks WHERE owner_id=$1 AND (title LIKE '%0' OR title LIKE '%5')`, viewer)
+	// Refresh planning statistics after bulk loading a previously empty
+	// database, before measuring reads against a populated library.
+	exec(b, db, `ANALYZE tracks, track_artists, albums, artists, user_track_stats`)
 	var seed uuid.UUID
 	if err := db.QueryRow(ctx, `SELECT id FROM tracks WHERE owner_id=$1 LIMIT 1`, viewer).Scan(&seed); err != nil {
 		b.Fatal(err)
@@ -156,6 +160,19 @@ func BenchmarkLibrary22000(b *testing.B) {
 	b.Run("Radio", func(b *testing.B) {
 		for b.Loop() {
 			m, err := Radio(ctx, db, viewer, Seed{ID: seed}, 0)
+			if err != nil || len(m.Tracks) != pageSize {
+				b.Fatalf("tracks=%d err=%v", len(m.Tracks), err)
+			}
+		}
+	})
+	b.Run("Continuation", func(b *testing.B) {
+		first, err := Radio(ctx, db, viewer, Seed{ID: seed}, 0)
+		if err != nil {
+			b.Fatal(err)
+		}
+		station := uuid.MustParse(first.Station)
+		for b.Loop() {
+			m, err := ContinueRadio(ctx, db, viewer, trackref.Local(seed), station, 1)
 			if err != nil || len(m.Tracks) != pageSize {
 				b.Fatalf("tracks=%d err=%v", len(m.Tracks), err)
 			}

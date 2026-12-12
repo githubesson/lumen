@@ -35,6 +35,12 @@ func dailySnapshot(ctx context.Context, db *pgxpool.Pool, viewer uuid.UUID, day 
 				return prior, nil
 			}
 		}
+		// The catalog was read before the snapshot. Another client may
+		// have already saved a mix from a newly imported library.
+		visible, err := tracks(ctx, db, viewer, uuid.Nil, dailySelections(prior)...)
+		if err != nil || len(visible) > 0 {
+			return prior, err
+		}
 	}
 
 	fresh := dailyPicks(songs, viewer, day, artists, genres)
