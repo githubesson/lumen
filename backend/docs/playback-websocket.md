@@ -142,6 +142,11 @@ Supported actions and arguments:
 | `set_shuffle` | `{ "shuffle": boolean }` |
 | `set_repeat` | `{ "repeat": "off" | "all" | "one" }` |
 
+For Song Radio, `play_track` can also include `"radio": { "seed": "tidal:9", "next_page": 1 }`.
+The seed is the original station track even if a different row was selected.
+The target starts in order and fetches subsequent pages from the discovery API
+as its queue runs low. Older players only play the initial window.
+
 After executing the command, the target acknowledges it:
 
 ```json

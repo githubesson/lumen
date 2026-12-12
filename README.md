@@ -141,9 +141,9 @@ library until it has a listening history.
   from their latest releases to this view. This sends artist names to the
   catalog and leaves your library unchanged.
 - **Song Radio** starts with a song you choose. Open its menu, select **Go
-  to song radio**, then **Start radio**. The local player adds more songs
-  when five or fewer remain, until it exhausts the available catalog. When
-  controlling a remote device, the usual remote queue window applies.
+  to song radio**, then **Start radio**. The playback device adds more songs
+  when five or fewer remain, until it exhausts the available catalog. For
+  remote playback, update both devices to continue beyond the first page.
 
 Audio analysis starts **off**. In the web or desktop app, go to **Admin →
 Folders → Audio analysis**. Choose **Test sample** to process up to 16 files

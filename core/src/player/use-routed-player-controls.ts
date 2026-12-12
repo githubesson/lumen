@@ -108,12 +108,13 @@ export function useRoutedPlayerControls({
       }
       // The device gets a window of the queue, so shuffle the whole list
       // first; the mode follows once the device has accepted the start.
-      const shuffle = options?.shuffle;
+      const { shuffle, radio } = options ?? {};
       const source = shuffle && queue ? fisherYatesWithAnchor(queue, track.id) : queue;
       const nextQueue = buildRemoteQueue(track, source);
       void sendCommand("play_track", {
         track: compactRemoteTrack(track),
         queue: nextQueue.map(compactRemoteTrack),
+        ...(radio && { radio: { seed: radio.seed, next_page: radio.nextPage } }),
       }).then((result) => {
         if (result.status === "applied" && shuffle !== undefined) {
           void sendCommand("set_shuffle", { shuffle });

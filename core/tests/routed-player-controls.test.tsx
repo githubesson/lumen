@@ -238,6 +238,18 @@ describe("routed player controls: shuffle play", () => {
     expect(controls.setShuffle).not.toHaveBeenCalled();
   });
 
+  it("sends the original radio seed even when starting a different row", async () => {
+    const { result, options } = setup(device);
+    await act(async () => result.current.play(second, [track, second], {
+      shuffle: false, radio: { seed: "tidal:9", nextPage: 2 },
+    }));
+    expect(options.sendCommand).toHaveBeenNthCalledWith(1, "play_track", {
+      track: expect.objectContaining({ id: second.id }),
+      queue: expect.any(Array),
+      radio: { seed: "tidal:9", next_page: 2 },
+    });
+  });
+
   it("sends a device a shuffled queue starting at the track, then the mode once it accepts", async () => {
     const { result, options } = setup(device);
     await act(async () => result.current.play(second, [track, second, third], { shuffle: true }));
