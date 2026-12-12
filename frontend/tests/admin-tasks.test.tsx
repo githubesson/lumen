@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { api, type RescanStatus, type TidalAuthPoll, type TidalAuthStart } from "../src/api";
@@ -6,6 +6,7 @@ import { ConfirmProvider } from "../src/context/Confirm";
 import { libraryChanged } from "../src/lib/events";
 import { clearResourceCache } from "../src/lib/resourceCache";
 import Admin from "../src/pages/Admin";
+import { useTidalAccounts } from "../src/pages/admin/TidalSection";
 
 vi.mock("../src/pages/admin/TidalAutoDownloadCard", () => ({ TidalAutoDownloadCard: () => null }));
 vi.mock("../src/lib/platform", async (importOriginal) => ({
@@ -70,6 +71,44 @@ it("finishes a TIDAL sign-in across tab switches, including a late start reply",
   expect(await screen.findByText("TIDAL account linked.")).toBeTruthy();
   expect(api.tidalStatus).toHaveBeenCalledTimes(reads + 1);
   expect(wait).toHaveBeenCalledOnce();
+  tab("Folders");
+  tab("TIDAL");
+  expect(screen.queryByText("TIDAL account linked.")).toBeNull();
+});
+
+it("drops a removed account before a slow status read on returning to TIDAL", async () => {
+  const account = { id: "a", user_id: "1", removable: true };
+  const other = { id: "b", user_id: "2", removable: true };
+  const removed = deferred<void>();
+  vi.spyOn(api, "removeTidalAccount").mockReturnValue(removed.promise);
+  vi.mocked(api.tidalStatus)
+    .mockResolvedValueOnce({ connected: true, management_supported: true, accounts: [account, other] })
+    .mockReturnValueOnce(new Promise(() => {}));
+  const { result, rerender } = renderHook((active: boolean) => useTidalAccounts(active), { initialProps: true });
+  await waitFor(() => expect(result.current.status.data?.accounts).toHaveLength(2));
+  act(() => { void result.current.login.unlink(account); });
+  rerender(false);
+  await act(async () => { removed.resolve(); });
+  expect(api.tidalStatus).toHaveBeenCalledOnce();
+  rerender(true);
+  expect(result.current.status.loading).toBe(true);
+  expect(result.current.status.data?.accounts).toEqual([other]);
+  expect(result.current.login.notice).toBe("TIDAL account unlinked.");
+  rerender(false);
+  rerender(true);
+  expect(result.current.login.notice).toBeNull();
+});
+
+it("clears a previous scan error after discovering the finished scan", async () => {
+  vi.spyOn(api, "startRescan").mockRejectedValue(new Error("offline"));
+  openAdmin();
+  fireEvent.click(screen.getByRole("button", { name: "Rescan all folders" }));
+  await screen.findByText("Failed to start rescan.");
+  tab("TIDAL");
+  vi.mocked(api.rescanStatus).mockResolvedValue({ running: false, processed: 1 });
+  tab("Folders");
+  await screen.findByText("Last scan");
+  expect(screen.queryByText("Failed to start rescan.")).toBeNull();
 });
 
 it("refreshes the library once and remeasures on return when a scan finishes off-tab", async () => {
@@ -92,6 +131,26 @@ it("refreshes the library once and remeasures on return when a scan finishes off
   await waitFor(() => expect(api.musicRootUsage).toHaveBeenLastCalledWith({ refresh: true }, expect.anything()));
   expect(api.listIngestErrors).toHaveBeenCalledTimes(2);
   expect(emit).toHaveBeenCalledOnce();
+});
+
+it("retries a forced measurement interrupted by a tab switch", async () => {
+  const usage = vi.mocked(api.musicRootUsage);
+  vi.spyOn(api, "startRescan").mockResolvedValue(undefined);
+  openAdmin();
+  await waitFor(() => expect(usage).toHaveBeenCalledOnce());
+  const first = deferred<Awaited<ReturnType<typeof api.musicRootUsage>>>();
+  usage.mockReturnValueOnce(first.promise);
+  fireEvent.click(screen.getByRole("button", { name: "Rescan all folders" }));
+  await waitFor(() => expect(usage).toHaveBeenLastCalledWith({ refresh: true }, expect.anything()));
+  tab("TIDAL");
+  expect(usage.mock.calls[1][1]?.signal?.aborted).toBe(true);
+  await act(async () => { first.resolve({ roots: [], measured_at: "" }); });
+  tab("Folders");
+  await waitFor(() => expect(usage).toHaveBeenCalledTimes(3));
+  expect(usage).toHaveBeenLastCalledWith({ refresh: true }, expect.anything());
+  tab("TIDAL");
+  tab("Folders");
+  expect(usage).toHaveBeenLastCalledWith({ refresh: false }, expect.anything());
 });
 
 it("cancels both watches on leaving Admin", async () => {

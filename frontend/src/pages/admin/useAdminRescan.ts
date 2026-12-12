@@ -10,6 +10,7 @@ export function useAdminRescan(active: boolean) {
   const [starting, setStarting] = useState(false);
   const [watching, setWatching] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const clearError = useCallback(() => setError(null), []);
   const current = useRef<AbortController | null>(null);
 
   // The server caches measurements. Keep the refresh request pending if the
@@ -70,6 +71,7 @@ export function useAdminRescan(active: boolean) {
     void api.rescanStatus({ signal: controller.signal }).then(
       (status) => {
         if (controller.signal.aborted) return;
+        setError(null);
         setRescan(status);
         if (status.running) void watch(controller);
         else current.current = null;
@@ -102,5 +104,5 @@ export function useAdminRescan(active: boolean) {
     await watch(controller);
   };
 
-  return { rescan, watching, starting, start, error, usage, errors };
+  return { rescan, watching, starting, start, error, clearError, usage, errors };
 }

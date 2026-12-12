@@ -16,6 +16,7 @@ import {
   Link as LinkIcon,
   Trash2 as TrashIcon,
 } from "lucide-react";
+import { useEffect } from "react";
 import { api, type MusicRoot, type TidalAccount, type TidalStatus } from "../../api";
 import { Button } from "../../components/Button";
 import ErrorBanner from "../../components/ErrorBanner";
@@ -59,14 +60,27 @@ const cardTitleStyle = {
 /** The login belongs to the Admin visit. Only the visible tab reads status. */
 export function useTidalAccounts(active: boolean) {
   const status = useApiResource<TidalStatus>(
-    () => api.tidalStatus(),
+    (signal) => api.tidalStatus({ signal }),
     "Failed to load TIDAL status.",
     { cacheKey: "admin:tidal", enabled: active },
   );
   const login = useTidalDeviceLogin<Window | null>({
     openVerification: (url, reservedWindow) => openExternal(url, reservedWindow),
-    onAccountsChanged: status.reload,
+    onAccountsChanged: (unlinkedId) => {
+      // Reload is deferred off-tab. A removed row must not reappear on return.
+      if (unlinkedId !== undefined) {
+        status.update((prev) => prev && {
+          ...prev,
+          accounts: (prev.accounts ?? []).filter((account) => account.id !== unlinkedId),
+        });
+      }
+      return status.reload();
+    },
   });
+  // Clear a notice when leaving the tab. A later off-tab completion still
+  // gets shown once when the user returns.
+  const { clearNotice } = login;
+  useEffect(() => active ? clearNotice : undefined, [active, clearNotice]);
   return { status, login };
 }
 
