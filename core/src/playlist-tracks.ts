@@ -1,4 +1,5 @@
-import type { PlaylistTracks } from "./api";
+import { pluralize } from "./format";
+import type { PlaylistTracks, TidalQualityCheck } from "./api";
 
 /**
  * Optimistic track-list edits for the playlist screens, and the values both
@@ -40,10 +41,12 @@ export function playlistTidalQueued(
  * it spin), otherwise not at all.
  */
 export function playlistAutoDownloadRefetchMs(
-  data: Pick<PlaylistTracks, "tracks" | "tidal_queued" | "tidal_retry_at"> | undefined,
+  data: Pick<PlaylistTracks, "tracks" | "tidal_queued" | "tidal_retry_at" | "tidal_quality_check"> | undefined,
   now = Date.now(),
 ): number | false {
-  if (playlistTidalQueued(data) > 0) return PLAYLIST_AUTO_DOWNLOAD_REFRESH_MS;
+  if (playlistTidalQueued(data) > 0 || data?.tidal_quality_check?.pending) {
+    return PLAYLIST_AUTO_DOWNLOAD_REFRESH_MS;
+  }
   const retryAt = data?.tidal_retry_at ? Date.parse(data.tidal_retry_at) : Number.NaN;
   if (Number.isNaN(retryAt)) return false;
   return Math.max(retryAt - now, PLAYLIST_AUTO_DOWNLOAD_REFRESH_MS);
@@ -87,4 +90,12 @@ export function movePlaylistEntry<T extends { position: number }>(
   moved.splice(to, 0, entry);
   const slots = entries.map((e) => e.position).sort((a, b) => a - b);
   return moved.map((e, i) => (e.position === slots[i] ? e : { ...e, position: slots[i] }));
+}
+
+export function tidalQualitySummary(check: TidalQualityCheck): string {
+  const { total, pending, upgraded, failed } = check;
+  if (!total) return "No saved TIDAL downloads to check.";
+  if (pending) return `Checking quality… ${total - pending} of ${total} checked.`;
+  const result = `Last check · ${pluralize(total, "track")} · ${upgraded} upgraded`;
+  return failed ? `${result} · ${failed} failed. Try again.` : result;
 }

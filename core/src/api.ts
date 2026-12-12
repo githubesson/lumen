@@ -571,6 +571,11 @@ export const api = {
       body: JSON.stringify({ enabled }),
     }),
 
+  checkPlaylistTidalQuality: (id: string) =>
+    request<TidalQualityCheck>(`/api/playlists/${pathID(id)}/tidal-auto-download/check-quality`, {
+      method: "POST",
+    }),
+
   listPlaylistTracks: (id: string, options: RequestOptions = {}) =>
     request<PlaylistTracks>(`/api/playlists/${pathID(id)}/tracks`, options),
   /**
@@ -911,7 +916,15 @@ export interface PlaylistTrackEntry {
   play_count?: number;
 }
 
+export interface TidalQualityCheck {
+  total: number;
+  pending: number;
+  upgraded: number;
+  failed: number;
+}
+
 export interface PlaylistTracks {
+  tidal_quality_check?: TidalQualityCheck;
   tracks: PlaylistTrackEntry[];
   /**
    * TIDAL entries auto-download saves next; a failed download counts again

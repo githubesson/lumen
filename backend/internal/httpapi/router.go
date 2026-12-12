@@ -407,6 +407,7 @@ func NewRouter(d Deps) http.Handler {
 			ordinary.Post("/admin/tidal/albums/{id}/download", adminTIDALDownloadsH.DownloadAlbum)
 			ordinary.Delete("/admin/tidal/albums/{id}/download", adminTIDALDownloadsH.CancelAlbumDownload)
 			ordinary.Put("/playlists/{id}/tidal-auto-download", plH.SetTIDALAutoDownload)
+			ordinary.Post("/playlists/{id}/tidal-auto-download/check-quality", plH.CheckTIDALQuality)
 
 			ordinary.Get("/admin/users", adminUsersH.List)
 			ordinary.Get("/admin/users/{id}/departure-preview", adminUsersH.DeparturePreview)

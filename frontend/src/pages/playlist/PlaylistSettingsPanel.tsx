@@ -1,6 +1,6 @@
 import { useState, type FormEvent, type RefObject } from "react";
 import { ImageUp as ImageUpIcon, Trash2 as TrashIcon } from "lucide-react";
-import { errorMessage, type Playlist, type Visibility } from "../../api";
+import { errorMessage, type Playlist, type TidalQualityCheck, type Visibility } from "../../api";
 import { Button } from "../../components/Button";
 import ErrorBanner from "../../components/ErrorBanner";
 import { TextInput } from "../../components/Field";
@@ -16,6 +16,7 @@ import {
   samePlaylistDetails,
   type PlaylistDetailsPayload,
 } from "@music-library/core/playlist-details";
+import { tidalQualitySummary } from "@music-library/core/playlist-tracks";
 import type { PlaylistPermissions } from "@music-library/core/playlist-permissions";
 
 const VISIBILITY_OPTIONS: SelectOption<Visibility>[] = [
@@ -40,6 +41,8 @@ export default function PlaylistSettingsPanel({
   autoDownload,
   savingAutoDownload,
   queuedTidal,
+  qualityCheck,
+  onCheckQuality,
   onToggleAutoDownload,
   onDelete,
 }: {
@@ -57,6 +60,8 @@ export default function PlaylistSettingsPanel({
   savingAutoDownload: boolean;
   /** Entries auto-download is saving, as the server counts them. */
   queuedTidal: number;
+  qualityCheck?: TidalQualityCheck;
+  onCheckQuality: () => Promise<TidalQualityCheck>;
   onToggleAutoDownload: () => void;
   onDelete: () => void;
 }) {
@@ -214,6 +219,13 @@ export default function PlaylistSettingsPanel({
                 aria-describedby="playlist-tidal-desc"
               />
             </SettingRow>
+            {autoDownload && (
+              <QualityCheckRow
+                check={qualityCheck}
+                disabled={savingAutoDownload}
+                onCheck={onCheckQuality}
+              />
+            )}
           </div>
         </Section>
       )}
@@ -242,5 +254,51 @@ export default function PlaylistSettingsPanel({
         </Section>
       )}
     </div>
+  );
+}
+
+function QualityCheckRow({
+  check, disabled, onCheck,
+}: {
+  check?: TidalQualityCheck;
+  disabled: boolean;
+  onCheck: () => Promise<TidalQualityCheck>;
+}) {
+  const [starting, setStarting] = useState(false);
+  const [empty, setEmpty] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const pending = starting || Boolean(check?.pending);
+
+  const run = async () => {
+    setStarting(true);
+    setError(null);
+    setEmpty(false);
+    try {
+      setEmpty((await onCheck()).total === 0);
+    } catch (err) {
+      setError(errorMessage(err, "Couldn’t start the quality check. Try again."));
+    } finally {
+      setStarting(false);
+    }
+  };
+
+  return (
+    <SettingRow
+      id="playlist-quality"
+      label="TIDAL audio quality"
+      description={
+        <>
+          Retry failed downloads and upgrade saved tracks when the server can get better audio.
+          <div role="status">
+            {starting ? "Starting check…" : check ? tidalQualitySummary(check) : empty && "No saved TIDAL downloads to check."}
+          </div>
+        </>
+      }
+      error={error && <span role="alert">{error}</span>}
+    >
+      <Button size="sm" disabled={disabled || pending} onClick={run} aria-describedby="playlist-quality-desc">
+        {pending ? "Checking…" : "Check for upgrades"}
+      </Button>
+    </SettingRow>
   );
 }

@@ -81,7 +81,8 @@ interface CachedPlaylist {
 const cacheKey = (id: string | undefined) => (id ? `playlist:${id}` : undefined);
 // What the last tracks read said about auto-download, beside its rows.
 type DownloadState = Omit<PlaylistTracks, "tracks">;
-const downloadState = ({ tidal_queued, tidal_retry_at }: PlaylistTracks): DownloadState => ({
+const downloadState = ({ tidal_queued, tidal_retry_at, tidal_quality_check }: PlaylistTracks): DownloadState => ({
+  tidal_quality_check,
   tidal_queued,
   tidal_retry_at,
 });
@@ -859,6 +860,13 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
           autoDownload={autoDownload}
           savingAutoDownload={savingAutoDownload}
           queuedTidal={queuedTidal}
+          qualityCheck={download?.tidal_quality_check}
+          onCheckQuality={async () => {
+            const check = await api.checkPlaylistTidalQuality(playlist.id);
+            setDownload((prior) => ({ ...prior, tidal_quality_check: check }));
+            void load();
+            return check;
+          }}
           onToggleAutoDownload={() => void onToggleAutoDownload()}
           onDelete={() => void onDelete()}
         />
