@@ -21,6 +21,8 @@ export interface ApiResource<T> {
 
 /**
  * Load a resource on mount or explicit reload, cancelling superseded requests.
+ * A disabled resource keeps its data, settles reloads without fetching, and
+ * reads again when enabled. This lets a page own work across tab changes.
  * Fetchers are read through refs so inline callbacks do not trigger refetches.
  *
  * With a `cacheKey`, a remount starts from the last result for that key and
@@ -32,7 +34,7 @@ export interface ApiResource<T> {
 export function useApiResource<T>(
   fetcher: (signal: AbortSignal) => Promise<T>,
   fallbackMessage = "Something went wrong.",
-  { cacheKey, initial }: { cacheKey?: string; initial?: () => T | null } = {},
+  { cacheKey, initial, enabled = true }: { cacheKey?: string; initial?: () => T | null; enabled?: boolean } = {},
 ): ApiResource<T> {
   const [data, setData] = useState<T | null>(() => readCache<T>(cacheKey) ?? initial?.() ?? null);
   const cacheKeyRef = useRef(cacheKey);
@@ -77,6 +79,10 @@ export function useApiResource<T>(
   const updatesRef = useRef(0);
 
   useEffect(() => {
+    if (!enabled) {
+      settle(nonce);
+      return;
+    }
     const controller = new AbortController();
     let active = true;
     const updatesAtStart = updatesRef.current;
@@ -107,7 +113,7 @@ export function useApiResource<T>(
       active = false;
       controller.abort();
     };
-  }, [nonce, settle]);
+  }, [enabled, nonce, settle]);
 
   const update = useCallback((fn: (data: T | null) => T | null) => {
     updatesRef.current += 1;
@@ -121,7 +127,7 @@ export function useApiResource<T>(
   // Stable while nothing changes: providers hand this object straight to
   // context (PlaylistsProvider re-renders on every navigation).
   return useMemo(
-    () => ({ data, error, loading, reload, update }),
-    [data, error, loading, reload, update],
+    () => ({ data, error, loading: enabled && loading, reload, update }),
+    [data, error, enabled, loading, reload, update],
   );
 }

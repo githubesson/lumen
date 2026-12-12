@@ -16,6 +16,7 @@ import {
   Link as LinkIcon,
   Trash2 as TrashIcon,
 } from "lucide-react";
+import { useEffect } from "react";
 import { api, type MusicRoot, type TidalAccount, type TidalStatus } from "../../api";
 import { Button } from "../../components/Button";
 import ErrorBanner from "../../components/ErrorBanner";
@@ -45,42 +46,51 @@ const cardHeadStyle = {
   display: "flex",
   alignItems: "center",
   justifyContent: "space-between",
+  flexWrap: "wrap",
   gap: 10,
 } as const;
 
 const cardTitleStyle = {
-  fontSize: 14,
+  fontSize: 16,
   fontWeight: 600,
   letterSpacing: "-0.01em",
   margin: 0,
 } as const;
 
-export function TidalSection({ roots }: { roots: MusicRoot[] | null }) {
-  const confirm = useConfirm();
-  const {
-    data: status,
-    error: loadError,
-    loading,
-    reload,
-  } = useApiResource<TidalStatus>(
-    () => api.tidalStatus(),
+/** The login belongs to the Admin visit. Only the visible tab reads status. */
+export function useTidalAccounts(active: boolean) {
+  const status = useApiResource<TidalStatus>(
+    (signal) => api.tidalStatus({ signal }),
     "Failed to load TIDAL status.",
-    { cacheKey: "admin:tidal" },
+    { cacheKey: "admin:tidal", enabled: active },
   );
-  const {
-    flow,
-    starting,
-    unlinkingId,
-    error: actionError,
-    notice,
-    start,
-    reopen,
-    unlink,
-    clearError,
-  } = useTidalDeviceLogin<Window | null>({
+  const login = useTidalDeviceLogin<Window | null>({
     openVerification: (url, reservedWindow) => openExternal(url, reservedWindow),
-    onAccountsChanged: reload,
+    onAccountsChanged: (unlinkedId) => {
+      // Reload is deferred off-tab. A removed row must not reappear on return.
+      if (unlinkedId !== undefined) {
+        status.update((prev) => prev && {
+          ...prev,
+          accounts: (prev.accounts ?? []).filter((account) => account.id !== unlinkedId),
+        });
+      }
+      return status.reload();
+    },
   });
+  // Clear messages when leaving the tab. A later off-tab completion still
+  // gets shown once when the user returns.
+  const { clearMessages } = login;
+  useEffect(() => active ? clearMessages : undefined, [active, clearMessages]);
+  return { status, login };
+}
+
+export function TidalSection({ roots, tidal }: {
+  roots: MusicRoot[] | null;
+  tidal: ReturnType<typeof useTidalAccounts>;
+}) {
+  const confirm = useConfirm();
+  const { data: status, error: loadError, loading, reload } = tidal.status;
+  const { flow, starting, unlinkingId, error: actionError, notice, start, reopen, unlink, clearError } = tidal.login;
   const busy = starting || unlinkingId !== null;
   const canLink = canLinkTidalAccount(status, { starting, unlinkingId, flow });
   const errors = tidalStatusErrors(actionError ?? loadError, status);
@@ -147,7 +157,7 @@ export function TidalSection({ roots }: { roots: MusicRoot[] | null }) {
       <div
         style={{
           display: "grid",
-          gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))",
+          gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 320px), 1fr))",
           gap: 14,
           alignItems: "start",
         }}
@@ -266,7 +276,6 @@ export function TidalSection({ roots }: { roots: MusicRoot[] | null }) {
                 {account.removable && (
                   <Button
                     size="sm"
-                    variant="danger"
                     leadingIcon={<TrashIcon className="size-3.5" />}
                     disabled={busy}
                     onClick={() => void removeAccount(account)}

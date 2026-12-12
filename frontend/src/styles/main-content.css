@@ -146,16 +146,6 @@
   grid-template-columns: minmax(0, 1fr);
 }
 
-/* Admin sections contain wide tables/forms that must scroll horizontally
-   instead of forcing the whole app shell to grow. */
-.admin-section-wrap {
-  min-width: 0;
-  overflow-x: auto;
-}
-.admin-section-wrap > * {
-  min-width: 720px;
-}
-
 /* Row actions in admin tables: icon buttons that stay muted until hovered. */
 .admin-actions {
   display: inline-flex;

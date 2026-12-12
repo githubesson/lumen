@@ -1,21 +1,21 @@
 import { useCallback, useMemo, useState } from "react";
 import { api, type MusicRoot } from "../api";
+import ErrorBanner from "../components/ErrorBanner";
 import AdminPanel from "../components/admin/AdminPanel";
 import { useApiResource } from "../lib/useApiResource";
 import { APITrackerPinsSection } from "./admin/APITrackerPinsSection";
 import { ArtistGridPinsSection } from "./admin/ArtistGridPinsSection";
 import { FilenPinsSection } from "./admin/FilenPinsSection";
 import { MusicRootsSection } from "./admin/MusicRootsSection";
-import { TidalSection } from "./admin/TidalSection";
+import type { useAdminRescan } from "./admin/useAdminRescan";
+import { TidalSection, type useTidalAccounts } from "./admin/TidalSection";
 
-/**
- * Section for the unified Admin page. Manages music roots + ArtistGrid trackers
- * + Filen shares. Does not render an outer `.view` wrapper or page title — the
- * parent page provides those. The three sub-sections share a single error
- * banner and the configured-roots list (used to populate the pin source
- * pickers).
- */
-export function LibraryAdminSection() {
+/** Share the folder list, but give each section fresh forms and action errors. */
+export function LibraryAdminSection({ section, scan, tidal }: {
+  section: "library" | "tidal" | "imports";
+  scan: ReturnType<typeof useAdminRescan>;
+  tidal: ReturnType<typeof useTidalAccounts>;
+}) {
   const {
     data: roots,
     error: loadError,
@@ -26,11 +26,13 @@ export function LibraryAdminSection() {
     { cacheKey: "admin:roots" },
   );
   const [actionError, setActionError] = useState<string | null>(null);
-  const error = actionError ?? loadError;
+  const error = actionError ?? (section === "library" ? scan.error : null) ?? loadError;
 
+  const { clearError: clearScanError } = scan;
   const onError = useCallback((message: string) => {
+    if (!message && section === "library") clearScanError();
     setActionError(message || null);
-  }, []);
+  }, [clearScanError, section]);
 
   const rootOptions = useMemo(
     () =>
@@ -44,32 +46,22 @@ export function LibraryAdminSection() {
     [roots],
   );
 
-  const defaultRootPath = roots?.[0]?.path ?? "";
+  const sources = { rootOptions, defaultRootPath: roots?.[0]?.path ?? "", onError };
 
   return (
     <AdminPanel>
-      <MusicRootsSection
-        roots={roots}
-        reloadRoots={reloadRoots}
-        error={error}
-        onError={onError}
-      />
-      <TidalSection roots={roots} />
-      <APITrackerPinsSection
-        rootOptions={rootOptions}
-        defaultRootPath={defaultRootPath}
-        onError={onError}
-      />
-      <ArtistGridPinsSection
-        rootOptions={rootOptions}
-        defaultRootPath={defaultRootPath}
-        onError={onError}
-      />
-      <FilenPinsSection
-        rootOptions={rootOptions}
-        defaultRootPath={defaultRootPath}
-        onError={onError}
-      />
+      {error && <ErrorBanner message={error} />}
+      {section === "library" && (
+        <MusicRootsSection roots={roots} scan={scan} reloadRoots={reloadRoots} onError={onError} />
+      )}
+      {section === "tidal" && <TidalSection roots={roots} tidal={tidal} />}
+      {section === "imports" && (
+        <>
+          <APITrackerPinsSection {...sources} />
+          <ArtistGridPinsSection {...sources} />
+          <FilenPinsSection {...sources} />
+        </>
+      )}
     </AdminPanel>
   );
 }

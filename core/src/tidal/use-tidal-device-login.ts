@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   api,
   errorMessage,
@@ -66,8 +66,8 @@ interface Options<Context> {
     url: string,
     context?: Context,
   ) => Promise<TidalVerificationOpenResult>;
-  /** Refreshes the TIDAL status after an account is linked or unlinked. */
-  onAccountsChanged?: () => unknown;
+  /** Refresh status after linking or unlinking. An unlink also identifies the cached row to remove. */
+  onAccountsChanged?: (unlinkedId?: string) => unknown;
   /** Runs when a sign-in links an account, e.g. to close a browser sheet. */
   onLinked?: () => void;
 }
@@ -103,9 +103,9 @@ export function useTidalDeviceLogin<Context = undefined>({
     };
   }, []);
 
-  const refreshAccounts = async () => {
+  const refreshAccounts = async (unlinkedId?: string) => {
     try {
-      await callbacksRef.current.onAccountsChanged?.();
+      await callbacksRef.current.onAccountsChanged?.(unlinkedId);
     } catch {
       // A failed status reload reports itself where the status is shown.
     }
@@ -198,8 +198,7 @@ export function useTidalDeviceLogin<Context = undefined>({
     try {
       await api.removeTidalAccount(account.id);
       setNotice("TIDAL account unlinked.");
-      // The row stays busy until the refreshed list drops the account.
-      await refreshAccounts();
+      await refreshAccounts(account.id);
     } catch (err) {
       setError(errorMessage(err, "Could not unlink the TIDAL account."));
     } finally {
@@ -209,6 +208,10 @@ export function useTidalDeviceLogin<Context = undefined>({
   };
 
   const clearError = () => setError(null);
+  const clearMessages = useCallback(() => {
+    setError(null);
+    setNotice(null);
+  }, []);
 
   return {
     flow,
@@ -220,5 +223,6 @@ export function useTidalDeviceLogin<Context = undefined>({
     reopen,
     unlink,
     clearError,
+    clearMessages,
   };
 }

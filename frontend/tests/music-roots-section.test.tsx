@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { api, type MusicRoot, type RescanStatus } from "../src/api";
 import { libraryChanged } from "../src/lib/events";
 import { clearResourceCache } from "../src/lib/resourceCache";
+import { useAdminRescan } from "../src/pages/admin/useAdminRescan";
 import { MusicRootsSection } from "../src/pages/admin/MusicRootsSection";
 
 const primary: MusicRoot = {
@@ -48,11 +49,31 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-function renderSection(roots: MusicRoot[] = [primary, inner], onError = vi.fn()) {
-  return render(
-    <MusicRootsSection roots={roots} reloadRoots={vi.fn().mockResolvedValue(undefined)} error={null} onError={onError} />,
-  );
+function renderSection(roots: MusicRoot[] = [primary, inner]) {
+  const reloadRoots = vi.fn().mockResolvedValue(undefined);
+  function FolderTab() {
+    const scan = useAdminRescan(true);
+    return (
+      <>
+        {scan.error && <div role="alert">{scan.error}</div>}
+        <MusicRootsSection roots={roots} scan={scan} reloadRoots={reloadRoots} onError={vi.fn()} />
+      </>
+    );
+  }
+  return render(<FolderTab />);
 }
+
+it("closes and clears the folder form after a successful add", async () => {
+  vi.spyOn(api, "addMusicRoot").mockResolvedValue(inner);
+  renderSection([primary]);
+  fireEvent.click(screen.getByRole("button", { name: "Add folder" }));
+  fireEvent.change(screen.getByLabelText("Server path"), { target: { value: inner.path } });
+  fireEvent.click(screen.getByRole("button", { name: "Add folder" }));
+  await waitFor(() => expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull());
+  expect(api.addMusicRoot).toHaveBeenCalledWith({ path: inner.path });
+  fireEvent.click(screen.getByRole("button", { name: "Add folder" }));
+  expect((screen.getByLabelText("Server path") as HTMLInputElement).value).toBe("");
+});
 
 it("leaves the library alone for the last scan's counts on load", async () => {
   vi.mocked(api.rescanStatus).mockResolvedValue({ running: false, processed: 500 });
@@ -82,6 +103,8 @@ it("refreshes the library once after a scan it saw finish with work done", async
 it("refreshes the library after a scan that only pruned files", async () => {
   renderSection();
   await rescanFinishingWith({ running: false, processed: 0, pruned: 4 });
+  expect(screen.getByText("Last scan")).toBeTruthy();
+  expect(screen.getByText("Removed").nextElementSibling?.textContent).toBe("4");
   expect(changed).toHaveBeenCalledOnce();
 });
 
@@ -117,8 +140,7 @@ it("follows a scan already running, and stops saying it's scanning after reads k
       .mockResolvedValueOnce({ running: true, processed: 1, total: 4 })
       .mockResolvedValueOnce({ running: true, processed: 2, total: 4 })
       .mockRejectedValue(new Error("offline"));
-    const onError = vi.fn();
-    renderSection(undefined, onError);
+    renderSection();
     await act(async () => {});
     expect(screen.getByRole("button", { name: "Scanning 2 / 4" })).toBeTruthy();
 
@@ -126,7 +148,7 @@ it("follows a scan already running, and stops saying it's scanning after reads k
     expect(screen.getByRole("button", { name: /^Scanning/ })).toBeTruthy();
     await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
     expect(screen.getByRole("button", { name: "Rescan all folders" })).toBeTruthy();
-    expect(onError).toHaveBeenLastCalledWith(expect.stringMatching(/Lost track of the rescan/));
+    expect(screen.getByRole("alert").textContent).toMatch(/Lost track of the rescan/);
     // Gave up: no more reads, and nothing counted as finished.
     const reads = vi.mocked(api.rescanStatus).mock.calls.length;
     await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });

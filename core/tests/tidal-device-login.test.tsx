@@ -235,6 +235,7 @@ describe("TIDAL device login", () => {
       unlinking = result.current.unlink(ACCOUNT);
     });
     expect(api.removeTidalAccount).toHaveBeenCalledWith("acc-1");
+    expect(onAccountsChanged).toHaveBeenCalledWith("acc-1");
     expect(result.current.unlinkingId).toBe("acc-1");
     expect(result.current.notice).toBe("TIDAL account unlinked.");
     await act(async () => {
@@ -242,6 +243,8 @@ describe("TIDAL device login", () => {
       await unlinking;
     });
     expect(result.current.unlinkingId).toBeNull();
+    act(() => result.current.clearMessages());
+    expect(result.current.notice).toBeNull();
   });
 
   it("reports a failed unlink, but not a failed refresh as one", async () => {
