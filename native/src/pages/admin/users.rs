@@ -129,7 +129,7 @@ pub fn view(app: &App, t: &Theme, width: f32) -> El {
     if let Some(e) = s.action_error.as_deref().or(s.list.error.as_deref()) {
         panel = panel.child(parts::banner(t, e));
     }
-    let mut section = col().gap(14.0).child(parts::eyebrow(t, "All users"));
+    let mut section = col().gap(14.0).child(parts::title(t, "All users"));
     if s.list.data.as_ref().is_some_and(|l| l.is_empty()) {
         section = section.child(kit::empty_state(t, Some(&i::USERS), "No users found", Some("Registered accounts will appear here."), None));
     } else {
@@ -153,20 +153,13 @@ pub fn view(app: &App, t: &Theme, width: f32) -> El {
                 Cell::empty()
             } else {
                 let (a, b) = (u.clone(), u.clone());
-                table::actions(vec![
-                    Action::new(
-                        format!("admin-user-toggle-{}", u.id),
-                        if u.disabled { &i::USER_CHECK } else { &i::USER_X },
-                        format!("{} {}", if u.disabled { "Enable" } else { "Disable" }, u.username),
-                        if u.disabled { "Enable account" } else { "Disable account" },
-                    )
-                    .disabled(busy)
-                    .build(t, move |app| toggle_disabled(app, &a)),
-                    Action::new(format!("admin-user-delete-{}", u.id), &i::TRASH_2, format!("Delete {}", u.username), "Delete account")
-                        .danger()
-                        .disabled(busy)
-                        .build(t, move |app| delete_user::open(app, b.clone())),
-                ])
+                let verb = if u.disabled { "Enable" } else { "Disable" };
+                let delete = Action::new(format!("admin-user-delete-{}", u.id), &i::TRASH_2, format!("Delete {}", u.username), "Delete account")
+                    .danger().disabled(busy).build(t, move |app| delete_user::open(app, b.clone()));
+                table::named_action(
+                    t, Btn::new(format!("admin-user-toggle-{}", u.id), verb).small().disabled(busy),
+                    format!("{verb} {}", u.username), move |app| toggle_disabled(app, &a), Some(delete),
+                )
             };
             rows.push(table::Row {
                 key: format!("admin-user-{}", u.id),
@@ -180,7 +173,7 @@ pub fn view(app: &App, t: &Theme, width: f32) -> El {
         }
         let empty = s.list.data.is_none().then(|| Empty { label: "Loading...".into(), mono: true });
         let cols = [Col::auto("User"), Col::auto("Created"), Col::auto("Last login"), Col::acts()];
-        section = section.child(table::table(t, "admin-users", &cols, rows, empty, width));
+        section = section.child(table::table(t, "admin-users", &cols, rows, empty, width, table::Kind::Standard));
     }
     panel.child(section)
 }

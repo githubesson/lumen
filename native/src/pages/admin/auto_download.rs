@@ -181,7 +181,7 @@ pub fn view(app: &App, t: &Theme, width: f32) -> El {
             .items_center()
             .justify_between()
             .child(
-                col().shrink().min_w(0.0).child(parts::eyebrow(t, "Playlist auto-download")).child({
+                col().shrink().min_w(0.0).child(parts::title(t, "Playlist auto-download")).child({
                     let s = "Turn it on from a playlist's page. Its TIDAL tracks are saved here and the playlist switches to the library copies.";
                     let style = font(14.0, 400.0);
                     let w = table::advance(s, style).ceil().min(inner - refresh_w - 12.0);
@@ -235,7 +235,7 @@ pub fn view(app: &App, t: &Theme, width: f32) -> El {
         options.is_empty(),
         set_root,
     );
-    let subdir = parts::text_field(t, "admin-auto-subdir", &s.subdir, "TIDAL", subdir_edit, save);
+    let subdir = parts::text_field(t, "admin-auto-subdir", "Subfolder", &s.subdir, "TIDAL", subdir_edit, save);
     let failed = summary.is_some_and(|x| x.failed > 0);
     let mut retry_btn = Btn::new("admin-auto-retry", if s.busy == Some(Busy::Retry) { "Retrying..." } else { "Retry failed" })
         .small()
@@ -253,7 +253,7 @@ pub fn view(app: &App, t: &Theme, width: f32) -> El {
     }
     let items = [
         parts::field(t, "Music folder", folder),
-        parts::field(t, "Subfolder", subdir),
+        subdir,
         row().gap(8.0).justify_end().child(retry_btn).child(save_btn),
     ];
     card = card.child(parts::auto_fit(items.into(), inner, 220.0, 12.0, true));
@@ -318,7 +318,7 @@ fn downloads(t: &Theme, recent: &[TidalDownload], width: f32) -> El {
         })
         .collect();
     let cols = [Col::auto("Status"), Col::auto("Track"), Col::auto("File"), Col::auto("Updated")];
-    table::table(t, "admin-auto-dl", &cols, rows, None, width)
+    table::table(t, "admin-auto-dl", &cols, rows, None, width, table::Kind::Standard)
 }
 
 /// Scene: the recent downloads shown.

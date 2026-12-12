@@ -13,7 +13,7 @@ use rune::{El, TextEdit, col, row, text};
 use source::NewPin;
 pub use source::{Pin, PinDownload, PinKind};
 use super::table::{self, Action, Cell, Col, Empty, Line, Part};
-use super::{Section, call, format, library, parts, still_mounted};
+use super::{Section, section_call, format, library, parts, still_mounted};
 use crate::api::sources::{SourceDownloadStatus, is_valid_pin_id};
 use crate::api::{ApiResult, Client};
 use crate::app::App;
@@ -71,6 +71,7 @@ pub struct Kind {
     timers: HashMap<String, u64>,
     pub form: Form,
     pub adding: bool,
+    pub show_form: bool,
 }
 
 #[derive(Default)]
@@ -91,6 +92,7 @@ struct Spec {
     /// `PinManagerConfig.kind`, in error copy.
     noun: &'static str,
     title: &'static str,
+    action: &'static str,
     description: &'static str,
     name_header: &'static str,
     empty: &'static str,
@@ -105,7 +107,8 @@ fn spec(kind: PinKind) -> Spec {
         PinKind::ApiTracker => Spec {
             noun: "API tracker",
             title: "API trackers",
-            description: "Pin Tracker API catalogs to configured sources. Scans pull linked audio from tracker entries and ingest downloaded files into the library.",
+            action: "Add API tracker",
+            description: "Download audio from a Tracker API catalog on a schedule.",
             name_header: "Tracker",
             empty: "No API tracker pins yet.",
             submit: "Pin tracker",
@@ -116,7 +119,8 @@ fn spec(kind: PinKind) -> Spec {
         PinKind::ArtistGrid => Spec {
             noun: "tracker",
             title: "ArtistGrid trackers",
-            description: "Pin trackers to folders that are already configured as sources. Scans download only missing files; existing files are recorded and ingested in place.",
+            action: "Add ArtistGrid tracker",
+            description: "Download missing files from ArtistGrid and import existing files in place.",
             name_header: "Tracker",
             empty: "No tracker pins yet.",
             submit: "Pin tracker",
@@ -127,7 +131,8 @@ fn spec(kind: PinKind) -> Spec {
         PinKind::Filen => Spec {
             noun: "Filen share",
             title: "Filen shares",
-            description: "Pin Filen file or folder links to configured sources. Passwords are optional and only used by the backend scanner.",
+            action: "Add Filen share",
+            description: "Import files from a public or password-protected Filen link.",
             name_header: "Share",
             empty: "No Filen shares yet.",
             submit: "Pin share",
@@ -184,7 +189,7 @@ pub fn mount(app: &mut App) {
 fn reload(app: &mut App, kind: PinKind, then: impl FnOnce(&mut App) + Send + 'static) {
     let ticket = resource::ticket();
     k(app, kind).loading = ticket;
-    call(
+    section_call(
         app,
         move |c| kind.list(c),
         move |app, r| {
@@ -212,7 +217,7 @@ fn load_downloads(app: &mut App, kind: PinKind, id: String, report: bool) {
         }
         return;
     }
-    call(
+    section_call(
         app,
         {
             let id = id.clone();
@@ -251,7 +256,7 @@ fn with_busy(
 ) {
     k(app, kind).busy.insert(id.clone());
     library::on_error(app, "");
-    call(app, work, move |app, r| match r {
+    section_call(app, work, move |app, r| match r {
         Ok(()) => {
             let id2 = id.clone();
             after(app);
@@ -311,7 +316,7 @@ fn scan(app: &mut App, kind: PinKind, p: &Pin) {
         for wait in [2500u64, 8000] {
             let id = id.clone();
             app.net.after(Duration::from_millis(wait), move |app| {
-                if k(app, kind).timers.get(&id) != Some(&ticket) || !still_mounted(app, Section::Library, mount) {
+                if k(app, kind).timers.get(&id) != Some(&ticket) || !still_mounted(app, Section::Imports, mount) {
                     return;
                 }
                 reload(app, kind, |_| {});
@@ -363,8 +368,9 @@ fn submit(app: &mut App, kind: PinKind) {
     };
     s.adding = true;
     library::on_error(app, "");
-    call(app, move |c| kind.create(c, input), move |app, r| match r {
+    section_call(app, move |c| kind.create(c, input), move |app, r| match r {
         Ok(()) => {
+            k(app, kind).show_form = false;
             // The form clears; the picked folder stays.
             let f = form_of(app, kind);
             *f = Form { root_path: std::mem::take(&mut f.root_path), ..Form::default() };
@@ -388,8 +394,25 @@ fn set_root<const K: usize>(app: &mut App, path: &str) {
 pub fn view(app: &App, t: &Theme, kind: PinKind, width: f32) -> El {
     let sp = spec(kind);
     let s = &app.pages.admin.pins.kinds[kind.index()];
-    let mut sec = col().key(format!("admin-pins-{}", kind.index())).gap(14.0).child(parts::section_intro(t, sp.title, sp.description, width));
-    sec = sec.child(form(app, t, kind, width));
+    let key = format!("admin-pin-{}-form", kind.index());
+    let mut toggle = if s.show_form {
+        Btn::new(key, "Cancel")
+    } else {
+        Btn::new(key, sp.action).icon(&i::PLUS)
+    }.small().disabled(s.adding).build(t).expanded(s.show_form);
+    if !s.adding {
+        toggle = toggle.on_press(move |app: &mut App| {
+            let state = k(app, kind);
+            if state.show_form {
+                state.form = Form::default();
+            }
+            state.show_form = !state.show_form;
+        });
+    }
+    let head = row().items_center().justify_between().flex_wrap().gap(12.0).child(parts::title(t, sp.title)).child(toggle);
+    let mut sec = col().key(format!("admin-pins-{}", kind.index())).gap(14.0)
+        .child(col().gap(6.0).child(head).child(parts::intro(t, sp.description, Vec::new(), width)));
+    if s.show_form { sec = sec.child(form(app, t, kind, width)); }
     sec = sec.child(pins_table(t, kind, s, width));
     if let Some(h) = &s.history {
         let pin = s.pins.as_ref().and_then(|p| p.iter().find(|p| &p.id == h));
@@ -403,8 +426,8 @@ fn form(app: &App, t: &Theme, kind: PinKind, width: f32) -> El {
     let s = &app.pages.admin.pins.kinds[kind.index()];
     let f = &s.form;
     let key = |name: &str| format!("admin-pin-{}-{name}", kind.index());
-    let input = |name: &str, edit: &TextEdit, ph: &str, field: Field| {
-        parts::text_field(t, &key(name), edit, ph, move |app| field(form_of(app, kind)), move |app: &mut App| submit(app, kind))
+    let input = |label: &str, name: &str, edit: &TextEdit, ph: &str, field: Field| {
+        parts::text_field(t, &key(name), label, edit, ph, move |app| field(form_of(app, kind)), move |app: &mut App| submit(app, kind))
     };
     let inner = width - 42.0;
 
@@ -415,12 +438,12 @@ fn form(app: &App, t: &Theme, kind: PinKind, width: f32) -> El {
     let root = if f.root_path.is_empty() { default_root } else { f.root_path.clone() };
     let source = match kind {
         PinKind::ApiTracker => {
-            parts::field(t, "Tracker URL or ID", input("tracker", &f.tracker, "Tracker API /v1/trackers/:id link or raw id", |f| &mut f.tracker))
+            input("Tracker URL or ID", "tracker", &f.tracker, "Tracker API /v1/trackers/:id link or raw id", |f| &mut f.tracker)
         }
         PinKind::ArtistGrid => {
-            parts::field(t, "Tracker URL or ID", input("tracker", &f.tracker, "ArtistGrid tracker link or raw tracker id", |f| &mut f.tracker))
+            input("Tracker URL or ID", "tracker", &f.tracker, "ArtistGrid tracker link or raw tracker id", |f| &mut f.tracker)
         }
-        PinKind::Filen => parts::field(t, "Filen share URL", input("share", &f.share_url, "File or folder public link", |f| &mut f.share_url)),
+        PinKind::Filen => input("Filen share URL", "share", &f.share_url, "File or folder public link", |f| &mut f.share_url),
     };
     let set_root: fn(&mut App, &str) = match kind {
         PinKind::ApiTracker => set_root::<0>,
@@ -436,18 +459,18 @@ fn form(app: &App, t: &Theme, kind: PinKind, width: f32) -> El {
 
     let mut fields = Vec::new();
     if kind == PinKind::ApiTracker {
-        fields.push(parts::field(t, "API base URL", input("api-base", &f.api_base, "Optional", |f| &mut f.api_base)));
+        fields.push(input("API base URL", "api-base", &f.api_base, "Optional", |f| &mut f.api_base));
     }
-    fields.push(parts::field(t, "Destination subfolder", input("dest", &f.dest, "Relative to source", |f| &mut f.dest)));
+    fields.push(input("Destination subfolder", "dest", &f.dest, "Relative to source", |f| &mut f.dest));
     match kind {
-        PinKind::Filen => fields.push(parts::field(t, "Password", input("password", &f.password, "Optional", |f| &mut f.password))),
+        PinKind::Filen => fields.push(input("Password", "password", &f.password, "Optional", |f| &mut f.password)),
         _ => {
             let tab_ph = if kind == PinKind::ApiTracker { "Optional sheet name" } else { "Optional" };
-            fields.push(parts::field(t, "Tab", input("tab", &f.tab, tab_ph, |f| &mut f.tab)));
-            fields.push(parts::field(t, "Primary artist", input("artist", &f.artist, "Optional override", |f| &mut f.artist)));
+            fields.push(input("Tab", "tab", &f.tab, tab_ph, |f| &mut f.tab));
+            fields.push(input("Primary artist", "artist", &f.artist, "Optional override", |f| &mut f.artist));
         }
     }
-    fields.push(parts::field(t, "Every (minutes)", input("minutes", &f.minutes, "", |f| &mut f.minutes)));
+    fields.push(input("Every (minutes)", "minutes", &f.minutes, "", |f| &mut f.minutes));
     let second = parts::auto_fit(fields, inner, sp.field_min, 12.0, false);
 
     let has_source = match kind {
@@ -467,7 +490,7 @@ fn form(app: &App, t: &Theme, kind: PinKind, width: f32) -> El {
     let third = row()
         .gap(12.0)
         .items_end()
-        .child(parts::field(t, "Label", input("label", &f.label, "Optional display name", |f| &mut f.label)).grow(1.0))
+        .child(input("Label", "label", &f.label, "Optional display name", |f| &mut f.label).grow(1.0))
         .child(btn);
     parts::surface(t, 20.0).gap(14.0).child(first).child(second).child(third)
 }
@@ -554,6 +577,8 @@ fn pins_table(t: &Theme, kind: PinKind, s: &Kind, width: f32) -> El {
             status.push(Part::Line(Line::new(p.last_error.clone(), err, t.c.destructive)));
         } else if let Some(c) = download_counts(s.downloads.get(&id)) {
             status.push(Part::Line(Line::new(c, tnum(err), t.c.muted_foreground)));
+        } else if p.enabled {
+            status.push(Part::Line(Line::new("Scheduled", font(14.0, 400.0), t.c.muted_foreground)));
         }
         let history_open = has_id && s.history.as_deref() == Some(id.as_str());
         let key = |what: &str| format!("admin-pin-{}-{what}-{}", kind.index(), p.id);
@@ -603,7 +628,7 @@ fn pins_table(t: &Theme, kind: PinKind, s: &Kind, width: f32) -> El {
         _ => None,
     };
     let cols = [Col::auto(sp.name_header), Col::auto("Destination"), Col::auto("Schedule"), Col::auto("Last scan"), Col::auto("Status"), Col::acts()];
-    table::table(t, &format!("admin-pins-table-{}", kind.index()), &cols, rows, empty, width)
+    table::table(t, &format!("admin-pins-table-{}", kind.index()), &cols, rows, empty, width, table::Kind::Pins)
 }
 
 /// `DownloadHistoryTable`: one pin's recent downloads.
@@ -620,7 +645,7 @@ fn history(t: &Theme, kind: PinKind, title: &str, rows: Option<&Vec<PinDownload>
             col()
                 .shrink()
                 .min_w(0.0)
-                .child(parts::eyebrow(t, "Recent downloads"))
+                .child(parts::title(t, "Recent downloads"))
                 .child({
                     let style = font(14.0, 400.0);
                     let w = table::advance(title, style).ceil().min(width - 34.0 - refresh_w - 12.0);
@@ -658,7 +683,7 @@ fn history(t: &Theme, kind: PinKind, title: &str, rows: Option<&Vec<PinDownload>
         _ => None,
     };
     let cols = [Col::auto("Status"), Col::auto("File"), Col::auto("Source"), Col::auto("Updated")];
-    parts::surface(t, 16.0).child(head).child(table::table(t, &format!("admin-pin-{}-history", kind.index()), &cols, list, empty, width - 34.0))
+    parts::surface(t, 16.0).child(head).child(table::table(t, &format!("admin-pin-{}-history", kind.index()), &cols, list, empty, width - 34.0, table::Kind::Standard))
 }
 
 /// Scene: the ArtistGrid pin with a real id, its download history open.

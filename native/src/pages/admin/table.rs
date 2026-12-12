@@ -321,7 +321,7 @@ impl Part {
             Part::Line(l) => l.build(width),
             Part::Row(items, gap) => {
                 // A row of one-line items: the title's 14 px line box sets its height.
-                let mut r = row().h(css_lh(font(14.0, 400.0))).gap(gap).items_center();
+                let mut r = row().min_h(css_lh(font(14.0, 400.0))).flex_wrap().gap(gap).items_center();
                 for (e, _, _) in items {
                     r = r.child(e);
                 }
@@ -398,7 +398,7 @@ pub fn distribute(cols: &[Col], widths: &[(f32, f32)], total: f32) -> Vec<f32> {
 
 /// `.table thead th` text.
 pub fn head_style() -> TextStyle {
-    font(12.0, 500.0)
+    font(13.0, 500.0)
 }
 
 /// What fills the table when it has no rows: a muted line across it.
@@ -408,9 +408,56 @@ pub struct Empty {
     pub mono: bool,
 }
 
-/// A `.table.table-static`, `width` wide. `hover` lights rows under the
-/// pointer (every `.table` does).
-pub fn table(t: &Theme, key: &str, cols: &[Col], rows: Vec<Row>, empty: Option<Empty>, width: f32) -> El {
+/// Narrow tables keep the same cells and actions, with a label beside each value.
+fn records(t: &Theme, key: &str, cols: &[Col], rows: Vec<Row>, width: f32) -> El {
+    let (_, card_width) = super::parts::fit_columns(width, 264.0, 12.0, rows.len());
+    let inner = card_width - 34.0;
+    let cards = rows.into_iter().map(|r| {
+        let mut card = col().key(r.key).padding(17.0).gap(8.0).radius(t.radius_xl()).border(1.0, t.c.border);
+        for (i, (c, cell)) in cols.iter().zip(r.cells).enumerate() {
+            if i == 0 {
+                card = card.child((cell.build)(inner));
+            } else if c.kind == ColKind::Acts {
+                if cell.max > 0.0 {
+                    card = card.child(col().grow(1.0).justify_end().items_start().child((cell.build)(inner)));
+                }
+            } else {
+                let label = font(13.0, 400.0);
+                let mut value = col().w(inner - 92.0);
+                if c.right() { value = value.items_end(); }
+                card = card.child(row().gap(8.0)
+                    .child(line_box(text(c.head.clone()).font(label).color(t.c.muted_foreground), label).w(84.0))
+                    .child(value.child((cell.build)(inner - 92.0))));
+            }
+        }
+        card
+    }).collect();
+    super::parts::auto_fit(cards, width, 264.0, 12.0, false).key(key)
+}
+
+/// Import sources have extra columns and need more room. Match `admin.css`.
+pub enum Kind {
+    Standard,
+    Pins,
+}
+
+impl Kind {
+    fn stacked(&self, width: f32) -> bool {
+        match self {
+            Self::Standard => width < 640.0,
+            Self::Pins => width < 820.0,
+        }
+    }
+}
+
+pub fn table(t: &Theme, key: &str, cols: &[Col], rows: Vec<Row>, empty: Option<Empty>, width: f32, kind: Kind) -> El {
+    if kind.stacked(width) {
+        if rows.is_empty() && let Some(e) = empty {
+            return col().key(key).padding(17.0).radius(t.radius_xl()).border(1.0, t.c.border)
+                .child(super::parts::intro(t, &e.label, Vec::new(), width - 34.0));
+        }
+        return records(t, key, cols, rows, width);
+    }
     let head = head_style();
     let mut widths: Vec<(f32, f32)> = cols
         .iter()
@@ -427,7 +474,7 @@ pub fn table(t: &Theme, key: &str, cols: &[Col], rows: Vec<Row>, empty: Option<E
     }
     let colw = distribute(cols, &widths, width);
 
-    let mut header = row().key(format!("{key}-head")).h(40.0).pb(1.0).fill(t.c.background);
+    let mut header = row().key(format!("{key}-head")).h(36.0).pb(1.0).corners([t.radius_lg(), t.radius_lg(), 0.0, 0.0]).fill(t.c.card);
     header = css_border_bottom(header, 1.0, t.c.border);
     for (i, c) in cols.iter().enumerate() {
         let mut cell = col().w(colw[i]).h_full().px(8.0).justify_center();
@@ -449,7 +496,7 @@ pub fn table(t: &Theme, key: &str, cols: &[Col], rows: Vec<Row>, empty: Option<E
         }
     }
     for r in rows {
-        let mut tr = row().key(r.key).w(width).min_h(t.row_h()).pb(1.0).items_stretch().hover(t.c.ghost_hover);
+        let mut tr = row().key(r.key).w(width).min_h(t.row_h()).pt(12.0).pb(13.0).items_stretch().hover(t.c.ghost_hover);
         tr = css_border_bottom(tr, 1.0, t.c.border);
         for (i, cell) in r.cells.into_iter().enumerate().take(cols.len()) {
             let inner = colw[i] - 16.0;
@@ -469,14 +516,14 @@ pub fn title_style() -> TextStyle {
     font(14.0, 500.0)
 }
 
-/// `.track-sub`: 12 px muted.
+/// `.track-sub`: 13 px muted.
 pub fn sub_style() -> TextStyle {
-    font(12.0, 400.0)
+    font(13.0, 400.0)
 }
 
 /// `.track-sub.font-mono`.
 pub fn sub_mono() -> TextStyle {
-    mono(12.0, 400.0)
+    mono(13.0, 400.0)
 }
 
 /// `.badge` (`badge-accent` when `accent`): its element and width.
@@ -563,6 +610,17 @@ impl Action {
     }
 }
 
+/// A named action (e.g. Resume) with an optional destructive icon after it.
+pub fn named_action(t: &Theme, btn: crate::ui::Btn, label: String, on_press: impl Fn(&mut App) + 'static, remove: Option<El>) -> Cell {
+    let width = btn.width() + if remove.is_some() { 40.0 } else { 0.0 };
+    let disabled = btn.disabled;
+    let mut button = btn.build(t).label(label);
+    if !disabled { button = button.on_press(on_press); }
+    let mut group = row().gap(8.0).items_center().child(button);
+    if let Some(remove) = remove { group = group.child(remove); }
+    Cell::el(group, width, width)
+}
+
 /// `.admin-actions`: row actions 8 px apart, and the cell's width for them.
 pub fn actions(buttons: Vec<El>) -> Cell {
     let n = buttons.len() as f32;
@@ -577,6 +635,14 @@ pub fn actions(buttons: Vec<El>) -> Cell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tables_stack_by_available_width_and_purpose() {
+        assert!(Kind::Standard.stacked(639.0));
+        assert!(!Kind::Standard.stacked(640.0));
+        assert!(Kind::Pins.stacked(819.0));
+        assert!(!Kind::Pins.stacked(820.0));
+    }
 
     #[test]
     fn breaks_are_measured_once() {

@@ -60,7 +60,7 @@ fn start(app: &mut App) {
     let mount = app.pages.admin.mount_id;
     call(app, api::start_tidal_auth, move |app, r| {
         // Nothing would wait for a login started from a screen that has closed.
-        if r.is_ok() && !still_mounted(app, Section::Library, mount) {
+        if r.is_ok() && !still_mounted(app, Section::Tidal, mount) {
             st(app).login.starting = false;
             return;
         }
@@ -122,9 +122,9 @@ fn refresh(app: &mut App) {
     reload(app, |_| {});
 }
 
-/// A card's 14 px semibold title.
+/// A card's 16 px semibold title.
 fn card_title(t: &Theme, s: &str) -> El {
-    let style = font(14.0, 600.0).tracking(-0.14);
+    let style = font(16.0, 600.0).tracking(-0.16);
     parts::line_box(text(s.to_string()).font(style).color(t.c.card_foreground), style)
 }
 
@@ -135,7 +135,7 @@ fn accent_box(t: &Theme, border: Color) -> El {
 
 pub fn view(app: &App, t: &Theme, width: f32) -> El {
     let s = &app.pages.admin.tidal;
-    let card_w = ((width - 14.0) / 2.0).max(0.0);
+    let (_, card_w) = parts::fit_columns(width, 320.0, 14.0, 2);
     let status = s.status.data.as_ref();
     let mut sec = col().key("admin-tidal");
     // The screen's own error, then the proxy's, each once.
@@ -157,7 +157,7 @@ pub fn view(app: &App, t: &Theme, width: f32) -> El {
                 .child(text(n.clone()).font(font(14.0, 400.0)).color(t.c.foreground).wrap()),
         );
     }
-    sec = sec.child(row().gap(14.0).items_start().child(connection(app, t).w(card_w)).child(accounts(app, t, card_w - 38.0).w(card_w)));
+    sec = sec.child(row().flex_wrap().gap(14.0).items_start().child(connection(app, t).w(card_w)).child(accounts(app, t, card_w - 38.0).w(card_w)));
     sec.child(super::auto_download::view(app, t, width).mt(14.0))
 }
 
@@ -198,7 +198,7 @@ fn connection(app: &App, t: &Theme) -> El {
         .py(17.0)
         .gap(14.0)
         .child(
-            row()
+            row().flex_wrap()
                 .gap(10.0)
                 .items_center()
                 .justify_between()
@@ -231,7 +231,7 @@ fn accounts(app: &App, t: &Theme, inner: f32) -> El {
         .py(17.0)
         .gap(14.0)
         .child(
-            row()
+            row().flex_wrap()
                 .gap(10.0)
                 .items_center()
                 .justify_between()
@@ -281,7 +281,7 @@ fn accounts(app: &App, t: &Theme, inner: f32) -> El {
                 );
             if a.removable {
                 let label = if login.unlinking_id.as_deref() == Some(a.id.as_str()) { "Unlinking..." } else { "Unlink" };
-                let mut b = Btn::new(format!("admin-tidal-unlink-{}", a.id), label).small().danger().icon(&i::TRASH_2).disabled(busy).build(t);
+                let mut b = Btn::new(format!("admin-tidal-unlink-{}", a.id), label).small().icon(&i::TRASH_2).disabled(busy).build(t);
                 if !busy {
                     let acct = a.clone();
                     b = b.label(format!("Unlink {}", tidal_account_label(a))).on_press(move |app: &mut App| ask_unlink(app, acct.clone()));
