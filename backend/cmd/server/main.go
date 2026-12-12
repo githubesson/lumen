@@ -235,7 +235,7 @@ func main() {
 	}
 	startWorker(func() { tidalDownloadWorker.Run(ctx) })
 
-	analysisWorker := analysis.NewWorker(pool, ingestSvc.AllRoots)
+	analysisWorker := analysis.NewWorker(pool, ingestSvc.AllRoots, cfg.AudioAnalysisConcurrency)
 	startWorker(func() { analysisWorker.Run(ctx) })
 
 	handler := httpapi.NewRouter(httpapi.Deps{

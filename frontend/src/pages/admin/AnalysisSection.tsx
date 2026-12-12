@@ -26,9 +26,9 @@ function summary(status: AnalysisStatus, pending: number) {
   }
   if (status.mode === "running") {
     if (!pending) return "Watching for new and changed tracks.";
-    return status.estimate_seconds
-      ? `Analyzing one track at a time · ${duration(status.estimate_seconds)} left`
-      : "Analyzing one track at a time…";
+    const limit = status.concurrency ?? 1;
+    const label = limit > 1 ? `Analyzing up to ${limit} tracks at a time` : "Analyzing one track at a time";
+    return status.estimate_seconds ? `${label} · ${duration(status.estimate_seconds)} left` : `${label}…`;
   }
   if (!status.total) return "Add local music to test analysis.";
   const state = status.mode === "paused" ? "Paused" : "Off";

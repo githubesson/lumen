@@ -28,20 +28,28 @@ var (
 )
 
 type Worker struct {
-	pool     *pgxpool.Pool
-	roots    func(context.Context) []string
-	wake     chan struct{}
-	mu       sync.Mutex
-	cancel   context.CancelFunc // local in-flight decode, protected by mu
-	pauses   int                // pending pause writes, protected by mu
-	inflight map[string]bool    // held until a stalled syscall actually returns
-	timeout  time.Duration
-	decode   func(context.Context, []string, candidate) (features, error)
+	pool        *pgxpool.Pool
+	roots       func(context.Context) []string
+	wake        chan struct{}
+	mu          sync.Mutex
+	cancel      context.CancelFunc // local in-flight batch, protected by mu
+	pauses      int                // pending pause writes, protected by mu
+	concurrency int
+	inflight    map[string]*rootReads // held until a stalled syscall actually returns
+	timeout     time.Duration
+	decode      func(context.Context, []string, candidate) (features, error)
 }
 
-func NewWorker(pool *pgxpool.Pool, roots func(context.Context) []string) *Worker {
-	return &Worker{pool: pool, roots: roots, wake: make(chan struct{}, 1),
-		inflight: make(map[string]bool), timeout: 20 * time.Second, decode: analyze}
+func NewWorker(pool *pgxpool.Pool, roots func(context.Context) []string, concurrency int) *Worker {
+	return &Worker{
+		pool:        pool,
+		roots:       roots,
+		wake:        make(chan struct{}, 1),
+		concurrency: min(8, max(1, concurrency)),
+		inflight:    make(map[string]*rootReads),
+		timeout:     20 * time.Second,
+		decode:      analyze,
+	}
 }
 
 type Status struct {
@@ -50,6 +58,7 @@ type Status struct {
 	Total           int    `json:"total"`
 	Completed       int    `json:"completed"`
 	Failed          int    `json:"failed"`
+	Concurrency     int    `json:"concurrency"`
 	SampleLimit     int    `json:"sample_limit"`
 	SampleLeft      int    `json:"sample_left"`
 	EstimateSeconds int    `json:"estimate_seconds"`
@@ -61,7 +70,7 @@ const eligible = "t.source = 'local' AND t.library_visible AND t.deleted_at IS N
 const finished = "a.track_id = t.id AND a.audio_sha256 = t.audio_sha256 AND a.timeout_count NOT IN (1,2)"
 
 func (w *Worker) Status(ctx context.Context) (Status, error) {
-	status := Status{FFmpeg: ffsafe.HasFFmpeg(), SampleLimit: sampleLimit}
+	status := Status{FFmpeg: ffsafe.HasFFmpeg(), SampleLimit: sampleLimit, Concurrency: w.concurrency}
 	var avgMs float64
 	err := w.pool.QueryRow(ctx, `
         SELECT mode, sample_left, stats.* FROM audio_analysis_job CROSS JOIN (
@@ -72,7 +81,8 @@ func (w *Worker) Status(ctx context.Context) (Status, error) {
         ) stats`).Scan(&status.Mode, &status.SampleLeft, &status.Total, &status.Completed, &status.Failed, &avgMs)
 	if status.Completed > 0 {
 		remaining := status.Total - status.Completed - status.Failed
-		status.EstimateSeconds = int(math.Ceil(float64(remaining) * (avgMs + float64(cooldown.Milliseconds())) / 1000))
+		batches := (remaining + w.concurrency - 1) / w.concurrency
+		status.EstimateSeconds = int(math.Ceil(float64(batches) * (avgMs + float64(cooldown.Milliseconds())) / 1000))
 	}
 	return status, err
 }
@@ -135,7 +145,7 @@ func (w *Worker) Run(ctx context.Context) {
 		}
 		cursor = next
 		// A control request wakes an idle or offline worker, but must not
-		// bypass the per-file cooldown.
+		// bypass the per-batch cooldown.
 		var wake <-chan struct{}
 		if wait != cooldown {
 			wake = w.wake
@@ -193,20 +203,17 @@ func (w *Worker) step(ctx context.Context, after uuid.UUID) (uuid.UUID, time.Dur
 		}
 		return uuid.Nil, idle, err
 	}
-	for _, track := range batch {
-		if readCtx.Err() != nil {
-			return uuid.Nil, idle, ctx.Err()
-		}
-		start := time.Now()
-		f, decodeErr := w.read(readCtx, roots, track)
-		if work.Err() != nil {
-			return uuid.Nil, idle, ctx.Err()
-		}
-		if errors.Is(decodeErr, errFileUnavailable) || errors.Is(decodeErr, context.Canceled) {
-			continue
-		}
+	limit := w.concurrency
+	if job.mode == "sample" {
+		limit = min(limit, job.sampleLeft)
+	}
+	results, cursor := w.readBatch(readCtx, roots, job, batch, limit)
+	if work.Err() != nil {
+		return uuid.Nil, idle, ctx.Err()
+	}
+	if len(results) > 0 {
 		writeCtx, stopWriting := context.WithTimeout(work, 3*time.Second)
-		err = w.store(writeCtx, job, track, f, decodeErr, time.Since(start))
+		err = w.store(writeCtx, job, results)
 		stopWriting()
 		if work.Err() != nil {
 			return uuid.Nil, idle, ctx.Err()
@@ -217,10 +224,13 @@ func (w *Worker) step(ctx context.Context, after uuid.UUID) (uuid.UUID, time.Dur
 		if err != nil {
 			return uuid.Nil, idle, err
 		}
-		if job.mode == "sample" && errors.Is(decodeErr, context.DeadlineExceeded) {
+		if job.mode == "sample" && results.timedOut() {
 			return uuid.Nil, idle, nil
 		}
-		return track.ID, cooldown, nil
+		return cursor, cooldown, nil
+	}
+	if readCtx.Err() != nil {
+		return uuid.Nil, idle, readCtx.Err()
 	}
 
 	// Do not walk a whole offline NAS in a tight loop. A sample ends

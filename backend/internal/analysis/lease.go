@@ -21,11 +21,12 @@ type candidate struct {
 type lease struct {
 	id             uuid.UUID
 	mode, revision string
+	sampleLeft     int
 }
 
 var errSuperseded = errors.New("analysis job superseded")
 
-// A worker reserves a single excerpt at a time. The 20s local deadline
+// A worker reserves one bounded batch at a time. The 20s local deadline
 // starts before this claim. A crashed worker's reservation expires after
 // 30s on the database clock. No transaction or pooled connection remains
 // open while probing the filesystem or running FFmpeg.
@@ -35,7 +36,7 @@ func (w *Worker) claim(ctx context.Context) (*lease, error) {
 		SET lease_id=$1, lease_until=clock_timestamp()+interval '30 seconds'
 		WHERE mode IN ('running','sample')
 		  AND (lease_until IS NULL OR lease_until<=clock_timestamp())
-		RETURNING mode,xmin::text`, job.id).Scan(&job.mode, &job.revision)
+		RETURNING mode,xmin::text,sample_left`, job.id).Scan(&job.mode, &job.revision, &job.sampleLeft)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -85,7 +86,7 @@ func (w *Worker) candidates(ctx context.Context, after uuid.UUID) ([]candidate, 
 // A pause followed by an immediate restart can have the same mode, but
 // never the same row version. The short transaction makes the result and
 // its sample charge indivisible even if a rescan raced the decoder.
-func (w *Worker) store(ctx context.Context, job *lease, track candidate, f features, decodeErr error, elapsed time.Duration) error {
+func (w *Worker) store(ctx context.Context, job *lease, results outcomes) error {
 	return pgx.BeginFunc(ctx, w.pool, func(tx pgx.Tx) error {
 		var current bool
 		err := tx.QueryRow(ctx, `SELECT true FROM audio_analysis_job
@@ -96,16 +97,42 @@ func (w *Worker) store(ctx context.Context, job *lease, track candidate, f featu
 		if err != nil {
 			return err
 		}
-		var failure *string
-		var energy, brightness *float64
-		if decodeErr != nil {
-			msg := decodeErr.Error()
-			failure = &msg
-		} else {
-			energy, brightness = &f.energy, &f.brightness
+		charged := 0
+		for _, r := range results {
+			saved, err := storeTrack(ctx, tx, r)
+			if err != nil {
+				return err
+			}
+			if saved {
+				charged++
+			}
 		}
-		timedOut := errors.Is(decodeErr, context.DeadlineExceeded)
-		tag, err := tx.Exec(ctx, `INSERT INTO audio_analysis AS a(track_id,audio_sha256,bpm,energy,brightness,error,elapsed_ms,timeout_count)
+		if job.mode != "sample" {
+			return nil
+		}
+		if results.timedOut() {
+			// Keep completed peers and retry counts, but stop the short trial.
+			_, err = tx.Exec(ctx, "UPDATE audio_analysis_job SET mode='off',sample_left=0")
+		} else if charged > 0 {
+			_, err = tx.Exec(ctx, `UPDATE audio_analysis_job SET sample_left=sample_left-$1,
+				mode=CASE WHEN sample_left=$1 THEN 'off' ELSE 'sample' END`, charged)
+		}
+		return err
+	})
+}
+
+func storeTrack(ctx context.Context, tx pgx.Tx, r outcome) (bool, error) {
+	track, f, decodeErr := r.track, r.features, r.err
+	var failure *string
+	var energy, brightness *float64
+	if decodeErr != nil {
+		msg := decodeErr.Error()
+		failure = &msg
+	} else {
+		energy, brightness = &f.energy, &f.brightness
+	}
+	timedOut := errors.Is(decodeErr, context.DeadlineExceeded)
+	tag, err := tx.Exec(ctx, `INSERT INTO audio_analysis AS a(track_id,audio_sha256,bpm,energy,brightness,error,elapsed_ms,timeout_count)
 			SELECT t.id,t.audio_sha256,$4,$5,$6,$7,$8,CASE WHEN $11 THEN 1 ELSE 0 END FROM tracks t
 			WHERE `+eligible+` AND t.id=$1 AND t.file_path=$2 AND t.audio_sha256=$3
 			  AND `+fileSize+` IS NOT DISTINCT FROM $9 AND (`+fileMTime+`) IS NOT DISTINCT FROM $10
@@ -114,18 +141,9 @@ func (w *Worker) store(ctx context.Context, job *lease, track candidate, f featu
 				brightness=excluded.brightness, error=excluded.error, elapsed_ms=excluded.elapsed_ms,
 				timeout_count=CASE WHEN $11 AND a.audio_sha256=excluded.audio_sha256
 					THEN a.timeout_count+1 ELSE excluded.timeout_count END`,
-			track.ID, track.Path, track.Hash, f.bpm, energy, brightness, failure, elapsed.Milliseconds(), track.Size, track.MTime, timedOut)
-		if err != nil {
-			return err
-		}
-		if job.mode == "sample" && timedOut {
-			// A string of slow files must not stretch a short trial into
-			// a full scan. Save the retry count and stop atomically.
-			_, err = tx.Exec(ctx, "UPDATE audio_analysis_job SET mode='off',sample_left=0")
-		} else if job.mode == "sample" && tag.RowsAffected() == 1 {
-			_, err = tx.Exec(ctx, `UPDATE audio_analysis_job SET sample_left=sample_left-1,
-				mode=CASE WHEN sample_left=1 THEN 'off' ELSE 'sample' END`)
-		}
-		return err
-	})
+		track.ID, track.Path, track.Hash, f.bpm, energy, brightness, failure, r.elapsed.Milliseconds(), track.Size, track.MTime, timedOut)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
 }

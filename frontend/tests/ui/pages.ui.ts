@@ -257,7 +257,7 @@ test("admin audio analysis estimates a run before opting in", async ({ page }) =
   await expect(section.getByRole("status")).toContainText("Testing up to 16 tracks");
   await expect(section.getByRole("status")).toContainText("1 hr 53 min");
   await section.getByRole("button", { name: "Enable analysis" }).click();
-  await expect(section.getByRole("status")).toContainText("1 hr 53 min left");
+  await expect(section.getByRole("status")).toContainText("Analyzing up to 4 tracks at a time · about 1 hr 53 min left");
   await section.getByRole("button", { name: "Pause analysis" }).click();
   await expect(section.getByRole("button", { name: "Resume analysis" })).toBeVisible();
   await expect(section.getByRole("alert")).toHaveCount(0);

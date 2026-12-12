@@ -62,6 +62,7 @@ export interface AnalysisStatus {
   total: number;
   completed: number;
   failed: number;
+  concurrency?: number;
   sample_limit: number;
   sample_left: number;
   estimate_seconds: number;

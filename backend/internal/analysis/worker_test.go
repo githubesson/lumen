@@ -56,7 +56,7 @@ func analysisPool(t *testing.T) (*pgxpool.Pool, func(string, ...any)) {
 }
 
 func testWorker(pool *pgxpool.Pool) *Worker {
-	w := NewWorker(pool, func(context.Context) []string { return nil })
+	w := NewWorker(pool, func(context.Context) []string { return nil }, 1)
 	w.decode = func(context.Context, []string, candidate) (features, error) {
 		return features{energy: 0.6, brightness: 0.2}, nil
 	}
@@ -417,14 +417,14 @@ func TestExpiredLeaseCannotPublishOrReleaseReplacement(t *testing.T) {
 		t.Fatalf("replacement lease: %v", err)
 	}
 	defer b.release(fresh.id)
-	if err := a.store(ctx, old, batch[0], features{}, nil, time.Second); !errors.Is(err, errSuperseded) {
+	if err := a.store(ctx, old, outcomes{{track: batch[0], elapsed: time.Second}}); !errors.Is(err, errSuperseded) {
 		t.Fatalf("expired worker persisted: %v", err)
 	}
 	a.release(old.id)
 	if other, err := a.claim(ctx); err != nil || other != nil {
 		t.Fatalf("lost replacement lease: %v %v", other, err)
 	}
-	if err := b.store(ctx, fresh, batch[0], features{}, nil, time.Second); err != nil {
+	if err := b.store(ctx, fresh, outcomes{{track: batch[0], elapsed: time.Second}}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -444,7 +444,7 @@ func TestStalledRootDoesNotBlockHealthyRoots(t *testing.T) {
 			exec(`WITH ordered AS (SELECT id,row_number() OVER (ORDER BY id) n FROM tracks WHERE library_visible AND deleted_at IS NULL)
 				UPDATE tracks t SET file_path=(CASE WHEN ordered.n<=2 THEN '/slow/' ELSE '/fast/' END) || ordered.n
 				FROM ordered WHERE ordered.id=t.id`)
-			w := NewWorker(pool, func(context.Context) []string { return []string{"/slow", "/fast"} })
+			w := NewWorker(pool, func(context.Context) []string { return []string{"/slow", "/fast"} }, 1)
 			if !pause {
 				w.timeout = 200 * time.Millisecond
 			}
@@ -587,5 +587,122 @@ func TestRepeatedTimeoutsStopUntilRequeued(t *testing.T) {
 	}
 	if s, err := w.Status(ctx); err != nil || s.Completed != 1 || s.Failed != 0 {
 		t.Fatalf("requeued status: %+v %v", s, err)
+	}
+}
+
+func TestParallelBatchPause(t *testing.T) {
+	pool, exec := analysisPool(t)
+	exec("UPDATE tracks SET file_path='/music/' || file_path WHERE title='analysis-test'")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	const width = 4
+	w := NewWorker(pool, func(context.Context) []string { return []string{"/music"} }, width)
+	started := make(chan uuid.UUID, 20)
+	stopped := make(chan struct{}, 20)
+	w.decode = func(work context.Context, _ []string, track candidate) (features, error) {
+		started <- track.ID
+		<-work.Done()
+		stopped <- struct{}{}
+		return features{}, work.Err()
+	}
+	if err := w.Control(ctx, "enable"); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { _, _, err := w.step(ctx, uuid.Nil); done <- err }()
+	seen := map[uuid.UUID]bool{}
+	for range width {
+		select {
+		case id := <-started:
+			seen[id] = true
+		case <-ctx.Done():
+			t.Fatalf("only %d tracks started together", len(seen))
+		}
+	}
+	if len(seen) != width {
+		t.Fatal("duplicate tracks in batch")
+	}
+	if other, err := testWorker(pool).claim(ctx); err != nil || other != nil {
+		t.Fatalf("another server claimed work: %v %v", other, err)
+	}
+	if err := w.Control(ctx, "pause"); err != nil {
+		t.Fatal(err)
+	}
+	for range width {
+		select {
+		case <-stopped:
+		case <-ctx.Done():
+			t.Fatal("pause did not stop all decoders")
+		}
+	}
+	if err := <-done; err != nil || len(started) != 0 {
+		t.Fatalf("step exceeded concurrency or failed: %v", err)
+	}
+	if s, err := w.Status(ctx); err != nil || s.Mode != "paused" || s.Completed+s.Failed != 0 || s.Concurrency != width {
+		t.Fatalf("paused: %+v %v", s, err)
+	}
+}
+
+func TestParallelSampleAndEstimate(t *testing.T) {
+	pool, exec := analysisPool(t)
+	ctx := t.Context()
+	w := testWorker(pool)
+	w.concurrency = 3 // the last batch has only one slot
+	var attempts atomic.Int32
+	w.decode = func(context.Context, []string, candidate) (features, error) {
+		switch attempts.Add(1) {
+		case 1:
+			return features{}, errFileUnavailable
+		case 2:
+			return features{}, errors.New("bad audio")
+		default:
+			return features{energy: 0.6}, nil
+		}
+	}
+	if err := w.Control(ctx, "sample"); err != nil {
+		t.Fatal(err)
+	}
+	var cursor uuid.UUID
+	for _, left := range []int{13, 10, 7, 4, 1, 0} {
+		var err error
+		cursor, _, err = w.step(ctx, cursor)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := w.Status(ctx)
+		if err != nil || s.SampleLeft != left || (s.Mode == "off") != (left == 0) || s.Completed != sampleLimit-left-1 || s.Failed != 1 {
+			t.Fatalf("want %d left, got %+v %v", left, s, err)
+		}
+	}
+	if attempts.Load() != sampleLimit+1 {
+		t.Fatalf("decoded beyond trial budget: %d attempts", attempts.Load())
+	}
+	exec("UPDATE audio_analysis SET elapsed_ms=750")
+	// Four pending files at three per batch need two batches of 750 + 250 ms.
+	if s, err := w.Status(ctx); err != nil || s.EstimateSeconds != 2 {
+		t.Fatalf("estimate: %+v %v", s, err)
+	}
+}
+
+func TestParallelSampleRetainsPeersOnTimeout(t *testing.T) {
+	pool, _ := analysisPool(t)
+	ctx := t.Context()
+	w := testWorker(pool)
+	w.concurrency = 4
+	var first atomic.Bool
+	w.decode = func(context.Context, []string, candidate) (features, error) {
+		if first.CompareAndSwap(false, true) {
+			return features{}, context.DeadlineExceeded
+		}
+		return features{energy: 0.6}, nil
+	}
+	if err := w.Control(ctx, "sample"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := w.step(ctx, uuid.Nil); err != nil {
+		t.Fatal(err)
+	}
+	if s, err := w.Status(ctx); err != nil || s.Mode != "off" || s.Completed != 3 || s.Failed != 0 {
+		t.Fatalf("timed out: %+v %v", s, err)
 	}
 }
