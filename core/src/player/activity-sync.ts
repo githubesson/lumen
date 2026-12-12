@@ -985,12 +985,16 @@ function commandBoolean(args: Record<string, unknown>, key: string): boolean {
 }
 
 function commandRadio(value: unknown) {
-  const { seed, next_page: nextPage } = (value ?? {}) as Record<string, unknown>;
+  const { seed, next_page: nextPage, station } = (value ?? {}) as Record<string, unknown>;
   if (typeof seed !== "string" || !seed.trim() || seed.length > 500 ||
       typeof nextPage !== "number" || !Number.isInteger(nextPage) || nextPage <= 0 || nextPage > 0x7fffffff) {
     throw new Error("invalid radio continuation");
   }
-  return { seed, nextPage };
+  if (station !== undefined && (typeof station !== "string" ||
+      !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(station))) {
+    throw new Error("invalid radio station");
+  }
+  return { seed, nextPage, station };
 }
 
 function commandTrack(

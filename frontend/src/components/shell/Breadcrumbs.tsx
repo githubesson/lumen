@@ -53,10 +53,10 @@ function buildCrumbs(
   }
   if (pathname === "/discover") {
     const query = new URLSearchParams(search);
-    if (query.has("seed") || query.has("mix")) {
+    if (query.get("seed") || query.has("mix")) {
       return [
         { label: "Discover", to: "/discover" },
-        { label: query.has("seed") ? "Song radio" : "Made for you", current: true },
+        { label: query.get("seed") ? "Song radio" : "Made for you", current: true },
       ];
     }
     return [{ label: "Discover", current: true }];

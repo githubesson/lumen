@@ -35,7 +35,7 @@ function detail(id: string): TrackDetail {
   };
 }
 
-async function setup() {
+async function setup(isTrackPlayable?: (id: string) => boolean) {
   vi.useFakeTimers();
   vi.stubGlobal("WebSocket", Socket);
   setBaseUrl("https://lumen.test");
@@ -54,7 +54,10 @@ async function setup() {
   };
   const storage = asyncifySyncStorage(localStorage);
   const { result, rerender } = renderHook(({ enabled }) => {
-    const { state, controls } = usePlayerCore({ adapter, storage, interpolateProgress: false });
+    const { state, controls } = usePlayerCore({
+      adapter, storage, interpolateProgress: false, isTrackPlayable,
+      resolveTrackUri: (id) => `file:///offline/${id}`,
+    });
     const room = useListeningRoom({ adapter, state, controls, enabled });
     return { room, state, controls };
   }, { initialProps: { enabled: true } });
@@ -209,4 +212,120 @@ it("discards slow lookups, handles inaccessible tracks and rejoins as a guest af
   act(() => result.current.room.leave());
   expect(result.current.state.isPlaying).toBe(false);
   expect(next.sent.at(-1)).toEqual({ type: "leave" });
+});
+
+it("keeps the configured API prefix and explains grace expiry when a host stops reconnecting", async () => {
+  const { result } = await setup();
+  setBaseUrl("https://lumen.test/music/library/");
+  act(() => result.current.room.create());
+  const ws = Socket.instances[0];
+  expect(ws.url).toBe("wss://lumen.test/music/library/api/rooms/ws");
+  act(() => ws.open());
+  act(() => ws.receive({ secret: "private" }));
+  act(() => ws.close());
+  act(() => result.current.room.leave());
+  expect(result.current.room.status).toBe("idle");
+  expect(result.current.room.error).toContain("45 seconds");
+  act(() => vi.advanceTimersByTime(60_000));
+  expect(Socket.instances).toHaveLength(1);
+});
+
+it("loads silently and seeks to the latest host position before the first play", async () => {
+  const { result, events, adapter } = await setup();
+  act(() => result.current.room.join("MUSIC234"));
+  const ws = Socket.instances[0];
+  act(() => ws.open());
+  await act(async () => ws.receive({ position: 11 }));
+  expect(adapter.load).toHaveBeenCalledOnce();
+  act(() => ws.receive({ position: 48 }));
+  act(() => vi.advanceTimersByTime(750));
+  expect(adapter.seek).not.toHaveBeenCalled();
+  expect(adapter.play).not.toHaveBeenCalled();
+  act(() => events.emit("loadedmetadata"));
+  expect(adapter.currentTime()).toBe(48.75);
+  expect(adapter.play).toHaveBeenCalledOnce();
+  expect(adapter.seek).toHaveBeenCalledBefore(vi.mocked(adapter.play));
+  await act(async () => ws.receive({ trackId: "b" }));
+  act(() => ws.receive({ trackId: "b", playing: false, position: 25 }));
+  act(() => events.emit("loadedmetadata"));
+  expect(adapter.currentTime()).toBe(25);
+  expect(adapter.play).toHaveBeenCalledOnce();
+});
+
+it("clears a local playback refusal after the track becomes playable", async () => {
+  let playable = false;
+  const { result, adapter, events } = await setup(() => playable);
+  act(() => result.current.room.join("MUSIC234"));
+  const ws = Socket.instances[0];
+  act(() => ws.open());
+  await act(async () => ws.receive({}));
+  expect(result.current.room.error).toContain("cannot be played");
+  expect(adapter.load).not.toHaveBeenCalled();
+  playable = true;
+  act(() => ws.receive({ position: 24 }));
+  act(() => events.emit("loadedmetadata"));
+  expect(result.current.room.error).toBeNull();
+  expect(adapter.currentTime()).toBe(24);
+  expect(result.current.state.isPlaying).toBe(true);
+});
+
+it("uses ordinary Play to catch up after the host changed tracks during a local pause", async () => {
+  const { result, events, adapter } = await setup();
+  act(() => result.current.room.join("MUSIC234"));
+  const ws = Socket.instances[0];
+  act(() => ws.open());
+  await act(async () => ws.receive({}));
+  act(() => events.emit("loadedmetadata"));
+  act(() => events.emit("play"));
+  act(() => events.emit("pause"));
+  await act(async () => ws.receive({ trackId: "b", position: 27 }));
+  expect(result.current.room.pausedLocally).toBe(true);
+  expect(result.current.state.isPlaying).toBe(false);
+  act(() => result.current.controls.toggle());
+  act(() => events.emit("play"));
+  expect(result.current.room.pausedLocally).toBe(false);
+  expect(result.current.state.current?.id).toBe("b");
+  act(() => events.emit("loadedmetadata"));
+  expect(adapter.currentTime()).toBe(27);
+  expect(result.current.state.isPlaying).toBe(true);
+});
+
+it.each(["one", "all"] as const)("suspends repeat %s only while following the host", async (repeat) => {
+  const { result, events, adapter } = await setup();
+  act(() => result.current.controls.setRepeat(repeat));
+  act(() => result.current.room.join("MUSIC234"));
+  const ws = Socket.instances[0];
+  act(() => ws.open());
+  await act(async () => ws.receive({}));
+  act(() => events.emit("loadedmetadata"));
+  act(() => events.emit("play"));
+  vi.mocked(adapter.play).mockClear();
+  act(() => events.emit("ended"));
+  act(() => ws.receive({ position: 180 }));
+  expect(adapter.play).not.toHaveBeenCalled();
+  expect(result.current.state.isPlaying).toBe(false);
+  act(() => result.current.room.leave());
+  expect(result.current.state.repeat).toBe(repeat);
+  act(() => result.current.controls.resume());
+  vi.mocked(adapter.play).mockClear();
+  act(() => events.emit("ended"));
+  expect(adapter.play).toHaveBeenCalled();
+});
+
+it("retries a failed guest load silently and seeks again before starting", async () => {
+  const { result, events, adapter } = await setup();
+  act(() => result.current.room.join("MUSIC234"));
+  const ws = Socket.instances[0];
+  act(() => ws.open());
+  await act(async () => ws.receive({}));
+  act(() => events.emit("error"));
+  act(() => ws.receive({ position: 38 }));
+  expect(result.current.room.error).toContain("Playback failed");
+  act(() => result.current.room.resync());
+  expect(adapter.load).toHaveBeenCalledTimes(2);
+  expect(adapter.play).not.toHaveBeenCalled();
+  act(() => events.emit("loadedmetadata"));
+  expect(result.current.room.error).toBeNull();
+  expect(adapter.currentTime()).toBe(38);
+  expect(adapter.play).toHaveBeenCalledOnce();
 });

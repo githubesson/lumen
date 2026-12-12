@@ -143,8 +143,10 @@ library until it has a listening history.
   catalog and leaves your library unchanged.
 - **Song Radio** starts with a song you choose. Open its menu, select **Go
   to song radio**, then **Start radio**. The playback device adds more songs
-  when five or fewer remain, until it exhausts the available catalog. For
-  remote playback, update both devices to continue beyond the first page.
+  when five or fewer remain. Lumen saves the order for your eight most
+  recent stations so analysis or library changes won't reshuffle songs
+  during playback. It checks access again before sending each page.
+  For remote playback, update both devices to continue past the first page.
 
 Audio analysis starts **off**. In the web or desktop app, go to **Admin →
 Folders → Audio analysis**. Choose **Test sample** to process up to 16 files
@@ -152,8 +154,9 @@ and see an estimate for the rest. The test stops automatically. **Enable
 analysis** covers the existing library and watches for new or changed files.
 Pause and resume at any time. The server keeps results across restarts,
 including failed attempts, which you can requeue separately. If a folder is
-offline, its tracks stay pending. Continuous analysis checks them again
-automatically. A test sample can finish early if it can't reach the files.
+offline or a read times out, the tracks stay pending. Continuous analysis
+checks them again automatically. A test sample can finish early if it
+can't reach the files.
 
 Lumen runs one FFmpeg process at a time, reads up to 30 seconds of each
 local track and waits 250 ms between files. Results include energy, brightness

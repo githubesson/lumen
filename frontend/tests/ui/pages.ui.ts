@@ -253,11 +253,14 @@ test("admin audio analysis estimates a run before opting in", async ({ page }) =
   const section = page.getByRole("region", { name: "Audio analysis" });
   await expect(section.getByRole("status")).toContainText("Test up to 16 tracks");
   await section.getByRole("button", { name: "Test sample" }).click();
+  await expect(section.getByRole("button", { name: "Stop test" })).toBeVisible();
+  await expect(section.getByRole("status")).toContainText("Testing up to 16 tracks");
   await expect(section.getByRole("status")).toContainText("1 hr 53 min");
   await section.getByRole("button", { name: "Enable analysis" }).click();
   await expect(section.getByRole("status")).toContainText("1 hr 53 min left");
   await section.getByRole("button", { name: "Pause analysis" }).click();
   await expect(section.getByRole("button", { name: "Resume analysis" })).toBeVisible();
+  await expect(section.getByRole("alert")).toHaveCount(0);
 });
 
 test("admin TIDAL", async ({ page }, testInfo) => {

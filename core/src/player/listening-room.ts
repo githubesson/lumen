@@ -43,7 +43,7 @@ interface Snapshot {
 }
 
 function roomURL() {
-  const url = new URL("/api/rooms/ws", getBaseUrl() || globalThis.location?.origin);
+  const url = new URL(`${getBaseUrl()}/api/rooms/ws`, globalThis.location?.origin);
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
   return url.toString();
 }
@@ -57,6 +57,7 @@ class Session {
   private snapshot?: Snapshot;
   private receivedAt = 0;
   private loaded?: TrackListItem;
+  private awaitingMetadata?: string;
   private lookup?: AbortController;
   private listening = false;
   private retry?: ReturnType<typeof setTimeout>;
@@ -91,11 +92,22 @@ class Session {
       }));
     } else {
       this.unsubscribe.push(
-        adapter.on("loadedmetadata", () => this.align()),
+        adapter.on("loadedmetadata", () => {
+          if (this.awaitingMetadata && this.player().state.current?.id === this.awaitingMetadata) {
+            this.awaitingMetadata = undefined;
+            this.align(true);
+          }
+        }),
         adapter.on("play", () => {
-          if (this.loaded && this.player().state.current?.id === this.loaded.id) {
-            this.listening = true;
-            if (this.view.pausedLocally) this.resync();
+          const { state, controls } = this.player();
+          this.listening = !!this.loaded && state.current?.id === this.loaded.id;
+          if (this.view.pausedLocally) {
+            // Play can come from the normal transport or a headset while
+            // the player still holds the song that was interrupted.
+            if (!this.listening) controls.pause();
+            this.resync();
+          } else if (this.listening && this.view.error) {
+            this.show({ error: null });
           }
         }),
         adapter.on("pause", () => {
@@ -163,6 +175,7 @@ class Session {
         this.secret = msg.secret;
         if (first) this.publish();
       } else {
+        if (first) this.player().controls.setFollowingRoom?.(true);
         this.receive(msg);
       }
     };
@@ -220,7 +233,7 @@ class Session {
         ...detail,
         artist: detail.artists.filter((a) => a.role !== "composer").map((a) => a.name).join(", "),
       };
-      this.align();
+      this.align(true);
     }).catch(() => {
       if (!read.signal.aborted) this.show({ error: "This track is unavailable. Try catching up or wait for the next one." });
     });
@@ -231,30 +244,37 @@ class Session {
     const { controls, state, adapter } = this.player();
     if (!msg || this.view.pausedLocally || !this.loaded) return;
     const sameTrack = state.current?.id === this.loaded.id;
-    const replaceQueue = !sameTrack || state.queue.length !== 1;
+    const failed = sameTrack && state.playbackError?.trackId === this.loaded.id;
+    if (failed && !force) {
+      this.show({ error: "Playback failed. Try catching up." });
+      return;
+    }
+    const replaceQueue = !sameTrack || state.queue.length !== 1 || failed;
     if (replaceQueue) {
-      // Replace the guest's old queue, even when it contains the same song.
-      if (controls.play(this.loaded, undefined, { paused: !msg.playing }) === false) {
+      // A new source must stay silent until it can seek. A heartbeat can
+      // arrive while metadata is still loading, so remember that selection.
+      if (controls.play(this.loaded, undefined, { paused: true }) === false) {
         this.show({ error: "This track cannot be played here." });
         return;
       }
-      // A new source aligns when its metadata arrives. The player reuses
-      // an already loaded source, so no event will follow a queue-only change.
-      if (!sameTrack) return;
+      if (this.view.error) this.show({ error: null });
+      if (!sameTrack || failed) {
+        this.awaitingMetadata = this.loaded.id;
+        return;
+      }
     }
+    // A queue-only change reuses the loaded source. No metadata follows.
+    if (this.awaitingMetadata === this.loaded.id) return;
     const position = msg.position + (msg.playing ? (Date.now() - this.receivedAt) / 1000 : 0);
     if (force || Math.abs(adapter.currentTime() - position) > (msg.playing ? 0.6 : 0.1)) {
       controls.seek(Math.max(0, position));
     }
-    if (replaceQueue) return; // play() already set the requested transport state.
-    if (!msg.playing && state.isPlaying) controls.pause();
-    if (msg.playing && !state.isPlaying) {
-      if (state.playbackError && !force) {
-        this.show({ error: "Playback failed. Try catching up." });
-      } else {
-        controls.resume();
-      }
-    }
+    // Calling play at the end can restart the song in the browser while
+    // the host's next selection is still in flight.
+    const duration = adapter.duration();
+    const playing = msg.playing && !(duration > 0 && position >= duration);
+    if (!playing && state.isPlaying) controls.pause();
+    if (playing && (!state.isPlaying || replaceQueue)) controls.resume();
   }
 
   resync() {
@@ -274,7 +294,13 @@ class Session {
     for (const off of this.unsubscribe) off();
     if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "leave" }));
     ws?.close();
-    if (this.view.role === "guest" && this.view.status === "connected") this.player().controls.pause();
+    if (this.view.role === "guest") {
+      const { controls } = this.player();
+      controls.setFollowingRoom?.(false);
+      if (this.view.status === "connected") controls.pause();
+    } else if (!error && this.view.status === "reconnecting") {
+      error = "Stopped reconnecting. The room closes 45 seconds after the server detects the disconnect.";
+    }
     this.show({ ...idle, error });
   }
 }

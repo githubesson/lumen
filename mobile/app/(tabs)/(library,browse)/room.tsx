@@ -55,7 +55,7 @@ export default function RoomScreen() {
               <PrimaryButton label="Catch up" onPress={room.resync} />
             </>
           )}
-          <SecondaryButton label={host ? "End room" : "Leave room"} onPress={room.leave} destructive />
+          <SecondaryButton label={room.status === "connecting" ? "Cancel" : host && room.status === "reconnecting" ? "Stop reconnecting" : host ? "End room" : "Leave room"} onPress={room.leave} destructive />
         </>
       ) : (
         <>

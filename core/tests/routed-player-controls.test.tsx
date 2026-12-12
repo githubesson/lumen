@@ -241,12 +241,12 @@ describe("routed player controls: shuffle play", () => {
   it("sends the original radio seed even when starting a different row", async () => {
     const { result, options } = setup(device);
     await act(async () => result.current.play(second, [track, second], {
-      shuffle: false, radio: { seed: "tidal:9", nextPage: 2 },
+      shuffle: false, radio: { seed: "tidal:9", nextPage: 2, station: "8e92dcd7-f5d9-4ad6-a793-82706bc2470a" },
     }));
     expect(options.sendCommand).toHaveBeenNthCalledWith(1, "play_track", {
       track: expect.objectContaining({ id: second.id }),
       queue: expect.any(Array),
-      radio: { seed: "tidal:9", next_page: 2 },
+      radio: { seed: "tidal:9", next_page: 2, station: "8e92dcd7-f5d9-4ad6-a793-82706bc2470a" },
     });
   });
 

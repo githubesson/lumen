@@ -47,7 +47,7 @@ export interface PlayOptions {
   /** Load a local selection silently, e.g. when joining a paused listening room. */
   paused?: boolean;
   /** Continue a song radio station as its queue runs low. */
-  radio?: { seed: string; nextPage: number };
+  radio?: { seed: string; nextPage: number; station?: string };
   /**
    * Set shuffle mode with this start. On shuffles the new queue with the
    * started track first and keeps the list's order for when shuffle goes off.
@@ -58,6 +58,8 @@ export interface PlayOptions {
 }
 
 export interface PlayerControls {
+  /** Let the room host control track endings without changing repeat preferences. */
+  setFollowingRoom?(following: boolean): void;
   /** Returns false when local playback policy rejects the track. */
   play: (
     track: TrackListItem,

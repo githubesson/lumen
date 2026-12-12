@@ -151,7 +151,7 @@ export const api = {
   analysisStatus: (options: RequestOptions = {}) =>
     request<AnalysisStatus>("/api/admin/analysis", options),
   controlAnalysis: (action: AnalysisAction) =>
-    request<AnalysisStatus>("/api/admin/analysis", {
+    requestVoid("/api/admin/analysis", {
       method: "POST",
       body: JSON.stringify({ action }),
     }),
@@ -510,8 +510,10 @@ export const api = {
     request<DiscoveryHome>("/api/discovery", options),
   checkReleases: (options: RequestOptions = {}) =>
     request<ReleaseCheck>("/api/discovery/releases", options),
-  getSongRadio: (seed: string, page = 0, options: RequestOptions = {}) =>
-    request<DiscoveryMix>(`/api/discovery/radio?seed=${encodeURIComponent(seed)}&page=${page}`, options),
+  getSongRadio: (seed: string, page = 0, { station, ...options }: RequestOptions & { station?: string } = {}) => {
+    const cursor = station ? `&station=${encodeURIComponent(station)}` : "";
+    return request<DiscoveryMix>(`/api/discovery/radio?seed=${encodeURIComponent(seed)}&page=${page}${cursor}`, options);
+  },
 
   listRecent: (limit = 100, options: RequestOptions = {}) =>
     request<TrackListItem[]>(`/api/recent?limit=${limit}`, options),
@@ -725,6 +727,7 @@ export interface DiscoveryMix {
   subtitle: string;
   tracks: TrackListItem[];
   next_page?: number;
+  station?: string;
 }
 
 export interface ReleaseCheck {

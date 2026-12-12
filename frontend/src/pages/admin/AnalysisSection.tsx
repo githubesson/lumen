@@ -40,7 +40,7 @@ function summary(status: AnalysisStatus, pending: number) {
 }
 
 export function AnalysisSection() {
-  const { data: status, error, reload, loading, update } = useApiResource(
+  const { data: status, error, reload, loading } = useApiResource(
     (signal) => api.analysisStatus({ signal }),
     "Couldn’t load audio analysis.",
   );
@@ -64,12 +64,11 @@ export function AnalysisSection() {
     setBusy(true);
     setFailure(null);
     try {
-      const result = await api.controlAnalysis(action);
-      update(() => result);
+      await api.controlAnalysis(action);
     } catch (err) {
       setFailure(errorMessage(err, "Couldn’t update audio analysis."));
-      await reload();
     } finally {
+      await reload();
       setBusy(false);
     }
   }

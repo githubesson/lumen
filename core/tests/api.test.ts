@@ -17,6 +17,26 @@ import {
   trackSharePreviewVideoUrl,
 } from "../src/api";
 
+describe("discovery requests", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("accepts a committed analysis action without parsing a status response", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 204 })));
+    await expect(api.controlAnalysis("pause")).resolves.toBeUndefined();
+  });
+
+  it("keeps the original station on radio continuation requests", async () => {
+    const fetchMock = vi.fn(async () => Response.json({ tracks: [] }));
+    vi.stubGlobal("fetch", fetchMock);
+    const station = "8e92dcd7-f5d9-4ad6-a793-82706bc2470a";
+    await api.getSongRadio("tidal:9", 2, { station });
+    expect(fetchMock).toHaveBeenCalledWith(
+      `/api/discovery/radio?seed=tidal%3A9&page=2&station=${station}`,
+      expect.objectContaining({ credentials: "include" }),
+    );
+  });
+});
+
 describe("share snippet requests", () => {
   afterEach(() => {
     setBaseUrl("");

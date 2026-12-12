@@ -114,7 +114,7 @@ export function useRoutedPlayerControls({
       void sendCommand("play_track", {
         track: compactRemoteTrack(track),
         queue: nextQueue.map(compactRemoteTrack),
-        ...(radio && { radio: { seed: radio.seed, next_page: radio.nextPage } }),
+        ...(radio && { radio: { seed: radio.seed, next_page: radio.nextPage, station: radio.station } }),
       }).then((result) => {
         if (result.status === "applied" && shuffle !== undefined) {
           void sendCommand("set_shuffle", { shuffle });

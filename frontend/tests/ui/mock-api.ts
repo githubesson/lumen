@@ -318,16 +318,23 @@ export function apiRoutes(signedIn: boolean): [string, RegExp, Handler][] {
       const t = track(m[1].replace(/-wav$/, ""));
       return t ? { json: { ...data.trackDetail(t), linked: undefined } } : notFound;
     }],
-    ["GET", /^\/api\/admin\/analysis$/, () => ({ json: analysis })],
+    ["GET", /^\/api\/admin\/analysis$/, () => {
+      // The first read observes a running sample. A subsequent poll finishes it.
+      const current = { ...analysis };
+      if (analysis.mode === "sample") {
+        Object.assign(analysis, { mode: "off", sample_left: 0, completed: 16, estimate_seconds: 6780 });
+      }
+      return { json: current };
+    }],
     ["POST", /^\/api\/admin\/analysis$/, (_, __, route) => {
       const { action } = route.request().postDataJSON();
       if (action === "sample") {
-        analysis.completed = 16;
-        analysis.estimate_seconds = 6780;
+        analysis.mode = "sample";
+        analysis.sample_left = 16;
       }
       if (action === "enable") analysis.mode = "running";
       if (action === "pause") analysis.mode = "paused";
-      return { json: analysis };
+      return { status: 204 };
     }],
     ["GET", /^\/api\/admin\/users$/, () => ({ json: data.adminUsers })],
     ["GET", /^\/api\/admin\/invites$/, () => ({ json: data.invites })],

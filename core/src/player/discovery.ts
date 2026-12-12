@@ -17,7 +17,7 @@ export function mixArtwork(tracks: TrackListItem[]): TrackListItem[] {
 export function radioOptions(seed: string, mix: DiscoveryMix): PlayOptions {
   return {
     shuffle: false,
-    radio: mix.next_page ? { seed, nextPage: mix.next_page } : undefined,
+    radio: mix.next_page ? { seed, nextPage: mix.next_page, station: mix.station } : undefined,
   };
 }
 

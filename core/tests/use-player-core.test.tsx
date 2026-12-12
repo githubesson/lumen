@@ -1048,6 +1048,40 @@ describe("usePlayerCore playback errors", () => {
     expect(result.current.state.isPlaying).toBe(true);
   });
 
+  it("reloads a failed track silently before resume", async () => {
+    const { result, adapter, emit } = await setup();
+    act(() => result.current.controls.play(t("a"), queue4()));
+    act(() => emit("error"));
+    vi.mocked(adapter.load).mockClear();
+    vi.mocked(adapter.play).mockClear();
+    act(() => result.current.controls.play(t("a"), undefined, { paused: true }));
+    expect(adapter.load).toHaveBeenCalledExactlyOnceWith("test://stream/a");
+    expect(adapter.play).not.toHaveBeenCalled();
+    act(() => result.current.controls.resume());
+    expect(adapter.load).toHaveBeenCalledExactlyOnceWith("test://stream/a");
+    expect(adapter.play).toHaveBeenCalledTimes(1);
+    expect(result.current.state.playbackError).toBeNull();
+  });
+
+  it.each(["one", "all"] as const)("suspends repeat %s and auto-advance only while following a room", async (repeat) => {
+    const { result, adapter, emit } = await setup();
+    act(() => {
+      result.current.controls.play(t("a"), queue4());
+      result.current.controls.setRepeat(repeat);
+      result.current.controls.setFollowingRoom?.(true);
+    });
+    vi.mocked(adapter.play).mockClear();
+    act(() => emit("ended"));
+    expect(adapter.play).not.toHaveBeenCalled();
+    expect(result.current.state.current?.id).toBe("a");
+    expect(result.current.state.isPlaying).toBe(false);
+    expect(result.current.state.repeat).toBe(repeat);
+    act(() => result.current.controls.setFollowingRoom?.(false));
+    act(() => result.current.controls.resume());
+    act(() => emit("ended"));
+    expect(result.current.state.current?.id).toBe(repeat === "all" ? "b" : "a");
+  });
+
   it.each(["toggle", "resume", "play"] as const)("reloads the failed track on %s", async (control) => {
     const { result, adapter, emit } = await setup();
     act(() => result.current.controls.play(t("a"), [t("a"), t("b")]));
@@ -1331,7 +1365,7 @@ describe("usePlayerCore playNext", () => {
 });
 
 describe("song radio continuation", () => {
-  const options = { radio: { seed: "a", nextPage: 1 } };
+  const options = { radio: { seed: "a", nextPage: 1, station: "8e92dcd7-f5d9-4ad6-a793-82706bc2470a" } };
   const page = { id: "radio", title: "Radio", subtitle: "", tracks: [t("c"), t("e"), t("e")] };
 
   it("appends unseen songs as the queue runs low and keeps the current song", async () => {
@@ -1355,6 +1389,8 @@ describe("song radio continuation", () => {
       .mockResolvedValueOnce({ ...page, tracks: [t("c"), { ...t("x"), unavailable: true }], next_page: 2 })
       .mockResolvedValueOnce({ ...page, next_page: 2 });
     await act(async () => { result.current.controls.play(t("a"), queue4(), options); });
+    expect(vi.mocked(api.getSongRadio).mock.calls.map(([, , opts]) => opts?.station))
+      .toEqual([options.radio.station, options.radio.station]);
     expect(vi.mocked(api.getSongRadio).mock.calls.map(([seed, cursor]) => [seed, cursor]))
       .toEqual([["a", 1], ["a", 2]]);
     expect(ids(result.current.state.queue)).toEqual(["a", "b", "c", "d", "e"]);

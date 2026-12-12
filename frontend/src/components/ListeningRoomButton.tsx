@@ -120,7 +120,7 @@ function ActiveRoom({ room }: { room: ListeningRoom }) {
       )}
       <div className="flex justify-end gap-2">
         <Button onClick={room.leave}>
-          {room.status === "connecting" ? "Cancel" : host ? "End room" : "Leave room"}
+          {room.status === "connecting" ? "Cancel" : host && room.status === "reconnecting" ? "Stop reconnecting" : host ? "End room" : "Leave room"}
         </Button>
         {!host && room.hostOnline && <Button variant="primary" onClick={room.resync}>Catch up</Button>}
       </div>
