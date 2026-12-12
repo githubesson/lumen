@@ -2,6 +2,7 @@ package analysis
 
 import (
 	"encoding/binary"
+	"errors"
 	"math"
 	"os"
 	"path/filepath"
@@ -57,13 +58,16 @@ func TestDecode(t *testing.T) {
 	if err != nil || f.bpm == nil || *f.bpm != 120 {
 		t.Fatalf("decoded = %+v, %v", f, err)
 	}
-	if _, err := analyze(t.Context(), []string{t.TempDir()}, path, 12000); err == nil {
-		t.Fatal("analyzed a path outside the enabled roots")
+	if _, err := analyze(t.Context(), []string{t.TempDir()}, path, 12000); !errors.Is(err, errFileUnavailable) {
+		t.Fatalf("disabled root should be retried: %v", err)
+	}
+	if _, err := analyze(t.Context(), []string{dir}, filepath.Join(dir, "missing.wav"), 12000); !errors.Is(err, errFileUnavailable) {
+		t.Fatalf("missing file should be retried: %v", err)
 	}
 	if err := os.WriteFile(path, []byte("broken audio"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := analyze(t.Context(), []string{dir}, path, 12000); err == nil {
-		t.Fatal("analyzed corrupt audio")
+	if _, err := analyze(t.Context(), []string{dir}, path, 12000); err == nil || errors.Is(err, errFileUnavailable) {
+		t.Fatalf("corrupt audio should count as a decoding failure: %v", err)
 	}
 }

@@ -131,8 +131,9 @@ history and favorites. A new account gets a rotating selection from the
 library until it has a listening history.
 
 - **Daily Mixes** group songs around different artists, alternating familiar
-  and unplayed music when possible. The daily shuffle changes at midnight
-  UTC. A listener gets up to three mixes of up to 25 songs each.
+  and unplayed music when possible. Each listener gets up to three mixes of
+  up to 25 songs each. The server saves the day's selection so playing a
+  song won't reorder the mix on another device. Mixes refresh at midnight UTC.
 - **Release Radar** picks one track per release from the past 28 days by
   artists you play or favorite. Lumen uses full dates from cached TIDAL
   albums. If none qualify, it can show a labeled selection of recently added
@@ -150,7 +151,9 @@ Folders → Audio analysis**. Choose **Test sample** to process up to 16 files
 and see an estimate for the rest. The test stops automatically. **Enable
 analysis** covers the existing library and watches for new or changed files.
 Pause and resume at any time. The server keeps results across restarts,
-including failed attempts, which you can requeue separately.
+including failed attempts, which you can requeue separately. If a folder is
+offline, its tracks stay pending. Continuous analysis checks them again
+automatically. A test sample can finish early if it can't reach the files.
 
 Lumen runs one FFmpeg process at a time, reads up to 30 seconds of each
 local track and waits 250 ms between files. Results include energy, brightness
@@ -357,6 +360,11 @@ links are built from. Behind Cloudflare, also restore the client address in
 nginx (the commented `real_ip` block in the example) or add Cloudflare's
 ranges to `TRUSTED_PROXIES`; otherwise every per-address limit applies to a
 Cloudflare edge shared by many users.
+
+If you already run a host proxy, update its WebSocket rule to cover both
+`/api/activity/ws` and `/api/rooms/ws`. The bundled frontend proxy cannot
+restore upgrade headers stripped by a proxy in front of it. After reloading
+the proxy, start a listening room and check that a second client can join.
 
 Serving over HTTPS? Keep `COOKIE_SECURE=true`. Plain HTTP (local only)? Set
 `COOKIE_SECURE=false`, or the browser drops the session cookie.

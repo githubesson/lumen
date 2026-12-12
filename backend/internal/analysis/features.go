@@ -23,6 +23,10 @@ const (
 	frameSize  = sampleRate / 100 // 10 ms
 )
 
+// A disabled root or a temporarily missing mount says nothing about the
+// recording. Do not cache this as a decoding failure for its audio hash.
+var errFileUnavailable = errors.New("file unavailable")
+
 type features struct {
 	bpm                *float64
 	energy, brightness float64
@@ -31,7 +35,7 @@ type features struct {
 func analyze(ctx context.Context, roots []string, path string, durationMS int) (features, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil || !library.FilePlayable(roots, abs) {
-		return features{}, errors.New("file unavailable")
+		return features{}, errFileUnavailable
 	}
 	// Sample away from the intro. Keep the final 30 seconds available for
 	// short songs, and avoid a long seek for podcasts and concert recordings.
@@ -57,6 +61,10 @@ func analyze(ctx context.Context, roots []string, path string, durationMS int) (
 		cancel()
 	}
 	if err := cmd.Wait(); err != nil || readErr != nil || len(pcm) > maxBytes || len(pcm) < frameSize*2 {
+		// The mount can disappear between the initial check and FFmpeg's open.
+		if !library.FilePlayable(roots, abs) {
+			return features{}, errFileUnavailable
+		}
 		return features{}, errors.New("could not decode excerpt")
 	}
 	return measure(pcm), nil
