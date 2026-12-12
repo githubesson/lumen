@@ -290,6 +290,25 @@ it("uses ordinary Play to catch up after the host changed tracks during a local 
   expect(result.current.state.isPlaying).toBe(true);
 });
 
+it("keeps following the next song after a room pause just before the local end", async () => {
+  const { result, events, adapter } = await setup();
+  act(() => result.current.room.join("MUSIC234"));
+  const ws = Socket.instances[0];
+  act(() => ws.open());
+  await act(async () => ws.receive({ position: 179.7 }));
+  act(() => events.emit("loadedmetadata"));
+  act(() => events.emit("play"));
+  expect(adapter.currentTime()).toBe(179.7);
+  act(() => ws.receive({ position: 180 }));
+  expect(result.current.state.isPlaying).toBe(false);
+  act(() => events.emit("pause"));
+  expect(result.current.room.pausedLocally).toBe(false);
+  await act(async () => ws.receive({ trackId: "b", position: 0 }));
+  act(() => events.emit("loadedmetadata"));
+  expect(result.current.state.current?.id).toBe("b");
+  expect(result.current.state.isPlaying).toBe(true);
+});
+
 it.each(["one", "all"] as const)("suspends repeat %s only while following the host", async (repeat) => {
   const { result, events, adapter } = await setup();
   act(() => result.current.controls.setRepeat(repeat));

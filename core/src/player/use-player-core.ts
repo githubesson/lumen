@@ -464,8 +464,15 @@ export function usePlayerCore({
       station.current = next && next > radio.nextPage
         ? { ...radio, nextPage: next } : undefined;
       setRadio(station.current);
-    }).catch(() => {
-      // The buffered queue stays playable. A later advance retries this page.
+    }).catch((err) => {
+      if (signal.aborted || station.current !== radio) return;
+      // Browsing other stations can evict this saved order. Retry the same
+      // page once against the current catalog and keep filtering repeats.
+      if (radio.station && err instanceof ApiError && err.status === 404) {
+        station.current = { seed: radio.seed, nextPage: radio.nextPage };
+        setRadio(station.current);
+      }
+      // Other errors leave the page buffered for a later advance to retry.
     });
     return () => controller.abort();
   }, [radio, low, isPlaying, index]);

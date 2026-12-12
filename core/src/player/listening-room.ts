@@ -273,7 +273,12 @@ class Session {
     // the host's next selection is still in flight.
     const duration = adapter.duration();
     const playing = msg.playing && !(duration > 0 && position >= duration);
-    if (!playing && state.isPlaying) controls.pause();
+    if (!playing && state.isPlaying) {
+      // A projected host position can reach the end slightly before the
+      // guest. The resulting pause is ours, not a local interruption.
+      this.listening = false;
+      controls.pause();
+    }
     if (playing && (!state.isPlaying || replaceQueue)) controls.resume();
   }
 

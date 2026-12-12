@@ -3,6 +3,7 @@ import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { TrackListItem } from "../src/api";
 import { api } from "../src/api";
+import { ApiError } from "../src/api-transport";
 import type { AudioAdapter, AudioAdapterEvent } from "../src/player/audio-adapter";
 import type { Storage } from "../src/storage";
 import {
@@ -1394,6 +1395,27 @@ describe("song radio continuation", () => {
     expect(vi.mocked(api.getSongRadio).mock.calls.map(([seed, cursor]) => [seed, cursor]))
       .toEqual([["a", 1], ["a", 2]]);
     expect(ids(result.current.state.queue)).toEqual(["a", "b", "c", "d", "e"]);
+  });
+
+  it("continues an evicted station from its current page without repeating the expired ID", async () => {
+    const { result } = await setup();
+    vi.mocked(api.getSongRadio)
+      .mockRejectedValueOnce(new ApiError(404, "station not found"))
+      .mockResolvedValueOnce({ ...page, next_page: 2 })
+      .mockResolvedValueOnce({ ...page, tracks: [t("f")] });
+    await act(async () => { result.current.controls.play(t("a"), queue4(), options); });
+    expect(vi.mocked(api.getSongRadio).mock.calls.map(([seed, cursor, opts]) => [seed, cursor, opts?.station]))
+      .toEqual([["a", 1, options.radio.station], ["a", 1, undefined], ["a", 2, undefined]]);
+    expect(ids(result.current.state.queue)).toEqual(["a", "b", "c", "d", "e", "f"]);
+  });
+
+  it("stops automatic retries if the seed is also missing", async () => {
+    const { result } = await setup();
+    const missing = new ApiError(404, "not found");
+    vi.mocked(api.getSongRadio).mockRejectedValueOnce(missing).mockRejectedValueOnce(missing);
+    await act(async () => { result.current.controls.play(t("a"), queue4(), options); });
+    expect(api.getSongRadio).toHaveBeenCalledTimes(2);
+    expect(ids(result.current.state.queue)).toEqual(["a", "b", "c", "d"]);
   });
 
   it("drops late pages after a new selection", async () => {
