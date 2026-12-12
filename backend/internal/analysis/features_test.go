@@ -1,6 +1,7 @@
 package analysis
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"math"
@@ -54,20 +55,64 @@ func TestDecode(t *testing.T) {
 	if err := os.WriteFile(path, append(header, data...), 0600); err != nil {
 		t.Fatal(err)
 	}
-	f, err := analyze(t.Context(), []string{dir}, path, 12000)
+	f, err := analyze(t.Context(), []string{dir}, candidate{Path: path, Duration: 12000})
 	if err != nil || f.bpm == nil || *f.bpm != 120 {
 		t.Fatalf("decoded = %+v, %v", f, err)
 	}
-	if _, err := analyze(t.Context(), []string{t.TempDir()}, path, 12000); !errors.Is(err, errFileUnavailable) {
+	if _, err := analyze(t.Context(), []string{t.TempDir()}, candidate{Path: path, Duration: 12000}); !errors.Is(err, errFileUnavailable) {
 		t.Fatalf("disabled root should be retried: %v", err)
 	}
-	if _, err := analyze(t.Context(), []string{dir}, filepath.Join(dir, "missing.wav"), 12000); !errors.Is(err, errFileUnavailable) {
+	if _, err := analyze(t.Context(), []string{dir}, candidate{Path: filepath.Join(dir, "missing.wav"), Duration: 12000}); !errors.Is(err, errFileUnavailable) {
 		t.Fatalf("missing file should be retried: %v", err)
 	}
 	if err := os.WriteFile(path, []byte("broken audio"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := analyze(t.Context(), []string{dir}, path, 12000); err == nil || errors.Is(err, errFileUnavailable) {
+	if _, err := analyze(t.Context(), []string{dir}, candidate{Path: path, Duration: 12000}); err == nil || errors.Is(err, errFileUnavailable) {
 		t.Fatalf("corrupt audio should count as a decoding failure: %v", err)
 	}
+}
+
+func TestVerifiedExcerptChecksActualFileIdentity(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "track.wav")
+	if err := os.WriteFile(path, []byte("original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	size, mtime := info.Size(), info.ModTime().UnixNano()
+	track := candidate{Path: path, Size: &size, MTime: &mtime}
+	noDecode := func(context.Context, string, int) (features, error) {
+		t.Fatal("decoded a different file than the one indexed")
+		return features{}, nil
+	}
+	check := func(read func(context.Context, string, int) (features, error)) {
+		t.Helper()
+		if _, err := verifiedExcerpt(t.Context(), []string{dir}, track, read); !errors.Is(err, errFileUnavailable) {
+			t.Fatalf("changed file: %v", err)
+		}
+	}
+	size++
+	check(noDecode)
+	size--
+	mtime++
+	check(noDecode)
+	mtime--
+	check(func(context.Context, string, int) (features, error) {
+		// Equal size and mtime can still describe a new file.
+		tmp := filepath.Join(dir, "replacement")
+		if err := os.WriteFile(tmp, []byte("replaced"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(tmp, info.ModTime(), info.ModTime()); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(tmp, path); err != nil {
+			t.Fatal(err)
+		}
+		return features{}, nil
+	})
 }

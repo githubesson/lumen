@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/githubesson/lumen/internal/ffsafe"
@@ -29,17 +28,20 @@ var (
 )
 
 type Worker struct {
-	pool   *pgxpool.Pool
-	roots  func(context.Context) []string
-	wake   chan struct{}
-	mu     sync.Mutex
-	cancel context.CancelFunc // local in-flight decode, protected by mu
-	pauses int                // pending pause writes, protected by mu
-	decode func(context.Context, []string, string, int) (features, error)
+	pool     *pgxpool.Pool
+	roots    func(context.Context) []string
+	wake     chan struct{}
+	mu       sync.Mutex
+	cancel   context.CancelFunc // local in-flight decode, protected by mu
+	pauses   int                // pending pause writes, protected by mu
+	inflight map[string]bool    // held until a stalled syscall actually returns
+	timeout  time.Duration
+	decode   func(context.Context, []string, candidate) (features, error)
 }
 
 func NewWorker(pool *pgxpool.Pool, roots func(context.Context) []string) *Worker {
-	return &Worker{pool: pool, roots: roots, wake: make(chan struct{}, 1), decode: analyze}
+	return &Worker{pool: pool, roots: roots, wake: make(chan struct{}, 1),
+		inflight: make(map[string]bool), timeout: 20 * time.Second, decode: analyze}
 }
 
 type Status struct {
@@ -146,146 +148,84 @@ func (w *Worker) Run(ctx context.Context) {
 	}
 }
 
-// Scan in primary key order. The cursor is only a performance hint. A fresh
-// pass picks up newly indexed files and any mounts that have come back.
+// Scan in primary key order. A fresh pass picks up newly indexed files and
+// mounts that have come back. No SQL connection is held across file I/O.
 func (w *Worker) step(ctx context.Context, after uuid.UUID) (uuid.UUID, time.Duration, error) {
 	if !ffsafe.HasFFmpeg() {
 		return uuid.Nil, idle, nil
 	}
-	var active bool
-	if err := w.pool.QueryRow(ctx, "SELECT mode IN ('running','sample') FROM audio_analysis_job").Scan(&active); err != nil || !active {
-		return uuid.Nil, idle, err
-	}
-	// Root lookup may need a pool connection; do it before the transaction.
-	roots := w.roots(ctx)
-	var next uuid.UUID
-	wait := idle
-	err := pgx.BeginFunc(ctx, w.pool, func(tx pgx.Tx) error {
-		// A transaction-scoped lock excludes other decoders across processes.
-		// It deliberately does not lock the control row while reading audio.
-		var locked bool
-		if err := tx.QueryRow(ctx, "SELECT pg_try_advisory_xact_lock($1,$2)", int32(0x6c756d6e), int32(2)).Scan(&locked); err != nil || !locked {
-			return err
-		}
-
-		w.mu.Lock()
-		// A buffered wake can start a step after cancellation but before
-		// the pause commits. Don't launch a replacement decoder in that gap.
-		if w.pauses > 0 {
-			w.mu.Unlock()
-			return nil
-		}
-		work, cancel := context.WithCancel(ctx)
-		w.cancel = cancel
+	w.mu.Lock()
+	// A buffered wake can arrive after cancellation but before the pause
+	// commits. Do not start a replacement decoder in that gap.
+	if w.pauses > 0 || w.cancel != nil {
 		w.mu.Unlock()
-		defer func() {
-			cancel()
-			w.mu.Lock()
-			w.cancel = nil
-			w.mu.Unlock()
-		}()
+		return uuid.Nil, idle, nil
+	}
+	work, cancel := context.WithTimeout(ctx, w.timeout)
+	w.cancel = cancel
+	w.mu.Unlock()
+	defer func() {
+		cancel()
+		w.mu.Lock()
+		w.cancel = nil
+		w.mu.Unlock()
+	}()
 
-		var mode, revision string
-		err := tx.QueryRow(ctx, `SELECT mode, xmin::text FROM audio_analysis_job
-			WHERE mode IN ('running','sample')`).Scan(&mode, &revision)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-
-		// Never walk a whole offline NAS in a tight loop. Stop a sample
-		// after a full batch of unavailable files. A continuous job backs
-		// off before resuming further along the index.
-		rows, err := tx.Query(ctx, `SELECT t.id,t.file_path,t.audio_sha256,t.duration_ms FROM tracks t
-			WHERE `+eligible+` AND t.id > $1
-			  AND NOT EXISTS (SELECT 1 FROM audio_analysis a WHERE `+identity+`)
-			ORDER BY t.id LIMIT $2`, after, sampleLimit)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		var path string
-		var hash []byte
-		var duration, skipped int
-		var f features
-		var decodeErr error
-		var start time.Time
-		for rows.Next() {
-			if err := rows.Scan(&next, &path, &hash, &duration); err != nil {
-				return err
-			}
-			if work.Err() != nil {
-				break
-			}
-			start = time.Now()
-			f, decodeErr = w.decode(work, roots, path, duration)
-			if !errors.Is(decodeErr, errFileUnavailable) {
-				break
-			}
-			skipped++
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return err
-		}
+	job, err := w.claim(work)
+	if err != nil || job == nil {
 		if work.Err() != nil {
-			next = uuid.Nil
-			return ctx.Err()
+			err = ctx.Err()
 		}
-		if next == uuid.Nil || errors.Is(decodeErr, errFileUnavailable) {
-			if mode == "running" && skipped == sampleLimit {
-				wait = offlineBackoff
-				return nil
-			}
-			next = uuid.Nil
-			if mode == "sample" {
-				_, err = tx.Exec(ctx, "UPDATE audio_analysis_job SET mode='off',sample_left=0 WHERE xmin::text=$1", revision)
-			}
-			return err
-		}
-
-		// A pause followed by an immediate restart can have the same mode,
-		// but never the same row version. Serialize only the short writes:
-		// a result and its sample charge either both commit or neither does.
-		var current bool
-		err = tx.QueryRow(ctx, "SELECT true FROM audio_analysis_job WHERE xmin::text=$1 FOR UPDATE", revision).Scan(&current)
-		if errors.Is(err, pgx.ErrNoRows) {
-			next, wait = uuid.Nil, 0
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		wait = cooldown
-		var failure *string
-		var energy, brightness *float64
-		if decodeErr != nil {
-			msg := decodeErr.Error()
-			failure = &msg
-		} else {
-			energy, brightness = &f.energy, &f.brightness
-		}
-		// A rescan may have replaced or removed this file while decoding.
-		_, err = tx.Exec(ctx, `INSERT INTO audio_analysis(track_id,audio_sha256,bpm,energy,brightness,error,elapsed_ms)
-			SELECT t.id,t.audio_sha256,$4,$5,$6,$7,$8 FROM tracks t
-			WHERE `+eligible+` AND t.id=$1 AND t.file_path=$2 AND t.audio_sha256=$3
-			ON CONFLICT (track_id) DO UPDATE SET
-				audio_sha256=excluded.audio_sha256, bpm=excluded.bpm, energy=excluded.energy,
-				brightness=excluded.brightness, error=excluded.error, elapsed_ms=excluded.elapsed_ms`,
-			next, path, hash, f.bpm, energy, brightness, failure, time.Since(start).Milliseconds())
-		if err != nil {
-			return err
-		}
-		if mode == "sample" {
-			_, err = tx.Exec(ctx, `UPDATE audio_analysis_job SET sample_left=sample_left-1,
-				mode=CASE WHEN sample_left=1 THEN 'off' ELSE 'sample' END`)
-		}
-		return err
-	})
-	if err != nil {
 		return uuid.Nil, idle, err
 	}
-	return next, wait, nil
+	defer w.release(job.id)
+	roots := w.roots(work)
+	batch, err := w.candidates(work, after)
+	if err != nil {
+		if work.Err() != nil {
+			err = ctx.Err()
+		}
+		return uuid.Nil, idle, err
+	}
+	for _, track := range batch {
+		start := time.Now()
+		f, decodeErr := w.read(work, roots, track)
+		if work.Err() != nil {
+			// Give up on a stalled file, not this whole pass. Its root's
+			// slot remains occupied until the blocked call actually returns.
+			if errors.Is(work.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+				if job.mode == "sample" {
+					// A string of timeouts must not stretch a trial across
+					// the entire library. These tracks remain pending.
+					return uuid.Nil, idle, w.stopSample(ctx, job)
+				}
+				return track.ID, cooldown, nil
+			}
+			return uuid.Nil, idle, ctx.Err()
+		}
+		if errors.Is(decodeErr, errFileUnavailable) || errors.Is(decodeErr, context.DeadlineExceeded) || errors.Is(decodeErr, context.Canceled) {
+			continue
+		}
+		err = w.store(work, job, track, f, decodeErr, time.Since(start))
+		if work.Err() != nil {
+			return uuid.Nil, idle, ctx.Err()
+		}
+		if errors.Is(err, errSuperseded) {
+			return uuid.Nil, 0, nil
+		}
+		if err != nil {
+			return uuid.Nil, idle, err
+		}
+		return track.ID, cooldown, nil
+	}
+
+	// Do not walk a whole offline NAS in a tight loop. A sample ends
+	// after one unavailable batch. A continuous job resumes further along.
+	if job.mode == "running" && len(batch) == sampleLimit {
+		return batch[len(batch)-1].ID, offlineBackoff, nil
+	}
+	if job.mode == "sample" {
+		err = w.stopSample(ctx, job)
+	}
+	return uuid.Nil, idle, err
 }

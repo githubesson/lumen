@@ -8,13 +8,13 @@ import (
 	"errors"
 	"io"
 	"math"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
-	"time"
 
 	"github.com/githubesson/lumen/internal/ffsafe"
-	"github.com/githubesson/lumen/internal/library"
+	"github.com/githubesson/lumen/internal/pathsafe"
 )
 
 const (
@@ -32,11 +32,42 @@ type features struct {
 	energy, brightness float64
 }
 
-func analyze(ctx context.Context, roots []string, path string, durationMS int) (features, error) {
-	abs, err := filepath.Abs(path)
-	if err != nil || !library.FilePlayable(roots, abs) {
+// Keep the preflight, FFmpeg and final check inside the same bounded
+// operation. A hard-mounted filesystem can block even a single Stat.
+func analyze(ctx context.Context, roots []string, track candidate) (features, error) {
+	return verifiedExcerpt(ctx, roots, track, excerpt)
+}
+
+func verifiedExcerpt(ctx context.Context, roots []string, track candidate, read func(context.Context, string, int) (features, error)) (features, error) {
+	if err := ctx.Err(); err != nil {
+		return features{}, err
+	}
+	abs, err := filepath.Abs(track.Path)
+	if err != nil || !pathsafe.WithinAnyRoot(roots, abs) {
 		return features{}, errFileUnavailable
 	}
+	before, err := os.Stat(abs)
+	if err != nil || !before.Mode().IsRegular() || before.Size() == 0 ||
+		(track.Size != nil && before.Size() != *track.Size) ||
+		(track.MTime != nil && before.ModTime().UnixNano() != *track.MTime) {
+		return features{}, errFileUnavailable
+	}
+	// A delayed Stat can finish long after the worker gave up on this root.
+	if err := ctx.Err(); err != nil {
+		return features{}, err
+	}
+	f, decodeErr := read(ctx, abs, track.Duration)
+	if err := ctx.Err(); err != nil {
+		return features{}, err
+	}
+	after, err := os.Stat(abs)
+	if err != nil || !os.SameFile(before, after) || after.Size() != before.Size() || !after.ModTime().Equal(before.ModTime()) {
+		return features{}, errFileUnavailable
+	}
+	return f, decodeErr
+}
+
+func excerpt(ctx context.Context, abs string, durationMS int) (features, error) {
 	// Sample away from the intro. Keep the final 30 seconds available for
 	// short songs, and avoid a long seek for podcasts and concert recordings.
 	offset := max(0, min(60, durationMS/3000, durationMS/1000-seconds))
@@ -45,7 +76,7 @@ func analyze(ctx context.Context, roots []string, path string, durationMS int) (
 	args = append(args, "-i", abs, "-map", "0:a:0", "-ac", "1", "-ar", strconv.Itoa(sampleRate),
 		"-t", strconv.Itoa(seconds), "-f", "s16le", "pipe:1")
 
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "ffmpeg", args...)
 	out, err := cmd.StdoutPipe()
@@ -61,10 +92,6 @@ func analyze(ctx context.Context, roots []string, path string, durationMS int) (
 		cancel()
 	}
 	if err := cmd.Wait(); err != nil || readErr != nil || len(pcm) > maxBytes || len(pcm) < frameSize*2 {
-		// The mount can disappear between the initial check and FFmpeg's open.
-		if !library.FilePlayable(roots, abs) {
-			return features{}, errFileUnavailable
-		}
 		return features{}, errors.New("could not decode excerpt")
 	}
 	return measure(pcm), nil

@@ -46,6 +46,7 @@ func (h *AdminAnalysis) Control(w http.ResponseWriter, r *http.Request) {
 	case err != nil:
 		http.Error(w, "could not update audio analysis", http.StatusInternalServerError)
 	default:
-		h.Status(w, r)
+		// The action has committed. A separate status read can fail independently.
+		w.WriteHeader(http.StatusNoContent)
 	}
 }

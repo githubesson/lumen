@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -41,7 +42,7 @@ func analysisPool(t *testing.T) (*pgxpool.Pool, func(string, ...any)) {
 		}
 	}
 	const reset = `DELETE FROM tracks WHERE title='analysis-test';
-		UPDATE audio_analysis_job SET mode='off',sample_left=0`
+		UPDATE audio_analysis_job SET mode='off',sample_left=0,lease_id=NULL,lease_until=NULL`
 	exec(reset)
 	t.Cleanup(func() {
 		if _, err := pool.Exec(context.Background(), reset); err != nil {
@@ -56,7 +57,7 @@ func analysisPool(t *testing.T) (*pgxpool.Pool, func(string, ...any)) {
 
 func testWorker(pool *pgxpool.Pool) *Worker {
 	w := NewWorker(pool, func(context.Context) []string { return nil })
-	w.decode = func(context.Context, []string, string, int) (features, error) {
+	w.decode = func(context.Context, []string, candidate) (features, error) {
 		return features{energy: 0.6, brightness: 0.2}, nil
 	}
 	return w
@@ -105,7 +106,7 @@ func TestAnalysisLifecycle(t *testing.T) {
 	control("sample")
 	cancelCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	w.decode = func(context.Context, []string, string, int) (features, error) {
+	w.decode = func(context.Context, []string, candidate) (features, error) {
 		cancel()
 		return features{}, context.Canceled
 	}
@@ -127,7 +128,7 @@ func TestAnalysisLifecycle(t *testing.T) {
 	step(false)
 	check("off", sampleLimit, 0)
 	control("enable")
-	w.decode = func(context.Context, []string, string, int) (features, error) {
+	w.decode = func(context.Context, []string, candidate) (features, error) {
 		return features{}, errors.New("bad file")
 	}
 	step(true)
@@ -148,13 +149,19 @@ func TestAnalysisLifecycle(t *testing.T) {
 	exec("UPDATE tracks SET audio_sha256=md5('replacement')::bytea WHERE file_path='2'")
 	check("running", 19, 0)
 	// A file replaced during decoding must never get the old file's measurements.
-	w.decode = func(context.Context, []string, string, int) (features, error) {
-		exec("UPDATE tracks SET audio_sha256=md5('replaced-again')::bytea WHERE file_path='2'")
-		return features{energy: 0.4}, nil
+	release, done := blockDecode(t, w)
+	exec("UPDATE tracks SET audio_sha256=md5('replaced-again')::bytea WHERE file_path='2'")
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
-	step(true)
+	// Status joins by hash, so by itself it would hide a stale write.
+	var untouched bool
+	if err := pool.QueryRow(ctx, `SELECT a.audio_sha256=md5('2')::bytea FROM audio_analysis a
+		JOIN tracks t ON t.id=a.track_id WHERE t.file_path='2'`).Scan(&untouched); err != nil || !untouched {
+		t.Fatalf("cached row was overwritten during rescan: %v", err)
+	}
 	check("running", 19, 0)
-	step(false)
 	w = testWorker(pool)
 	step(true)
 	check("running", 20, 0)
@@ -174,7 +181,7 @@ func TestOfflineFilesWaitForNextPass(t *testing.T) {
 	w := testWorker(pool)
 	available := w.decode
 	attempts := 0
-	w.decode = func(context.Context, []string, string, int) (features, error) {
+	w.decode = func(context.Context, []string, candidate) (features, error) {
 		attempts++
 		return features{}, errFileUnavailable
 	}
@@ -214,12 +221,12 @@ func TestOfflineFilesWaitForNextPass(t *testing.T) {
 	}
 	// A skipped file in a mixed batch doesn't use any of the trial budget.
 	attempts = 0
-	w.decode = func(ctx context.Context, roots []string, path string, duration int) (features, error) {
+	w.decode = func(ctx context.Context, roots []string, track candidate) (features, error) {
 		attempts++
 		if attempts == 1 {
 			return features{}, errFileUnavailable
 		}
-		return available(ctx, roots, path, duration)
+		return available(ctx, roots, track)
 	}
 	if id, _, err := w.step(ctx, uuid.Nil); err != nil || id == uuid.Nil || attempts != 2 {
 		t.Fatalf("mixed batch: %s %v", id, err)
@@ -229,7 +236,7 @@ func TestOfflineFilesWaitForNextPass(t *testing.T) {
 	}
 }
 
-// Start a real transaction in another goroutine and hold it inside the decoder.
+// Hold a real database lease inside the decoder in another goroutine.
 // Return the channel that allows decoding to complete, and the step result.
 func blockDecode(t *testing.T, w *Worker) (chan struct{}, <-chan error) {
 	t.Helper()
@@ -238,7 +245,7 @@ func blockDecode(t *testing.T, w *Worker) (chan struct{}, <-chan error) {
 	started := make(chan struct{})
 	release := make(chan struct{})
 	done := make(chan error, 1)
-	w.decode = func(work context.Context, _ []string, _ string, _ int) (features, error) {
+	w.decode = func(work context.Context, _ []string, _ candidate) (features, error) {
 		close(started)
 		select {
 		case <-work.Done():
@@ -352,7 +359,7 @@ func TestPendingPausePreventsAnotherDecode(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	w.decode = func(context.Context, []string, string, int) (features, error) {
+	w.decode = func(context.Context, []string, candidate) (features, error) {
 		t.Error("started another decoder while pausing")
 		return features{}, errFileUnavailable
 	}
@@ -364,5 +371,184 @@ func TestPendingPausePreventsAnotherDecode(t *testing.T) {
 	}
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestRescanCannotSpendTrialBudget(t *testing.T) {
+	pool, exec := analysisPool(t)
+	w := testWorker(pool)
+	ctx := t.Context()
+	if err := w.Control(ctx, "sample"); err != nil {
+		t.Fatal(err)
+	}
+	release, done := blockDecode(t, w)
+	exec("UPDATE tracks SET file_size=file_size+1")
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := pool.QueryRow(ctx, "SELECT COUNT(*) FROM audio_analysis").Scan(&count); err != nil || count != 0 {
+		t.Fatalf("stale results: %d %v", count, err)
+	}
+	if s, err := w.Status(ctx); err != nil || s.SampleLeft != sampleLimit {
+		t.Fatalf("lost trial charge: %+v %v", s, err)
+	}
+}
+
+func TestExpiredLeaseCannotPublishOrReleaseReplacement(t *testing.T) {
+	pool, exec := analysisPool(t)
+	a, b := testWorker(pool), testWorker(pool)
+	ctx := t.Context()
+	if err := a.Control(ctx, "enable"); err != nil {
+		t.Fatal(err)
+	}
+	old, err := a.claim(ctx)
+	if err != nil || old == nil {
+		t.Fatalf("first lease: %v", err)
+	}
+	batch, err := a.candidates(ctx, uuid.Nil)
+	if err != nil || len(batch) == 0 {
+		t.Fatalf("batch: %v", err)
+	}
+	exec("UPDATE audio_analysis_job SET lease_until='epoch'")
+	fresh, err := b.claim(ctx)
+	if err != nil || fresh == nil {
+		t.Fatalf("replacement lease: %v", err)
+	}
+	defer b.release(fresh.id)
+	if err := a.store(ctx, old, batch[0], features{}, nil, time.Second); !errors.Is(err, errSuperseded) {
+		t.Fatalf("expired worker persisted: %v", err)
+	}
+	a.release(old.id)
+	if other, err := a.claim(ctx); err != nil || other != nil {
+		t.Fatalf("lost replacement lease: %v %v", other, err)
+	}
+	if err := b.store(ctx, fresh, batch[0], features{}, nil, time.Second); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Simulate a hard NFS Stat: it cannot observe context cancellation. The
+// outstanding call keeps only its root slot, never a connection or claim.
+func TestStalledRootDoesNotBlockHealthyRoots(t *testing.T) {
+	for _, pause := range []bool{false, true} {
+		name := "timeout"
+		if pause {
+			name = "pause"
+		}
+		t.Run(name, func(t *testing.T) {
+			pool, exec := analysisPool(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+			defer cancel()
+			exec(`WITH ordered AS (SELECT id,row_number() OVER (ORDER BY id) n FROM tracks WHERE library_visible AND deleted_at IS NULL)
+				UPDATE tracks t SET file_path=(CASE WHEN ordered.n<=2 THEN '/slow/' ELSE '/fast/' END) || ordered.n
+				FROM ordered WHERE ordered.id=t.id`)
+			w := NewWorker(pool, func(context.Context) []string { return []string{"/slow", "/fast"} })
+			if !pause {
+				w.timeout = 200 * time.Millisecond
+			}
+			var calls atomic.Int32
+			started := make(chan struct{})
+			release := make(chan struct{})
+			defer close(release)
+			w.decode = func(_ context.Context, _ []string, track candidate) (features, error) {
+				if track.Path == "/slow/1" || track.Path == "/slow/2" {
+					if calls.Add(1) == 1 {
+						close(started)
+					}
+					<-release
+				}
+				return features{energy: 0.6}, nil
+			}
+			if err := w.Control(ctx, "enable"); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { _, _, err := w.step(ctx, uuid.Nil); done <- err }()
+			select {
+			case <-started:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			if held := pool.Stat().AcquiredConns(); held != 0 {
+				t.Errorf("%d connections held across I/O", held)
+			}
+			if pause {
+				if err := w.Control(ctx, "pause"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-ctx.Done():
+				t.Fatal("step blocked on uninterruptible I/O")
+			}
+			if pause {
+				if err := w.Control(ctx, "enable"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Start at the beginning again to exercise the per-root cap,
+			// even when the wake has reset the cursor.
+			w.timeout = time.Second
+			for range 3 {
+				if id, _, err := w.step(ctx, uuid.Nil); err != nil || id == uuid.Nil {
+					t.Fatalf("healthy root: %v %v", id, err)
+				}
+			}
+			if n := calls.Load(); n != 1 {
+				t.Errorf("%d calls blocked on the same root", n)
+			}
+			if s, err := w.Status(ctx); err != nil || s.Completed != 3 || s.Failed != 0 {
+				t.Fatalf("expected 3 healthy files: %+v %v", s, err)
+			}
+		})
+	}
+}
+
+func TestDecodeDeadlineDoesNotCacheFailure(t *testing.T) {
+	pool, _ := analysisPool(t)
+	w := testWorker(pool)
+	ctx := t.Context()
+	if err := w.Control(ctx, "enable"); err != nil {
+		t.Fatal(err)
+	}
+	ready := w.decode
+	w.decode = func(context.Context, []string, candidate) (features, error) {
+		return features{}, context.DeadlineExceeded
+	}
+	if _, _, err := w.step(ctx, uuid.Nil); err != nil {
+		t.Fatal(err)
+	}
+	w.decode = ready
+	if id, _, err := w.step(ctx, uuid.Nil); err != nil || id == uuid.Nil {
+		t.Fatalf("next pass: %v %v", id, err)
+	}
+	if s, err := w.Status(ctx); err != nil || s.Completed != 1 || s.Failed != 0 {
+		t.Fatalf("automatic retry: %+v %v", s, err)
+	}
+}
+
+func TestTimedOutSampleEndsWithFileStillPending(t *testing.T) {
+	pool, _ := analysisPool(t)
+	w := testWorker(pool)
+	ctx := t.Context()
+	if err := w.Control(ctx, "sample"); err != nil {
+		t.Fatal(err)
+	}
+	w.timeout = 200 * time.Millisecond
+	w.decode = func(ctx context.Context, _ []string, _ candidate) (features, error) {
+		<-ctx.Done()
+		return features{}, ctx.Err()
+	}
+	if id, _, err := w.step(ctx, uuid.Nil); err != nil || id != uuid.Nil {
+		t.Fatalf("timeout: %v %v", id, err)
+	}
+	if s, err := w.Status(ctx); err != nil || s.Mode != "off" || s.Failed != 0 || s.Completed != 0 {
+		t.Fatalf("timed-out trial: %+v %v", s, err)
 	}
 }
