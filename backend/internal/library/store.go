@@ -166,6 +166,7 @@ type TrackInsert struct {
 	FileSize    int64
 	Format      string
 	Bitrate     int
+	BitDepth    int
 	SampleRate  int
 	Channels    int
 	AudioSHA256 []byte
@@ -449,12 +450,12 @@ func InsertTrack(ctx context.Context, q pgx.Tx, t TrackInsert) (id uuid.UUID, in
 					genre = NULLIF($7,''), year = NULLIF($8,0), composer = NULLIF($9,''),
 					isrc = NULLIF($10,''), comments = NULLIF($11,''),
 					file_path = $12, file_size = $13, format = $14, bitrate = NULLIF($15,0),
-					sample_rate = NULLIF($16,0), channels = NULLIF($17,0)::smallint,
+					sample_rate = NULLIF($16,0), channels = NULLIF($17,0)::smallint, bit_depth = $18,
 					metadata_edited_at = NULL, updated_at = NOW()
 				WHERE id = $1`,
 				personalID, t.AlbumID, t.Title, t.TrackNo, t.DiscNo, t.DurationMS, t.Genre, t.Year, t.Composer,
 				t.ISRC, t.Comments, t.FilePath, t.FileSize, t.Format, t.Bitrate, t.SampleRate,
-				t.Channels,
+				t.Channels, t.BitDepth,
 			); err != nil {
 				return uuid.Nil, false, "", err
 			}
@@ -495,16 +496,16 @@ func InsertTrack(ctx context.Context, q pgx.Tx, t TrackInsert) (id uuid.UUID, in
 		INSERT INTO tracks (
 			owner_id, album_id, title, track_no, disc_no, duration_ms, genre, year, composer,
 			isrc, comments, file_path, file_size, format, bitrate, sample_rate,
-			channels, audio_sha256
+			channels, bit_depth, audio_sha256
 		) VALUES (
 			$1,$2,$3,NULLIF($4,0),NULLIF($5,0),$6,NULLIF($7,''),NULLIF($8,0),NULLIF($9,''),
 			NULLIF($10,''),NULLIF($11,''),$12,$13,$14,NULLIF($15,0),NULLIF($16,0),
-			NULLIF($17,0)::smallint,$18
+			NULLIF($17,0)::smallint,$18,$19
 		)
 		RETURNING id`,
 		t.OwnerID, t.AlbumID, t.Title, t.TrackNo, t.DiscNo, t.DurationMS, t.Genre, t.Year, t.Composer,
 		t.ISRC, t.Comments, t.FilePath, t.FileSize, t.Format, t.Bitrate, t.SampleRate,
-		t.Channels, t.AudioSHA256,
+		t.Channels, t.BitDepth, t.AudioSHA256,
 	).Scan(&id)
 	if err != nil {
 		return uuid.Nil, false, "", err
@@ -533,7 +534,7 @@ func cleanTrackFilePath(t *TrackInsert) error {
 }
 
 // UpdateTrackAudioInfoIfMissing fills in duration_ms / bitrate / sample_rate
-// / channels for a track row when the current value is zero. Used on dedup
+// / channels / bit_depth for a track row when the current value is zero. Used on dedup
 // hits during ingest so an older row that was written before native probing
 // (or from a re-ingest that couldn't probe) picks up the values without
 // overwriting anything the user may already trust.
@@ -541,8 +542,8 @@ func cleanTrackFilePath(t *TrackInsert) error {
 // Each non-zero argument is treated as a candidate replacement. Durations
 // use a `WHEN 0 THEN ... ELSE value END` because 0 is the "unknown" marker;
 // the nullable columns use COALESCE for the same reason.
-func UpdateTrackAudioInfoIfMissing(ctx context.Context, q pgx.Tx, trackID uuid.UUID, durationMS, bitrate, sampleRate, channels int) error {
-	if durationMS == 0 && bitrate == 0 && sampleRate == 0 && channels == 0 {
+func UpdateTrackAudioInfoIfMissing(ctx context.Context, q pgx.Tx, trackID uuid.UUID, durationMS, bitrate, sampleRate, channels, bitDepth int) error {
+	if durationMS == 0 && bitrate == 0 && sampleRate == 0 && channels == 0 && bitDepth == 0 {
 		return nil
 	}
 	_, err := q.Exec(ctx, `
@@ -551,8 +552,9 @@ func UpdateTrackAudioInfoIfMissing(ctx context.Context, q pgx.Tx, trackID uuid.U
 			bitrate     = COALESCE(bitrate, NULLIF($3, 0)),
 			sample_rate = COALESCE(sample_rate, NULLIF($4, 0)),
 			channels    = COALESCE(channels, NULLIF($5, 0)::smallint),
+			bit_depth   = COALESCE(NULLIF(bit_depth, 0), $6::smallint),
 			updated_at  = NOW()
-		WHERE id = $1`, trackID, durationMS, bitrate, sampleRate, channels)
+		WHERE id = $1`, trackID, durationMS, bitrate, sampleRate, channels, bitDepth)
 	return err
 }
 

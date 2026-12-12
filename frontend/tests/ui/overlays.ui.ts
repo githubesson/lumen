@@ -43,6 +43,8 @@ test("track info dialog", async ({ page }, testInfo) => {
   const dialog = page.getByRole("dialog");
   await ready(page, dialog.getByText("flac", { exact: false }));
   await expect(dialog).toContainText(menuTrack.title);
+  await expect(dialog.getByText("Bit depth", { exact: true })).toBeVisible();
+  await expect(dialog.getByText("16-bit", { exact: true })).toBeVisible();
   await checkUI(page, testInfo);
 });
 
@@ -54,6 +56,7 @@ test("track info dialog with linked files", async ({ page }, testInfo) => {
   const dialog = page.getByRole("dialog");
   await ready(page, dialog.getByRole("button", { name: /^Unlink / }));
   await expect(dialog.getByRole("columnheader")).toHaveText([/Shown/, /Plays/]);
+  await expect(dialog.getByText("24-bit", { exact: true })).toBeVisible();
   await checkUI(page, testInfo);
 });
 

@@ -64,6 +64,7 @@ type trackDetailBody struct {
 	FileName     string `json:"file_name"`
 	TagsFileName string `json:"tags_file_name"`
 	Format       string `json:"format"`
+	BitDepth     int    `json:"bit_depth"`
 	LinkedTo     string `json:"linked_to"`
 	Linked       []struct {
 		ID       string `json:"id"`
@@ -71,6 +72,7 @@ type trackDetailBody struct {
 		Title    string `json:"title"`
 		Shown    bool   `json:"shown"`
 		Plays    bool   `json:"plays"`
+		BitDepth int    `json:"bit_depth"`
 	} `json:"linked"`
 }
 
@@ -143,7 +145,7 @@ func TestLinkedTracksShowTheFullestTagsAndPlayTheBestFile(t *testing.T) {
 	// Ingest probes a WAV with ffprobe; without it here, record what it reads
 	// from this file (24-bit stereo at 44.1 kHz) as production would.
 	if _, err := pool.Exec(ctx, `
-		UPDATE tracks SET bitrate = 2116800, sample_rate = 44100, channels = 2, duration_ms = 2000
+		UPDATE tracks SET bitrate = 2116800, bit_depth = 24, sample_rate = 44100, channels = 2, duration_ms = 2000
 		WHERE id = $1`, wavID); err != nil {
 		t.Fatal(err)
 	}
@@ -177,7 +179,10 @@ func TestLinkedTracksShowTheFullestTagsAndPlayTheBestFile(t *testing.T) {
 	if d.FileName != filepath.Base(wav) || d.TagsFileName != filepath.Base(tagged) || !strings.EqualFold(d.Format, "WAV") {
 		t.Fatalf("detail plays %q (%s) with tags from %q", d.FileName, d.Format, d.TagsFileName)
 	}
-	if len(d.Linked) != 2 || d.Linked[0].ID != taggedID.String() || !d.Linked[0].Shown || d.Linked[0].Plays ||
+	if d.BitDepth != 24 || len(d.Linked) != 2 || d.Linked[0].BitDepth != 16 || d.Linked[1].BitDepth != 24 {
+		t.Fatalf("expected the playing WAV's 24-bit depth and the tagged FLAC's own 16-bit depth: %+v", d)
+	}
+	if d.Linked[0].ID != taggedID.String() || !d.Linked[0].Shown || d.Linked[0].Plays ||
 		d.Linked[1].ID != wavID.String() || d.Linked[1].Shown || !d.Linked[1].Plays {
 		t.Fatalf("linked = %+v", d.Linked)
 	}

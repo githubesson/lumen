@@ -299,7 +299,7 @@ const isBlank = (value: string | null | undefined) => !value?.trim() || value ==
  *   Key, ISRC, Comments and Copyright.
  * - Audio: for a TIDAL track its stream (Source, then `tidalAudioRows`, whose
  *   Quality shows "—" while nothing is known), Channels and Duration; for a
- *   file its Format, Bitrate, Sample rate, Channels, Duration, File size and
+ *   file its Format, Bitrate, Bit depth, Sample rate, Channels, Duration, File size and
  *   File name.
  *
  * Any other row shows only when the track has a value, Genre included (TIDAL
@@ -360,6 +360,7 @@ export function trackInfoRows(
       : [
           row("Format", track.format),
           row("Bitrate", formatBitrate(track.bitrate)),
+          row("Bit depth", track.bit_depth && track.bit_depth > 0 ? `${track.bit_depth}-bit` : ""),
           row("Sample rate", formatSampleRate(track.sample_rate)),
           row("Channels", count(track.channels)),
           duration,
