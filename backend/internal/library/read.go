@@ -23,6 +23,7 @@ type TrackDetail struct {
 	Comments        string
 	Format          string
 	Bitrate         int
+	BitDepth        int
 	SampleRate      int
 	Channels        int
 	FilePath        string
@@ -38,7 +39,7 @@ type TrackDetail struct {
 	// LinkedTo is the track this one is linked to and hidden behind.
 	LinkedTo *uuid.UUID
 	// Linked: other tracks are linked with this one. FilePath and the audio
-	// fields (Format, Bitrate, SampleRate, Channels, DurationMS, FileSize)
+	// fields (Format, Bitrate, BitDepth, SampleRate, Channels, DurationMS, FileSize)
 	// then describe the group's best file, the one that plays.
 	Linked bool
 	// RowFilePath is the track's own file, FilePath unless Linked.
@@ -187,7 +188,7 @@ func trackDetailSelect(coverUser string) string {
 		COALESCE(t.genre, ''), COALESCE(t.year, 0),
 		COALESCE(t.composer, ''), COALESCE(t.comments, ''),
 		t.format,
-		COALESCE(t.bitrate, 0), COALESCE(t.sample_rate, 0), COALESCE(t.channels, 0),
+		COALESCE(t.bitrate, 0), COALESCE(t.bit_depth, 0), COALESCE(t.sample_rate, 0), COALESCE(t.channels, 0),
 		t.file_path, t.file_size,
 		t.source, t.external_id, COALESCE(t.external_meta->>'album_id', ''),
 		COALESCE(t.external_meta->>'cover_url', ''),
@@ -243,7 +244,7 @@ func (s *Store) getTrackDetail(ctx context.Context, query string, args ...any) (
 		&t.Genre, &t.Year,
 		&t.Composer, &t.Comments,
 		&t.Format,
-		&t.Bitrate, &t.SampleRate, &t.Channels,
+		&t.Bitrate, &t.BitDepth, &t.SampleRate, &t.Channels,
 		&t.FilePath, &t.FileSize,
 		&t.Source, &t.ExternalID, &t.ExternalAlbumID, &t.CoverURL,
 		&t.CreatedAt, &t.OwnerID, &t.LinkedTo, &t.Linked,
@@ -265,6 +266,7 @@ func (s *Store) getTrackDetail(ctx context.Context, query string, args ...any) (
 			best := files[0]
 			t.FilePath, t.FileSize, t.Format = best.FilePath, best.FileSize, best.Format
 			t.Bitrate, t.SampleRate, t.Channels = best.Bitrate, best.SampleRate, best.Channels
+			t.BitDepth = best.BitDepth
 			t.DurationMS = best.DurationMS
 		}
 	} else {

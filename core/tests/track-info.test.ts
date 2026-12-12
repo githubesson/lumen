@@ -299,6 +299,7 @@ describe("trackInfoRows", () => {
         track_no: 3,
         comments: "Live take",
         bitrate: 900_000,
+        bit_depth: 24,
         sample_rate: 44_100,
         channels: 2,
         file_name: "song.flac",
@@ -321,12 +322,21 @@ describe("trackInfoRows", () => {
     expect(rowsOf(view, "audio")).toEqual([
       { label: "Format", value: "FLAC" },
       { label: "Bitrate", value: "900 kbps" },
+      { label: "Bit depth", value: "24-bit" },
       { label: "Sample rate", value: "44.1 kHz" },
       { label: "Channels", value: "2" },
       { label: "Duration", value: "3:05" },
       { label: "File size", value: "30.0 MB" },
       { label: "File", value: "song.flac", wide: true },
     ]);
+  });
+
+  it("only shows a measured bit depth, even at 48 kHz", () => {
+    for (const bit_depth of [undefined, 0, 16, 24]) {
+      const view = trackInfoRows(file({ sample_rate: 48_000, bit_depth }), null);
+      const depth = rowsOf(view, "audio")?.find((row) => row.label === "Bit depth");
+      expect(depth?.value).toBe(bit_depth ? `${bit_depth}-bit` : undefined);
+    }
   });
 
   it("hides an empty genre and leaves out a section with nothing in it", () => {

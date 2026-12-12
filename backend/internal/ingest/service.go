@@ -165,7 +165,7 @@ func (s *Service) IngestFileAs(ctx context.Context, path string, ownerID *uuid.U
 		return out
 	}
 
-	// Probe the audio stream for duration / bitrate / sample rate / channels.
+	// Probe the audio stream for duration / bitrate / bit depth / sample rate / channels.
 	// A failure here is non-fatal: the track still ingests, we just record
 	// zeros and log — users can see the title, play it, etc. ErrProbeUnsupported
 	// (formats without a native parser) is silently accepted.
@@ -266,6 +266,7 @@ func (s *Service) IngestFileAs(ctx context.Context, path string, ownerID *uuid.U
 		FileSize:    stat.Size(),
 		Format:      md.Format,
 		Bitrate:     info.Bitrate,
+		BitDepth:    info.BitDepth,
 		SampleRate:  info.SampleRate,
 		Channels:    info.Channels,
 		AudioSHA256: shaBytes,
@@ -358,7 +359,7 @@ func (s *Service) IngestFileAs(ctx context.Context, path string, ownerID *uuid.U
 		// Backfill audio info on the canonical row if it's still missing
 		// (e.g. the row was first written before native probing landed).
 		if err := library.UpdateTrackAudioInfoIfMissing(ctx, tx, trackID,
-			info.DurationMS, info.Bitrate, info.SampleRate, info.Channels); err != nil {
+			info.DurationMS, info.Bitrate, info.SampleRate, info.Channels, info.BitDepth); err != nil {
 			out.Err = fmt.Errorf("backfill audio info: %w", err)
 			s.recordErr(ctx, path, out.Err)
 			return out

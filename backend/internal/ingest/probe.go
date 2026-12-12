@@ -347,6 +347,7 @@ func probeFLAC(path string) (*AudioInfo, error) {
 	//   20 bits sample rate | 3 bits (channels-1) | 5 bits (bps-1) | 36 bits total_samples
 	sampleRate := (int(body[10]) << 12) | (int(body[11]) << 4) | (int(body[12]) >> 4)
 	channels := int((body[12]>>1)&0x07) + 1
+	bitDepth := int(body[12]&1)<<4 + int(body[13]>>4) + 1
 	totalSamples := (int64(body[13]&0x0F) << 32) |
 		(int64(body[14]) << 24) |
 		(int64(body[15]) << 16) |
@@ -355,6 +356,7 @@ func probeFLAC(path string) (*AudioInfo, error) {
 
 	out := &AudioInfo{
 		SampleRate: sampleRate,
+		BitDepth:   bitDepth,
 		Channels:   channels,
 	}
 	if sampleRate > 0 && totalSamples > 0 {
@@ -389,7 +391,7 @@ func ProbeAudioStream(parent context.Context, path string) (*AudioInfo, error) {
 	args := append([]string{"-v", "error"}, ffsafe.InputArgs()...)
 	args = append(args,
 		"-select_streams", "a:0",
-		"-show_entries", "format=duration:stream=codec_name,bits_per_raw_sample,bit_rate,sample_rate,channels",
+		"-show_entries", "format=duration:stream=codec_name,bits_per_raw_sample,bits_per_sample,bit_rate,sample_rate,channels",
 		"-of", "json",
 		path,
 	)
@@ -409,11 +411,12 @@ func ProbeAudioStream(parent context.Context, path string) (*AudioInfo, error) {
 	}
 	var parsed struct {
 		Streams []struct {
-			Codec      string `json:"codec_name"`
-			BitDepth   string `json:"bits_per_raw_sample"`
-			BitRate    string `json:"bit_rate"`
-			SampleRate string `json:"sample_rate"`
-			Channels   int    `json:"channels"`
+			Codec         string `json:"codec_name"`
+			BitDepth      string `json:"bits_per_raw_sample"`
+			BitsPerSample int    `json:"bits_per_sample"`
+			BitRate       string `json:"bit_rate"`
+			SampleRate    string `json:"sample_rate"`
+			Channels      int    `json:"channels"`
 		} `json:"streams"`
 		Format struct {
 			Duration string `json:"duration"`
@@ -430,6 +433,10 @@ func ProbeAudioStream(parent context.Context, path string) (*AudioInfo, error) {
 		st := parsed.Streams[0]
 		info.Codec = st.Codec
 		info.BitDepth, _ = strconv.Atoi(st.BitDepth)
+		// Uncompressed PCM (e.g. 16-bit WAV) may only report bits_per_sample.
+		if info.BitDepth == 0 && strings.HasPrefix(st.Codec, "pcm_") {
+			info.BitDepth = st.BitsPerSample
+		}
 		if n, err := strconv.Atoi(st.BitRate); err == nil {
 			info.Bitrate = n
 		}
