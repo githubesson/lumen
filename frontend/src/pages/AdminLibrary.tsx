@@ -3,6 +3,7 @@ import { api, type MusicRoot } from "../api";
 import ErrorBanner from "../components/ErrorBanner";
 import AdminPanel from "../components/admin/AdminPanel";
 import { useApiResource } from "../lib/useApiResource";
+import { AnalysisSection } from "./admin/AnalysisSection";
 import { APITrackerPinsSection } from "./admin/APITrackerPinsSection";
 import { ArtistGridPinsSection } from "./admin/ArtistGridPinsSection";
 import { FilenPinsSection } from "./admin/FilenPinsSection";
@@ -54,6 +55,7 @@ export function LibraryAdminSection({ section, scan, tidal }: {
       {section === "library" && (
         <MusicRootsSection roots={roots} scan={scan} reloadRoots={reloadRoots} onError={onError} />
       )}
+      {section === "library" && <AnalysisSection />}
       {section === "tidal" && <TidalSection roots={roots} tidal={tidal} />}
       {section === "imports" && (
         <>

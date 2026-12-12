@@ -17,6 +17,8 @@ import {
   type RemotePlaybackContextValue,
   type TimeState,
 } from "@music-library/core";
+import { useListeningRoom } from "@music-library/core/player/listening-room";
+import { ListeningRoomContext } from "./ListeningRoom";
 import { useHtmlAudioAdapter } from "../adapters/html-audio-adapter";
 import { AudioOutputProvider } from "../lib/audioOutput";
 import { useKey } from "../lib/keybindings";
@@ -86,6 +88,10 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     controls,
     time,
     clockEnabled: pageVisible,
+  });
+  const room = useListeningRoom({
+    adapter, state, controls,
+    enabled: status === "authed" && !me?.must_reset_password && !remote.targetDevice,
   });
   useMediaSession({
     track: state.current,
@@ -157,7 +163,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
                   is what react-hooks/refs is guarding against. */}
               {/* eslint-disable-next-line react-hooks/refs */}
               <AudioOutputProvider audioRefs={audioRefs}>
-                {children}
+                <ListeningRoomContext.Provider value={room}>
+                  {children}
+                </ListeningRoomContext.Provider>
                 <audio ref={audioRefs[0]} preload="auto" />
                 {/* eslint-disable-next-line react-hooks/refs */}
                 <audio ref={audioRefs[1]} preload="auto" />

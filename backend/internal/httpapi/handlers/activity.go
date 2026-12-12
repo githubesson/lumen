@@ -22,6 +22,7 @@ import (
 	"github.com/githubesson/lumen/internal/auth"
 	"github.com/githubesson/lumen/internal/httpapi/middleware"
 	"github.com/githubesson/lumen/internal/models"
+	"github.com/githubesson/lumen/internal/trackref"
 )
 
 const playbackActivityMaxAge = 60 * time.Second
@@ -709,10 +710,23 @@ func validatePlaybackCommandArgs(
 		var args struct {
 			Track playbackCommandTrack   `json:"track"`
 			Queue []playbackCommandTrack `json:"queue"`
+			Radio *struct {
+				Seed     string `json:"seed"`
+				NextPage int32  `json:"next_page"`
+				Station  string `json:"station,omitempty"`
+			} `json:"radio,omitempty"`
 		}
 		if err := decodeStrictArgs(raw, &args); err != nil ||
 			!validPlaybackCommandTrack(args.Track) || len(args.Queue) == 0 || len(args.Queue) > 50 {
 			return nil, "", errors.New("play_track requires a valid track and queue of 1 to 50 tracks")
+		}
+		if r := args.Radio; r != nil {
+			if r.Station != "" && (len(r.Station) != 36 || uuid.Validate(r.Station) != nil) {
+				return nil, "", errors.New("play_track requires a valid radio station")
+			}
+			if _, err := trackref.Parse(r.Seed); err != nil || len(r.Seed) > 500 || r.NextPage <= 0 {
+				return nil, "", errors.New("play_track requires a valid radio seed and positive next_page")
+			}
 		}
 		for _, track := range args.Queue {
 			if !validPlaybackCommandTrack(track) {

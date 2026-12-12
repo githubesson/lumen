@@ -55,6 +55,7 @@ export default function SettingsStackLayout() {
           title: "Add music root",
         }}
       />
+      <Stack.Screen name="radio/[id]" options={{ title: "Song radio", headerLargeTitle: false }} />
       <Stack.Screen
         name="track/[id]"
         options={{ headerLargeTitle: false, title: "Track info" }}

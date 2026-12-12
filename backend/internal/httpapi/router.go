@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/githubesson/lumen/internal/activity"
+	"github.com/githubesson/lumen/internal/analysis"
 	"github.com/githubesson/lumen/internal/apitracker"
 	"github.com/githubesson/lumen/internal/artistgrid"
 	"github.com/githubesson/lumen/internal/auth"
@@ -40,6 +41,7 @@ type Deps struct {
 	Library        *library.Store
 	Playlists      *playlists.Store
 	Activity       *activity.Store
+	Analysis       *analysis.Worker
 	TIDAL          *tidal.Client
 	LastFM         *lastfm.Service
 	Storage        storage.Storage
@@ -113,6 +115,9 @@ func NewRouter(d Deps) http.Handler {
 	if d.TIDALDownload != nil {
 		plH.AutoDownload = d.TIDALDownload
 	}
+	discoveryH := &handlers.Discovery{DB: d.DB, Library: d.Library, TIDAL: d.TIDAL}
+	analysisH := &handlers.AdminAnalysis{Worker: d.Analysis}
+	roomsH := &handlers.Rooms{Library: d.Library, Sessions: d.Sessions, Background: d.Background}
 	activityH := &handlers.Activity{
 		Store:      d.Activity,
 		Hub:        activity.NewHub(),
@@ -276,7 +281,11 @@ func NewRouter(d Deps) http.Handler {
 			// Long-lived connection: deliberately bypass the ordinary request
 			// timeout. Authentication still runs before the WebSocket upgrade.
 			r.With(appmw.RequireSession).Get("/activity/ws", activityH.Socket)
+			r.With(appmw.RequireSession, appmw.RateLimitByIP(60, time.Minute)).Get("/rooms/ws", roomsH.Socket)
 
+			ordinary.Get("/discovery", discoveryH.Home)
+			ordinary.Get("/discovery/radio", discoveryH.Radio)
+			ordinary.With(appmw.RateLimitByIP(6, time.Minute)).Get("/discovery/releases", discoveryH.Releases)
 			ordinary.Get("/tracks", tracksH.List)
 			ordinary.Get("/search", searchH.Search)
 			ordinary.With(appmw.RateLimitByIP(60, time.Minute)).Get("/lyrics", lyricsH.Handle)
@@ -361,6 +370,8 @@ func NewRouter(d Deps) http.Handler {
 			ordinary.Get("/admin/invites", invH.List)
 			ordinary.Delete("/admin/invites/{id}", invH.Revoke)
 
+			ordinary.Get("/admin/analysis", analysisH.Status)
+			ordinary.Post("/admin/analysis", analysisH.Control)
 			ordinary.Post("/admin/library/rescan", libH.Rescan)
 			ordinary.Get("/admin/library/rescan", libH.RescanStatus)
 			ordinary.Get("/admin/library/errors", libH.Errors)

@@ -155,6 +155,26 @@ it("publishes actual queue order and advances the window immediately, including 
   expect(socket.sent.at(-1)?.type).toBe("activity.clear");
 });
 
+it("starts the received station unshuffled and rejects bad continuations before playback", async () => {
+  const { socket, controls } = await setup();
+  const queue = tracks.slice(0, 2);
+  const command = {
+    type: "playback.command", source_device_id: "phone", target_device_id: "local", action: "play_track",
+    args: { track: tracks[1], queue, radio: { seed: "tidal:9", next_page: 2, station: "8e92dcd7-f5d9-4ad6-a793-82706bc2470a" } },
+  };
+  await act(async () => socket.receive({ ...command, command_id: "radio" }));
+  expect(controls.play).toHaveBeenCalledExactlyOnceWith(tracks[1], queue, {
+    shuffle: false, radio: { seed: "tidal:9", nextPage: 2, station: "8e92dcd7-f5d9-4ad6-a793-82706bc2470a" },
+  });
+  expect(socket.sent.at(-1)).toMatchObject({ status: "applied" });
+  await act(async () => socket.receive({
+    ...command, command_id: "bad-radio",
+    args: { ...command.args, radio: { seed: "tidal:9", next_page: -1 } },
+  }));
+  expect(socket.sent.at(-1)).toMatchObject({ status: "rejected" });
+  expect(controls.play).toHaveBeenCalledOnce();
+});
+
 it("reports rejected remote plays and preserves the result on duplicate delivery", async () => {
   const { socket, controls } = await setup();
   vi.mocked(controls.play).mockReturnValue(false);

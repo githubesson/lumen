@@ -17,6 +17,7 @@ import { useLyricsPanel } from "../../context/LyricsPanel";
 import { useTheme } from "../../context/Theme";
 import { modShortcut } from "../../lib/platform";
 import { CUSTOMIZE_HOME_PATH, CUSTOMIZE_PARAM } from "../home/homeArrangement";
+import ListeningRoomButton from "../ListeningRoomButton";
 import WindowControls from "../WindowControls";
 import Breadcrumbs from "./Breadcrumbs";
 
@@ -117,6 +118,8 @@ export default function Topbar({
           <CustomizeIcon className="size-4" aria-hidden="true" />
         </button>
       )}
+
+      <ListeningRoomButton />
 
       <button
         className={"iconbtn" + (lyricsOpen ? " active" : "")}

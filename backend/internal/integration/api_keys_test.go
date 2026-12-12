@@ -165,6 +165,7 @@ func TestAPIKeys(t *testing.T) {
 			{http.MethodPost, "/api/auth/reset-password", `{"current_password":"x","new_password":"long enough"}`},
 			{http.MethodPost, "/api/auth/logout", ""},
 			{http.MethodGet, "/api/activity/ws?device_id=d", ""},
+			{http.MethodGet, "/api/rooms/ws", ""},
 		} {
 			if rec := do(key, route.method, route.path, route.body); rec.Code != http.StatusForbidden {
 				t.Errorf("%s %s with key: %d %s", route.method, route.path, rec.Code, rec.Body)

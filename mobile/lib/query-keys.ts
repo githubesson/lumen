@@ -36,6 +36,9 @@ export const qk = {
   /** TIDAL's details for a track's info screen; fetched live, never persisted. */
   tidalTrack: (userId: UserId, id: Id) => ["user", userId, "tidal-track", id] as const,
 
+  discovery: (userId: UserId, day: string) => ["user", userId, "discovery", day] as const,
+  radio: (userId: UserId, seed: string) => ["user", userId, "radio", seed] as const,
+
   // ---- user-scoped ----
   playlists: (userId: UserId) => ["user", userId, "playlists"] as const,
   /** The playlists list asked which of them hold `trackId` (the add-to-playlist

@@ -1,0 +1,30 @@
+.discover {
+  display: grid;
+  gap: var(--gap);
+}
+.discover .section {
+  margin-top: 8px;
+}
+.discover .card-linked {
+  align-content: start;
+}
+.mix-art.detail-art {
+  place-items: stretch;
+}
+.mix-art {
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+}
+.mix-art[data-grid="true"] {
+  grid-template: repeat(2, minmax(0, 1fr)) / repeat(2, minmax(0, 1fr));
+}
+.mix-art > svg {
+  place-self: center;
+  color: var(--muted-foreground);
+}
+.discover .card-sub {
+  white-space: normal;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}

@@ -6,6 +6,7 @@ import {
   Upload as ArrowUpTrayIcon,
   Clock as ClockIcon,
   Settings as Cog6ToothIcon,
+  Compass as CompassIcon,
   Disc3 as DiscIcon,
   Mail as EnvelopeIcon,
   Heart as HeartIcon,
@@ -103,6 +104,7 @@ export default function Sidebar({
           label="Home"
           end
         />
+        <NavItem to="/discover" icon={<CompassIcon className="nav-icon" />} label="Discover" />
         {BROWSE.map((i) => (
           <NavItem
             key={i.to}

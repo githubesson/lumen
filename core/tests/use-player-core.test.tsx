@@ -3,6 +3,7 @@ import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { TrackListItem } from "../src/api";
 import { api } from "../src/api";
+import { ApiError } from "../src/api-transport";
 import type { AudioAdapter, AudioAdapterEvent } from "../src/player/audio-adapter";
 import type { Storage } from "../src/storage";
 import {
@@ -13,6 +14,7 @@ import {
 // use-player-core only touches the network through these; keep them silent.
 vi.mock("../src/api", () => ({
   api: {
+    getSongRadio: vi.fn(),
     updateNowPlaying: vi.fn(() => Promise.resolve()),
     recordPlay: vi.fn(() => Promise.resolve()),
     scrobbleTrack: vi.fn(() => Promise.resolve()),
@@ -1047,6 +1049,40 @@ describe("usePlayerCore playback errors", () => {
     expect(result.current.state.isPlaying).toBe(true);
   });
 
+  it("reloads a failed track silently before resume", async () => {
+    const { result, adapter, emit } = await setup();
+    act(() => result.current.controls.play(t("a"), queue4()));
+    act(() => emit("error"));
+    vi.mocked(adapter.load).mockClear();
+    vi.mocked(adapter.play).mockClear();
+    act(() => result.current.controls.play(t("a"), undefined, { paused: true }));
+    expect(adapter.load).toHaveBeenCalledExactlyOnceWith("test://stream/a");
+    expect(adapter.play).not.toHaveBeenCalled();
+    act(() => result.current.controls.resume());
+    expect(adapter.load).toHaveBeenCalledExactlyOnceWith("test://stream/a");
+    expect(adapter.play).toHaveBeenCalledTimes(1);
+    expect(result.current.state.playbackError).toBeNull();
+  });
+
+  it.each(["one", "all"] as const)("suspends repeat %s and auto-advance only while following a room", async (repeat) => {
+    const { result, adapter, emit } = await setup();
+    act(() => {
+      result.current.controls.play(t("a"), queue4());
+      result.current.controls.setRepeat(repeat);
+      result.current.controls.setFollowingRoom?.(true);
+    });
+    vi.mocked(adapter.play).mockClear();
+    act(() => emit("ended"));
+    expect(adapter.play).not.toHaveBeenCalled();
+    expect(result.current.state.current?.id).toBe("a");
+    expect(result.current.state.isPlaying).toBe(false);
+    expect(result.current.state.repeat).toBe(repeat);
+    act(() => result.current.controls.setFollowingRoom?.(false));
+    act(() => result.current.controls.resume());
+    act(() => emit("ended"));
+    expect(result.current.state.current?.id).toBe(repeat === "all" ? "b" : "a");
+  });
+
   it.each(["toggle", "resume", "play"] as const)("reloads the failed track on %s", async (control) => {
     const { result, adapter, emit } = await setup();
     act(() => result.current.controls.play(t("a"), [t("a"), t("b")]));
@@ -1326,5 +1362,69 @@ describe("usePlayerCore playNext", () => {
     act(() => result.current.controls.next());
     act(() => result.current.controls.playNext([t("x")]));
     expect(result.current.controls.playNext).toBe(playNext);
+  });
+});
+
+describe("song radio continuation", () => {
+  const options = { radio: { seed: "a", nextPage: 1, station: "8e92dcd7-f5d9-4ad6-a793-82706bc2470a" } };
+  const page = { id: "radio", title: "Radio", subtitle: "", tracks: [t("c"), t("e"), t("e")] };
+
+  it("appends unseen songs as the queue runs low and keeps the current song", async () => {
+    const { result } = await setup();
+    vi.mocked(api.getSongRadio).mockResolvedValueOnce(page);
+    const queue = [...queue4(), t("x"), t("y")];
+    act(() => result.current.controls.play(queue[0], queue, options));
+    expect(api.getSongRadio).not.toHaveBeenCalled();
+    await act(async () => { result.current.controls.next(); });
+    expect(api.getSongRadio).toHaveBeenCalledWith("a", 1, expect.objectContaining({ signal: expect.anything() }));
+    expect(ids(result.current.state.queue)).toEqual(["a", "b", "c", "d", "x", "y", "e"]);
+    expect(result.current.state.current?.id).toBe("b");
+    act(() => result.current.controls.setShuffle(true));
+    act(() => result.current.controls.setShuffle(false));
+    expect(ids(result.current.state.queue)).toEqual(["a", "b", "c", "d", "x", "y", "e"]);
+  });
+
+  it("follows advancing pages past repeats and unavailable songs, then stops at a repeated cursor", async () => {
+    const { result } = await setup();
+    vi.mocked(api.getSongRadio)
+      .mockResolvedValueOnce({ ...page, tracks: [t("c"), { ...t("x"), unavailable: true }], next_page: 2 })
+      .mockResolvedValueOnce({ ...page, next_page: 2 });
+    await act(async () => { result.current.controls.play(t("a"), queue4(), options); });
+    expect(vi.mocked(api.getSongRadio).mock.calls.map(([, , opts]) => opts?.station))
+      .toEqual([options.radio.station, options.radio.station]);
+    expect(vi.mocked(api.getSongRadio).mock.calls.map(([seed, cursor]) => [seed, cursor]))
+      .toEqual([["a", 1], ["a", 2]]);
+    expect(ids(result.current.state.queue)).toEqual(["a", "b", "c", "d", "e"]);
+  });
+
+  it("continues an evicted station from its current page without repeating the expired ID", async () => {
+    const { result } = await setup();
+    vi.mocked(api.getSongRadio)
+      .mockRejectedValueOnce(new ApiError(404, "station not found"))
+      .mockResolvedValueOnce({ ...page, next_page: 2 })
+      .mockResolvedValueOnce({ ...page, tracks: [t("f")] });
+    await act(async () => { result.current.controls.play(t("a"), queue4(), options); });
+    expect(vi.mocked(api.getSongRadio).mock.calls.map(([seed, cursor, opts]) => [seed, cursor, opts?.station]))
+      .toEqual([["a", 1, options.radio.station], ["a", 1, undefined], ["a", 2, undefined]]);
+    expect(ids(result.current.state.queue)).toEqual(["a", "b", "c", "d", "e", "f"]);
+  });
+
+  it("stops automatic retries if the seed is also missing", async () => {
+    const { result } = await setup();
+    const missing = new ApiError(404, "not found");
+    vi.mocked(api.getSongRadio).mockRejectedValueOnce(missing).mockRejectedValueOnce(missing);
+    await act(async () => { result.current.controls.play(t("a"), queue4(), options); });
+    expect(api.getSongRadio).toHaveBeenCalledTimes(2);
+    expect(ids(result.current.state.queue)).toEqual(["a", "b", "c", "d"]);
+  });
+
+  it("drops late pages after a new selection", async () => {
+    const { result } = await setup();
+    let finish!: (value: typeof page) => void;
+    vi.mocked(api.getSongRadio).mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    act(() => result.current.controls.play(t("a"), queue4(), options));
+    act(() => result.current.controls.play(t("z")));
+    await act(async () => { finish(page); });
+    expect(ids(result.current.state.queue)).toEqual(["z"]);
   });
 });

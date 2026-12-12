@@ -41,6 +41,8 @@ interface Props {
   tracks: TrackListItem[];
   emptyState?: ReactNode;
   queueSource?: TrackListItem[];
+  /** A station can attach its continuation to any song picked in the list. */
+  onPlayTrack?: (track: TrackListItem) => void;
   showCover?: boolean;
   showAlbum?: boolean;
   /** Column header row. Short curated lists (an artist's popular tracks) omit it. */
@@ -72,6 +74,7 @@ export default function TrackList({
   tracks,
   emptyState,
   queueSource,
+  onPlayTrack,
   showCover = true,
   showAlbum = true,
   showHeader = true,
@@ -148,12 +151,13 @@ export default function TrackList({
       // falls back to the app-wide dialog when we don't override it here.
       bind(t, {
         queue: getQueue(),
+        onPlay: onPlayTrack ? () => onPlayTrack(t) : undefined,
         onEdit: actions.editMetadata ? () => setEditId(t.id) : undefined,
         onMoveToAlbum: actions.moveToAlbum ? () => setMoveTrack(t) : undefined,
         selection: menuSelection(t.id),
       })(e);
     },
-    [bind, getQueue, isAdmin, menuSelection],
+    [bind, getQueue, isAdmin, menuSelection, onPlayTrack],
   );
   // The click that dismisses the menu only dismisses it: it doesn't also
   // play a row or change the selection.
@@ -265,7 +269,7 @@ export default function TrackList({
                   canEdit={trackActions(t, { isAdmin }).editMetadata}
                   selectionMode={selectionMode}
                   selected={selectedIds.has(t.id)}
-                  onPlay={handlePlay}
+                  onPlay={onPlayTrack ?? handlePlay}
                   onToggleSelect={toggleSelection}
                   onToggleFav={handleToggleFav}
                   onEdit={setEditId}

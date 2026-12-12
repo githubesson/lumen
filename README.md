@@ -19,6 +19,8 @@ surface for invites and library management.
 - Range-request audio streaming — instant scrubbing, no full-file buffering
 - Persistent player with queue, mini player, and now-playing view
 - Play history (recently played) and per-user play stats
+- Daily Mixes, Release Radar and Song Radio with optional local [audio analysis](#discovery-and-audio-analysis)
+- [Listening rooms](backend/docs/listening-rooms.md) with a host, an invite code and synchronized playback
 - Optional per-user Last.fm now-playing and scrobble integration
 - Uploads from the web and mobile apps
 - Track and album metadata editing
@@ -120,6 +122,56 @@ The **TIDAL**, **Imports** and **Users** tabs manage streaming accounts,
 import sources and user access. Each tab has a URL you can bookmark.
 
 Re-run `docker compose up -d --build` any time you pull new source.
+
+## Discovery and audio analysis
+
+Open **Discover** on web or desktop, or **Made for you** on mobile Home.
+Recommendations work immediately using the music you can access, your play
+history and favorites. A new account gets a rotating selection from the
+library until it has a listening history.
+
+- **Daily Mixes** group songs around different artists, alternating familiar
+  and unplayed music when possible. Each listener gets up to three mixes of
+  up to 25 songs each. The server saves the day's selection so playing a
+  song won't reorder the mix on another device. Mixes refresh at midnight UTC.
+- **Release Radar** picks one track per release from the past 28 days by
+  artists you play or favorite. Lumen uses full dates from cached TIDAL
+  albums. If none qualify, it can show a labeled selection of recently added
+  local music tagged with the current year. Choose **Check TIDAL** to search
+  the configured catalog for up to five of your top artists and add tracks
+  from their latest releases to this view. This sends artist names to the
+  catalog and leaves your library unchanged.
+- **Song Radio** starts with a song you choose. Open its menu, select **Go
+  to song radio**, then **Start radio**. The playback device adds more songs
+  when five or fewer remain. Lumen saves the order for your eight most
+  recent stations so analysis or library changes won't reshuffle songs
+  during playback. Older stations continue using the current catalog.
+  Lumen checks access again before sending each page.
+  For remote playback, update both devices to continue past the first page.
+
+Audio analysis starts **off**. In the web or desktop app, go to **Admin →
+Folders → Audio analysis**. Choose **Test sample** to process up to 16 files
+and see an estimate for the rest. The test stops automatically. **Enable
+analysis** covers the existing library and watches for new or changed files.
+Pause and resume at any time. The server keeps results across restarts,
+including failed attempts, which you can requeue separately. If a folder is
+offline, its tracks stay pending until it comes back. Continuous analysis
+retries timed-out reads on later passes. After three timeouts for the same
+recording, use **Requeue failed** to try again. A test sample can finish
+early if it can't reach the files.
+
+Lumen runs one FFmpeg process at a time, reads up to 30 seconds of each
+local track and waits 250 ms between files. Results include energy, brightness
+and an estimated tempo when there's a clear beat. Recommendations use these
+values as they become available. Lumen only stores measurements in PostgreSQL
+and leaves the original audio and tags unchanged.
+
+To listen with others, open **Listening room** in the top bar or **Listen
+together** on mobile Home. Share the eight-character code with another
+signed-in listener on the same server. The host controls playback. Guests can
+pause locally and catch up. If you run a reverse proxy, enable WebSocket
+upgrades on `/api/rooms/ws`. See [listening rooms](backend/docs/listening-rooms.md)
+for connection limits and reconnect behavior.
 
 ## TIDAL proxy passthrough
 
@@ -313,6 +365,11 @@ links are built from. Behind Cloudflare, also restore the client address in
 nginx (the commented `real_ip` block in the example) or add Cloudflare's
 ranges to `TRUSTED_PROXIES`; otherwise every per-address limit applies to a
 Cloudflare edge shared by many users.
+
+If you already run a host proxy, update its WebSocket rule to cover both
+`/api/activity/ws` and `/api/rooms/ws`. The bundled frontend proxy cannot
+restore upgrade headers stripped by a proxy in front of it. After reloading
+the proxy, start a listening room and check that a second client can join.
 
 Serving over HTTPS? Keep `COOKIE_SECURE=true`. Plain HTTP (local only)? Set
 `COOKIE_SECURE=false`, or the browser drops the session cookie.

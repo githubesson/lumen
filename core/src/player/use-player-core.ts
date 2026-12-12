@@ -21,6 +21,7 @@ import {
   withPlayNext,
   type PlaybackError,
   type PlaybackErrorDetails,
+  type PlayOptions,
   type PlayerControls,
   type PlayerState,
   type RepeatMode,
@@ -373,7 +374,7 @@ export function usePlayerCore({
   // or it is never prepared again. The reload starts over, so it is a fresh
   // listen for play history and Last.fm, as a repeat-one restart is.
   const retryFailedTrack = useCallback(
-    (track: TrackListItem) => {
+    (track: TrackListItem, paused = false) => {
       clearPlaybackError();
       clearPreparedNext();
       playbackReportedRef.current = null;
@@ -387,12 +388,22 @@ export function usePlayerCore({
       loadedTrackIdRef.current = track.id;
       loadedUriRef.current = resolvePlayableUri(track.id);
       adapter.load(loadedUriRef.current);
+      if (paused) {
+        setIsPlaying(false);
+        return;
+      }
       startPlayback();
       handoffRef.current = { track, attempt: playbackAttemptRef.current };
       setIsPlaying(true);
     },
     [adapter, clearPlaybackError, clearPreparedNext, resolvePlayableUri, startPlayback],
   );
+
+  const followingRoom = useRef(false);
+  const setFollowingRoom = useCallback((following: boolean) => {
+    followingRoom.current = following;
+    if (following) clearPreparedNext();
+  }, [clearPreparedNext]);
 
   // Start the selected track: the failed one is retried, and any other
   // drops the previous track's failure.
@@ -419,11 +430,60 @@ export function usePlayerCore({
     queueStateRef.current = { current, queue, sourceQueue, index, shuffle };
   }, [current, queue, sourceQueue, index, shuffle]);
 
+  // Keep the station with the queue, not its screen. A Play Next or shuffle
+  // can change either order during a fetch. Append to the latest orders, and
+  // discard late replies from a station the listener has already left.
+  const [radio, setRadio] = useState<PlayOptions["radio"]>();
+  const station = useRef<PlayOptions["radio"]>(undefined);
+  const low = queue.length - index <= 5;
+  useEffect(() => {
+    if (!radio || !low || !isPlaying) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    void api.getSongRadio(radio.seed, radio.nextPage, { signal, station: radio.station }).then((page) => {
+      if (signal.aborted || station.current !== radio) return;
+      const latest = queueStateRef.current;
+      const seen = new Set(latest.queue.map((track) => track.id));
+      const extra = page.tracks.filter((track) => {
+        if (track.unavailable || seen.has(track.id)) return false;
+        seen.add(track.id);
+        return true;
+      });
+      if (extra.length) {
+        const updated = {
+          ...latest,
+          queue: latest.queue.concat(extra),
+          sourceQueue: latest.sourceQueue.concat(extra),
+        };
+        queueStateRef.current = updated;
+        setQueue(updated.queue);
+        setSourceQueue(updated.sourceQueue);
+      }
+      const next = page.next_page;
+      // Even a page full of repeats or unavailable songs can lead to new music.
+      station.current = next && next > radio.nextPage
+        ? { ...radio, nextPage: next } : undefined;
+      setRadio(station.current);
+    }).catch((err) => {
+      if (signal.aborted || station.current !== radio) return;
+      // Browsing other stations can evict this saved order. Retry the same
+      // page once against the current catalog and keep filtering repeats.
+      if (radio.station && err instanceof ApiError && err.status === 404) {
+        station.current = { seed: radio.seed, nextPage: radio.nextPage };
+        setRadio(station.current);
+      }
+      // Other errors leave the page buffered for a later advance to retry.
+    });
+    return () => controller.abort();
+  }, [radio, low, isPlaying, index]);
+
   const play = useCallback<PlayerControls["play"]>(
     (track, q, options) => {
       if (!canStartTrack(track, isTrackPlayable)) return false;
       notePick();
       playNextRunRef.current = null;
+      station.current = options?.radio;
+      setRadio(options?.radio);
       const base = q && q.length ? q : [track];
       // Set here, with the queue, rather than through setShuffle: that
       // reorders the queue this render has, not the one starting now.
@@ -444,11 +504,20 @@ export function usePlayerCore({
         index: nextIndex,
         shuffle: shuffled,
       };
-      startTrack(track);
+      if (options?.paused) {
+        // A failed source needs a fresh load before the room can seek it.
+        if (failureRef.current?.trackId === track.id) retryFailedTrack(track, true);
+        else {
+          clearPlaybackError();
+          setIsPlaying(false);
+        }
+      } else {
+        startTrack(track);
+      }
       resetClockForTrackChange(track.id);
       playbackReportedRef.current = null;
     },
-    [isTrackPlayable, notePick, resetClockForTrackChange, shuffle, startTrack],
+    [clearPlaybackError, isTrackPlayable, notePick, resetClockForTrackChange, retryFailedTrack, shuffle, startTrack],
   );
 
   const playRef = useRef(play);
@@ -914,6 +983,7 @@ export function usePlayerCore({
       const selecting = picksRef.current !== committedPicksRef.current;
       if (
         !selecting &&
+        !followingRoom.current &&
         toPrepare &&
         adapter.prepareNext &&
         d > 0 &&
@@ -961,6 +1031,7 @@ export function usePlayerCore({
       const fadeLength = nextSeconds > 0 ? Math.min(fade, nextSeconds / 2) : fade;
       if (
         !selecting &&
+        !followingRoom.current &&
         fade > 0 &&
         playing &&
         currentTrack &&
@@ -987,6 +1058,10 @@ export function usePlayerCore({
       // playing track's end still advances past a fresh pick.
       const selected = queueStateRef.current.current;
       if (selected && loadedTrackIdRef.current !== selected.id) return;
+      if (followingRoom.current) {
+        setIsPlaying(false);
+        return;
+      }
       const { repeat: repeatMode, current: currentTrack } = eventStateRef.current;
       if (repeatMode === "one") {
         // Restart the same track. Re-arm play reporting so each loop counts
@@ -1131,6 +1206,7 @@ export function usePlayerCore({
   const controls = useMemo<PlayerControls>(
     () => ({
       play,
+      setFollowingRoom,
       playNext,
       resume,
       pause,
@@ -1149,6 +1225,7 @@ export function usePlayerCore({
     }),
     [
       play,
+      setFollowingRoom,
       playNext,
       resume,
       pause,

@@ -918,11 +918,17 @@ function executePlaybackCommand(
         controls.jumpTo(index);
         break;
       }
-      case "play_track":
-        if (controls.play(commandTrack(args, "track"), commandTrackQueue(args)) === false) {
+      case "play_track": {
+        const track = commandTrack(args, "track");
+        const queue = commandTrackQueue(args);
+        const accepted = args.radio === undefined
+          ? controls.play(track, queue)
+          : controls.play(track, queue, { shuffle: false, radio: commandRadio(args.radio) });
+        if (accepted === false) {
           return { status: "rejected", error: "track is not available for local playback" };
         }
         break;
+      }
       case "set_playing": {
         const playing = commandBoolean(args, "playing");
         if (playing && !state.current) {
@@ -976,6 +982,19 @@ function commandBoolean(args: Record<string, unknown>, key: string): boolean {
   const value = args[key];
   if (typeof value !== "boolean") throw new Error(`${key} must be boolean`);
   return value;
+}
+
+function commandRadio(value: unknown) {
+  const { seed, next_page: nextPage, station } = (value ?? {}) as Record<string, unknown>;
+  if (typeof seed !== "string" || !seed.trim() || seed.length > 500 ||
+      typeof nextPage !== "number" || !Number.isInteger(nextPage) || nextPage <= 0 || nextPage > 0x7fffffff) {
+    throw new Error("invalid radio continuation");
+  }
+  if (station !== undefined && (typeof station !== "string" ||
+      !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(station))) {
+    throw new Error("invalid radio station");
+  }
+  return { seed, nextPage, station };
 }
 
 function commandTrack(

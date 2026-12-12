@@ -34,6 +34,10 @@ function tab(name: string) {
 }
 
 beforeEach(() => {
+  vi.spyOn(api, "analysisStatus").mockResolvedValue({
+    ffmpeg: true, mode: "off", total: 100, completed: 0, failed: 0,
+    sample_limit: 16, sample_left: 0, estimate_seconds: 0,
+  });
   vi.spyOn(api, "listMusicRoots").mockResolvedValue([]);
   vi.spyOn(api, "musicRootUsage").mockResolvedValue({ roots: [], measured_at: "" });
   vi.spyOn(api, "listIngestErrors").mockResolvedValue({ errors: [], total: 0 });
@@ -45,6 +49,24 @@ afterEach(() => {
   cleanup();
   clearResourceCache();
   vi.restoreAllMocks();
+});
+
+it("reports a failed status refresh separately from a committed analysis action", async () => {
+  const post = vi.spyOn(api, "controlAnalysis").mockResolvedValue(undefined);
+  openAdmin();
+  const enable = await screen.findByRole("button", { name: "Enable analysis" });
+  vi.mocked(api.analysisStatus).mockRejectedValueOnce(new Error("Status temporarily unavailable"));
+  fireEvent.click(enable);
+  expect(await screen.findByText("Couldn’t load audio analysis.")).toBeTruthy();
+  expect(post).toHaveBeenCalledExactlyOnceWith("enable");
+  vi.mocked(api.analysisStatus).mockResolvedValueOnce({
+    ffmpeg: true, mode: "running", total: 100, completed: 0, failed: 0,
+    sample_limit: 16, sample_left: 0, estimate_seconds: 0,
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  expect(await screen.findByRole("button", { name: "Pause analysis" })).toBeTruthy();
+  expect(screen.queryByText("Couldn’t load audio analysis.")).toBeNull();
+  expect(post).toHaveBeenCalledTimes(1);
 });
 
 const flow = { flow_id: "one", verification_url: "https://example.org", expires_at: "", user_code: "ABCD" };

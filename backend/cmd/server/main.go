@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/githubesson/lumen/internal/activity"
+	"github.com/githubesson/lumen/internal/analysis"
 	"github.com/githubesson/lumen/internal/apitracker"
 	"github.com/githubesson/lumen/internal/artistgrid"
 	"github.com/githubesson/lumen/internal/auth"
@@ -234,7 +235,11 @@ func main() {
 	}
 	startWorker(func() { tidalDownloadWorker.Run(ctx) })
 
+	analysisWorker := analysis.NewWorker(pool, ingestSvc.AllRoots)
+	startWorker(func() { analysisWorker.Run(ctx) })
+
 	handler := httpapi.NewRouter(httpapi.Deps{
+		Analysis:         analysisWorker,
 		DB:               pool,
 		Users:            usersStore,
 		Invites:          invitesStore,

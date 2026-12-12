@@ -371,6 +371,9 @@ function TrackActionItems({
       </ControlGroup>
       <Divider />
       <Section title="Actions">
+        {actions.available && (
+          <Button label="Go to song radio" systemImage="dot.radiowaves.left.and.right" onPress={actions.openRadio} />
+        )}
         {actions.showPlayNext ? (
           <Button
             label="Play next"
@@ -486,6 +489,7 @@ export function useTrackActionModel(
   const openInTab = useCallback(
     (
       screen:
+        | "radio/[id]"
         | "track/[id]"
         | "track/edit"
         | "albums/[id]"
@@ -643,6 +647,7 @@ export function useTrackActionModel(
     openEditAlbum,
     openEditMetadata,
     openInfo,
+    openRadio: () => openInTab("radio/[id]", track.id),
     openPlaylistPicker,
     openShare,
     owned: actions.deleteOwnUpload,

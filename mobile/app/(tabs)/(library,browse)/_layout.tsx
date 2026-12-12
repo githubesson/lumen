@@ -29,6 +29,8 @@ export default function LibraryStackLayout({ segment }: { segment: string }) {
   return (
     <Stack screenOptions={stackScreenOptions} initialRouteName={initialRouteName}>
       <Stack.Screen name="index" options={{ title: "Home" }} />
+      <Stack.Screen name="mix" options={{ title: "Made for you", headerLargeTitle: false }} />
+      <Stack.Screen name="room" options={{ title: "Listening room", headerLargeTitle: false }} />
       <Stack.Screen name="browse" options={{ title: "Browse" }} />
       <Stack.Screen
         name="albums/[id]"
@@ -42,6 +44,7 @@ export default function LibraryStackLayout({ segment }: { segment: string }) {
         name="artists/[id]"
         options={{ headerLargeTitle: false, title: "" }}
       />
+      <Stack.Screen name="radio/[id]" options={{ title: "Song radio", headerLargeTitle: false }} />
       <Stack.Screen
         name="track/[id]"
         options={{ headerLargeTitle: false, title: "Track info" }}
