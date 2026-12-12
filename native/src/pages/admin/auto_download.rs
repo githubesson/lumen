@@ -4,7 +4,7 @@
 use rune::{El, Span, TextEdit, col, row, text};
 
 use super::table::{self, Cell, Col, Line, Part};
-use super::{call, format, parts};
+use super::{Section, format, parts, section_call, still_mounted};
 use crate::api::tidal::{self as api, TidalAutoDownloadStatus, TidalDownload, TidalDownloadStatus};
 use crate::app::App;
 use crate::core::tidal::status::tidal_auto_download_problems;
@@ -89,9 +89,14 @@ pub fn mount(app: &mut App) {
 }
 
 fn reload(app: &mut App, then: impl FnOnce(&mut App) + Send + 'static) {
+    let mount = app.pages.admin.mount_id;
     load(app, status_res, api::tidal_auto_download, "Failed to load TIDAL auto-download status.", move |app| {
-        st(app).sync_subdir();
-        then(app);
+        // Even a superseded read runs its completion callback. It must not
+        // clear the busy state or edit the draft of a later tab visit.
+        if still_mounted(app, Section::Tidal, mount) {
+            st(app).sync_subdir();
+            then(app);
+        }
     });
 }
 
@@ -119,14 +124,14 @@ fn save(app: &mut App) {
     s.action_error = None;
     let root = s.root_id();
     let subdir = s.subdir.text.trim().to_string();
-    call(
+    section_call(
         app,
         move |c| api::save_tidal_auto_download_settings(c, (!root.is_empty()).then_some(root.as_str()), &subdir),
         |app, r| match r {
             Ok(saved) => {
                 // What the server stored becomes the status; the edits give way to it.
                 let s = st(app);
-                s.status.data = Some(saved);
+                s.status.set(saved);
                 s.root_edit = None;
                 s.subdir_from = s.subdir.text.clone();
                 s.sync_subdir();
@@ -148,7 +153,7 @@ fn retry(app: &mut App) {
     }
     s.busy = Some(Busy::Retry);
     s.action_error = None;
-    call(app, api::retry_tidal_auto_downloads, |app, r| match r {
+    section_call(app, api::retry_tidal_auto_downloads, |app, r| match r {
         Ok(_) => reload(app, |app| st(app).busy = None),
         Err(e) => {
             let s = st(app);
@@ -324,4 +329,41 @@ fn downloads(t: &Theme, recent: &[TidalDownload], pane_width: f32) -> El {
 /// Scene: the recent downloads shown.
 pub fn scene_downloads_open(app: &mut App) {
     st(app).downloads_open = true;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::testing::{MockServer, Res as Reply};
+
+    #[test]
+    fn late_save_and_retry_replies_leave_the_new_tidal_tab_alone() {
+        let server = MockServer::with_handler(|req| match req.path.as_str() {
+            "/api/admin/tidal/auto-download" if req.method == "PUT" => Reply::json(r#"{"subdir":"saved"}"#),
+            "/api/admin/tidal/auto-download" => Reply::json(r#"{"subdir":"initial"}"#),
+            "/api/admin/tidal/auto-download/retry" => Reply::new(500),
+            "/api/admin/library/roots" => Reply::json("[]"),
+            _ => Reply::json("{}"),
+        });
+        let mut app = App::for_tests(Some(server.client()));
+        app.navigate_to("/admin?section=tidal");
+        app.settle_sync();
+        st(&mut app).subdir.replace_text("saved");
+        save(&mut app);
+        assert_eq!(st(&mut app).busy, Some(Busy::Save));
+        app.navigate_to("/admin");
+        app.back();
+        st(&mut app).subdir.replace_text("new draft");
+        app.settle_sync();
+        assert_eq!(st(&mut app).subdir.text, "new draft");
+        assert_eq!(st(&mut app).busy, None);
+
+        retry(&mut app);
+        assert_eq!(st(&mut app).busy, Some(Busy::Retry));
+        app.navigate_to("/admin");
+        app.back();
+        app.settle_sync();
+        assert!(st(&mut app).action_error.is_none());
+        assert_eq!(st(&mut app).busy, None);
+    }
 }

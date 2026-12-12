@@ -93,8 +93,7 @@ fn visit_call<T: Send + 'static>(
     });
 }
 
-/// A folder or import reply must not clear a draft or report an error in
-/// another section that shares the list of roots.
+/// A tab-local reply must not clear a draft or show an error on a later mount.
 fn section_call<T: Send + 'static>(
     app: &mut App,
     work: impl FnOnce(&Client) -> T + Send + 'static,
@@ -162,10 +161,11 @@ pub fn enter(app: &mut App, loc: &Location) {
     if st.visit.is_some() && st.section == section {
         return;
     }
-    // Dismiss a notice the user has seen. An off-tab result is still shown
+    // Dismiss messages the user has seen. An off-tab result is still shown
     // when they first return to TIDAL.
     if st.section == Section::Tidal {
         st.tidal.login.notice = None;
+        st.tidal.login.clear_error();
     }
     st.visit.get_or_insert_with(crate::resource::ticket);
     st.section = section;
@@ -208,8 +208,7 @@ pub fn view(app: &App, t: &Theme, cx: &mut Cx<App>) -> El {
         .child(section.key("admin-section-wrap").min_w(0.0).w(width))
 }
 
-/// Headless scenes: wait for the session (a late `/me` reply re-enters the
-/// page and would remount it over the scene's state), then for the loads.
+/// Headless scenes wait for the session and the page's data before interacting.
 fn scene_ready(app: &mut App) {
     let start = std::time::Instant::now();
     while matches!(app.session, crate::app::Session::Loading) && start.elapsed() < std::time::Duration::from_secs(5) {
@@ -255,11 +254,14 @@ mod tests {
             expires_at: "2099-01-01T00:00:00Z".into(),
         };
         let job = login.started(Ok(flow), 0).unwrap().poll;
+        login.open_failed(None);
+        assert!(login.error.is_some());
         app.navigate_to("/admin?section=imports");
         app.back();
         assert_eq!(app.pages.admin.section, Section::Tidal);
         assert_ne!(app.pages.admin.mount_id, mounted);
         assert!(!job.cancel.is_cancelled());
+        assert!(app.pages.admin.tidal.login.error.is_none());
         assert_eq!(app.pages.admin.tidal.login.flow.as_ref().unwrap().flow_id, "one");
         app.navigate_to("/");
         assert!(job.cancel.is_cancelled());
