@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -60,14 +61,26 @@ func (h *MCP) Handler() http.Handler {
 	registerTool(server, "upload_file", "Upload audio to your personal library. Send base64 in chunks up to 512 KiB decoded. For multiple calls, set total_bytes and repeat the filename and size with the returned upload_id and next_offset. The last chunk imports the track.", add, h.UploadTimeout, h.uploadFile)
 	registerTool(server, "get_lyrics", "Find synced or plain lyrics by title and artist via Lumen's lyrics providers.", read, h.RequestTimeout, h.lyrics)
 
-	transport := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{
+	getServer := func(*http.Request) *mcp.Server { return server }
+	options := mcp.StreamableHTTPOptions{
 		Stateless: true, JSONResponse: true, MaxRequestBodyBytes: maxJSONBodyBytes, PropagateRequestCancellation: true,
-	})
+	}
+	transport := mcp.NewStreamableHTTPHandler(getServer, &options)
+	// nginx on the same host may connect over loopback while preserving
+	// the public Host. Only explicit PUBLIC_HOSTS entries get that exception
+	// to the SDK's loopback check. Never infer one from forwarded headers.
+	publicHosts := allowedPublicHosts
+	options.DisableLocalhostProtection = true
+	publicTransport := mcp.NewStreamableHTTPHandler(getServer, &options)
 	authorized := middleware.RequireUser(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		user, _ := middleware.UserFromContext(r.Context())
 		key, _ := middleware.APIKeyFromContext(r.Context())
 		ctx := context.WithValue(r.Context(), callerKey{}, &mcpCaller{request: r, user: user, key: key})
-		transport.ServeHTTP(w, r.WithContext(ctx))
+		handler := transport
+		if slices.Contains(publicHosts, strings.ToLower(r.Host)) {
+			handler = publicTransport
+		}
+		handler.ServeHTTP(w, r.WithContext(ctx))
 	}))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")

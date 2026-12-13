@@ -14,8 +14,11 @@ independently. The server checks the key on every request and ignores
 session cookies for MCP.
 
 The endpoint runs inside the existing Go backend. Reverse proxies should
-forward `/api/mcp` and preserve Authorization, Accept and MCP headers. The
-server replies to POST with JSON and has no standalone event stream. A
+forward `/api/mcp` and preserve Host, Authorization, Accept and MCP headers.
+If the proxy connects over loopback, list the exact public Host in
+`PUBLIC_HOSTS`, including the port if the proxy sends it.
+
+The server replies to POST with JSON and has no standalone event stream. A
 browser GET won't open a setup page. Clients must support a bearer key
 or custom headers. There is no OAuth sign-in flow.
 

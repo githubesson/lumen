@@ -55,7 +55,7 @@ func TestMCP(t *testing.T) {
 	router := httpapi.NewRouter(httpapi.Deps{
 		DB: pool, Sessions: sessions, APIKeys: keys, Library: lib, Playlists: pls, CoverSignKey: []byte("test"),
 		Ingest:           &ingest.Service{DB: pool, Library: lib, Storage: storage.NewLocal(root), MusicRoot: root},
-		UploadQuotaBytes: 600000,
+		UploadQuotaBytes: 600000, PublicHosts: []string{"music.example.com"},
 	})
 	server := httptest.NewServer(router)
 	defer server.Close()
@@ -108,6 +108,39 @@ func TestMCP(t *testing.T) {
 			router.ServeHTTP(rec, req)
 			if rec.Code != tc.status {
 				t.Errorf("status %d, want %d", rec.Code, tc.status)
+			}
+		}
+		// A same-host proxy can reach Lumen over loopback while preserving
+		// its public Host header. Also exercise a pre-2026 MCP client.
+		for host, status := range map[string]int{"music.example.com": 200, "other.example.com": 403} {
+			const body = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_playlists","arguments":{}}}`
+			req, err := http.NewRequest("POST", server.URL+"/api/mcp", strings.NewReader(body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Host = host
+			req.Header.Set("Authorization", "Bearer "+key)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Accept", "application/json, text/event-stream")
+			req.Header.Set("MCP-Protocol-Version", "2025-11-25")
+			res, err := server.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer res.Body.Close()
+			if res.StatusCode != status {
+				t.Errorf("Host %s: got %d, want %d", host, res.StatusCode, status)
+				continue
+			}
+			if status == 200 {
+				var reply struct {
+					Result struct {
+						StructuredContent map[string]any `json:"structuredContent"`
+					} `json:"result"`
+				}
+				if err := json.NewDecoder(res.Body).Decode(&reply); err != nil || reply.Result.StructuredContent["playlists"] == nil {
+					t.Fatalf("legacy response: %v %v", reply, err)
+				}
 			}
 		}
 		tools, err := a.ListTools(ctx, nil)
