@@ -171,6 +171,15 @@ clients to the same server, start a room from the top bar and enter its code
 on the other client. Seek on the host, pause locally on the guest, then
 choose **Catch up**. Ending the room should pause the guest.
 
+## Playlist imports
+
+Use the mock API above for this check. On a real server, previewing a link
+creates a share at Lab86. Render `--scene playlist-import` at 1280×820 with
+`--script tools/reference/scripts/playlist-import.json`. At `--at 1.0` the
+preview shows one library match and two skipped tracks. At `--at 2.4` the
+script has accepted the uncertain match and found a replacement for the
+last track. At `--at 3.3` the saved playlist opens.
+
 ## Performance
 
 See [PERFORMANCE.md](PERFORMANCE.md) for paired release benchmarks, real-server fixtures,
