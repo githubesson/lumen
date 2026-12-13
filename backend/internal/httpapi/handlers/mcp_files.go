@@ -77,6 +77,10 @@ func (h *MCP) getFile(ctx context.Context, c *mcpCaller, in mcpFile) (any, error
 	if _, err := f.ReadAt(buf, in.Offset); err != nil {
 		return nil, errors.New("could not read file chunk")
 	}
+	after, err := f.Stat()
+	if err != nil || after.Size() != info.Size() || !after.ModTime().Equal(info.ModTime()) {
+		return nil, errors.New("audio file changed, restart from offset zero")
+	}
 	end := in.Offset + int64(len(buf))
 	out["data_base64"] = base64.StdEncoding.EncodeToString(buf)
 	out["next_offset"] = end

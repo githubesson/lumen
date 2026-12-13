@@ -11,6 +11,7 @@ import (
 
 	"github.com/githubesson/lumen/internal/dbtext"
 	"github.com/githubesson/lumen/internal/dbutil"
+	"github.com/githubesson/lumen/internal/trackref"
 )
 
 var (
@@ -414,6 +415,53 @@ func tidalQueue(ctx context.Context, db queryer, playlistID uuid.UUID) (TIDALQue
 // viewer. No auto-download statistics or full playlist are needed for MCP.
 func (s *Store) TrackPage(ctx context.Context, id, viewerID uuid.UUID, limit, offset int) ([]TrackDetail, error) {
 	return tracksDetailed(ctx, s.db, id, viewerID, limit, offset)
+}
+
+// EntryIDs resolves the visible rows exactly as returned by TrackPage. A
+// TIDAL download can exist before its playlist entries switch to the local
+// copy. Never substitute the new ID for a still-remote occurrence.
+func (s *Store) EntryIDs(ctx context.Context, id, viewerID uuid.UUID, refs []trackref.Ref) ([]uuid.UUID, error) {
+	var local []uuid.UUID
+	var remote []string
+	for _, ref := range refs {
+		if ref.Source == trackref.SourceTIDAL {
+			remote = append(remote, ref.ID)
+		} else {
+			local = append(local, ref.LocalID)
+		}
+	}
+	rows, err := s.db.Query(ctx, `
+		SELECT DISTINCT t.id, t.source, t.external_id
+		FROM playlist_tracks pt JOIN tracks t ON t.id = pt.track_id
+		WHERE pt.playlist_id = $1 AND t.deleted_at IS NULL
+		  AND (t.owner_id IS NULL OR t.owner_id = $2)
+		  AND (t.id = ANY($3::uuid[]) OR (t.source = 'tidal' AND t.external_id = ANY($4::text[])))`,
+		id, viewerID, local, remote)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	found := make(map[string]uuid.UUID, len(refs))
+	for rows.Next() {
+		var row uuid.UUID
+		var source, external string
+		if err := rows.Scan(&row, &source, &external); err != nil {
+			return nil, err
+		}
+		found[trackref.Canonical(source, row, external)] = row
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	ids := make([]uuid.UUID, len(refs))
+	for i, ref := range refs {
+		row, ok := found[trackref.Canonical(ref.Source, ref.LocalID, ref.ID)]
+		if !ok {
+			return nil, ErrNotFound
+		}
+		ids[i] = row
+	}
+	return ids, nil
 }
 
 // tracksDetailed returns tracks in a playlist visible to viewerID (global
