@@ -147,11 +147,11 @@ it("renews an open review without reloading the rows and stops when closed", asy
   await preview();
   click("Include");
   await act(async () => { await vi.advanceTimersByTimeAsync(35 * 60_000); });
-  expect(api.keepPlaylistImportAlive).toHaveBeenCalledTimes(7);
+  expect(api.keepPlaylistImportAlive).toHaveBeenCalledTimes(35);
   expect(api.keepPlaylistImportAlive).toHaveBeenCalledWith("job");
   expect(api.playlistImportStatus).toHaveBeenCalledOnce();
   expect(screen.getByText("2 in library · 1 on TIDAL · 1 skipped")).toBeTruthy();
   click("Back");
   await act(async () => { await vi.advanceTimersByTimeAsync(5 * 60_000); });
-  expect(api.keepPlaylistImportAlive).toHaveBeenCalledTimes(7);
+  expect(api.keepPlaylistImportAlive).toHaveBeenCalledTimes(35);
 });

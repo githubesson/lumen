@@ -105,7 +105,7 @@ export default function PlaylistImport() {
           setError(errorMessage(err, "Preview expired. Start a new import."));
         }
       }
-    }, 5 * 60_000);
+    }, 60_000);
     return () => clearInterval(timer);
   }, [job, busy]);
 

@@ -199,8 +199,9 @@ doesn't sync future changes. Tracks Lab86 omits (for example unavailable items)
 cannot appear in the preview.
 
 Previews stay in memory while the review page is open. They expire after
-30 minutes without a check-in. Opening a fourth import can replace an older
-preview or cancel a pending import. A server restart discards pending previews.
+30 minutes without a check-in. When space is limited, a new import can replace
+one of your inactive previews or abandoned matching jobs. A server restart
+discards pending previews.
 The backend needs outbound HTTPS access to `music.lab86.io`.
 
 ## TIDAL proxy passthrough
