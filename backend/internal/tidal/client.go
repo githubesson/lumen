@@ -188,10 +188,24 @@ type Track struct {
 // DisplayTitle distinguishes editions returned under the same base title.
 func (t Track) DisplayTitle() string {
 	title, version := strings.ToLower(t.Title), strings.ToLower(t.Version)
-	if version == "" || strings.HasSuffix(title, " - "+version) {
+	if version == "" {
 		return t.Title
 	}
-	// Check whole bracketed labels, including a possible remaster year.
+	hasVersion := func(label string) bool {
+		label = strings.TrimSpace(label)
+		if label == version {
+			return true
+		}
+		year, suffix, _ := strings.Cut(label, " ")
+		if len(year) == 4 && releaseYear(year) != 0 {
+			label = suffix
+		}
+		return label == version || strings.HasPrefix(label, version+" ")
+	}
+	if i := strings.LastIndex(title, " - "); i >= 0 && hasVersion(title[i+3:]) {
+		return t.Title
+	}
+	// Check bracketed labels, including a possible remaster year.
 	// An artist credit such as "(feat. Clive)" must not hide "Live".
 	for rest := title; ; {
 		start := strings.IndexAny(rest, "([")
@@ -203,9 +217,7 @@ func (t Track) DisplayTitle() string {
 		if end < 0 {
 			break
 		}
-		label := strings.TrimSpace(rest[:end])
-		year, suffix, _ := strings.Cut(label, " ")
-		if label == version || (suffix == version && len(year) == 4 && releaseYear(year) != 0) {
+		if hasVersion(rest[:end]) {
 			return t.Title
 		}
 		rest = rest[end+1:]
