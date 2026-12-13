@@ -2,10 +2,15 @@ package playlistimport
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/githubesson/lumen/internal/tidal"
 )
 
 func TestPublicURL(t *testing.T) {
@@ -40,6 +45,7 @@ func TestRejectBrokenShare(t *testing.T) {
 		want   error
 	}{
 		{403, "", ErrUnavailable},
+		{422, "", ErrUnavailable},
 		{302, "", ErrProvider},
 		{200, `{"success":true,"data":{"shareId":"../abc","trackCount":1}}`, ErrProvider},
 		{200, `{"success":true,"data":{"shareId":"abc","trackCount":1001}}`, ErrTooLarge},
@@ -68,6 +74,8 @@ func TestMatch(t *testing.T) {
 	conflict.ISRC = "GBABC1200002"
 	long := likely
 	long.DurationMS = 110000
+	duet := likely
+	duet.Artist += ", Guest"
 	live := likely
 	live.Title += " (Live)"
 	for _, tc := range []struct {
@@ -81,6 +89,7 @@ func TestMatch(t *testing.T) {
 		{[]Match{conflict}, "likely", true},
 		{[]Match{long}, "likely", true},
 		{[]Match{live}, "", false},
+		{[]Match{duet}, "likely", true},
 	} {
 		got := best(song, tc.choices)
 		id := ""
@@ -90,5 +99,76 @@ func TestMatch(t *testing.T) {
 		if id != tc.want || got.Review != tc.review {
 			t.Errorf("choices %+v => %+v", tc.choices, got)
 		}
+	}
+}
+
+// Mirrors Lab86's lib/share.ts and app/api/share/[id]/route.ts. These
+// endpoints use camelCase for the share and duration_ms for each song.
+func TestPublicPlaylistShare(t *testing.T) {
+	for _, link := range []string{"https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M", "https://music.apple.com/gb/playlist/pl.u-123"} {
+		lab := Lab86{Transport: transport(func(r *http.Request) (*http.Response, error) {
+			body := `{"success":true,"data":{"shareId":"Abcd_12345","playlistName":"Drive","trackCount":1}}`
+			if r.Method == "GET" {
+				body = `{"success":true,"data":{"id":"Abcd_12345","playlistName":"Drive","trackCount":1,"tracks":[{"name":"Song","artist":"Band","album":"Record","duration_ms":182200,"isrc":"USABC2200001"}]}}`
+			} else if raw, _ := io.ReadAll(r.Body); string(raw) != `{"url":"`+link+`"}` {
+				t.Fatal(string(raw))
+			}
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+		})}
+		p, err := lab.Read(context.Background(), PublicURL(link))
+		if err != nil || len(p.Tracks) != 1 || p.Name != "Drive" || p.Tracks[0].DurationMS != 182200 || p.Tracks[0].ISRC != "USABC2200001" {
+			t.Fatalf("%s: %+v %v", link, p, err)
+		}
+	}
+}
+
+type catalogFunc func(string) ([]tidal.Track, error)
+
+func (f catalogFunc) SearchTracks(_ context.Context, q string, _, _ int) ([]tidal.Track, error) {
+	return f(q)
+}
+
+func TestMatchSearch(t *testing.T) {
+	var songs []Song
+	missing := map[Song][]int{}
+	for i := range 15 {
+		s := Song{Title: fmt.Sprint(i), Artist: "Band", DurationMS: 100000}
+		songs = append(songs, s)
+		missing[s] = []int{i}
+	}
+	search := func(ctx context.Context, catalog catalogFunc) (Preview, int, error) {
+		p := Preview{Rows: make([]Row, len(songs)), Remote: map[string]tidal.Track{}}
+		count := 0
+		err := p.search(ctx, catalog, songs, missing, func(done, total int) { count = done })
+		return p, count, err
+	}
+	catalog := func(q string) ([]tidal.Track, error) {
+		title, _, _ := strings.Cut(q, " ")
+		if strings.Contains("02468", title) || title == "10" {
+			return nil, errors.New("temporary failure")
+		}
+		track := tidal.Track{ID: title, Title: title, Artists: []string{"Band"}, DurationMS: 100000}
+		if title == "1" {
+			track.Version = "Live"
+		}
+		return []tidal.Track{track}, nil
+	}
+	p, n, err := search(context.Background(), catalog)
+	if err != nil || n != len(songs) || p.Warning == "" || p.Rows[1].Match != nil || p.Rows[14].Match == nil {
+		t.Fatalf("intermittent failures or alternate versions: %+v %d %v", p, n, err)
+	}
+	p, n, err = search(context.Background(), func(string) ([]tidal.Track, error) { return nil, errors.New("offline") })
+	if err != nil || n != 6 || p.Warning == "" {
+		t.Fatalf("consecutive failures: %d %v %q", n, err, p.Warning)
+	}
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	if p, _, err := search(ctx, catalog); err != nil || !strings.Contains(p.Warning, "timed out") {
+		t.Fatal("expected a partial preview on timeout")
+	}
+	ctx, cancel = context.WithCancel(context.Background())
+	cancel()
+	if _, _, err := search(ctx, catalog); !errors.Is(err, context.Canceled) {
+		t.Fatal("expected cancellation")
 	}
 }

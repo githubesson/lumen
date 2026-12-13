@@ -168,6 +168,7 @@ type Track struct {
 	MaxQuality  string `json:"-"` // catalog tier capped by server configuration, when known
 	ID          string
 	Title       string
+	Version     string `json:"-"` // edition suffix returned separately by TIDAL
 	DurationMS  int
 	TrackNo     int
 	DiscNo      int
@@ -856,6 +857,7 @@ type apiAlbum struct {
 type apiTrack struct {
 	ID           tidalID     `json:"id"`
 	Title        string      `json:"title"`
+	Version      string      `json:"version"`
 	Duration     int         `json:"duration"`
 	TrackNumber  int         `json:"trackNumber"`
 	VolumeNumber int         `json:"volumeNumber"`
@@ -1004,6 +1006,7 @@ func (t apiTrack) track() Track {
 	return Track{
 		ID:          string(t.ID),
 		Title:       t.Title,
+		Version:     strings.TrimSpace(t.Version),
 		DurationMS:  max(0, t.Duration) * 1000,
 		TrackNo:     t.TrackNumber,
 		DiscNo:      t.VolumeNumber,

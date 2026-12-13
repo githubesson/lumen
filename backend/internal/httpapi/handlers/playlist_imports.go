@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"net/http"
 	"slices"
@@ -35,11 +36,49 @@ type PlaylistImports struct {
 }
 
 type importJob struct {
-	owner  uuid.UUID
-	cancel context.CancelFunc
-	status importStatus
-	saved  *playlists.Playlist
-	saving bool
+	owner   uuid.UUID
+	started time.Time
+	cancel  context.CancelFunc
+	status  importStatus
+	saved   *playlists.Playlist
+	saving  bool
+}
+
+// Called with mu held. A browser reload can orphan a ready preview, so
+// replace the listener's oldest one before rejecting another start. Never
+// evict a running job, a save or another listener's preview.
+func (h *PlaylistImports) reserve(owner uuid.UUID) bool {
+	// Bound even the lightweight error and retry records.
+	if len(h.jobs) >= 512 {
+		return false
+	}
+	active, previews, owned := 0, 0, 0
+	var oldest *importJob
+	for _, j := range h.jobs {
+		if j.saved != nil || j.status.State == "failed" {
+			continue
+		}
+		previews++
+		if j.status.State == "working" {
+			active++
+		}
+		if j.owner == owner {
+			owned++
+			if j.status.State == "ready" && !j.saving && (oldest == nil || j.started.Before(oldest.started)) {
+				oldest = j
+			}
+		}
+	}
+	if active >= 4 {
+		return false
+	}
+	if owned >= 3 || previews >= 64 {
+		if oldest == nil {
+			return false
+		}
+		delete(h.jobs, oldest.status.ID)
+	}
+	return true
 }
 
 type importStatus struct {
@@ -79,23 +118,14 @@ func (h *PlaylistImports) Start(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.mu.Lock()
-	active, owned := 0, 0
-	for _, j := range h.jobs {
-		if j.status.State == "working" {
-			active++
-		}
-		if j.owner == u.ID && j.saved == nil && j.status.State != "failed" {
-			owned++
-		}
-	}
-	if active >= 4 || owned >= 3 || len(h.jobs) >= 64 {
+	if !h.reserve(u.ID) {
 		h.mu.Unlock()
-		http.Error(w, "Too many imports. Close an open preview or try again later.", 429)
+		http.Error(w, "Too many active imports. Try again later.", 429)
 		return
 	}
 	ctx, cancel := context.WithTimeout(h.background, 10*time.Minute)
 	initial := importStatus{ID: uuid.New(), State: "working"}
-	job := &importJob{owner: u.ID, status: initial, cancel: cancel}
+	job := &importJob{owner: u.ID, started: time.Now(), status: initial, cancel: cancel}
 	h.jobs[initial.ID] = job
 	h.mu.Unlock()
 	h.start(func() {
@@ -120,7 +150,9 @@ func (h *PlaylistImports) Start(w http.ResponseWriter, r *http.Request) {
 		if h.jobs[initial.ID] != job {
 			return
 		}
+		ttl := 30 * time.Minute
 		if err != nil {
+			ttl = time.Minute
 			job.status.State = "failed"
 			job.status.Error = "Could not match this playlist. Please try again."
 			switch {
@@ -134,7 +166,7 @@ func (h *PlaylistImports) Start(w http.ResponseWriter, r *http.Request) {
 			job.status.Preview = preview
 			job.status.Done, job.status.Total = len(preview.Rows), len(preview.Rows)
 		}
-		time.AfterFunc(30*time.Minute, func() { h.expire(initial.ID) })
+		time.AfterFunc(ttl, func() { h.expire(initial.ID) })
 	})
 	writeJSON(w, http.StatusAccepted, initial)
 }
@@ -220,6 +252,11 @@ func (h *PlaylistImports) Save(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	preview := j.status.Preview
+	if j.status.State == "failed" {
+		h.mu.Unlock()
+		http.Error(w, "Preview failed. Start a new import.", 409)
+		return
+	}
 	if preview == nil || j.saving {
 		h.mu.Unlock()
 		http.Error(w, "Import in progress.", 409)
@@ -258,6 +295,18 @@ func (h *PlaylistImports) Save(w http.ResponseWriter, r *http.Request) {
 	}
 	rows, err := resolveTrackEntries(ctx, h.library, h.tidal, j.owner, req.IDs, true)
 	if err != nil {
+		var missing *missingTrack
+		if errors.As(err, &missing) {
+			label := fmt.Sprintf("Selected track %d", missing.index+1)
+			for i, row := range preview.Rows {
+				if row.Match != nil && row.Match.ID == req.IDs[missing.index] {
+					label = fmt.Sprintf("Track %d (%s)", i+1, row.Match.Title)
+					break
+				}
+			}
+			http.Error(w, label+" is no longer available. Skip or change it and try again.", 404)
+			return
+		}
 		writeTrackResolveError(w, err)
 		return
 	}
