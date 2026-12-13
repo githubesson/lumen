@@ -124,8 +124,6 @@ func mcpStoreError(err error) error {
 		return errors.New("not found or not visible to you")
 	case errors.Is(err, errBadTrackRef), errors.Is(err, tidal.ErrInvalidID):
 		return errors.New("invalid track ID")
-	case errors.Is(err, playlists.ErrInvalidOrder):
-		return errors.New("track_ids must contain every visible playlist entry exactly once")
 	case errors.Is(err, errTIDALLookup), errors.Is(err, tidal.ErrNotConfigured):
 		return errors.New("TIDAL track unavailable")
 	case errors.Is(err, context.DeadlineExceeded):

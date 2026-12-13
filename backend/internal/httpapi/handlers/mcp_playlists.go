@@ -3,10 +3,12 @@ package handlers
 import (
 	"context"
 	"errors"
+	"math"
 	"strings"
 
 	"github.com/google/uuid"
 
+	"github.com/githubesson/lumen/internal/dbtext"
 	"github.com/githubesson/lumen/internal/playlists"
 	"github.com/githubesson/lumen/internal/trackref"
 )
@@ -122,7 +124,7 @@ func (h *MCP) editablePlaylist(ctx context.Context, c *mcpCaller, raw string) (u
 
 type mcpTracks struct {
 	PlaylistID string   `json:"playlist_id"`
-	TrackIDs   []string `json:"track_ids" jsonschema:"Ordered track IDs from search or get_playlist, preserving duplicates."`
+	TrackIDs   []string `json:"track_ids" jsonschema:"For additions use search or get_playlist. For reordering use the exact track IDs from all pages of get_playlist, preserving duplicates."`
 }
 
 func (h *MCP) addTracks(ctx context.Context, c *mcpCaller, in mcpTracks) (any, error) {
@@ -151,7 +153,7 @@ type mcpRemove struct {
 }
 
 func (h *MCP) removeTrack(ctx context.Context, c *mcpCaller, in mcpRemove) (any, error) {
-	if in.Position < 0 {
+	if in.Position < 0 || in.Position > math.MaxInt32 {
 		return nil, errors.New("invalid position")
 	}
 	id, err := h.editablePlaylist(ctx, c, in.PlaylistID)
@@ -159,7 +161,7 @@ func (h *MCP) removeTrack(ctx context.Context, c *mcpCaller, in mcpRemove) (any,
 		return nil, err
 	}
 	ref, err := trackref.Parse(in.TrackID)
-	if err != nil {
+	if err != nil || !dbtext.Valid(ref.ID) {
 		return nil, mcpStoreError(errBadTrackRef)
 	}
 	store := h.Playlists.Store
@@ -184,16 +186,19 @@ func (h *MCP) reorder(ctx context.Context, c *mcpCaller, in mcpTracks) (any, err
 	refs := make([]trackref.Ref, len(in.TrackIDs))
 	for i, raw := range in.TrackIDs {
 		refs[i], err = trackref.Parse(raw)
-		if err != nil {
+		if err != nil || !dbtext.Valid(refs[i].ID) {
 			return nil, mcpStoreError(errBadTrackRef)
 		}
 	}
 	store := h.Playlists.Store
 	ids, err := store.EntryIDs(ctx, id, c.user.ID, refs)
-	if err != nil {
-		return nil, mcpStoreError(err)
+	if err == nil {
+		err = store.ReplaceOrder(ctx, id, c.user.ID, ids)
 	}
-	if err := store.ReplaceOrder(ctx, id, c.user.ID, ids); err != nil {
+	if errors.Is(err, playlists.ErrNotFound) || errors.Is(err, playlists.ErrInvalidOrder) {
+		return nil, errors.New("track_ids must match every visible entry, refresh with get_playlist")
+	}
+	if err != nil {
 		return nil, mcpStoreError(err)
 	}
 	return map[string]int{"ordered": len(ids)}, nil
