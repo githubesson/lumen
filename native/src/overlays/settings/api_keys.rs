@@ -381,18 +381,30 @@ mod tests {
         assert_eq!(settings(&app, &app.theme()).rows.len(), 2);
     }
 
+    fn view(app: &App, _: &mut rune::Cx<App>) -> El {
+        let t = app.theme();
+        settings(app, &t).rows.into_iter().fold(col().w_full(), |column, row| column.child(row(false)))
+    }
+
+    #[test]
+    fn new_key_hint_omits_an_unknown_server() {
+        let mut app = App::for_tests(None);
+        scene_created(&mut app);
+        let mut rt = rune::Runtime::new(app, view, (436.0, 560.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("settings-mcp-copy").is_none());
+        assert!(rt.elements().iter().any(|e| e.text.as_deref().is_some_and(|s| s.ends_with("Authorization: Bearer <key>."))));
+    }
+
     #[test]
     fn copying_the_mcp_url_leaves_the_new_key_alone() {
-        fn view(app: &App, _: &mut rune::Cx<App>) -> El {
-            let t = app.theme();
-            settings(app, &t).rows.into_iter().fold(col().w_full(), |column, row| column.child(row(false)))
-        }
         let mut app = App::for_tests(Some(crate::api::Client::new("https://music.example.com/", None)));
         scene_created(&mut app);
         let mut rt = rune::Runtime::new(app, view, (436.0, 560.0), rune::Env::new(true, 1.0));
         let clipboard = rune::clipboard::memory();
         rt.use_clipboard(&clipboard);
         rt.frame(0.0);
+        assert!(rt.elements().iter().any(|e| e.text.as_deref().is_some_and(|s| s.ends_with("Bearer <key> to https://music.example.com/api."))));
         let (x, y) = rt.find("settings-mcp-copy").unwrap();
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
