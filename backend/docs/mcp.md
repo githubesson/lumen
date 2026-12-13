@@ -20,7 +20,9 @@ If the proxy connects over loopback, list the exact public Host in
 
 The server replies to POST with JSON and has no standalone event stream. A
 browser GET won't open a setup page. Clients must support a bearer key
-or custom headers. There is no OAuth sign-in flow.
+or custom headers. There is no OAuth sign-in flow. Send one tool call per
+request. Use a desktop or server-side client, since Lumen refuses
+cross-origin requests from web pages.
 
 ## Tools
 
@@ -36,6 +38,7 @@ or custom headers. There is no OAuth sign-in flow.
 | `get_lyrics` | Takes `title`, `artist` and optionally `album` and `duration_ms`. Returns the provider and its lyrics, including synced text when available. |
 | `get_file` | Takes `track_id` and returns an authenticated download path. Local files also support byte reads. |
 | `upload_file` | Imports audio into your personal library and returns a track ID. |
+| `cancel_upload` | Discards an unfinished transfer by `upload_id` using the key that started it. Imported tracks stay in the library. |
 
 Use the `id` of a track from search or the `track_id` of a playlist row,
 including a `local:` or `tidal:` prefix when present. Only owners and
@@ -47,23 +50,35 @@ playlist entry leaves the library file intact.
 
 For local audio, call `get_file` with `max_bytes` between 1 and 524288.
 Decode each `data_base64` separately. Repeat with `offset` set to the
-returned `next_offset` until `complete` is true. Omit `max_bytes` to get
-metadata without reading audio into the conversation.
+returned `next_offset` until `complete` is true. Pass the original
+`file_version` on each subsequent read so Lumen can reject the request
+if the playback file changes. Omit `max_bytes` to get metadata without
+reading audio into the conversation.
 
 For whole files, resolve `download_path` on the same Lumen server and send
 the same bearer header in a GET request. This uses the app's tagged
 download and also works for TIDAL tracks when configured. For the original
-local bytes, use `stream_path` with optional HTTP Range headers.
+local bytes, use `stream_path` with optional HTTP Range headers. The
+`file_size` and `file_version` describe these original bytes. Tagging can
+change the download size.
 
 For uploads, send `filename` and `data_base64`. Each call accepts up to
 512 KiB of decoded audio. For larger files, include `total_bytes` from the
-first call. Repeat the filename and total size, set `upload_id` to the
-returned ID and `offset` to the returned `next_offset`. Encode each chunk
-independently. The last call returns `complete: true` and `track_id`. Files
-are limited to 512 MiB and the account's normal upload quota.
+first call. Use a new UUID as `upload_id` to make the first chunk retryable,
+or omit it to let Lumen generate one. On subsequent calls, repeat the
+filename, total size and returned `upload_id`, and set `offset` to the
+returned `next_offset`. Encode each chunk independently. The last call
+returns `complete: true` and `track_id`. Files are limited to 512 MiB and
+the account's normal upload quota.
+
+If a response is lost, resend the last chunk with the same ID, offset
+and bytes. Lumen recognizes an exact retry and keeps the last 128
+successful multi-call upload results for up to ten minutes. Use
+`cancel_upload` to free an unfinished transfer's slot immediately.
 
 Use the same API key and backend instance throughout a transfer. Incomplete
-uploads expire after ten idle minutes or on restart. The server allows two
-pending uploads per user and eight overall. If a transfer expires, start
-again from byte zero. Clients with direct file access can also use the
+uploads expire after ten idle minutes, one hour total or a restart.
+The server allows two pending uploads per user and eight overall. If a
+transfer expires, start again from byte zero. Clients with direct file
+access can also use the
 [API's multipart upload](api-keys.md#routes) to avoid base64 overhead.

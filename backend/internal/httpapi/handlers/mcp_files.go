@@ -3,6 +3,7 @@ package handlers
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -26,6 +27,7 @@ import (
 const mcpChunkBytes = 512 << 10
 
 type mcpFile struct {
+	Version  string `json:"file_version,omitempty" jsonschema:"Pass the file_version from the first read to detect a changed file."`
 	TrackID  string `json:"track_id" jsonschema:"Track ID from search or get_playlist."`
 	Offset   int64  `json:"offset,omitempty" jsonschema:"First byte to read, starting at zero."`
 	MaxBytes int64  `json:"max_bytes,omitempty" jsonschema:"Up to 524288 bytes. Omit for metadata only."`
@@ -55,10 +57,15 @@ func (h *MCP) getFile(ctx context.Context, c *mcpCaller, in mcpFile) (any, error
 	if err != nil || !info.Mode().IsRegular() {
 		return nil, errors.New("audio file unavailable")
 	}
+	// A linked song can switch playback files between chunk requests.
+	version := fmt.Sprintf("%x", sha256.Sum256(fmt.Appendf(nil, "%s:%d:%d", t.FilePath, info.Size(), info.ModTime().UnixNano())))
+	if in.Version != "" && in.Version != version {
+		return nil, errors.New("audio file changed, restart from offset zero")
+	}
 	path := "/api/tracks/" + ref.LocalID.String() + "/stream"
 	out := map[string]any{
 		"filename": filepath.Base(t.FilePath), "content_type": audioContentType(t.Format, t.FilePath),
-		"file_size": info.Size(), "download_path": path + "?download=1", "stream_path": path,
+		"file_size": info.Size(), "file_version": version, "download_path": path + "?download=1", "stream_path": path,
 	}
 	if in.MaxBytes == 0 {
 		return out, nil
@@ -92,7 +99,7 @@ type mcpUpload struct {
 	Filename string `json:"filename" jsonschema:"Audio filename with extension, without directories."`
 	Data     string `json:"data_base64" jsonschema:"One independently base64-encoded chunk, up to 524288 decoded bytes."`
 	Total    int64  `json:"total_bytes,omitempty" jsonschema:"Full file size in bytes, required for multi-call uploads. Maximum 512 MiB."`
-	ID       string `json:"upload_id,omitempty" jsonschema:"Omit on the first call. Use the returned upload_id thereafter."`
+	ID       string `json:"upload_id,omitempty" jsonschema:"For multi-call uploads, supply a fresh UUID on the first call to make it retryable or omit to generate one. Reuse it for all chunks."`
 	Offset   int64  `json:"offset,omitempty" jsonschema:"Zero on the first call. Use the returned next_offset thereafter."`
 }
 
@@ -108,10 +115,17 @@ func (h *MCP) uploadFile(ctx context.Context, c *mcpCaller, in mcpUpload) (any, 
 	if in.Total == 0 && in.ID == "" {
 		in.Total = size
 	}
-	if in.Total <= 0 || in.Total > maxUploadFileBytes || in.Offset < 0 || in.Offset > in.Total-size || (in.ID == "") != (in.Offset == 0) {
+	if in.Total <= 0 || in.Total > maxUploadFileBytes || in.Offset < 0 || in.Offset > in.Total-size || (in.ID == "" && in.Offset != 0) || (in.ID != "" && in.Total == size) {
 		return nil, errors.New("invalid offset or total_bytes, maximum file size is 512 MiB")
 	}
-	if in.ID == "" {
+	if in.ID != "" {
+		id, err := uuid.Parse(in.ID)
+		if err != nil || id == uuid.Nil {
+			return nil, errors.New("upload_id must be a UUID")
+		}
+		in.ID = id.String()
+	}
+	if in.Offset == 0 {
 		if ok, retry := h.AllowUpload(c.request); !ok {
 			return nil, fmt.Errorf("upload rate limit reached, retry in %d seconds", retry)
 		}
@@ -119,16 +133,20 @@ func (h *MCP) uploadFile(ctx context.Context, c *mcpCaller, in mcpUpload) (any, 
 			return nil, errors.New("storage quota exceeded")
 		}
 	}
+	var completed *mcpUploadResult
 	var reader io.Reader = bytes.NewReader(data)
 	if in.Total != size {
-		part, err := h.uploads.append(c, in, data)
+		part, receipt, err := h.uploads.append(c, in, data)
 		if err != nil {
 			return nil, err
+		}
+		if receipt != nil {
+			return receipt, nil
 		}
 		if in.Offset+size < in.Total {
 			return map[string]any{"complete": false, "upload_id": part.id, "next_offset": in.Offset + size}, nil
 		}
-		defer h.uploads.discard(part)
+		defer func() { h.uploads.finish(part, completed) }()
 		reader = io.NewSectionReader(part.file, 0, in.Total)
 	}
 	file := uploadFile{in.Filename, in.Total, func() (io.ReadCloser, error) { return io.NopCloser(reader), nil }}
@@ -143,30 +161,89 @@ func (h *MCP) uploadFile(ctx context.Context, c *mcpCaller, in mcpUpload) (any, 
 	if result.Error != "" || result.Skipped || result.TrackID == "" {
 		return nil, errors.New("could not import this audio file")
 	}
-	return map[string]any{"complete": true, "track_id": result.TrackID, "inserted": result.Inserted, "dedup": result.Dedup}, nil
+	completed = &mcpUploadResult{Complete: true, TrackID: result.TrackID, Inserted: result.Inserted, Dedup: result.Dedup}
+	return completed, nil
 }
 
-// Incomplete files stay outside every watched music directory. Keep a slot
-// occupied through ingest, so parallel final chunks cannot bypass the cap.
+type mcpUploadResult struct {
+	Complete bool   `json:"complete"`
+	TrackID  string `json:"track_id"`
+	Inserted bool   `json:"inserted"`
+	Dedup    bool   `json:"dedup"`
+}
+
+type mcpCancel struct {
+	ID string `json:"upload_id"`
+}
+
+func (h *MCP) cancelUpload(_ context.Context, c *mcpCaller, in mcpCancel) (any, error) {
+	u := &h.uploads
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	p := u.pending[in.ID]
+	if p == nil || p.key != c.key || p.user != c.user.ID || p.written == p.total {
+		return nil, errors.New("no incomplete upload with this ID")
+	}
+	u.closeLocked(p)
+	return map[string]bool{"cancelled": true}, nil
+}
+
+// Incomplete files stay outside watched music directories. Hold the slot
+// through ingest, so concurrent final chunks cannot bypass the cap.
 type mcpUploads struct {
 	mu      sync.Mutex
 	pending map[string]*mcpPart
+	// A small ring of recent acknowledgements lets a client retry a lost
+	// final reply without re-importing the file or retaining its bytes.
+	recent [128]mcpReceipt
+	next   int
+}
+
+type mcpChunk struct {
+	id, name      string
+	key, user     uuid.UUID
+	total, offset int64
+	digest        [sha256.Size]byte
+}
+
+type mcpReceipt struct {
+	last    mcpChunk
+	result  *mcpUploadResult
+	expires time.Time
 }
 
 type mcpPart struct {
-	id, name       string
-	key, user      uuid.UUID
-	total, written int64
-	file           *os.File
-	timer          *time.Timer
-	cleanupPath    string
+	mcpChunk
+	written     int64
+	deadline    time.Time
+	file        *os.File
+	timer       *time.Timer
+	cleanupPath string
 }
 
-func (u *mcpUploads) append(c *mcpCaller, in mcpUpload, data []byte) (*mcpPart, error) {
+const mcpUploadIdle = 10 * time.Minute
+
+func (u *mcpUploads) append(c *mcpCaller, in mcpUpload, data []byte) (*mcpPart, *mcpUploadResult, error) {
+	chunk := mcpChunk{id: in.ID, name: in.Filename, key: c.key, user: c.user.ID, total: in.Total, offset: in.Offset, digest: sha256.Sum256(data)}
+	if chunk.id == "" {
+		chunk.id = uuid.NewString()
+	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	part := u.pending[in.ID]
-	if in.ID == "" {
+	part := u.pending[chunk.id]
+	if part == nil {
+		for i := range u.recent {
+			r := &u.recent[i]
+			if r.last.id == chunk.id && time.Now().Before(r.expires) {
+				if r.last == chunk {
+					return nil, r.result, nil
+				}
+				return nil, nil, errors.New("upload ID unavailable")
+			}
+		}
+		if in.Offset != 0 {
+			return nil, nil, errors.New("upload unknown or expired, restart at offset zero")
+		}
 		count := 0
 		for _, p := range u.pending {
 			if p.user == c.user.ID {
@@ -174,13 +251,13 @@ func (u *mcpUploads) append(c *mcpCaller, in mcpUpload, data []byte) (*mcpPart, 
 			}
 		}
 		if count >= 2 || len(u.pending) >= 8 {
-			return nil, errors.New("too many pending uploads, finish one or wait for expiry")
+			return nil, nil, errors.New("too many pending uploads, finish one or use cancel_upload")
 		}
 		f, err := os.CreateTemp("", "lumen-mcp-*")
 		if err != nil {
-			return nil, errors.New("cannot stage upload")
+			return nil, nil, errors.New("cannot stage upload")
 		}
-		part = &mcpPart{id: uuid.NewString(), name: in.Filename, key: c.key, user: c.user.ID, total: in.Total, file: f}
+		part = &mcpPart{mcpChunk: chunk, deadline: time.Now().Add(time.Hour), file: f}
 		// On Unix the open file then disappears even on a server crash.
 		if os.Remove(f.Name()) != nil {
 			part.cleanupPath = f.Name()
@@ -189,21 +266,37 @@ func (u *mcpUploads) append(c *mcpCaller, in mcpUpload, data []byte) (*mcpPart, 
 			u.pending = make(map[string]*mcpPart)
 		}
 		u.pending[part.id] = part
-	}
-	if part == nil || part.key != c.key || part.user != c.user.ID || part.total != in.Total || part.name != in.Filename || part.written != in.Offset {
-		return nil, errors.New("unknown upload or mismatched filename, total_bytes or offset")
+	} else {
+		if part.key != c.key || part.user != c.user.ID || part.total != in.Total || part.name != in.Filename {
+			return nil, nil, errors.New("unknown upload or mismatched filename or total_bytes")
+		}
+		if part.written == part.total {
+			return nil, nil, errors.New("import in progress, retry the final chunk later")
+		}
+		if !time.Now().Before(part.deadline) {
+			u.closeLocked(part)
+			return nil, nil, errors.New("upload expired, restart at offset zero")
+		}
+		if part.mcpChunk == chunk {
+			// A lost acknowledgement must not append the same bytes twice.
+			return part, nil, nil
+		}
+		if part.written != in.Offset {
+			return nil, nil, fmt.Errorf("unexpected chunk, next_offset is %d", part.written)
+		}
 	}
 	if _, err := part.file.Write(data); err != nil {
 		u.closeLocked(part)
-		return nil, errors.New("could not stage upload chunk")
+		return nil, nil, errors.New("could not stage upload chunk")
 	}
+	part.offset, part.digest = chunk.offset, chunk.digest
 	part.written += int64(len(data))
 	if part.timer != nil {
 		part.timer.Stop()
 	}
 	if part.written < part.total {
 		at := part.written
-		part.timer = time.AfterFunc(10*time.Minute, func() {
+		part.timer = time.AfterFunc(min(mcpUploadIdle, time.Until(part.deadline)), func() {
 			u.mu.Lock()
 			defer u.mu.Unlock()
 			if u.pending[part.id] == part && part.written == at {
@@ -211,12 +304,16 @@ func (u *mcpUploads) append(c *mcpCaller, in mcpUpload, data []byte) (*mcpPart, 
 			}
 		})
 	}
-	return part, nil
+	return part, nil, nil
 }
 
-func (u *mcpUploads) discard(part *mcpPart) {
+func (u *mcpUploads) finish(part *mcpPart, result *mcpUploadResult) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	if result != nil {
+		u.recent[u.next] = mcpReceipt{part.mcpChunk, result, time.Now().Add(mcpUploadIdle)}
+		u.next = (u.next + 1) % len(u.recent)
+	}
 	u.closeLocked(part)
 }
 
