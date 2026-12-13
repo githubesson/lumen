@@ -11,6 +11,7 @@ mod collaborators;
 mod detail;
 mod edits;
 mod header;
+mod import;
 mod list;
 mod logic;
 mod new;
@@ -32,6 +33,7 @@ use crate::theme::Theme;
 #[derive(Default)]
 pub struct State {
     pub(super) new: new::State,
+    pub(super) import: import::State,
     /// The open playlist (`PlaylistDetailView`, remounted per visit).
     pub(super) detail: Option<detail::Detail>,
     /// Track edits in flight, which outlive the page that made them.
@@ -68,7 +70,8 @@ impl Default for Fields {
 
 /// Only the bounded page cache and any playing queue need the rows after
 /// navigation. Pending edits live separately and finish against their mount.
-pub(super) fn leave_detail(app: &mut App) {
+pub(super) fn leave(app: &mut App) {
+    import::leave(app);
     if app.pages.playlists.detail.take().is_some() {
         crate::ui::track_select::clear(app, detail::TRACKS_LIST);
     }
@@ -79,6 +82,7 @@ pub fn enter(app: &mut App, loc: &Location) {
     match (loc.segment(1), loc.segment(2)) {
         (None, _) => list::enter(app),
         (Some("new"), None) => new::enter(app),
+        (Some("import"), None) => import::enter(app),
         (Some(id), None) => detail::enter(app, id),
         _ => {}
     }
@@ -89,6 +93,7 @@ pub fn view(app: &App, t: &Theme, cx: &mut Cx<App>) -> El {
     match (loc.segment(1), loc.segment(2)) {
         (None, _) => list::view(app, t, cx),
         (Some("new"), None) => new::view(app, t, cx),
+        (Some("import"), None) => import::view(app, t),
         (Some(_), None) => detail::view(app, t, cx),
         _ => super::fallback(app, t),
     }

@@ -453,6 +453,7 @@ fn groups(app: &App) -> Vec<Group> {
             ),
             action("Customize Home", "rearrange reorder move swap hide panels board layout", &i::LAYOUT_DASHBOARD, Act::Go("/?customize".into())),
             action("Upload music", "add import ingest files", &i::UPLOAD, Act::Run(Command::Upload)),
+            action("Import playlist", "link spotify apple music tidal deezer youtube lab86", &i::LIST_MUSIC, Act::Go("/playlists/import".into())),
             action("New playlist", "create playlist", &i::PLUS, Act::Go("/playlists/new".into())),
             action("Sign out", "logout sign out", &i::LOG_OUT, Act::Run(Command::SignOut)),
         ],

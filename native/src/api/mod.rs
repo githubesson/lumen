@@ -34,6 +34,7 @@ pub mod lyrics;
 pub mod media;
 #[cfg(test)]
 mod mock_api_tests;
+pub mod playlist_import;
 pub mod playlists;
 pub mod search;
 pub mod share;

@@ -1,7 +1,7 @@
 //! `Playlists.tsx`: every playlist as a card, at `/playlists`, and the
 //! bookkeeping of `usePlaylists()` (`context/Playlists.tsx`).
 
-use rune::{Cx, El, col, el};
+use rune::{Cx, El, col, el, row};
 
 use crate::app::App;
 use crate::pages::library::cards::grid;
@@ -27,9 +27,15 @@ pub fn view(app: &App, t: &Theme, cx: &mut Cx<App>) -> El {
         .build(t)
         .role("link")
         .on_press(|app: &mut App| app.navigate_to("/playlists/new"));
-    let mut page = col().key("playlists-view").w_full().padding(t.pad()).child(crate::ui::blocks::page_header(t, "Playlists", Some(&count), Some(new)));
+    let import = Btn::new("playlists-import", "Import playlist")
+        .icon(&i::LIST_MUSIC).icon_size(16.0)
+        .build(t)
+        .role("link")
+        .on_press(|app: &mut App| app.navigate_to("/playlists/import"));
+    let actions = row().gap(8.0).flex_wrap().child(import).child(new);
+    let mut page = col().key("playlists-view").w_full().padding(t.pad()).child(crate::ui::blocks::page_header(t, "Playlists", Some(&count), Some(actions)));
     let error = app.playlists.error.as_deref();
-    let empty = el().w_full().mt(28.0).child(empty_state(t, None, "No playlists yet.", Some("Create one to start collecting tracks."), None));
+    let empty = el().w_full().mt(28.0).child(empty_state(t, None, "No playlists yet.", Some("Create a playlist or import one from a link."), None));
     let state = data_state(t, rows, error, None, Some((rows.is_some_and(|r| r.is_empty()), empty)), |list| {
         let width = cx.layout_size("playlists-grid").map_or(960.0, |s| s[0]);
         grid(app, t, "playlists-grid", width, list.len(), |app, t, i, w| {

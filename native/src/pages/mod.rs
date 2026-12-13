@@ -56,7 +56,7 @@ pub fn enter(app: &mut App, loc: &Location) {
     let p = loc.path.as_str();
     // A playlist mounts anew on every visit. Library details can stay
     // mounted across query changes within the same album or artist.
-    playlists::leave_detail(app);
+    playlists::leave(app);
     if p != "/library" {
         library::leave_detail(app);
     }

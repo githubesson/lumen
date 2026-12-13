@@ -531,6 +531,7 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
         scene(a, "/playlists/pl-night-drives");
         crate::pages::playlists::scene(a, "drag");
     }),
+    ("playlist-import", |a| scene(a, "/playlists/import")),
     ("playlist-new", |a| scene(a, "/playlists/new")),
     ("invites", |a| scene(a, "/invites")),
     ("replay", |a| scene(a, "/replay")),

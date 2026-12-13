@@ -49,6 +49,9 @@ fn crumbs(app: &App, loc: &Location) -> Vec<Crumb> {
     if p == "/playlists" {
         return vec![crumb("Playlists", None, true)];
     }
+    if p == "/playlists/import" {
+        return vec![crumb("Playlists", Some("/playlists"), false), crumb("Import", None, true)];
+    }
     if p == "/playlists/new" {
         return vec![crumb("Playlists", Some("/playlists"), false), crumb("New", None, true)];
     }
