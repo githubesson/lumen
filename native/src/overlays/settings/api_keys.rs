@@ -53,7 +53,12 @@ pub fn on_open(app: &mut App) {
 /// The dialog closed: forget the form, the key shown and the list (the next
 /// user on this computer mustn't see the last one's key names).
 pub fn on_close(app: &mut App) {
-    app.overlays.settings.api_keys = State::default();
+    // Keep the timer generations so an earlier copy cannot clear a new
+    // confirmation when Settings is reopened immediately.
+    let s = &mut app.overlays.settings.api_keys;
+    s.copied.clear();
+    s.url_copied.clear();
+    *s = State { copied: s.copied, url_copied: s.url_copied, ..State::default() };
 }
 
 fn is_expired(key: &ApiKey, now: i64) -> bool {
@@ -181,7 +186,7 @@ fn api_url(app: &App) -> Option<String> {
 fn mcp_row(app: &App, t: &Theme, address: String, last: bool) -> El {
     let copied = app.overlays.settings.api_keys.url_copied.on();
     let edit = TextEdit::new(address.clone());
-    let field = text_field(t, "settings-mcp-url", &edit, mono(12.0, 400.0), "").label("MCP server URL").min_w(0.0);
+    let field = super::rows::settings_input(t, "settings-mcp-url", &edit, "", "MCP server URL", None);
     let copy_btn = Btn::new("settings-mcp-copy", if copied { "Copied" } else { "Copy URL" })
         .small()
         .icon(if copied { &i::CHECK } else { &i::CLIPBOARD })
@@ -190,12 +195,7 @@ fn mcp_row(app: &App, t: &Theme, address: String, last: bool) -> El {
             tx.copy(address.clone());
             crate::ui::flash::flash(app, |app| &mut app.overlays.settings.api_keys.url_copied, 2000);
         });
-    let below = row()
-        .w_full()
-        .gap(8.0)
-        .items_center()
-        .child(el().grow(1.0).min_w(0.0).child(input_box(t, "settings-mcp-url", false, field).min_w(0.0)))
-        .child(copy_btn);
+    let below = row().w_full().gap(8.0).items_center().child(el().grow(1.0).min_w(0.0).child(field)).child(copy_btn);
     let desc = "Choose Streamable HTTP in your MCP client and use a Lumen API key as the bearer token.";
     setting_row(t, "MCP server", Some(Desc::Text(desc.into())), None, Some(below), None, last)
 }
@@ -369,7 +369,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mcp_uses_the_connected_origin_and_never_copies_credentials() {
+    fn mcp_uses_the_connected_origin_and_hides_addresses_with_credentials() {
         let mut app = App::for_tests(None);
         app.config.backend_url = Some("https://user:pass@music.example.com".into());
         assert_eq!(api_url(&app), None);
@@ -401,6 +401,18 @@ mod tests {
         let state = &rt.state.overlays.settings.api_keys;
         assert!(state.url_copied.on());
         assert!(!state.copied.on());
+        let earlier = state.url_copied;
+        rt.update(|app, _| on_close(app));
+        assert!(rt.state.overlays.settings.api_keys.created.is_none());
+        assert!(!rt.state.overlays.settings.api_keys.url_copied.on());
+        rt.frame(0.02);
+        let (x, y) = rt.find("settings-mcp-copy").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.02);
+        let current = rt.state.overlays.settings.api_keys.url_copied;
+        assert!(current.on());
+        assert_ne!(earlier, current, "a timer from the previous dialog could dismiss this confirmation");
     }
 
     fn key(expires_at: Option<&str>, last_used_at: Option<&str>) -> ApiKey {
