@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"slices"
@@ -16,6 +17,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/githubesson/lumen/internal/dbtext"
 	"github.com/githubesson/lumen/internal/httpapi/middleware"
 	"github.com/githubesson/lumen/internal/library"
 	"github.com/githubesson/lumen/internal/models"
@@ -124,13 +126,16 @@ func mcpStoreError(err error) error {
 		return errors.New("not found or not visible to you")
 	case errors.Is(err, errBadTrackRef), errors.Is(err, tidal.ErrInvalidID):
 		return errors.New("invalid track ID")
-	case errors.Is(err, errTIDALLookup), errors.Is(err, tidal.ErrNotConfigured):
+	case errors.Is(err, tidal.ErrNotConfigured):
+		return errors.New("TIDAL is not configured")
+	case errors.Is(err, errTIDALLookup):
 		return errors.New("TIDAL track unavailable")
 	case errors.Is(err, context.DeadlineExceeded):
 		return context.DeadlineExceeded
 	case errors.Is(err, context.Canceled):
 		return context.Canceled
 	default:
+		slog.Error("MCP store operation failed", "err", err)
 		return errors.New("internal error")
 	}
 }
@@ -145,6 +150,9 @@ type mcpSearch struct {
 
 func (h *MCP) search(ctx context.Context, c *mcpCaller, in mcpSearch) (any, error) {
 	query := strings.TrimSpace(in.Query)
+	if !dbtext.Valid(query) {
+		return nil, errors.New("search query must be valid text without NUL characters")
+	}
 	if query == "" || len(query) > 1024 || in.Offset < 0 || in.Offset > 1_000_000 || in.Limit < 0 || in.Limit > 50 {
 		return nil, errors.New("provide a search query up to 1024 bytes, limit 1–50 and offset 0–1000000")
 	}

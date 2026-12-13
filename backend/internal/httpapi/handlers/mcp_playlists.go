@@ -93,6 +93,9 @@ type mcpCreate struct {
 
 func (h *MCP) createPlaylist(ctx context.Context, c *mcpCaller, in mcpCreate) (any, error) {
 	name := strings.TrimSpace(in.Name)
+	if !dbtext.Valid(name) || !dbtext.Valid(in.Description) {
+		return nil, errors.New("playlist name and description must be valid text without NUL characters")
+	}
 	if name == "" || len(name) > maxJSONStringBytes || len(in.Description) > maxJSONStringBytes {
 		return nil, errors.New("provide a name and optional description up to 64 KiB each")
 	}
@@ -127,6 +130,16 @@ type mcpTracks struct {
 	TrackIDs   []string `json:"track_ids" jsonschema:"For additions use search or get_playlist. For reordering use the exact track IDs from all pages of get_playlist, preserving duplicates."`
 }
 
+// Parse before resolving saved copies. An escaped NUL in a TIDAL ID must
+// never be carried through to the entry's original remote ID.
+func playlistRef(raw string) (trackref.Ref, error) {
+	ref, err := trackref.Parse(raw)
+	if err != nil || !dbtext.Valid(ref.ID) {
+		return trackref.Ref{}, mcpStoreError(errBadTrackRef)
+	}
+	return ref, nil
+}
+
 func (h *MCP) addTracks(ctx context.Context, c *mcpCaller, in mcpTracks) (any, error) {
 	if len(in.TrackIDs) == 0 || len(in.TrackIDs) > maxPlaylistTrackAddBatch {
 		return nil, errors.New("provide 1–1000 track IDs")
@@ -134,6 +147,11 @@ func (h *MCP) addTracks(ctx context.Context, c *mcpCaller, in mcpTracks) (any, e
 	id, err := h.editablePlaylist(ctx, c, in.PlaylistID)
 	if err != nil {
 		return nil, err
+	}
+	for _, raw := range in.TrackIDs {
+		if _, err := playlistRef(raw); err != nil {
+			return nil, err
+		}
 	}
 	p := h.Playlists
 	rows, err := resolveTrackEntries(ctx, p.Library, p.TIDAL, c.user.ID, in.TrackIDs, true)
@@ -160,9 +178,9 @@ func (h *MCP) removeTrack(ctx context.Context, c *mcpCaller, in mcpRemove) (any,
 	if err != nil {
 		return nil, err
 	}
-	ref, err := trackref.Parse(in.TrackID)
-	if err != nil || !dbtext.Valid(ref.ID) {
-		return nil, mcpStoreError(errBadTrackRef)
+	ref, err := playlistRef(in.TrackID)
+	if err != nil {
+		return nil, err
 	}
 	store := h.Playlists.Store
 	ids, err := store.EntryIDs(ctx, id, c.user.ID, []trackref.Ref{ref})
@@ -185,9 +203,9 @@ func (h *MCP) reorder(ctx context.Context, c *mcpCaller, in mcpTracks) (any, err
 	}
 	refs := make([]trackref.Ref, len(in.TrackIDs))
 	for i, raw := range in.TrackIDs {
-		refs[i], err = trackref.Parse(raw)
-		if err != nil || !dbtext.Valid(refs[i].ID) {
-			return nil, mcpStoreError(errBadTrackRef)
+		refs[i], err = playlistRef(raw)
+		if err != nil {
+			return nil, err
 		}
 	}
 	store := h.Playlists.Store
