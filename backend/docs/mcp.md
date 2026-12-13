@@ -72,9 +72,13 @@ returns `complete: true` and `track_id`. Files are limited to 512 MiB and
 the account's normal upload quota.
 
 If a response is lost, resend the last chunk with the same ID, offset
-and bytes. Lumen recognizes an exact retry and keeps the last 128
-successful multi-call upload results for up to ten minutes. Use
-`cancel_upload` to free an unfinished transfer's slot immediately.
+and bytes. This also works for a single call if you supply a UUID.
+Lumen keeps the last 128 successful results with upload IDs for up to
+ten minutes. If an import is interrupted, retry the same final chunk
+to import the staged audio again. Starting an upload or retrying a failed
+import counts against the upload rate limit. Repeating an acknowledged
+chunk refreshes the idle timer without consuming another upload.
+Use `cancel_upload` to free an unfinished transfer's slot immediately.
 
 Use the same API key and backend instance throughout a transfer. Incomplete
 uploads expire after ten idle minutes, one hour total or a restart.

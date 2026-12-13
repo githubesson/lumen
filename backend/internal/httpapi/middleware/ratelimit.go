@@ -13,7 +13,8 @@ type rateLimitBucket struct {
 	reset time.Time
 }
 
-type ipRateLimiter struct {
+// IPRateLimiter shares a fixed-window limit between requests from one address.
+type IPRateLimiter struct {
 	mu          sync.Mutex
 	limit       int
 	window      time.Duration
@@ -30,8 +31,8 @@ func RateLimitByIP(limit int, window time.Duration) func(http.Handler) http.Hand
 }
 
 // NewIPRateLimiter lets an API route and its MCP tool share one budget.
-func NewIPRateLimiter(limit int, window time.Duration) *ipRateLimiter {
-	return &ipRateLimiter{
+func NewIPRateLimiter(limit int, window time.Duration) *IPRateLimiter {
+	return &IPRateLimiter{
 		limit:   limit,
 		window:  window,
 		buckets: map[string]rateLimitBucket{},
@@ -43,7 +44,7 @@ func NewIPRateLimiter(limit int, window time.Duration) *ipRateLimiter {
 // /64s of its allocation. The login route uses it: each address it admits
 // can add keys to the login lockout tables, which refuse new keys when full.
 func RateLimitByNetwork(limit int, window time.Duration) func(http.Handler) http.Handler {
-	rl := &ipRateLimiter{
+	rl := &IPRateLimiter{
 		limit:   limit,
 		window:  window,
 		buckets: map[string]rateLimitBucket{},
@@ -52,7 +53,7 @@ func RateLimitByNetwork(limit int, window time.Duration) func(http.Handler) http
 	return rl.Middleware
 }
 
-func (rl *ipRateLimiter) Middleware(next http.Handler) http.Handler {
+func (rl *IPRateLimiter) Middleware(next http.Handler) http.Handler {
 	if rl.limit <= 0 || rl.window <= 0 {
 		return next
 	}
@@ -68,7 +69,7 @@ func (rl *ipRateLimiter) Middleware(next http.Handler) http.Handler {
 }
 
 // Allow charges one request and returns the retry delay in seconds if refused.
-func (rl *ipRateLimiter) Allow(r *http.Request) (bool, int) {
+func (rl *IPRateLimiter) Allow(r *http.Request) (bool, int) {
 	if rl.key != nil {
 		return rl.allow(rl.key(r))
 	}
@@ -80,7 +81,7 @@ func (rl *ipRateLimiter) Allow(r *http.Request) (bool, int) {
 // inside one window; past it, new keys are refused rather than tracked.
 const maxRateLimitBuckets = 100_000
 
-func (rl *ipRateLimiter) allow(key string) (bool, int) {
+func (rl *IPRateLimiter) allow(key string) (bool, int) {
 	now := time.Now()
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
@@ -103,7 +104,7 @@ func (rl *ipRateLimiter) allow(key string) (bool, int) {
 	return true, 0
 }
 
-func (rl *ipRateLimiter) cleanupLocked(now time.Time) {
+func (rl *IPRateLimiter) cleanupLocked(now time.Time) {
 	if !now.After(rl.nextCleanup) {
 		return
 	}
@@ -119,11 +120,11 @@ func (rl *ipRateLimiter) cleanupLocked(now time.Time) {
 // once limit failures land inside one window. Unlike RateLimitByIP it is not
 // bypassed by rotating source addresses.
 type FailureLimiter struct {
-	rl *ipRateLimiter
+	rl *IPRateLimiter
 }
 
 func NewFailureLimiter(limit int, window time.Duration) *FailureLimiter {
-	return &FailureLimiter{rl: &ipRateLimiter{
+	return &FailureLimiter{rl: &IPRateLimiter{
 		limit:   limit,
 		window:  window,
 		buckets: map[string]rateLimitBucket{},
