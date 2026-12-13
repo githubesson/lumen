@@ -290,9 +290,14 @@ export default function ApiKeysSetting({ session }: Props) {
                   </Button>
                 </div>
                 <p className="settings-row-desc">
-                  Copy it now: Lumen won't show it again. Send it as{" "}
-                  <span className="font-mono">Authorization: Bearer &lt;key&gt;</span> to{" "}
-                  <span className="font-mono">{server}/api</span>.
+                  Copy it now. Lumen won't show it again. Send it as{" "}
+                  <span className="font-mono">Authorization: Bearer &lt;key&gt;</span>
+                  {server && (
+                    <>
+                      {" "}to <span className="font-mono">{server}/api</span>
+                    </>
+                  )}
+                  .
                 </p>
               </div>
             )}
