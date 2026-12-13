@@ -139,6 +139,11 @@ func NewClient(cfg Config) *Client {
 	}
 }
 
+// Configured reports whether the proxy URL is set without probing the service.
+func (c *Client) Configured() bool {
+	return c != nil && c.cfg.HifiAPIURL != ""
+}
+
 func (c *Client) Status(ctx context.Context) (Status, error) {
 	status := Status{
 		Connected:   false,
@@ -146,7 +151,7 @@ func (c *Client) Status(ctx context.Context) (Status, error) {
 		CountryCode: c.cfg.CountryCode,
 		Quality:     c.cfg.Quality,
 	}
-	if strings.TrimSpace(c.cfg.HifiAPIURL) == "" {
+	if !c.Configured() {
 		status.Error = ErrNotConfigured.Error()
 		return status, nil
 	}
