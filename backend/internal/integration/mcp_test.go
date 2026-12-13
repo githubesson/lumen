@@ -247,6 +247,18 @@ func TestMCP(t *testing.T) {
 		call(second, "upload_file", in, true)
 		call(a, "cancel_upload", args{"upload_id": in["upload_id"]}, true)
 		call(a, "upload_file", args{"filename": "More.wav", "data_base64": encoded(data[:100000])}, true)
+		// The same client may always supply a UUID, even for one-call uploads.
+		small := filepath.Join(t.TempDir(), "Short.wav")
+		writeWAV(t, small, uuid.NewString(), 1)
+		short, err := os.ReadFile(small)
+		if err != nil {
+			t.Fatal(err)
+		}
+		one := args{"filename": "Short.wav", "data_base64": encoded(short), "upload_id": uuid.NewString()}
+		done := call(b, "upload_file", one, false)
+		if retry := call(b, "upload_file", one, false); retry["track_id"] != done["track_id"] || retry["inserted"] != true {
+			t.Fatal("lost the single-call receipt")
+		}
 		id := complete["track_id"].(string)
 		for _, tc := range []struct {
 			client *mcp.ClientSession

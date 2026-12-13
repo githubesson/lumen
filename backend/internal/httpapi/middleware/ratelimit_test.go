@@ -111,7 +111,7 @@ func TestFailureLimiterReserveIsAtomic(t *testing.T) {
 }
 
 func TestRateLimiterRefusesNewKeysWhenFull(t *testing.T) {
-	rl := &ipRateLimiter{limit: 1, window: time.Minute, buckets: map[string]rateLimitBucket{}}
+	rl := &IPRateLimiter{limit: 1, window: time.Minute, buckets: map[string]rateLimitBucket{}}
 	rl.nextCleanup = time.Now().Add(time.Minute)
 	reset := time.Now().Add(time.Minute)
 	for i := range maxRateLimitBuckets {
