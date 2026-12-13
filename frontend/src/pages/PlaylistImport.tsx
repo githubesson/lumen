@@ -93,7 +93,23 @@ export default function PlaylistImport() {
     return () => { clearTimeout(timer); controller.abort(); };
   }, [job, failures]);
 
-  async function save(name: string, ids: string[]) {
+  useEffect(() => {
+    if (!job?.preview || busy) return;
+    const timer = setInterval(async () => {
+      try {
+        await api.keepPlaylistImportAlive(job.id);
+      } catch (err) {
+        // Retry transient failures next interval. Leave edits visible on expiry.
+        if (err instanceof ApiError && err.status === 404 && active.current === job.id) {
+          clearInterval(timer);
+          setError(errorMessage(err, "Preview expired. Start a new import."));
+        }
+      }
+    }, 5 * 60_000);
+    return () => clearInterval(timer);
+  }, [job, busy]);
+
+  async function save(name: string, ids: string[], positions: number[]) {
     if (busy || !job || !name.trim() || !ids.length) return;
     const run = generation.current;
     setError("");
@@ -102,7 +118,7 @@ export default function PlaylistImport() {
     // should not cancel a save the listener already confirmed.
     active.current = undefined;
     try {
-      const created = await api.savePlaylistImport(job.id, name.trim(), ids);
+      const created = await api.savePlaylistImport(job.id, name.trim(), ids, positions);
       void reload();
       if (run === generation.current) navigate(`/playlists/${created.id}`, { replace: true });
     } catch (err) {
@@ -174,7 +190,7 @@ function Review({ preview, tidal, busy, error, save, back }: {
   tidal: boolean;
   busy: boolean;
   error: string;
-  save: (name: string, ids: string[]) => void;
+  save: (name: string, ids: string[], positions: number[]) => void;
   back: () => void;
 }) {
   const [name, setName] = useState(preview.name);
@@ -183,9 +199,9 @@ function Review({ preview, tidal, busy, error, save, back }: {
   const [editing, setEditing] = useState<number>();
   const [page, setPage] = useState(0);
   const [skippedOnly, setSkippedOnly] = useState(false);
-  const ids = matches.flatMap((m, i) => m && included[i] ? [m.id] : []);
-  const remote = ids.filter((id) => id.startsWith("tidal:")).length;
-  const skipped = matches.length - ids.length;
+  const selected = matches.flatMap((m, i) => m && included[i] ? [{ id: m.id, position: i + 1 }] : []);
+  const remote = selected.filter(({ id }) => id.startsWith("tidal:")).length;
+  const skipped = matches.length - selected.length;
   const indices = preview.rows.flatMap((_, i) => !skippedOnly || !included[i] ? [i] : []);
   const pages = Math.ceil(indices.length / PAGE_SIZE);
   const current = Math.min(page, Math.max(0, pages - 1));
@@ -205,7 +221,7 @@ function Review({ preview, tidal, busy, error, save, back }: {
       </Field>
       {preview.warning && <p className="m-0 text-muted-foreground" role="status">{preview.warning}</p>}
       <div className="flex flex-wrap items-center gap-2">
-        <span className="mr-auto" role="status">{ids.length - remote} in library · {remote} on TIDAL · {skipped} skipped</span>
+        <span className="mr-auto" role="status">{selected.length - remote} in library · {remote} on TIDAL · {skipped} skipped</span>
         <Button size="sm" disabled={busy || (!skipped && !skippedOnly)} onClick={() => {
           setSkippedOnly(!skippedOnly);
           changePage(0);
@@ -213,8 +229,9 @@ function Review({ preview, tidal, busy, error, save, back }: {
       </div>
       {error && <ErrorBanner message={error} />}
       <div className="flex flex-wrap items-center gap-2">
-        <Button variant="primary" disabled={busy || !ids.length || !name.trim()} onClick={() => save(name, ids)}>
-          {busy ? "Importing…" : `Import ${pluralize(ids.length, "track")}`}
+        <Button variant="primary" disabled={busy || !selected.length || !name.trim()}
+          onClick={() => save(name, selected.map((m) => m.id), selected.map((m) => m.position))}>
+          {busy ? "Importing…" : `Import ${pluralize(selected.length, "track")}`}
         </Button>
         <Button variant="ghost" disabled={busy} onClick={back}>Back</Button>
       </div>

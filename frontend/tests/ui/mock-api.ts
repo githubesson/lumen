@@ -302,6 +302,7 @@ export function apiRoutes(signedIn: boolean): [string, RegExp, Handler][] {
         ],
       } } };
     }],
+    ["POST", /^\/api\/playlist-imports\/job\/keep-alive$/, () => noContent],
     ["DELETE", /^\/api\/playlist-imports\/job$/, () => noContent],
     ["POST", /^\/api\/playlist-imports\/job$/, () => ({ status: 201, json: data.playlists[0] })],
     // Playlists

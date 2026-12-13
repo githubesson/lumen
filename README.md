@@ -198,8 +198,9 @@ private playlist in the order shown, including repeats. It copies no audio and
 doesn't sync future changes. Tracks Lab86 omits (for example unavailable items)
 cannot appear in the preview.
 
-Previews stay in the backend process for up to 30 minutes after matching.
-Keep the page open while reviewing. A server restart discards pending previews.
+Previews stay in memory while the review page is open. They expire after
+30 minutes without a check-in. Opening a fourth import can replace an older
+preview or cancel a pending import. A server restart discards pending previews.
 The backend needs outbound HTTPS access to `music.lab86.io`.
 
 ## TIDAL proxy passthrough

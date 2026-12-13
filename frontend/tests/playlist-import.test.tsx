@@ -8,6 +8,7 @@ const api = vi.hoisted(() => ({
   startPlaylistImport: vi.fn(),
   playlistImportStatus: vi.fn(),
   cancelPlaylistImport: vi.fn(),
+  keepPlaylistImportAlive: vi.fn(),
   savePlaylistImport: vi.fn(),
   search: vi.fn(),
 }));
@@ -63,7 +64,7 @@ it("keeps duplicate positions, leaves uncertain tracks out and saves the user's 
   await act(async () => { click("Import 3 tracks"); });
   expect(screen.getByRole("alert").textContent).toContain("Could not save");
   await act(async () => { click("Import 3 tracks"); });
-  expect(api.savePlaylistImport).toHaveBeenCalledWith("job", "Overcast", ["local:one", "tidal:1", "local:one"]);
+  expect(api.savePlaylistImport).toHaveBeenCalledWith("job", "Overcast", ["local:one", "tidal:1", "local:one"], [1, 2, 3]);
   expect(reload).toHaveBeenCalledOnce();
 });
 
@@ -117,7 +118,7 @@ it("respects the TIDAL opt-in during manual search", async () => {
   click("Use track");
   api.savePlaylistImport.mockResolvedValue({ id: "created" });
   await act(async () => { click("Import 3 tracks"); });
-  expect(api.savePlaylistImport).toHaveBeenCalledWith("job", "Original", ["local:one", "local:one", "local:two"]);
+  expect(api.savePlaylistImport).toHaveBeenCalledWith("job", "Original", ["local:one", "local:one", "local:two"], [1, 3, 4]);
 });
 
 it("keeps corrections at their original positions when the last skipped page disappears", async () => {
@@ -139,5 +140,18 @@ it("keeps corrections at their original positions when the last skipped page dis
   expect(screen.getByText("Page 1 of 2")).toBeTruthy();
   api.savePlaylistImport.mockResolvedValue({ id: "created" });
   await act(async () => { click("Import 2 tracks"); });
-  expect(api.savePlaylistImport).toHaveBeenCalledWith("job", "Long playlist", ["local:1", "local:26"]);
+  expect(api.savePlaylistImport).toHaveBeenCalledWith("job", "Long playlist", ["local:1", "local:26"], [1, 26]);
+});
+
+it("renews an open review without reloading the rows and stops when closed", async () => {
+  await preview();
+  click("Include");
+  await act(async () => { await vi.advanceTimersByTimeAsync(35 * 60_000); });
+  expect(api.keepPlaylistImportAlive).toHaveBeenCalledTimes(7);
+  expect(api.keepPlaylistImportAlive).toHaveBeenCalledWith("job");
+  expect(api.playlistImportStatus).toHaveBeenCalledOnce();
+  expect(screen.getByText("2 in library · 1 on TIDAL · 1 skipped")).toBeTruthy();
+  click("Back");
+  await act(async () => { await vi.advanceTimersByTimeAsync(5 * 60_000); });
+  expect(api.keepPlaylistImportAlive).toHaveBeenCalledTimes(7);
 });

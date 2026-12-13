@@ -572,12 +572,14 @@ export const api = {
     }),
   playlistImportStatus: (id: string, options: RequestOptions = {}) =>
     request<PlaylistImportStatus>(`/api/playlist-imports/${pathID(id)}`, options),
+  keepPlaylistImportAlive: (id: string) =>
+    requestVoid(`/api/playlist-imports/${pathID(id)}/keep-alive`, { method: "POST" }),
   cancelPlaylistImport: (id: string) =>
     requestVoid(`/api/playlist-imports/${pathID(id)}`, { method: "DELETE" }),
-  savePlaylistImport: (id: string, name: string, trackIds: string[]) =>
+  savePlaylistImport: (id: string, name: string, trackIds: string[], positions: number[]) =>
     request<Playlist>(
       `/api/playlist-imports/${pathID(id)}`,
-      { method: "POST", body: JSON.stringify({ name, track_ids: trackIds }) },
+      { method: "POST", body: JSON.stringify({ name, track_ids: trackIds, positions }) },
       { timeoutMs: 125_000 },
     ),
   createPlaylist: (input: {
