@@ -190,6 +190,14 @@ Hooks in upstream files:
   retained canvas, and mapping `Partial::draw`'s result into `prepared.present_rect` for Windows
   `Present1`); compositor frames invalidate the canvas.
 
+#### Windows frame pacing across resizes
+
+`src/window/win32/slot.rs` polls the DXGI frame latency handle even on the first frame after
+a swap chain is created or reconfigured. `ResizeBuffers` can preserve the semaphore. Leaving
+its signal unconsumed on each resize lets the next animation submit many frames ahead, and
+wgpu retains the extra D3D12 command allocators when the window goes idle. Only a frame
+already queued on the current generation can make the next frame wait.
+
 #### Return activates a focused element link
 
 Return went to a focused rich-text link, a `focus_highlight` row or a list item, but not to an

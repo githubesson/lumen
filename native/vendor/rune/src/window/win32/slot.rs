@@ -63,38 +63,28 @@ impl Slot {
     /// surface's last successful configure number; `waitable` is the swap chain's object; `wake`
     /// asks the loop for the frame from the thread-pool thread.
     pub(crate) fn take(&mut self, generation: u64, waitable: Option<HANDLE>, wake: impl Fn() + Send + 'static) -> Take {
-        match *self {
-            Slot::Free => Take::Draw,
-            Slot::Waiting { generation: waited, source, .. } => {
-                if waited == generation && waitable.is_some_and(|h| h as usize == source) {
-                    Take::Later
-                } else {
-                    // The swap chain was reconfigured, replaced, or lost since the wait started.
-                    *self = Slot::Free;
-                    Take::Draw
-                }
+        let owed = match *self {
+            Slot::Waiting { generation: waited, source, .. }
+                if waited == generation && waitable.is_some_and(|h| h as usize == source) => return Take::Later,
+            Slot::Owed { generation: presented } => presented == generation,
+            _ => false,
+        };
+        // Unregister a stale wait before taking a signal from the new generation.
+        *self = Slot::Free;
+        let Some(object) = waitable else { return Take::Draw };
+        // Lumen patch: take the initial signal too, including after a resize. DXGI can reuse the swap
+        // chain's semaphore across ResizeBuffers. Skipping a count on every resize lets a
+        // later animation queue that many extra frames and wgpu keeps their command pools.
+        // SAFETY: the swap chain's live object. A zero timeout never blocks the first frame.
+        let ready = unsafe { WaitForSingleObject(object, 0) } == WAIT_OBJECT_0;
+        if ready || !owed { return Take::Draw; }
+        match Wait::register(object, Box::new(wake)) {
+            Some(wait) => {
+                *self = Slot::Waiting { wait, generation, source: object as usize };
+                Take::Later
             }
-            Slot::Owed { generation: owed } => {
-                if owed != generation {
-                    *self = Slot::Free;
-                    return Take::Draw;
-                }
-                let Some(object) = waitable else { *self = Slot::Free; return Take::Draw };
-                // SAFETY: the swap chain's live object; a zero timeout only polls it (and takes its
-                // count when it's signalled).
-                if unsafe { WaitForSingleObject(object, 0) } == WAIT_OBJECT_0 {
-                    *self = Slot::Free;
-                    return Take::Draw;
-                }
-                match Wait::register(object, Box::new(wake)) {
-                    Some(wait) => {
-                        *self = Slot::Waiting { wait, generation, source: object as usize };
-                        Take::Later
-                    }
-                    // No thread-pool wait: draw, and let `acquire` find what it finds.
-                    None => { *self = Slot::Free; Take::Draw }
-                }
-            }
+            // No thread-pool wait: draw, and let `acquire` find what it finds.
+            None => Take::Draw,
         }
     }
 
@@ -165,3 +155,26 @@ unsafe extern "system" fn came(context: *mut c_void, _timed_out: bool) {
 #[cfg(test)]
 #[path = "slot_tests.rs"]
 mod tests;
+
+#[test]
+fn each_resize_consumes_the_frame_latency_signal() {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
+    use windows_sys::Win32::System::Threading::{CreateSemaphoreW, ReleaseSemaphore};
+
+    // SAFETY: an anonymous semaphore, owned here for the lifetime of the slot.
+    let raw = unsafe { CreateSemaphoreW(std::ptr::null(), 1, 64, std::ptr::null()) };
+    assert!(!raw.is_null());
+    let semaphore = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let object = semaphore.as_raw_handle();
+    let mut slot = Slot::default();
+    for generation in 1..=32 {
+        // Exercise both an explicit reset and a generation change between presents.
+        if generation % 2 == 0 { slot.reset(); }
+        assert_eq!(slot.take(generation, Some(object), || {}), Take::Draw);
+        // SAFETY: both calls use the live semaphore above.
+        assert_eq!(unsafe { WaitForSingleObject(object, 0) }, WAIT_TIMEOUT);
+        slot.presented(generation);
+        assert_ne!(unsafe { ReleaseSemaphore(object, 1, std::ptr::null_mut()) }, 0);
+    }
+}
