@@ -139,7 +139,7 @@ func TestMatchSearch(t *testing.T) {
 	search := func(ctx context.Context, catalog catalogFunc) (Preview, int, error) {
 		p := Preview{Rows: make([]Row, len(songs)), Remote: map[string]tidal.Track{}}
 		count := 0
-		err := p.search(ctx, catalog, songs, missing, func(done, total int) { count = done })
+		err := p.search(ctx, catalog, songs, missing, func(done, total int) bool { count = done; return true })
 		return p, count, err
 	}
 	catalog := func(q string) ([]tidal.Track, error) {
@@ -152,6 +152,11 @@ func TestMatchSearch(t *testing.T) {
 			track.Version = "Live"
 		}
 		return []tidal.Track{track}, nil
+	}
+	partial := Preview{Rows: make([]Row, len(songs)), Remote: map[string]tidal.Track{}}
+	if err := partial.search(context.Background(), catalogFunc(catalog), songs, missing, func(done, _ int) bool { return done < 6 }); err != nil ||
+		!strings.Contains(partial.Warning, "connection") || partial.Rows[3].Match == nil || partial.Rows[7].Match != nil {
+		t.Fatalf("interrupted review: %v, %q", err, partial.Warning)
 	}
 	p, n, err := search(context.Background(), catalog)
 	if err != nil || n != len(songs) || p.Warning == "" || p.Rows[1].Match != nil || p.Rows[14].Match == nil {
