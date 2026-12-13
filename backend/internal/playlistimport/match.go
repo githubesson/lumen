@@ -55,8 +55,18 @@ func best(src Song, choices []Match) Row {
 			row.Review = false
 			return row
 		}
-		if title == "" || title != fold(c.Title) || artist == "" || artist != fold(c.Artist) {
+		if title == "" || title != fold(c.Title) || artist == "" {
 			continue
+		}
+		// Different providers can include different featured credits.
+		// Suggest a primary-artist match, but require confirmation.
+		sameCredits := artist == fold(c.Artist)
+		if !sameCredits {
+			primary, _, _ := strings.Cut(src.Artist, ", ")
+			other, _, _ := strings.Cut(c.Artist, ", ")
+			if fold(primary) == "" || fold(primary) != fold(other) {
+				continue
+			}
 		}
 		rank := 1
 		sameAlbum := album != "" && album == fold(c.Album)
@@ -65,7 +75,7 @@ func best(src Song, choices []Match) Row {
 		}
 		delta := src.DurationMS - c.DurationMS
 		known := src.DurationMS > 0 && c.DurationMS > 0
-		if (src.ISRC == "" || c.ISRC == "") && ((known && delta >= -2000 && delta <= 2000) || (!known && sameAlbum)) {
+		if sameCredits && (src.ISRC == "" || c.ISRC == "") && ((known && delta >= -2000 && delta <= 2000) || (!known && sameAlbum)) {
 			rank += 2
 		}
 		if rank > score {
@@ -124,26 +134,27 @@ func Build(ctx context.Context, lib *library.Store, catalog Catalog, viewer uuid
 		}
 	}
 	if len(pending) > 0 {
-		preview.search(ctx, catalog, pending, missing, progress)
+		return preview, preview.search(ctx, catalog, pending, missing, progress)
 	}
 	return preview, ctx.Err()
 }
 
 // One lookup per distinct unresolved song. Bound concurrent searches and
 // stop early on a broken proxy. Partial results remain reviewable.
-func (p *Preview) search(ctx context.Context, catalog Catalog, pending []Song, missing map[Song][]int, progress func(int, int)) {
+func (p *Preview) search(ctx context.Context, catalog Catalog, pending []Song, missing map[Song][]int, progress func(int, int)) error {
 	type result struct {
 		tracks []tidal.Track
 		err    error
 	}
 	failures := 0
+	unconfigured := false
 	done := len(p.Rows)
 	for _, idx := range missing {
 		done -= len(idx)
 	}
 	progress(done, len(p.Rows))
 	const batch = 3
-	for start := 0; start < len(pending) && ctx.Err() == nil && failures < 6; start += batch {
+	for start := 0; start < len(pending) && ctx.Err() == nil && failures < 6 && !unconfigured; start += batch {
 		songs := pending[start:min(start+batch, len(pending))]
 		results := make([]chan result, len(songs))
 		for i, s := range songs {
@@ -162,14 +173,20 @@ func (p *Preview) search(ctx context.Context, catalog Catalog, pending []Song, m
 			res := <-results[i]
 			if res.err != nil {
 				failures++
-				p.Warning = "Some TIDAL searches failed. Check the remaining tracks before importing."
 				if errors.Is(res.err, tidal.ErrNotConfigured) {
 					p.Warning = "TIDAL isn't configured. Only library matches are shown."
-					failures = 6
+					unconfigured = true
+				} else if !unconfigured {
+					p.Warning = "Some TIDAL searches failed. Check the remaining tracks before importing."
 				}
 			} else {
+				failures = 0
 				var choices []Match
 				for _, t := range res.tracks {
+					title, version := strings.ToLower(t.Title), strings.ToLower(t.Version)
+					if version != "" && !strings.HasSuffix(title, " ("+version+")") && !strings.HasSuffix(title, " - "+version) {
+						t.Title += " (" + t.Version + ")"
+					}
 					choices = append(choices, Match{ID: trackref.Remote(trackref.SourceTIDAL, t.ID), Song: Song{Title: t.Title, Artist: strings.Join(t.Artists, ", "), Album: t.AlbumTitle, DurationMS: t.DurationMS, ISRC: ingest.NormalizeISRC(t.ISRC)}})
 				}
 				r := best(s, choices)
@@ -189,4 +206,9 @@ func (p *Preview) search(ctx context.Context, catalog Catalog, pending []Song, m
 			progress(done, len(p.Rows))
 		}
 	}
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		p.Warning = "TIDAL search timed out. Review the remaining tracks before importing."
+		return nil
+	}
+	return ctx.Err()
 }

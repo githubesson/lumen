@@ -111,7 +111,9 @@ func TestPlaylistImport(t *testing.T) {
 	if len(rows) != 4 || rows[0].Match == nil || rows[0].Match.ID != trackref.Local(local) || rows[1].Match == nil || rows[1].Match.ID != "tidal:"+remoteID || rows[1].Review || rows[2].Match == nil || rows[3].Match != nil || calls.Load() != 2 {
 		t.Fatalf("bad preview: %s (%d calls)", raw, calls.Load())
 	}
-	call(me, "POST", path, fmt.Sprintf(`{"name":"Bad","track_ids":["%s"]}`, hidden), 404)
+	if msg := call(me, "POST", path, fmt.Sprintf(`{"name":"Bad","track_ids":["%s"]}`, hidden), 404); !strings.Contains(msg, "Selected track 1") {
+		t.Fatal(msg)
+	}
 	payload := fmt.Sprintf(`{"name":" My mix ","track_ids":["%s","tidal:%s","tidal:%s"]}`, local, remoteID, remoteID)
 	call(them, "POST", path, payload, 404)
 	var saved struct {

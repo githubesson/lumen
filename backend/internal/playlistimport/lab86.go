@@ -122,6 +122,8 @@ func (l Lab86) Read(ctx context.Context, link string) (Playlist, error) {
 	if len(data.Tracks) > MaxTracks {
 		return Playlist{}, ErrTooLarge
 	}
+	// Both counts are the length of the *stored* list after any upstream
+	// omissions (Lab86 lib/share.ts). A mismatch means an incomplete share.
 	if !shared.Success || len(data.Tracks) == 0 || len(data.Tracks) != created.Data.TrackCount || len(data.Tracks) != data.TrackCount {
 		return Playlist{}, ErrProvider
 	}
@@ -156,7 +158,7 @@ func request(ctx context.Context, client *http.Client, method, path string, body
 	defer res.Body.Close()
 	switch res.StatusCode {
 	case http.StatusOK, http.StatusCreated:
-	case http.StatusBadRequest, http.StatusNotFound, http.StatusForbidden:
+	case http.StatusBadRequest, http.StatusNotFound, http.StatusForbidden, http.StatusUnprocessableEntity:
 		return ErrUnavailable
 	default:
 		return ErrProvider
