@@ -188,7 +188,12 @@ type Track struct {
 // DisplayTitle distinguishes editions returned under the same base title.
 func (t Track) DisplayTitle() string {
 	title, version := strings.ToLower(t.Title), strings.ToLower(t.Version)
-	if version == "" || strings.HasSuffix(title, " ("+version+")") || strings.HasSuffix(title, " - "+version) {
+	if version == "" || strings.HasSuffix(title, " - "+version) {
+		return t.Title
+	}
+	// Some titles already end in a longer edition label, such as
+	// "Song (2011 Remaster)" with version "Remaster".
+	if i := strings.LastIndexAny(title, "(["); i >= 0 && strings.Contains(title[i:], version) {
 		return t.Title
 	}
 	return t.Title + " (" + t.Version + ")"
