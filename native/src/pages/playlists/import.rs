@@ -22,6 +22,7 @@ pub struct State {
     error: Option<String>,
     job: Option<String>,
     progress: (usize, usize),
+    failures: u32,
     name: TextEdit,
     preview: Option<Preview>,
     included: Vec<bool>,
@@ -41,6 +42,7 @@ impl Default for State {
             error: None,
             job: None,
             progress: (0, 0),
+            failures: 0,
             name: TextEdit::new(""),
             preview: None,
             included: Vec::new(),
@@ -178,28 +180,45 @@ fn start(app: &mut App) {
     );
 }
 
+fn poll(app: &mut App) {
+    let s = state(app);
+    let Some(id) = s.job.clone() else { return };
+    let visit = s.visit;
+    let delay = Duration::from_millis(750 << s.failures);
+    app.net.after(delay, move |app| {
+        if state(app).visit != visit {
+            return;
+        }
+        let Some(client) = app.client.clone() else { return };
+        app.net.run(
+            move || api::status(&client, &id),
+            move |app, result| {
+                if state(app).visit == visit {
+                    receive(app, result)
+                }
+            },
+        );
+    });
+}
+
+fn retry(app: &mut App) {
+    let s = state(app);
+    if s.failures >= 3 {
+        s.failures = 0;
+        s.error = None;
+        poll(app);
+    }
+}
+
 fn receive(app: &mut App, result: ApiResult<Job>) {
     let s = state(app);
     let error = match result {
         Ok(job) => {
-            s.job = Some(job.id.clone());
+            s.failures = 0;
+            s.job = Some(job.id);
             s.progress = (job.done, job.total);
             if job.state == "working" {
-                let visit = s.visit;
-                app.net.after(Duration::from_millis(750), move |app| {
-                    if state(app).visit != visit {
-                        return;
-                    }
-                    let Some(client) = app.client.clone() else { return };
-                    app.net.run(
-                        move || api::status(&client, &job.id),
-                        move |app, result| {
-                            if state(app).visit == visit {
-                                receive(app, result)
-                            }
-                        },
-                    );
-                });
+                poll(app);
                 return;
             }
             if let Some(preview) = job.preview {
@@ -211,7 +230,19 @@ fn receive(app: &mut App, result: ApiResult<Job>) {
             }
             job.error.unwrap_or_else(|| "Could not load this playlist.".into())
         }
-        Err(e) => error_message(&e, "Could not load this playlist. Try again."),
+        Err(e) if s.job.is_some() && e.status != 404 => {
+            s.failures += 1;
+            if s.failures >= 3 {
+                s.error = Some("Could not check the import. Your preview may still be running.".into());
+            } else {
+                poll(app);
+            }
+            return;
+        }
+        Err(e) => {
+            s.job = None;
+            error_message(&e, "Could not load this playlist. Try again.")
+        }
     };
     reset(app);
     state(app).error = Some(error);
@@ -417,6 +448,32 @@ mod tests {
         assert_eq!(
             server.requests().iter().map(|r| r.method.clone()).collect::<Vec<_>>(),
             ["POST", "DELETE"]
+        );
+    }
+
+    #[test]
+    fn retry_reuses_the_existing_job_and_stops_on_expiry() {
+        let server = MockServer::start(vec![
+            Res::json(r#"{"id":"job","state":"working","done":0,"total":0}"#).status(202),
+            Res::new(504),
+            Res::new(502),
+            Res::new(504),
+            Res::new(404).body("Preview expired."),
+        ]);
+        let mut app = App::for_tests(Some(server.client()));
+        app.navigate_to("/playlists/import");
+        state(&mut app).url = TextEdit::new("https://music.apple.com/gb/playlist/pl.test");
+        start(&mut app);
+        app.settle_sync();
+        assert_eq!(state(&mut app).failures, 3);
+        assert!(state(&mut app).busy);
+        retry(&mut app);
+        app.settle_sync();
+        assert!(state(&mut app).job.is_none());
+        assert!(!state(&mut app).busy);
+        assert_eq!(
+            server.requests().iter().map(|r| r.method.clone()).collect::<Vec<_>>(),
+            ["POST", "GET", "GET", "GET", "GET"]
         );
     }
 

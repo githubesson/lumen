@@ -1,6 +1,6 @@
 use rune::{El, col, el, row, text};
 
-use super::{Find, Match, PAGE_SIZE, Preview, Song, State, edit, reset, save, search, start, state};
+use super::{Find, Match, PAGE_SIZE, Preview, Song, State, edit, reset, retry, save, search, start, state};
 use crate::app::App;
 use crate::format::fmt_duration_ms;
 use crate::pages::playlists::logic::pluralize;
@@ -77,7 +77,9 @@ fn link(t: &Theme, s: &State) -> El {
     if let Some(e) = &s.error {
         form = form.child(error_banner(t, e))
     }
-    let primary = if s.busy {
+    let primary = if s.failures >= 3 {
+        Btn::new("import-retry", "Check again").primary().build(t).on_press(retry)
+    } else if s.busy {
         let (done, total) = s.progress;
         label(
             t,
