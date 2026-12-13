@@ -215,7 +215,7 @@ fn retry(app: &mut App) {
 // Headless scenes drain every timer immediately.
 fn renew_later(app: &App, visit: u64) {
     if !app.net.is_sync() {
-        app.net.after(Duration::from_secs(5 * 60), move |app| renew(app, visit));
+        app.net.after(Duration::from_secs(60), move |app| renew(app, visit));
     }
 }
 
