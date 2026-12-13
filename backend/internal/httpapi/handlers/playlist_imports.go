@@ -35,25 +35,29 @@ type PlaylistImports struct {
 	jobs       map[uuid.UUID]*importJob
 }
 
+const previewTTL = 30 * time.Minute
+
 type importJob struct {
-	owner   uuid.UUID
-	started time.Time
-	cancel  context.CancelFunc
-	status  importStatus
-	saved   *playlists.Playlist
-	saving  bool
+	owner    uuid.UUID
+	lastSeen time.Time
+	expires  time.Time
+	cancel   context.CancelFunc
+	status   importStatus
+	saved    *playlists.Playlist
+	saving   bool
 }
 
-// Called with mu held. A browser reload can orphan a ready preview, so
-// replace the listener's oldest one before rejecting another start. Never
-// evict a running job, a save or another listener's preview.
+// A reload can orphan a job. At the per-listener limit reclaim the
+// least recently used preview, or cancel the least recently polled job
+// if we need a worker. Never displace a save or another listener's job.
+// Called with mu held.
 func (h *PlaylistImports) reserve(owner uuid.UUID) bool {
 	// Bound even the lightweight error and retry records.
 	if len(h.jobs) >= 512 {
 		return false
 	}
 	active, previews, owned := 0, 0, 0
-	var oldest *importJob
+	var ready, working *importJob
 	for _, j := range h.jobs {
 		if j.saved != nil || j.status.State == "failed" {
 			continue
@@ -64,19 +68,29 @@ func (h *PlaylistImports) reserve(owner uuid.UUID) bool {
 		}
 		if j.owner == owner {
 			owned++
-			if j.status.State == "ready" && !j.saving && (oldest == nil || j.started.Before(oldest.started)) {
-				oldest = j
+			if j.saving {
+				continue
+			}
+			if j.status.State == "ready" && (ready == nil || j.lastSeen.Before(ready.lastSeen)) {
+				ready = j
+			}
+			if j.status.State == "working" && (working == nil || j.lastSeen.Before(working.lastSeen)) {
+				working = j
 			}
 		}
 	}
-	if active >= 4 {
+	if owned < 3 && (active >= 4 || previews >= 64) {
 		return false
 	}
-	if owned >= 3 || previews >= 64 {
-		if oldest == nil {
+	if owned >= 3 {
+		if active < 4 && ready != nil {
+			delete(h.jobs, ready.status.ID)
+		} else if working != nil {
+			delete(h.jobs, working.status.ID)
+			working.cancel()
+		} else {
 			return false
 		}
-		delete(h.jobs, oldest.status.ID)
 	}
 	return true
 }
@@ -125,7 +139,7 @@ func (h *PlaylistImports) Start(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(h.background, 10*time.Minute)
 	initial := importStatus{ID: uuid.New(), State: "working"}
-	job := &importJob{owner: u.ID, started: time.Now(), status: initial, cancel: cancel}
+	job := &importJob{owner: u.ID, lastSeen: time.Now(), status: initial, cancel: cancel}
 	h.jobs[initial.ID] = job
 	h.mu.Unlock()
 	h.start(func() {
@@ -150,9 +164,9 @@ func (h *PlaylistImports) Start(w http.ResponseWriter, r *http.Request) {
 		if h.jobs[initial.ID] != job {
 			return
 		}
-		ttl := 30 * time.Minute
+		ttl := previewTTL
 		if err != nil {
-			ttl = time.Minute
+			ttl = 5 * time.Minute
 			job.status.State = "failed"
 			job.status.Error = "Could not match this playlist. Please try again."
 			switch {
@@ -166,6 +180,7 @@ func (h *PlaylistImports) Start(w http.ResponseWriter, r *http.Request) {
 			job.status.Preview = preview
 			job.status.Done, job.status.Total = len(preview.Rows), len(preview.Rows)
 		}
+		job.expires = time.Now().Add(ttl)
 		time.AfterFunc(ttl, func() { h.expire(initial.ID) })
 	})
 	writeJSON(w, http.StatusAccepted, initial)
@@ -174,8 +189,15 @@ func (h *PlaylistImports) Start(w http.ResponseWriter, r *http.Request) {
 func (h *PlaylistImports) expire(id uuid.UUID) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if j := h.jobs[id]; j != nil && j.saving {
-		time.AfterFunc(2*time.Minute, func() { h.expire(id) })
+	j := h.jobs[id]
+	if j == nil {
+		return
+	}
+	if j.saving {
+		j.expires = time.Now().Add(previewTTL)
+	}
+	if remaining := time.Until(j.expires); remaining > 0 {
+		time.AfterFunc(remaining, func() { h.expire(id) })
 		return
 	}
 	delete(h.jobs, id)
@@ -199,7 +221,20 @@ func (h *PlaylistImports) acquire(w http.ResponseWriter, r *http.Request) *impor
 		http.Error(w, "Preview expired. Start a new import.", 404)
 		return nil
 	}
+	j.lastSeen = time.Now()
+	if j.status.State == "ready" {
+		j.expires = j.lastSeen.Add(previewTTL)
+	}
 	return j
+}
+
+// KeepAlive extends the review without retransmitting up to 1,000 matches.
+func (h *PlaylistImports) KeepAlive(w http.ResponseWriter, r *http.Request) {
+	if h.acquire(w, r) == nil {
+		return
+	}
+	h.mu.Unlock()
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (h *PlaylistImports) Status(w http.ResponseWriter, r *http.Request) {
@@ -231,8 +266,9 @@ func (h *PlaylistImports) Cancel(w http.ResponseWriter, r *http.Request) {
 
 func (h *PlaylistImports) Save(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Name string   `json:"name"`
-		IDs  []string `json:"track_ids"`
+		Name      string   `json:"name"`
+		IDs       []string `json:"track_ids"`
+		Positions []int    `json:"positions"`
 	}
 	if !decodeJSON(w, r, &req) {
 		return
@@ -267,6 +303,22 @@ func (h *PlaylistImports) Save(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Too many tracks.", 400)
 		return
 	}
+	if req.Positions != nil {
+		previous := 0
+		for _, position := range req.Positions {
+			if position <= previous || position > len(preview.Rows) {
+				h.mu.Unlock()
+				http.Error(w, "Invalid track positions.", 400)
+				return
+			}
+			previous = position
+		}
+		if len(req.Positions) != len(req.IDs) {
+			h.mu.Unlock()
+			http.Error(w, "Invalid track positions.", 400)
+			return
+		}
+	}
 	j.saving = true
 	h.mu.Unlock()
 	defer func() { h.mu.Lock(); j.saving = false; h.mu.Unlock() }()
@@ -298,11 +350,9 @@ func (h *PlaylistImports) Save(w http.ResponseWriter, r *http.Request) {
 		var missing *missingTrack
 		if errors.As(err, &missing) {
 			label := fmt.Sprintf("Selected track %d", missing.index+1)
-			for i, row := range preview.Rows {
-				if row.Match != nil && row.Match.ID == req.IDs[missing.index] {
-					label = fmt.Sprintf("Track %d (%s)", i+1, row.Match.Title)
-					break
-				}
+			if req.Positions != nil {
+				n := req.Positions[missing.index]
+				label = fmt.Sprintf("Track %d (%s)", n, preview.Rows[n-1].Title)
 			}
 			http.Error(w, label+" is no longer available. Skip or change it and try again.", 404)
 			return
@@ -321,6 +371,7 @@ func (h *PlaylistImports) Save(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.mu.Lock()
+	j.expires = time.Now().Add(previewTTL)
 	j.saved = p
 	j.status = importStatus{ID: j.status.ID, State: "saved"}
 	h.mu.Unlock()

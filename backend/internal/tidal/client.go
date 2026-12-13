@@ -185,6 +185,15 @@ type Track struct {
 	Removed bool
 }
 
+// DisplayTitle distinguishes editions returned under the same base title.
+func (t Track) DisplayTitle() string {
+	title, version := strings.ToLower(t.Title), strings.ToLower(t.Version)
+	if version == "" || strings.HasSuffix(title, " ("+version+")") || strings.HasSuffix(title, " - "+version) {
+		return t.Title
+	}
+	return t.Title + " (" + t.Version + ")"
+}
+
 type Album struct {
 	ID    string
 	Title string

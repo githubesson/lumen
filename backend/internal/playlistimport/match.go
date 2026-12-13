@@ -183,11 +183,7 @@ func (p *Preview) search(ctx context.Context, catalog Catalog, pending []Song, m
 				failures = 0
 				var choices []Match
 				for _, t := range res.tracks {
-					title, version := strings.ToLower(t.Title), strings.ToLower(t.Version)
-					if version != "" && !strings.HasSuffix(title, " ("+version+")") && !strings.HasSuffix(title, " - "+version) {
-						t.Title += " (" + t.Version + ")"
-					}
-					choices = append(choices, Match{ID: trackref.Remote(trackref.SourceTIDAL, t.ID), Song: Song{Title: t.Title, Artist: strings.Join(t.Artists, ", "), Album: t.AlbumTitle, DurationMS: t.DurationMS, ISRC: ingest.NormalizeISRC(t.ISRC)}})
+					choices = append(choices, Match{ID: trackref.Remote(trackref.SourceTIDAL, t.ID), Song: Song{Title: t.DisplayTitle(), Artist: strings.Join(t.Artists, ", "), Album: t.AlbumTitle, DurationMS: t.DurationMS, ISRC: ingest.NormalizeISRC(t.ISRC)}})
 				}
 				r := best(s, choices)
 				if r.Match != nil && (!r.Review || p.Rows[missing[s][0]].Match == nil) {
