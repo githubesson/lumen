@@ -133,6 +133,23 @@ func TestPlaylistImport(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM playlist_tracks WHERE playlist_id=$1 AND ((position=0 AND track_id=$2) OR (position IN (1,2) AND tidal_origin=$3))`, saved.ID, local, remoteID).Scan(&count); err != nil || count != 3 {
 		t.Fatalf("entries: %d %v", count, err)
 	}
+	// A second preview can return less metadata than an existing track.
+	// Neither saving nor a concurrent insert may erase its full details.
+	path = start()
+	if _, err := pool.Exec(ctx, `UPDATE tracks SET year=2022, isrc='USABC2200002' WHERE source='tidal' AND external_id=$1`, remoteID); err != nil {
+		t.Fatal(err)
+	}
+	var second struct{ ID uuid.UUID }
+	if err := json.Unmarshal([]byte(call(me, "POST", path, payload, 201)), &second); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { pool.Exec(context.Background(), "DELETE FROM playlists WHERE id=$1", second.ID) })
+	if err := library.NewStore(pool).InsertRemoteTrack(ctx, library.RemoteTrackInput{Source: "tidal", ExternalID: remoteID, Title: "Partial"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM tracks WHERE source='tidal' AND external_id=$1 AND title='Remote' AND year=2022 AND isrc='USABC2200002'`, remoteID).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("existing track was overwritten: %d %v", count, err)
+	}
 	path = start()
 	call(me, "DELETE", path, "", 204)
 	call(me, "GET", path, "", 404)

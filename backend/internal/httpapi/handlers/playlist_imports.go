@@ -3,7 +3,9 @@ package handlers
 import (
 	"context"
 	"errors"
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -234,14 +236,24 @@ func (h *PlaylistImports) Save(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	// Materialize only selected TIDAL results, never trusting client metadata.
 	// Manually substituted IDs go through the ordinary playlist resolver too.
-	seen := make(map[string]bool)
+	selected := make(map[string]tidal.Track)
 	for _, id := range req.IDs {
-		if t, ok := preview.Remote[id]; ok && !seen[id] {
-			if _, err := storeTIDALTrack(ctx, h.library, t); err != nil {
-				writeStoreError(w, err)
-				return
-			}
-			seen[id] = true
+		if t, ok := preview.Remote[id]; ok {
+			selected[t.ID] = t
+		}
+	}
+	known, err := h.library.TIDALTrackRows(ctx, slices.Collect(maps.Keys(selected)))
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	for id, t := range selected {
+		if _, exists := known[id]; exists {
+			continue
+		}
+		if err := h.library.InsertRemoteTrack(ctx, tidalTrackInput(t)); err != nil {
+			writeStoreError(w, err)
+			return
 		}
 	}
 	rows, err := resolveTrackEntries(ctx, h.library, h.tidal, j.owner, req.IDs, true)

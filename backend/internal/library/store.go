@@ -193,6 +193,17 @@ type RemoteTrackInput struct {
 // The row is not shown in the local library, but it gives playlists, favorites,
 // and play history the same stable FK target that local files already use.
 func (s *Store) UpsertRemoteTrack(ctx context.Context, in RemoteTrackInput) (uuid.UUID, error) {
+	return s.writeRemoteTrack(ctx, in, true)
+}
+
+// InsertRemoteTrack uses search metadata only for new rows. Another request
+// may have populated the full recording during a playlist preview or save.
+func (s *Store) InsertRemoteTrack(ctx context.Context, in RemoteTrackInput) error {
+	_, err := s.writeRemoteTrack(ctx, in, false)
+	return err
+}
+
+func (s *Store) writeRemoteTrack(ctx context.Context, in RemoteTrackInput, update bool) (uuid.UUID, error) {
 	source := strings.ToLower(dbtext.Clean(in.Source))
 	externalID := dbtext.Clean(strings.TrimSpace(in.ExternalID))
 	if source == "" || source == "local" || externalID == "" {
@@ -271,11 +282,16 @@ func (s *Store) UpsertRemoteTrack(ctx context.Context, in RemoteTrackInput) (uui
 			external_meta = EXCLUDED.external_meta,
 			library_visible = FALSE,
 			updated_at = NOW()
+		WHERE $14
 		RETURNING id`,
 		albumID, title, in.TrackNo, in.DiscNo, in.DurationMS, in.Year, dbtext.Clean(in.ISRC),
 		source+":"+externalID, source, sum[:],
-		source, externalID, string(metaJSON),
+		source, externalID, string(metaJSON), update,
 	).Scan(&id)
+	if !update && errors.Is(err, pgx.ErrNoRows) {
+		// Roll back album and artist changes for the losing insert too.
+		return uuid.Nil, nil
+	}
 	if err != nil {
 		return uuid.Nil, err
 	}
