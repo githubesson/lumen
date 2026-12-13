@@ -294,11 +294,10 @@ impl<S: 'static> App<S> {
         self
     }
 
-    /// Runs when a window rests: it has drawn nothing for 10 s (1 s while the system says memory
-    /// is low), or it was hidden, minimised or covered whole. By then its renderer and Rune's
-    /// own caches have given back what they keep for frames to come (`window::rest`); this is
-    /// for the app's caches of what isn't on screen. Return whether state the view reads changed
-    /// (normally false: nothing on screen should).
+    /// Runs when a window has settled for 10 s (1 s under memory pressure), or when hidden,
+    /// minimised or covered whole. Live values can still repaint a settled view. Use this
+    /// callback to release app caches for content outside the current view. Return whether
+    /// state the view reads changed (normally false).
     pub fn on_rest(mut self, f: fn(&mut S, &mut Tx) -> bool) -> Self {
         self.on_rest = Some(f);
         self

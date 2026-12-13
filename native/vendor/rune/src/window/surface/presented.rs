@@ -21,6 +21,8 @@ pub(in crate::window) fn composed<S: 'static>(comp: Option<&dyn Compositor<S>>) 
 /// A compositor's frame lets the window rest but never counts as the same: it may draw
 /// differently from the same instances.
 pub(crate) struct Presented {
+    // Lumen patch: distinguish a repaint of the same view from a new commit.
+    pub(in crate::window) commits: u64,
     instances: Vec<crate::render::Instance>,
     clear: [f32; 4],
     size: (u32, u32),
@@ -61,8 +63,9 @@ impl Presented {
     pub(crate) fn record_core(this: &mut Option<Self>, rt: &RuntimeCore, config: &wgpu::SurfaceConfiguration, composed: bool) {
         let (clear, size, srgb, scale, transparent) = (rt.clear_color(), (config.width, config.height), rt.srgb_blend(), rt.env.scale, rt.transparent);
         let p = this.get_or_insert_with(|| Self {
-            instances: Vec::new(), clear, size, format: config.format, srgb, scale, transparent, composed,
+            commits: rt.commit.commits, instances: Vec::new(), clear, size, format: config.format, srgb, scale, transparent, composed,
         });
+        p.commits = rt.commit.commits;
         if composed { p.instances.clear() } else { p.instances.clone_from(&rt.instances) }
         (p.clear, p.size, p.format, p.srgb, p.scale, p.transparent, p.composed) = (clear, size, config.format, srgb, scale, transparent, composed);
     }

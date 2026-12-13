@@ -417,7 +417,7 @@ fn on_key(app: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
 pub fn view(app: &App, cx: &mut Cx<App>) -> El {
     app.system_dark.set(cx.system_dark());
-    app.images.set_scale(cx.env().scale);
+    app.images.begin_view(cx.env().scale);
     app.widgets.lists.begin_frame();
     let t = app.theme();
     // `App.tsx`'s gating: the shell only for a signed-in route.

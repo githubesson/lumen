@@ -167,6 +167,10 @@ Swap-chain drawables receive a copy of the retained canvas. A private premultipl
 without a corner post-pass can retain pixels in place. Multi-frame headless captures also use
 their persistent render target directly, with the same invalidation rules as windows. Replacing
 the view forces a full redraw even if the dimensions have stayed the same.
+Partial clears upload the colour uniform only when it changes. When the window goes out of
+sight, `src/window/host/lifecycle.rs` releases the canvas, its blit binding and the saved
+geometry before draining the GPU queue. The pipelines survive, and the first frame back
+recreates the target and draws it whole.
 
 `RUNE_PARTIAL=off` draws every frame whole. `verify` compares each partial or reused frame
 with a full render and reports differing pixels. `stats` prints per-second redraw statistics.
@@ -189,6 +193,26 @@ Hooks in upstream files:
   draw through `Partial::draw` (bypassing upstream's Windows `l.native.damage` to avoid a second
   retained canvas, and mapping `Partial::draw`'s result into `prepared.present_rect` for Windows
   `Present1`); compositor frames invalidate the canvas.
+
+#### Resting during playback and minimisation
+
+`src/window/surface/presented.rs` records the view commit of a settled frame. In
+`src/window/host/draw.rs` two settled frames with the same commit count as a repaint.
+`src/window/state/rest.rs` keeps the idle deadline through these repaints, so a live
+playback clock can tick while the renderer and the app release unused artwork and layer
+targets. Motion and new commits start a fresh deadline. Low memory can shorten it.
+
+`src/window/host/events.rs` checks the native minimised state on resize. Windows can
+report a nonzero client area when minimising a frameless window. That event releases
+offscreen resources and suspends drawing until the window returns.
+
+#### Unchanged pointer frames on Windows
+
+In `src/window/host/events.rs` and `src/window/surface/pacing.rs`, pointer motion in a
+resting window can use the same comparison as a quiet timer frame. Input and hover
+handlers still run. If the result matches the last presented frame, the window skips
+acquiring and presenting a drawable. An already requested ordinary paint stays ordinary,
+and pointer motion never arms a timer deadline.
 
 #### Windows frame pacing across resizes
 

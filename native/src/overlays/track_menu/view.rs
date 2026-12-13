@@ -149,13 +149,7 @@ pub fn view(app: &App, t: &Theme, cx: &mut Cx<App>) -> Option<El> {
         panel = panel.child(crate::ui::kit::menu_sep(t)).child(foot);
     }
 
-    Some(
-        el().key("track-menu-layer")
-            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .modal(true, close)
-            .child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).on_press(close).on_secondary_press(|app: &mut App, _, _| close(app)))
-            .child(panel),
-    )
+    Some(crate::ui::kit::context_menu_layer("track-menu-layer", panel, close))
 }
 
 /// `.ctx-item`'s box: hover and keyboard highlight in the accent, the

@@ -331,7 +331,7 @@ impl FrameHost for WindowFrame<'_> {
         #[cfg(not(target_os = "windows"))]
         let only_loops = only_loops && false;
         self.state.only_loops = only_loops;
-        // Only a timer woke the resting window: build the frame first, and take no drawable
+        // A timer or pointer motion woke the resting window: build the frame first, and take no drawable
         // when it draws what's on screen.
         let quiet = l.timer_frame.take_quiet() && !hidden && !live_resize && l.presented.is_some()
             && !self.host.app.compositor_draws_own()
@@ -612,6 +612,9 @@ impl FrameHost for WindowFrame<'_> {
         // link going; without one its timer waits a frame in `wake_deadline`.
         let next_tick = l.next_tick(now).filter(|_| !self.state.hidden);
         let rests = !self.state.hidden && !(self.host.trace.is_some() && self.host.args.frames.is_some());
+        // Lumen patch: a settled view may repaint its live clock every second.
+        // That shouldn't keep caches from a previous screen alive indefinitely.
+        let same_view = l.presented.as_ref().is_some_and(|p| p.commits == self.host.app.rt().commit.commits);
         self.host.idle = Presented::settle_core(
             &mut l.presented,
             self.host.app.rt(),
@@ -621,8 +624,11 @@ impl FrameHost for WindowFrame<'_> {
             rests,
             self.host.app.compositor_draws_own(),
         );
-        // A drawn frame asks for nothing: it only puts the rest off.
-        if !self.state.hidden { let _ = rest::step(&mut self.host.rest, RestEvent::Drew { now, low: rest::low_memory() }); }
+        if !self.state.hidden {
+            let low = rest::low_memory();
+            let event = if self.host.idle && same_view { RestEvent::Repainted { now, low } } else { RestEvent::Drew { now, low } };
+            let _ = rest::step(&mut self.host.rest, event);
+        }
         #[cfg(target_os = "macos")]
         if !self.state.hidden && let Some(latency) = l.native.launch_drawables.settle(self.host.idle, now) {
             l.config.desired_maximum_frame_latency = latency;

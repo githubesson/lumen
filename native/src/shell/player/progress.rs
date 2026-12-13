@@ -31,11 +31,10 @@ pub struct Progress {
     size: [f32; 2],
     /// The value the fill shows now.
     shown: f32,
-    /// The last clock state sent to the live bar. Playback is sampled at the
-    /// player cadence, but the window only needs a new composite once a whole
-    /// displayed second has passed (or a real state/seek change occurred).
+    /// The last track sent to the live bar.
     last_track: Option<String>,
-    last_position: Option<f64>,
+    /// Position at the previous poll, even if it didn't change the display.
+    last_sample: Option<f64>,
     last_duration: Option<f64>,
     last_playing: Option<bool>,
     /// Displayed whole seconds and whether the label has a minus sign.
@@ -54,7 +53,7 @@ impl Default for Progress {
             size: [0.0; 2],
             shown: 0.0,
             last_track: None,
-            last_position: None,
+            last_sample: None,
             last_duration: None,
             last_playing: None,
             labels: [(0, false); 3],
@@ -113,7 +112,9 @@ pub fn publish(app: &mut App, _now: f64, _tx: &mut Tx) -> bool {
     let state_changed = track_changed
         || p.last_duration != app.player.duration
         || p.last_playing != Some(app.player.playing);
-    let position_changed = p.last_position.is_none_or(|last| {
+    // Detect jumps between consecutive samples. Accumulating three normal
+    // 250 ms ticks would look like a seek right before the label changes.
+    let position_changed = p.last_sample.replace(position).is_none_or(|last| {
         (!app.player.playing && (position != last || p.shown != v))
             || position.floor() != last.floor() || (position - last).abs() >= 0.75
     });
@@ -128,7 +129,6 @@ pub fn publish(app: &mut App, _now: f64, _tx: &mut Tx) -> bool {
         if track_changed {
             p.last_track = track.map(str::to_owned);
         }
-        p.last_position = Some(position);
         p.last_duration = app.player.duration;
         p.last_playing = Some(app.player.playing);
     }
@@ -191,6 +191,36 @@ pub fn time_text(t: &Theme, live: &LiveText) -> (El, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normal_quarter_second_samples_move_the_bar_with_the_clock() {
+        let mut app = App::for_tests(None);
+        app.player.playing = true;
+        app.player.duration = Some(100.0);
+        let mut tx = Tx::default();
+        resized(&mut app, 100.0, 4.0);
+        for quarter in 0..=12 {
+            let position = 12.0 + quarter as f64 * 0.25;
+            app.player.position = position;
+            publish(&mut app, position, &mut tx);
+            let progress = &app.ui.player.progress;
+            assert_eq!(progress.shown, (position.floor() / 100.0) as f32);
+            assert_eq!(&*progress.elapsed.get(), fmt_duration_sec(position));
+        }
+    }
+
+    #[test]
+    fn a_seek_or_pause_within_a_second_updates_the_bar_immediately() {
+        let mut app = App::for_tests(None);
+        app.player.duration = Some(100.0);
+        let mut tx = Tx::default();
+        for (playing, position) in [(true, 20.0), (true, 20.9), (true, 20.1), (false, 20.25)] {
+            app.player.playing = playing;
+            app.player.position = position;
+            publish(&mut app, 0.0, &mut tx);
+            assert_eq!(app.ui.player.progress.shown, (position / 100.0) as f32);
+        }
+    }
 
     #[test]
     fn clock_labels_change_independently_and_relayout_only_on_width_changes() {

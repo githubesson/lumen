@@ -1,7 +1,7 @@
 //! Release menus and cancellable, all-or-nothing collection loading.
 use std::collections::HashSet;
 use std::sync::Arc;
-use rune::{Cx, El, col, el, row, text};
+use rune::{Cx, El, col, row, text};
 use crate::{app::App, theme::Theme, api::{Cancel, Client, TrackListItem, PageParams, ListSort}};
 use crate::core::{artist_releases::{ArtistRelease, release_target}, entity_target::{EntityTarget, EntityKind}};
 use crate::ui::{Btn, font, icons as i, kit::{Dialog, error_banner}};
@@ -179,9 +179,7 @@ pub fn view(app: &App, t: &Theme, cx: &mut Cx<App>) -> Option<El> {
                 .on_press(move |app: &mut App| releases(app, vec![shuffle.clone()], true)))
             .child(super::track_menu::list_item(t, "release-open", None, "Open release", false, true)
                 .on_press(move |app: &mut App| { close(app); crate::pages::library::open_album(app, target.clone()); }));
-        return Some(el().key("release-menu-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).modal(true, close)
-            .child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).on_press(close).on_secondary_press(|app: &mut App, _, _| close(app)))
-            .child(panel));
+        return Some(crate::ui::kit::context_menu_layer("release-menu-layer", panel, close));
     }
     let (collection, shuffle) = s.request.as_ref()?;
     let title = match collection {

@@ -567,6 +567,8 @@ impl Host {
             // submission and a wait land those frees now. At an idle rest the device isn't
             // polled: a poll costs the next two frames' submits 4-9 ms each on an Iris Xe.
             if all {
+                // Lumen patch: release the retained canvas before the submission that retires it.
+                if let Some(l) = &mut self.win { l.partial.release(); }
                 gpu.queue.submit(std::iter::empty());
                 rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).ok();
                 renderer.trim_uploads();

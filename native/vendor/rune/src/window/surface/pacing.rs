@@ -138,17 +138,16 @@ pub(crate) fn timer_wants_frame_core(rt: &RuntimeCore, next_frame: Option<Instan
 /// re-check.
 pub(crate) const TIMER_FRAME_STALL: Duration = OCCLUDED_RETRY;
 
-/// The frame a due timer asked a shown window for, until it draws it, and whether only that timer
-/// asked for it. An overdue timer whose frame never comes would otherwise keep turning the loop
+/// Tracks an outstanding timer request and whether the next frame can skip a redundant present.
+/// An overdue timer whose frame never comes would otherwise keep turning the loop
 /// (`new_events` asks again, no frame arrives, and `wake_deadline` returns the past timer), so
 /// after `TIMER_FRAME_STALL` the timer runs covered instead and the next ask starts over.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct TimerFrame {
     /// When a due timer asked for a frame the window hasn't drawn yet.
     owed: Option<Instant>,
-    /// Only a timer asked for it, so the frame may draw what is already on screen instead of
-    /// taking a drawable. A window event, or any wake but the display tick, says otherwise. It
-    /// outlives `drawn`: a draw that returns before its decision leaves the frame for a later one.
+    /// Only a timer or idle pointer motion asked for this frame. Keep the hint through
+    /// `drawn` in case the draw returns before it can compare pixels.
     quiet: bool,
 }
 
@@ -166,14 +165,18 @@ impl TimerFrame {
     /// The frame came, or ran covered in its place: nothing waits for it now.
     pub(crate) fn drawn(&mut self) { self.owed = None; }
 
-    /// Something other than a timer asked for a frame: the one that follows draws in full.
+    // Lumen patch: a move can join a quiet frame or start one while idle.
+    // It never owns a timer, so it must leave the stall deadline alone.
+    pub(crate) fn pointer_moved(&mut self, idle: bool) { self.quiet |= idle; }
+
+    /// An event needs the ordinary draw path.
     pub(crate) fn no_longer_quiet(&mut self) { self.quiet = false; }
 
-    /// Only a timer asked for the frame that is next to draw.
+    /// The next frame may check for unchanged pixels before acquiring a drawable.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn quiet(&self) -> bool { self.quiet }
 
-    /// The frame reaches its draw decision: whether only a timer asked for it.
+    /// The frame reaches its draw decision: whether it may skip an unchanged frame.
     pub(crate) fn take_quiet(&mut self) -> bool { std::mem::take(&mut self.quiet) }
 
     /// Whether the frame asked for is still outstanding after the stall bound.
@@ -190,6 +193,23 @@ impl TimerFrame {
             (due, _) => due,
         }
     }
+}
+
+#[test]
+fn cursor_motion_preserves_paint_requests_and_timer_deadlines() {
+    let mut frame = TimerFrame::default();
+    let now = crate::time::now();
+    frame.pointer_moved(true);
+    frame.pointer_moved(false);
+    assert!(!frame.stalled(now + TIMER_FRAME_STALL));
+    assert!(frame.take_quiet());
+    frame.no_longer_quiet();
+    frame.pointer_moved(false);
+    assert!(!frame.take_quiet());
+    frame.asked_quiet(now);
+    frame.pointer_moved(false);
+    assert!(frame.take_quiet());
+    assert!(frame.stalled(now + TIMER_FRAME_STALL));
 }
 
 /// Why a surface gave no drawable this frame.

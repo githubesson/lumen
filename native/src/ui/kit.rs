@@ -302,6 +302,17 @@ pub fn menu_panel(t: &Theme, key: &str, width: Option<f32>) -> El {
     m
 }
 
+/// The two transparent hit targets cover the window. A fade on their parent
+/// would override the menu's own entrance and composite a window-sized layer
+/// for every animation frame. Only the visible panel should animate.
+pub fn context_menu_layer(key: &str, panel: El, close: fn(&mut App)) -> El {
+    let layer = || el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).transition(rune::Transition::none());
+    layer().key(key)
+        .modal(true, close)
+        .child(layer().on_press(close).on_secondary_press(move |app: &mut App, _, _| close(app)))
+        .child(panel)
+}
+
 /// `.ctx-sep`.
 pub fn menu_sep(t: &Theme) -> El {
     el().h(1.0).mx(-4.0).my(4.0).fill(t.c.border)

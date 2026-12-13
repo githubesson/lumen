@@ -385,12 +385,13 @@ pub(crate) enum Target<'a> {
 }
 
 struct Canvas {
-    view: wgpu::TextureView,
+    view: Option<wgpu::TextureView>,
     persistent: bool,
     format: wgpu::TextureFormat,
     size: (u32, u32),
     clear: wgpu::RenderPipeline,
     clear_color: wgpu::Buffer,
+    uploaded_clear: Option<[u32; 4]>,
     clear_bind: wgpu::BindGroup,
     blit: Option<(wgpu::RenderPipeline, wgpu::BindGroupLayout)>,
     blit_bind: std::cell::OnceCell<wgpu::BindGroup>,
@@ -433,6 +434,18 @@ impl Partial {
         self.key = None;
     }
 
+    /// Out of sight, give back the window-sized texture and the geometry it matched.
+    /// Keep the pipelines so restoring the window needs no shader compilation.
+    pub(crate) fn release(&mut self) {
+        self.invalidate();
+        self.prev = Vec::new();
+        self.prev_analysis = None;
+        if let Some(c) = &mut self.canvas {
+            c.blit_bind.take();
+            c.view = None;
+        }
+    }
+
     /// Draws the frame `renderer` prepared into the canvas, whole or only where it changed, and
     /// copies it to `target` when the target is a drawable.
     /// Returns `Some(change)` when this frame used the canvas, or `None` when the caller should
@@ -452,7 +465,7 @@ impl Partial {
         let persistent = match target { Target::Persistent(view) => Some(view), Target::Drawable(_) => None };
         match self.canvas.as_mut() {
             Some(c) if c.format == format && c.persistent == persistent.is_some() => {
-                if c.size != size || persistent.is_some_and(|view| view != &c.view) {
+                if c.view.is_none() || c.size != size || persistent.is_some_and(|view| Some(view) != c.view.as_ref()) {
                     c.resize(device, size, persistent);
                     self.key = None;
                 }
@@ -485,16 +498,19 @@ impl Partial {
             (c, Some(ca), false)
         };
         if mode() == Mode::Stats { stats(&change, size); }
-        let canvas = self.canvas.as_ref().unwrap();
+        let canvas = self.canvas.as_mut().unwrap();
         match &change {
             Change::Same => {
                 if mode() == Mode::Verify { canvas.verify(device, queue, renderer, encoder, f.clear, &[]); }
             }
-            Change::Whole(_) => renderer.draw(encoder, &canvas.view, f.clear),
+            Change::Whole(_) => renderer.draw(encoder, canvas.view(), f.clear),
             Change::Rects(rects) => {
-                queue.write_buffer(&canvas.clear_color, 0, bytemuck::cast_slice(&f.clear));
+                if canvas.uploaded_clear != Some(key.clear) {
+                    queue.write_buffer(&canvas.clear_color, 0, bytemuck::cast_slice(&f.clear));
+                    canvas.uploaded_clear = Some(key.clear);
+                }
                 let analysis = next_analysis.as_ref().expect("damage is computed from this frame's geometry");
-                renderer.draw_damaged(encoder, &canvas.view, rects, analysis, [size.0, size.1], &mut |pass| {
+                renderer.draw_damaged(encoder, canvas.view(), rects, analysis, [size.0, size.1], &mut |pass| {
                     pass.set_pipeline(&canvas.clear);
                     pass.set_bind_group(0, &canvas.clear_bind, &[]);
                     pass.draw(0..3, 0..1);
@@ -514,6 +530,10 @@ impl Partial {
 }
 
 impl Canvas {
+    fn view(&self) -> &wgpu::TextureView {
+        self.view.as_ref().expect("canvas restored before drawing")
+    }
+
     fn make_texture(device: &wgpu::Device, format: wgpu::TextureFormat, size: (u32, u32)) -> (wgpu::Texture, wgpu::TextureView) {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("partial canvas"),
@@ -530,7 +550,7 @@ impl Canvas {
     }
 
     fn resize(&mut self, device: &wgpu::Device, size: (u32, u32), persistent: Option<&wgpu::TextureView>) {
-        self.view = persistent.cloned().unwrap_or_else(|| Self::make_texture(device, self.format, size).1);
+        self.view = Some(persistent.cloned().unwrap_or_else(|| Self::make_texture(device, self.format, size).1));
         self.blit_bind.take();
         self.size = size;
     }
@@ -596,7 +616,7 @@ impl Canvas {
             clear: pipeline(&clear_layout, "clear"),
             blit: persistent.is_none().then(|| (pipeline(&blit_layout, "blit"), blit_layout)),
             blit_bind: std::cell::OnceCell::new(),
-            persistent: persistent.is_some(), view, format, size, clear_color, clear_bind,
+            persistent: persistent.is_some(), view: Some(view), format, size, clear_color, uploaded_clear: None, clear_bind,
         }
     }
 
@@ -608,13 +628,13 @@ impl Canvas {
             && t.format().remove_srgb_suffix() == self.format.remove_srgb_suffix()
             && (t.width(), t.height()) == self.size {
             let extent = wgpu::Extent3d { width: self.size.0, height: self.size.1, depth_or_array_layers: 1 };
-            encoder.copy_texture_to_texture(self.view.texture().as_image_copy(), t.as_image_copy(), extent);
+            encoder.copy_texture_to_texture(self.view().texture().as_image_copy(), t.as_image_copy(), extent);
             return;
         }
         let (blit, layout) = self.blit.as_ref().expect("only drawables need blits");
         let bind = self.blit_bind.get_or_init(|| device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("partial blit"), layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&self.view) }],
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(self.view()) }],
         }));
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("partial blit"),
@@ -645,7 +665,7 @@ impl Canvas {
             }, wgpu::Extent3d { width: self.size.0, height: self.size.1, depth_or_array_layers: 1 });
             buf
         };
-        let (a, b) = (read(self.view.texture(), encoder), read(&whole_texture, encoder));
+        let (a, b) = (read(self.view().texture(), encoder), read(&whole_texture, encoder));
         // The frame's encoder submits later; read after a submission of this one's work.
         let taken = std::mem::replace(encoder, device.create_command_encoder(&Default::default()));
         renderer.submit(queue, taken);
@@ -760,6 +780,44 @@ mod tests {
 
     fn rect(x: f32, y: f32, w: f32, h: f32) -> Instance {
         Instance { rect: [x, y, w, h], clip: NO_CLIP, fill: [1.0; 4], ..bytemuck::Zeroable::zeroed() }
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn a_released_canvas_restores_whole_before_reusing_pixels() {
+        if mode() == Mode::Off { return; }
+        let gpu = Gpu::headless();
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+        let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
+        let target = Offscreen::new(device, 64, 64);
+        let mut partial = Partial::default();
+        let mut paint = |partial: &mut Partial, x, clear| {
+            let instances = [rect(x, 10.0, 4.0, 4.0)];
+            renderer.prepare_ui(device, queue, &mut text.atlas, &instances, (64, 64));
+            let frame = Frame { instances: &instances, clear, srgb: renderer.srgb_blend(), scale: 1.0,
+                glyph_resets: 0, swap: 0, outside: false, image_dirty: &[] };
+            let mut encoder = device.create_command_encoder(&Default::default());
+            let change = partial.draw(device, queue, &renderer, &mut encoder, Target::Drawable(&target.view),
+                OFFSCREEN_FORMAT, (64, 64), frame).unwrap();
+            target.copy(&mut encoder);
+            renderer.submit(queue, encoder);
+            (change, target.read(device))
+        };
+        let clear = [0.0; 4];
+        assert_eq!(paint(&mut partial, 10.0, clear).0, Change::Whole(Whole::Key));
+        let (change, pixels) = paint(&mut partial, 12.0, clear);
+        assert!(matches!(change, Change::Rects(_)));
+        assert_eq!(paint(&mut partial, 12.0, clear).0, Change::Same);
+        partial.release();
+        let canvas = partial.canvas.as_ref().unwrap();
+        assert!(canvas.view.is_none() && canvas.blit_bind.get().is_none());
+        assert!(partial.prev.capacity() == 0 && partial.prev_analysis.is_none());
+        assert_eq!(paint(&mut partial, 12.0, clear), (Change::Whole(Whole::Key), pixels));
+        let red = [1.0, 0.0, 0.0, 1.0];
+        let full = paint(&mut partial, 10.0, red).1;
+        paint(&mut partial, 14.0, red);
+        assert_eq!(paint(&mut partial, 10.0, red).1, full);
     }
 
     #[test]

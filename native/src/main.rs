@@ -66,6 +66,10 @@ fn main() {
             let started = handle.clone();
             handle.update(move |app, _| desktop::start(app, started));
         })
+        .on_rest(|app, _| {
+            app.images.rest();
+            false
+        })
         .on_close(desktop::on_close)
         .run();
     // `autoInstallOnAppQuit`: a downloaded update installs once the app is gone.

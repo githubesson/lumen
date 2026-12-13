@@ -224,7 +224,13 @@ impl Host {
             _ => {}
         }
         if !matches!(event, WindowEvent::RedrawRequested) && let Some(w) = &mut self.win {
-            w.timer_frame.no_longer_quiet();
+            // Lumen patch: on Windows an idle cursor move can use the timer's
+            // compare-before-acquire path. Never downgrade another pending paint.
+            if cfg!(target_os = "windows") && matches!(event, WindowEvent::CursorMoved { .. } | WindowEvent::CursorLeft { .. }) {
+                w.timer_frame.pointer_moved(w.redraw.get() == crate::window::surface::Redraw::Idle && w.rests());
+            } else {
+                w.timer_frame.no_longer_quiet();
+            }
             w.loop_frame.touched();
         }
         #[cfg(target_os = "macos")]
@@ -271,14 +277,16 @@ impl Host {
             _ => {}
         }
         // Occluded or minimised mid-move: land, so the window comes back at its new size.
+        let minimized = matches!(event, WindowEvent::Resized(_)) && self.win.as_ref().is_some_and(Win::minimized);
         let stops = match &event {
             WindowEvent::Occluded(occluded) => *occluded && !(self.macos_window.launcher && cfg!(target_os = "macos")),
-            WindowEvent::Resized(size) => size.width == 0 || size.height == 0,
+            // Lumen patch: a minimised frameless HWND can still report a 160 by 28 client area.
+            WindowEvent::Resized(size) => size.width == 0 || size.height == 0 || (cfg!(target_os = "windows") && minimized),
             _ => false,
         };
         if stops { self.land_frame(); }
         // Minimised on Windows, where no occlusion event need say so.
-        if matches!(event, WindowEvent::Resized(size) if size.width == 0 || size.height == 0) { self.rest_step(RestEvent::Unseen); }
+        if stops && matches!(event, WindowEvent::Resized(_)) { self.rest_step(RestEvent::Unseen); }
         if let WindowEvent::Occluded(occluded) = event {
             // Alpha-zero launcher panels remain renderable on explicit invalidation.
             // Their native occlusion transitions must not settle or redraw a reveal.
@@ -315,13 +323,13 @@ impl Host {
             WindowEvent::Resized(size) => {
                 sync_chrome_core(app.rt_mut(), l, chrome, titlebar);
                 let was_live = app.rt().live_visible();
-                let now_live = self.life.uncovered() && size.width > 0 && size.height > 0 && !l.minimized();
+                let now_live = self.life.uncovered() && !stops && !minimized;
                 app.set_live_visible(now_live);
                 // Restored where no occlusion event says so (Windows): as uncovering does, the
                 // first frame paints the settled state of what changed meanwhile.
                 let restored = !was_live && app.rt().live_visible();
                 if restored { app.rt_mut().settle_all(); }
-                if size.width == 0 || size.height == 0 {
+                if stops {
                     self.secure_input.set(false);
                     l.stop_pacing();
                     l.presented = None;

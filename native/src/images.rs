@@ -74,6 +74,9 @@ impl Picture {
 /// card grid. Past it a cover decodes again from the bytes, in memory or on
 /// disk, in a few milliseconds on a worker.
 const DECODED_BUDGET: usize = 32 << 20;
+/// Keep about one recently browsed grid warm while the window rests. Covers
+/// used by the current view stay even when they take more than this.
+const IDLE_DECODED_BUDGET: usize = 8 << 20;
 /// Encoded cover bytes kept in memory (to resize again for another size);
 /// the disk cache keeps them all for their `max-age` anyway.
 const ENCODED_BUDGET: usize = 8 << 20;
@@ -132,6 +135,22 @@ impl<V: Clone> Lru<V> {
         self.map.clear();
         self.order.clear();
         self.bytes = 0;
+    }
+}
+
+impl Lru<Slot> {
+    /// Evict old bitmaps in LRU order. Keep pending jobs and negative
+    /// lookups so a rest cannot start duplicate work or retry missing art.
+    fn trim_idle(&mut self, before_view: u64) {
+        if self.bytes <= IDLE_DECODED_BUDGET { return; }
+        self.order.retain(|&tick, key| {
+            if self.bytes <= IDLE_DECODED_BUDGET || tick > before_view || !matches!(self.map[key].0, Slot::Ready(_)) {
+                return true;
+            }
+            let (_, bytes, _) = self.map.remove(key).unwrap();
+            self.bytes -= bytes;
+            false
+        });
     }
 }
 
@@ -326,6 +345,8 @@ pub struct Images {
     sync: AtomicBool,
     /// The window's device pixels per point, as the last view ran.
     scale: AtomicU32,
+    /// The decoded cache's last tick before the current view requested art.
+    before_view: AtomicU64,
     disk: Option<Arc<disk::Cache>>,
 }
 
@@ -347,6 +368,7 @@ impl Images {
             waker,
             sync: Default::default(),
             scale: AtomicU32::new(1.0f32.to_bits()),
+            before_view: AtomicU64::new(0),
             disk,
         }
     }
@@ -390,11 +412,18 @@ impl Images {
         self.sync.store(sync, Ordering::Relaxed);
     }
 
-    /// The window's scale (device pixels per point); the root view sets it.
-    pub fn set_scale(&self, scale: f32) {
+    /// Mark the start of the root view, including its virtual rows.
+    pub fn begin_view(&self, scale: f32) {
+        self.before_view.store(self.shared.decoded.lock().unwrap().tick, Ordering::Relaxed);
         if scale.is_finite() && scale > 0.0 {
             self.scale.store(scale.to_bits(), Ordering::Relaxed);
         }
+    }
+
+    /// Rune's idle/hidden callback. Leave encoded bytes and the active
+    /// budget alone so returning to a page can reuse downloads.
+    pub fn rest(&self) {
+        self.shared.decoded.lock().unwrap().trim_idle(self.before_view.load(Ordering::Relaxed));
     }
 
     fn scale(&self) -> f32 {
@@ -428,11 +457,11 @@ impl Images {
             self.jobs.reorder(&key, false);
             return;
         }
-        let waiting = matches!(self.shared.decoded.lock().unwrap().get(&key), Some(Slot::Loading));
-        if waiting {
-            self.jobs.reorder(&key, true);
-        } else {
-            self.request(url, fit, true);
+        let slot = self.shared.decoded.lock().unwrap().get(&key);
+        match slot {
+            Some(Slot::Loading) => { self.jobs.reorder(&key, true); }
+            Some(Slot::Ready(_) | Slot::Failed) => {}
+            None => { self.request(url, fit, true); }
         }
     }
 
@@ -551,8 +580,10 @@ impl Job {
         }
         decoded.put(self.key.clone(), slot, bytes);
         drop(decoded);
-        self.shared.arrived.store(true, Ordering::Release);
-        self.waker.wake();
+        // One poll picks up every cover that finished since the last one.
+        if !self.shared.arrived.swap(true, Ordering::Release) {
+            self.waker.wake();
+        }
     }
 
     /// Still for the server the cache holds covers of. Ask with `decoded`
@@ -692,6 +723,7 @@ fn fit_dynamic(img: image::DynamicImage, fit: Fit) -> (Vec<u8>, u32, u32) {
 fn fit_rgb(rgb: image::RgbImage, fit: Fit) -> (Vec<u8>, u32, u32) {
     let (iw, ih) = rgb.dimensions();
     match fit {
+        Fit::Cover(w, h, _) if (w, h) == (iw, ih) => (rgb_to_rgba(rgb.as_raw()), w, h),
         Fit::Cover(w, h, _) => {
             let (x, y, cw, ch) = cover_crop(iw, ih, w, h);
             let view = image::imageops::crop_imm(&rgb, x, y, cw, ch);
@@ -729,6 +761,7 @@ fn fit_rgb(rgb: image::RgbImage, fit: Fit) -> (Vec<u8>, u32, u32) {
 /// A decoded cover's pixels for `fit`, with their size.
 fn fit_pixels(rgba: image::RgbaImage, fit: Fit) -> (image::RgbaImage, u32, u32) {
     match fit {
+        Fit::Cover(w, h, _) if (w, h) == rgba.dimensions() => (rgba, w, h),
         Fit::Cover(w, h, _) => (cover_fill(&rgba, w, h), w, h),
         Fit::Natural => natural(rgba),
         Fit::Corner(cw, ch) => {
@@ -780,6 +813,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_batch_of_finished_covers_wakes_the_window_once_per_poll() {
+        use crate::api::testing::{MockServer, Res};
+        use std::sync::atomic::AtomicUsize;
+        let server = MockServer::with_handler(|_| Res::new(404));
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let counter = wakes.clone();
+        let waker = LateWaker::default();
+        waker.set(Arc::new(move || { counter.fetch_add(1, Ordering::Relaxed); }));
+        let mut images = Images::new(waker);
+        images.disk = None;
+        images.set_client(Some(server.client()));
+        images.set_sync(true);
+        for path in ["/one", "/two"] {
+            assert!(matches!(images.get(path), Cover::Failed));
+        }
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        assert!(images.take_arrived());
+        assert!(!images.take_arrived());
+        assert!(matches!(images.get("/three"), Cover::Failed));
+        assert_eq!(wakes.load(Ordering::Relaxed), 2);
+        assert!(images.take_arrived());
+    }
+
+    #[test]
+    fn an_exact_size_thumbnail_reuses_its_rgba_buffer() {
+        let rgba = image::RgbaImage::new(64, 64);
+        let ptr = rgba.as_ptr();
+        let (pixels, w, h) = fit_dynamic(rgba.into(), Fit::Cover(64, 64, 32.0));
+        assert_eq!((w, h), (64, 64));
+        assert_eq!(pixels.as_ptr(), ptr);
+    }
+
+    #[test]
     fn playlist_and_library_share_one_thumbnail_even_across_device_scales() {
         use crate::api::testing::{MockServer, Res};
         let mut png = std::io::Cursor::new(Vec::new());
@@ -791,7 +857,7 @@ mod tests {
         images.set_sync(true);
         let url = "/api/albums/a/cover";
         for scale in [1.0, 2.0, 3.0] {
-            images.set_scale(scale);
+            images.begin_view(scale);
             let fit = images.sized(32., 32.);
             for path in [url, "/api/albums/a/cover?size=64"] {
                 let Cover::Ready(pic) = images.get_lazy(path, fit) else { panic!("missing image") };
@@ -878,6 +944,46 @@ mod tests {
         assert_eq!(l.remove("a"), Some(2));
         assert_eq!((l.bytes, l.order.len(), l.map.len()), (0, 0, 0));
         assert_eq!(l.get("a"), None);
+    }
+
+    #[test]
+    fn resting_keeps_the_current_view_pending_work_and_encoded_art() {
+        let images = Images::new(LateWaker::default());
+        let ready = || Slot::Ready(Picture(rune::Pixels::new()));
+        let cost = IDLE_DECODED_BUDGET + 1;
+        {
+            let mut lru = images.shared.decoded.lock().unwrap();
+            lru.put("pending".into(), Slot::Loading, 64);
+            lru.put("failed".into(), Slot::Failed, 64);
+            lru.put("visible".into(), ready(), cost);
+            lru.put("old".into(), ready(), cost);
+        }
+        images.shared.encoded.lock().unwrap().put("old".into(), Arc::from([1u8]), 1);
+        images.begin_view(1.0);
+        assert!(matches!(images.get("visible"), Cover::Ready(_)));
+        images.rest();
+        let lru = images.shared.decoded.lock().unwrap();
+        assert!(matches!(lru.map["visible"].0, Slot::Ready(_)));
+        assert!(matches!(lru.map["pending"].0, Slot::Loading));
+        assert!(matches!(lru.map["failed"].0, Slot::Failed));
+        assert!(!lru.map.contains_key("old"));
+        assert_eq!((lru.bytes, lru.order.len(), lru.budget), (cost + 128, 3, DECODED_BUDGET));
+        assert_eq!(images.shared.encoded.lock().unwrap().bytes, 1);
+        assert!(!images.take_arrived());
+    }
+
+    #[test]
+    fn resting_evicts_the_coldest_covers_and_leaves_a_warm_cache() {
+        let mut lru = Lru::new(DECODED_BUDGET);
+        for key in ["a", "b", "c"] {
+            lru.put(key.into(), Slot::Ready(Picture(rune::Pixels::new())), IDLE_DECODED_BUDGET / 2);
+        }
+        lru.get("a");
+        lru.trim_idle(lru.tick);
+        assert_eq!(lru.bytes, IDLE_DECODED_BUDGET);
+        assert!(!lru.map.contains_key("b"));
+        assert!(lru.get("c").is_some() && lru.get("a").is_some());
+        assert_eq!(lru.order.len(), lru.map.len());
     }
 
     struct Probe(u32, Arc<Mutex<Vec<(u32, bool)>>>);
