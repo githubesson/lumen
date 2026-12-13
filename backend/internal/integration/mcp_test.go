@@ -159,6 +159,9 @@ func TestMCP(t *testing.T) {
 			t.Fatalf("%s: isError=%t content=%.200s", name, out.IsError, out.Content[0].(*mcp.TextContent).Text)
 		}
 		if wantErr {
+			if msg := out.Content[0].(*mcp.TextContent).Text; strings.Contains(msg, "internal error") {
+				t.Fatalf("%s: expected a specific tool error, got %q", name, msg)
+			}
 			return nil
 		}
 		return out.StructuredContent.(args)
@@ -180,6 +183,9 @@ func TestMCP(t *testing.T) {
 		call(b, "add_to_playlist", add, true)
 		call(a, "add_to_playlist", args{"playlist_id": id, "track_ids": []string{private.String()}}, true)
 		call(a, "add_to_playlist", add, false)
+		call(a, "remove_from_playlist", args{"playlist_id": id, "position": 1 << 31, "track_id": x.String()}, true)
+		call(a, "remove_from_playlist", args{"playlist_id": id, "position": 0, "track_id": "tidal:%00"}, true)
+		call(a, "reorder_playlist", args{"playlist_id": id, "track_ids": []string{"tidal:%ff"}}, true)
 		call(a, "reorder_playlist", args{"playlist_id": id, "track_ids": []string{x.String(), y.String()}}, true)
 		call(a, "reorder_playlist", args{"playlist_id": id, "track_ids": []string{y.String(), x.String(), x.String()}}, false)
 		read := call(a, "get_playlist", args{"playlist_id": id, "offset": 1, "limit": 1}, false)
