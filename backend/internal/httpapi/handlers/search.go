@@ -259,7 +259,7 @@ func makeSearchTIDALAlbumResp(item tidal.Album) searchAlbumResp {
 }
 
 func makeTIDALTrackResp(it tidal.Track) trackListItemResp {
-	return trackListItemResp{ID: trackref.Remote(trackref.SourceTIDAL, it.ID), Source: trackref.SourceTIDAL, SourceID: it.ID, SourceAlbumID: it.AlbumID, Title: it.Title, AlbumTitle: it.AlbumTitle, TrackNo: it.TrackNo, DurationMS: it.DurationMS, Artist: strings.Join(it.Artists, ", "), CoverURL: proxyRemoteCoverURL(it.CoverURL, remoteCoverWarmRow)}
+	return trackListItemResp{ID: trackref.Remote(trackref.SourceTIDAL, it.ID), Source: trackref.SourceTIDAL, SourceID: it.ID, SourceAlbumID: it.AlbumID, Title: it.DisplayTitle(), AlbumTitle: it.AlbumTitle, TrackNo: it.TrackNo, DurationMS: it.DurationMS, Artist: strings.Join(it.Artists, ", "), CoverURL: proxyRemoteCoverURL(it.CoverURL, remoteCoverWarmRow)}
 }
 
 func parseSources(raw string) []string {

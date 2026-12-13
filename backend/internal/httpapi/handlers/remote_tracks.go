@@ -102,7 +102,7 @@ func tidalTrackInput(t tidal.Track) library.RemoteTrackInput {
 	return library.RemoteTrackInput{
 		Source:      trackref.SourceTIDAL,
 		ExternalID:  t.ID,
-		Title:       t.Title,
+		Title:       t.DisplayTitle(),
 		ArtistNames: t.Artists,
 		AlbumTitle:  t.AlbumTitle,
 		AlbumArtist: t.AlbumArtist,

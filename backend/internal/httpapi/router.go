@@ -344,6 +344,7 @@ func NewRouter(d Deps) http.Handler {
 			ordinary.Post("/playlists", plH.Create)
 			ordinary.With(appmw.RateLimitByIP(6, time.Minute)).Post("/playlist-imports", imports.Start)
 			ordinary.Get("/playlist-imports/{id}", imports.Status)
+			ordinary.Post("/playlist-imports/{id}/keep-alive", imports.KeepAlive)
 			ordinary.Delete("/playlist-imports/{id}", imports.Cancel)
 			r.With(appmw.Timeout(2*time.Minute), appmw.RateLimitByIP(12, time.Minute)).Post("/playlist-imports/{id}", imports.Save)
 			ordinary.Get("/playlists/invites", plH.PendingInvites)

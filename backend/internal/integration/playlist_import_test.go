@@ -101,6 +101,8 @@ func TestPlaylistImport(t *testing.T) {
 	}
 	path := start()
 	call(them, "GET", path, "", 404)
+	call(them, "POST", path+"/keep-alive", "", 404)
+	call(me, "POST", path+"/keep-alive", "", 204)
 	call(them, "DELETE", path, "", 404)
 	raw := call(me, "GET", path, "", 200)
 	var result struct{ Preview playlistimport.Preview }
@@ -112,6 +114,10 @@ func TestPlaylistImport(t *testing.T) {
 		t.Fatalf("bad preview: %s (%d calls)", raw, calls.Load())
 	}
 	if msg := call(me, "POST", path, fmt.Sprintf(`{"name":"Bad","track_ids":["%s"]}`, hidden), 404); !strings.Contains(msg, "Selected track 1") {
+		t.Fatal(msg)
+	}
+	call(me, "POST", path, fmt.Sprintf(`{"name":"Bad","track_ids":["%s"],"positions":[5]}`, hidden), 400)
+	if msg := call(me, "POST", path, fmt.Sprintf(`{"name":"Bad","track_ids":["%s"],"positions":[4]}`, hidden), 404); !strings.Contains(msg, "Track 4 (Unknown)") {
 		t.Fatal(msg)
 	}
 	payload := fmt.Sprintf(`{"name":" My mix ","track_ids":["%s","tidal:%s","tidal:%s"]}`, local, remoteID, remoteID)
