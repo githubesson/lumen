@@ -80,45 +80,16 @@ func (h *Tracks) Stream(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	roots := h.Ingest.AllRoots(r.Context())
-	// A linked track plays its group's best file, falling back to the next
-	// best when that one can't be read: a file deleted from disk keeps its
-	// row until the next rescan prunes it.
-	var f *os.File
-	status := 0
-	for _, c := range append([]library.PlaybackFile{{FilePath: t.FilePath, Format: t.Format}}, t.Others...) {
-		if !pathsafe.WithinAnyRoot(roots, c.FilePath) {
-			// The file_path in the DB sits outside every configured music root.
-			// Almost always a stale path: the track was ingested under an old
-			// MUSIC_PATH (or a now-removed root) that no longer matches.
-			h.log().Warn("stream: track file path is outside every configured music root — stale file_path, likely predates a MUSIC_PATH/root change",
-				"track", id, "user", u.ID, "path", c.FilePath, "roots", roots)
-			status = max(status, http.StatusForbidden)
-			continue
+	f, status := h.openLocalAudio(r.Context(), id, u.ID, t)
+	if f == nil {
+		switch status {
+		case http.StatusGone:
+			http.Error(w, "file missing on disk", status)
+		case http.StatusForbidden:
+			http.Error(w, "forbidden", status)
+		default:
+			http.Error(w, "internal error", status)
 		}
-		opened, err := os.Open(c.FilePath)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				h.log().Warn("stream: track file is missing on disk",
-					"track", id, "user", u.ID, "path", c.FilePath)
-				status = max(status, http.StatusGone)
-				continue
-			}
-			h.log().Error("stream: could not open track file — check filesystem permissions on the music volume",
-				"track", id, "user", u.ID, "path", c.FilePath, "err", err)
-			http.Error(w, "internal error", http.StatusInternalServerError)
-			return
-		}
-		f, t.FilePath, t.Format = opened, c.FilePath, c.Format
-		break
-	}
-	switch {
-	case f != nil:
-	case status == http.StatusGone:
-		http.Error(w, "file missing on disk", http.StatusGone)
-		return
-	default:
-		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
 	defer f.Close()
@@ -138,6 +109,42 @@ func (h *Tracks) Stream(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Accept-Ranges", "bytes")
 	w.Header().Set("Cache-Control", "private, max-age=0")
 	http.ServeContent(w, r, filepath.Base(t.FilePath), stat.ModTime(), f)
+}
+
+// openLocalAudio picks the same readable, in-root file for streaming and MCP.
+// The playback row must already have been resolved for this viewer.
+func (h *Tracks) openLocalAudio(ctx context.Context, id, viewer uuid.UUID, t *library.TrackPlayback) (*os.File, int) {
+	roots := h.Ingest.AllRoots(ctx)
+	// A linked track plays its group's best file, falling back to the next
+	// best when that one can't be read: a file deleted from disk keeps its
+	// row until the next rescan prunes it.
+	status := 0
+	for _, c := range append([]library.PlaybackFile{{FilePath: t.FilePath, Format: t.Format}}, t.Others...) {
+		if !pathsafe.WithinAnyRoot(roots, c.FilePath) {
+			// The file_path in the DB sits outside every configured music root.
+			// Almost always a stale path: the track was ingested under an old
+			// MUSIC_PATH (or a now-removed root) that no longer matches.
+			h.log().Warn("stream: track file path is outside every configured music root — stale file_path, likely predates a MUSIC_PATH/root change",
+				"track", id, "user", viewer, "path", c.FilePath, "roots", roots)
+			status = max(status, http.StatusForbidden)
+			continue
+		}
+		opened, err := os.Open(c.FilePath)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				h.log().Warn("stream: track file is missing on disk",
+					"track", id, "user", viewer, "path", c.FilePath)
+				status = max(status, http.StatusGone)
+				continue
+			}
+			h.log().Error("stream: could not open track file — check filesystem permissions on the music volume",
+				"track", id, "user", viewer, "path", c.FilePath, "err", err)
+			return nil, http.StatusInternalServerError
+		}
+		t.FilePath, t.Format = c.FilePath, c.Format
+		return opened, http.StatusOK
+	}
+	return nil, status
 }
 
 func (h *Tracks) streamTIDAL(w http.ResponseWriter, r *http.Request, tidalID string) {

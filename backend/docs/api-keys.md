@@ -61,6 +61,12 @@ can make an admin account of their own that outlives the key, so treat an
 admin key like the admin password: revoke it, and check the users list, if it
 may have leaked.
 
+## MCP clients
+
+Use the same bearer key with Lumen's [MCP server](mcp.md) at `/api/mcp`.
+Copy the server URL from **Settings → Connections** and choose Streamable
+HTTP in the client. The URL contains no credentials.
+
 ## Managing keys over the API
 
 From a signed-in session (the session cookie), as the Settings page does:

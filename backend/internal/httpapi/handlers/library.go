@@ -90,6 +90,42 @@ func (h *Library) Upload(w http.ResponseWriter, r *http.Request) {
 	if scope == "" {
 		scope = "personal"
 	}
+	var files []uploadFile
+	for _, part := range r.MultipartForm.File["files"] {
+		files = append(files, uploadFile{part.Filename, part.Size, func() (io.ReadCloser, error) { return part.Open() }})
+	}
+	results, status, err := h.uploadFiles(r.Context(), u, scope, files)
+	if err != nil {
+		http.Error(w, err.Error(), status)
+		return
+	}
+	writeJSON(w, http.StatusOK, results)
+}
+
+type uploadFile struct {
+	Filename string
+	Size     int64
+	Open     func() (io.ReadCloser, error)
+}
+
+type uploadResult struct {
+	File     string `json:"file"`
+	Inserted bool   `json:"inserted"`
+	// Promoted: a shared upload that took over someone's personal copy
+	// of the same audio. Inserted into the shared library, but the track
+	// isn't new, so a cancel must not delete it. Always sent, false
+	// included: a client can then tell this server from an older one
+	// that doesn't say, and leave a shared upload's tracks alone there.
+	Promoted bool   `json:"promoted"`
+	Dedup    bool   `json:"dedup,omitempty"`
+	Skipped  bool   `json:"skipped,omitempty"`
+	Error    string `json:"error,omitempty"`
+	TrackID  string `json:"track_id,omitempty"`
+}
+
+// uploadFiles applies the same scope, quota lock, ingest and cancellation
+// rules to multipart uploads and completed MCP transfers.
+func (h *Library) uploadFiles(ctx context.Context, u *models.User, scope string, files []uploadFile) ([]uploadResult, int, error) {
 	var (
 		ownerID *uuid.UUID
 		destDir string
@@ -98,8 +134,7 @@ func (h *Library) Upload(w http.ResponseWriter, r *http.Request) {
 	case "global":
 		if u.Role != models.RoleAdmin {
 			h.log().Warn("upload rejected: non-admin requested global scope", "user", u.ID)
-			http.Error(w, "admin required for global scope", http.StatusForbidden)
-			return
+			return nil, http.StatusForbidden, errors.New("admin required for global scope")
 		}
 		destDir = filepath.Join(h.Ingest.MusicRoot, "uploads")
 	case "personal":
@@ -108,34 +143,17 @@ func (h *Library) Upload(w http.ResponseWriter, r *http.Request) {
 		destDir = filepath.Join(h.Ingest.MusicRoot, ".users", u.ID.String())
 	default:
 		h.log().Warn("upload rejected: invalid scope", "user", u.ID, "scope", scope)
-		http.Error(w, "scope must be personal or global", http.StatusBadRequest)
-		return
+		return nil, http.StatusBadRequest, errors.New("scope must be personal or global")
 	}
 
-	files := r.MultipartForm.File["files"]
 	if len(files) == 0 {
 		h.log().Warn("upload rejected: no files in request", "user", u.ID, "scope", scope)
-		http.Error(w, "no files", http.StatusBadRequest)
-		return
+		return nil, http.StatusBadRequest, errors.New("no files")
 	}
 	h.log().Info("upload starting",
 		"user", u.ID, "scope", scope, "files", len(files), "dest_dir", destDir)
 
-	type result struct {
-		File     string `json:"file"`
-		Inserted bool   `json:"inserted"`
-		// Promoted: a shared upload that took over someone's personal copy
-		// of the same audio. Inserted into the shared library, but the track
-		// isn't new, so a cancel must not delete it. Always sent, false
-		// included: a client can then tell this server from an older one
-		// that doesn't say, and leave a shared upload's tracks alone there.
-		Promoted bool   `json:"promoted"`
-		Dedup    bool   `json:"dedup,omitempty"`
-		Skipped  bool   `json:"skipped,omitempty"`
-		Error    string `json:"error,omitempty"`
-		TrackID  string `json:"track_id,omitempty"`
-	}
-	results := make([]result, 0, len(files))
+	results := make([]uploadResult, 0, len(files))
 
 	enforceQuota := ownerID != nil && u.Role != models.RoleAdmin && h.UploadQuotaBytes > 0
 	if enforceQuota {
@@ -144,9 +162,8 @@ func (h *Library) Upload(w http.ResponseWriter, r *http.Request) {
 		select {
 		case lock <- struct{}{}:
 			defer func() { <-lock }()
-		case <-r.Context().Done():
-			http.Error(w, "upload cancelled", http.StatusServiceUnavailable)
-			return
+		case <-ctx.Done():
+			return nil, http.StatusServiceUnavailable, errors.New("upload cancelled")
 		}
 	}
 
@@ -158,57 +175,57 @@ func (h *Library) Upload(w http.ResponseWriter, r *http.Request) {
 	// cancel doesn't cut a shared ingest short (below), so this is rare.
 	var added []uuid.UUID
 	for _, fh := range files {
-		if r.Context().Err() != nil {
+		if ctx.Err() != nil {
 			break // the client cancelled: nothing after this file is wanted
 		}
 		name := filepath.Base(fh.Filename)
 		if !ingest.IsSupported(name) {
-			results = append(results, result{File: fh.Filename, Skipped: true})
+			results = append(results, uploadResult{File: fh.Filename, Skipped: true})
 			continue
 		}
 		if fh.Size > maxUploadFileBytes {
-			results = append(results, result{File: fh.Filename, Error: "file too large"})
+			results = append(results, uploadResult{File: fh.Filename, Error: "file too large"})
 			continue
 		}
 		if enforceQuota {
-			used, err := h.Library.PersonalUploadBytes(r.Context(), u.ID)
+			used, err := h.Library.PersonalUploadBytes(ctx, u.ID)
 			if err != nil {
 				h.log().Error("upload: quota lookup failed", "user", u.ID, "err", err)
-				results = append(results, result{File: fh.Filename, Error: "internal error"})
+				results = append(results, uploadResult{File: fh.Filename, Error: "internal error"})
 				continue
 			}
 			if used+fh.Size > h.UploadQuotaBytes {
 				h.log().Warn("upload: personal storage quota exceeded",
 					"user", u.ID, "file", fh.Filename, "used_bytes", used, "quota_bytes", h.UploadQuotaBytes)
-				results = append(results, result{File: fh.Filename, Error: "storage quota exceeded"})
+				results = append(results, uploadResult{File: fh.Filename, Error: "storage quota exceeded"})
 				continue
 			}
 		}
 		if err := os.MkdirAll(destDir, 0o755); err != nil {
 			h.log().Error("upload: could not create destination directory — check filesystem permissions on the music volume",
 				"user", u.ID, "file", fh.Filename, "dir", destDir, "err", err)
-			results = append(results, result{File: fh.Filename, Error: err.Error()})
+			results = append(results, uploadResult{File: fh.Filename, Error: err.Error()})
 			continue
 		}
 		src, err := fh.Open()
 		if err != nil {
 			h.log().Error("upload: could not open the uploaded file part",
 				"user", u.ID, "file", fh.Filename, "err", err)
-			results = append(results, result{File: fh.Filename, Error: err.Error()})
+			results = append(results, uploadResult{File: fh.Filename, Error: err.Error()})
 			continue
 		}
-		dst, _, copyErr := writeUniqueUpload(r.Context(), destDir, name, src, maxUploadFileBytes)
+		dst, _, copyErr := writeUniqueUpload(ctx, destDir, name, src, maxUploadFileBytes)
 		_ = src.Close()
 		if copyErr != nil {
 			if errors.Is(copyErr, errFileTooLarge) {
 				h.log().Warn("upload: file exceeds per-file size limit",
 					"user", u.ID, "file", fh.Filename, "limit_bytes", maxUploadFileBytes)
-				results = append(results, result{File: fh.Filename, Error: "file too large"})
+				results = append(results, uploadResult{File: fh.Filename, Error: "file too large"})
 				continue
 			}
 			h.log().Error("upload: writing the uploaded file to disk failed",
 				"user", u.ID, "file", fh.Filename, "dst", dst, "err", copyErr)
-			results = append(results, result{File: fh.Filename, Error: copyErr.Error()})
+			results = append(results, uploadResult{File: fh.Filename, Error: copyErr.Error()})
 			continue
 		}
 
@@ -219,9 +236,9 @@ func (h *Library) Upload(w http.ResponseWriter, r *http.Request) {
 		// back a new track and leaves a promoted one. A cancel waits for at
 		// most this one file. A personal upload's failed file is removed
 		// instead, so it can stop at once.
-		ingestCtx, stop := r.Context(), context.CancelFunc(func() {})
+		ingestCtx, stop := ctx, context.CancelFunc(func() {})
 		if ownerID == nil {
-			ingestCtx, stop = context.WithTimeout(context.WithoutCancel(r.Context()), sharedIngestTimeout)
+			ingestCtx, stop = context.WithTimeout(context.WithoutCancel(ctx), sharedIngestTimeout)
 		}
 		res := h.Ingest.IngestFileAs(ingestCtx, dst, ownerID)
 		stop()
@@ -229,7 +246,7 @@ func (h *Library) Upload(w http.ResponseWriter, r *http.Request) {
 		// stat comes back Inserted=false, Err=nil, and was reported as
 		// `dedup: true` — a success. The nil track id likewise has to stay out of
 		// the response; omitempty cannot suppress an all-zeroes UUID string.
-		rr := result{
+		rr := uploadResult{
 			File:     fh.Filename,
 			Inserted: res.Inserted,
 			Promoted: res.Promoted,
@@ -255,11 +272,11 @@ func (h *Library) Upload(w http.ResponseWriter, r *http.Request) {
 		results = append(results, rr)
 	}
 
-	if r.Context().Err() != nil {
+	if ctx.Err() != nil {
 		// Nobody will see the results, so nothing this request added may stay
 		// behind taking up space (and quota) the user didn't mean to use.
-		h.undoCancelledUpload(context.WithoutCancel(r.Context()), u.ID, ownerID, destDir, added)
-		return
+		h.undoCancelledUpload(context.WithoutCancel(ctx), u.ID, ownerID, destDir, added)
+		return nil, http.StatusServiceUnavailable, errors.New("upload cancelled")
 	}
 
 	// Summary line: one glance at the logs shows whether an upload batch went
@@ -281,11 +298,11 @@ func (h *Library) Upload(w http.ResponseWriter, r *http.Request) {
 	if failed > 0 {
 		level = slog.LevelWarn
 	}
-	h.log().Log(r.Context(), level, "upload finished",
+	h.log().Log(ctx, level, "upload finished",
 		"user", u.ID, "scope", scope, "total", len(results),
 		"inserted", inserted, "dedup", dedup, "skipped", skipped, "failed", failed)
 
-	writeJSON(w, http.StatusOK, results)
+	return results, http.StatusOK, nil
 }
 
 // Rescan starts a background scan, optionally forcing unchanged files to be read.
