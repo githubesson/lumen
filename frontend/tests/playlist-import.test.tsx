@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import PlaylistImport from "../src/pages/PlaylistImport";
+import { ApiError } from "../src/api";
 
 const api = vi.hoisted(() => ({
   startPlaylistImport: vi.fn(),
@@ -74,6 +75,29 @@ it("cancels a late job when the listener leaves before the POST finishes", async
   await act(async () => { finish(working); });
   expect(api.cancelPlaylistImport).toHaveBeenCalledWith("job");
   expect(api.playlistImportStatus).not.toHaveBeenCalled();
+});
+
+it("retries status checks without discarding the preview or sharing the link again", async () => {
+  api.playlistImportStatus.mockRejectedValue(new ApiError(504, "timeout"));
+  await preview();
+  for (const delay of [1500, 3000]) {
+    await act(async () => { await vi.advanceTimersByTimeAsync(delay); });
+  }
+  api.playlistImportStatus.mockResolvedValue(ready);
+  click("Check again");
+  await act(async () => { await vi.advanceTimersByTimeAsync(750); });
+  expect(screen.getByText("2 in library · 0 on TIDAL · 2 skipped")).toBeTruthy();
+  expect(api.startPlaylistImport).toHaveBeenCalledOnce();
+  expect(api.cancelPlaylistImport).not.toHaveBeenCalled();
+});
+
+it("allows a new preview when the job has expired", async () => {
+  api.playlistImportStatus.mockRejectedValueOnce(new ApiError(404, "Preview expired."));
+  await preview();
+  expect(screen.getByRole("alert").textContent).toContain("Preview expired.");
+  expect(api.cancelPlaylistImport).not.toHaveBeenCalled();
+  await preview();
+  expect(screen.getByText("2 in library · 0 on TIDAL · 2 skipped")).toBeTruthy();
 });
 
 it("keeps public link errors visible and lets the user retry", async () => {

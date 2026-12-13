@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useNavigate } from "react-router-dom";
-import { api, errorMessage, type ImportMatch, type ImportRow, type ImportSong, type PlaylistImportStatus } from "../api";
+import { api, ApiError, errorMessage, type ImportMatch, type ImportRow, type ImportSong, type PlaylistImportStatus } from "../api";
 import { Button } from "../components/Button";
 import ErrorBanner from "../components/ErrorBanner";
 import { Field, TextInput } from "../components/Field";
@@ -22,6 +22,7 @@ export default function PlaylistImport() {
   const [url, setUrl] = useState("");
   const [tidal, setTidal] = useState(false);
   const [job, setJob] = useState<PlaylistImportStatus>();
+  const [failures, setFailures] = useState(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const generation = useRef(0);
@@ -32,6 +33,7 @@ export default function PlaylistImport() {
     if (active.current) discard(active.current);
     active.current = undefined;
     setJob(undefined);
+    setFailures(0);
     setBusy(false);
     setError("");
   }
@@ -61,7 +63,7 @@ export default function PlaylistImport() {
   }
 
   useEffect(() => {
-    if (job?.state !== "working") return;
+    if (job?.state !== "working" || failures >= 3) return;
     const controller = new AbortController();
     const { signal } = controller;
     const timer = setTimeout(async () => {
@@ -74,15 +76,22 @@ export default function PlaylistImport() {
           return;
         }
         setJob(next);
+        setFailures(0);
         setBusy(next.state === "working");
       } catch (err) {
         if (signal.aborted || active.current !== job.id) return;
-        reset();
-        setError(errorMessage(err, "Could not check the import. Try again."));
+        if (err instanceof ApiError && err.status === 404) {
+          active.current = undefined;
+          reset();
+          setError(errorMessage(err, "Preview expired. Start a new import."));
+          return;
+        }
+        setFailures(failures + 1);
+        if (failures === 2) setError("Could not check the import. Your preview may still be running.");
       }
-    }, 750);
+    }, 750 * 2 ** failures);
     return () => { clearTimeout(timer); controller.abort(); };
-  }, [job]);
+  }, [job, failures]);
 
   async function save(name: string, ids: string[]) {
     if (busy || !job || !name.trim() || !ids.length) return;
@@ -134,7 +143,9 @@ export default function PlaylistImport() {
           </p>
           {error && <ErrorBanner message={error} />}
           <div className="flex flex-wrap items-center gap-2">
-            {busy ? (
+            {failures >= 3 ? (
+              <Button variant="primary" onClick={() => { setError(""); setFailures(0); }}>Check again</Button>
+            ) : busy ? (
               <span role="status">{job?.total ? `Matching tracks… ${job.done} of ${job.total}` : "Reading playlist…"}</span>
             ) : (
               <Button type="submit" variant="primary" disabled={!url.trim()}>Preview playlist</Button>
