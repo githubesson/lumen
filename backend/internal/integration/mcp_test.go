@@ -205,6 +205,28 @@ func TestMCP(t *testing.T) {
 		call(b, "remove_from_playlist", del, true)
 		call(b, "add_to_playlist", add, true)
 	})
+	t.Run("edit remote entries before a downloaded copy is adopted", func(t *testing.T) {
+		remote, saved := redteamTrack(t, ctx, pool, nil, nil), redteamTrack(t, ctx, pool, nil, nil)
+		tid := uuid.NewString()
+		mustExec(t, pool, `UPDATE tracks SET source='tidal',external_id=$2,library_visible=false WHERE id=$1`, remote, tid)
+		p, err := pls.CreateWithTracks(ctx, owner, "Downloads", []uuid.UUID{remote})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mustExec(t, pool, `INSERT INTO tidal_downloads(tidal_id,status,local_track_id) VALUES($1,'existing',$2)`, tid, saved)
+		t.Cleanup(func() { pool.Exec(ctx, `DELETE FROM tidal_downloads WHERE tidal_id=$1`, tid) })
+		// During this window a new addition should use the saved copy, while
+		// edits must still address the existing remote entry independently.
+		id := p.ID.String()
+		call(a, "add_to_playlist", args{"playlist_id": id, "track_ids": []string{"tidal:" + tid}}, false)
+		rows := call(a, "get_playlist", args{"playlist_id": id}, false)["tracks"].([]any)
+		if len(rows) != 2 || rows[0].(args)["track_id"] != "tidal:"+tid || rows[1].(args)["track_id"] != "local:"+saved.String() {
+			t.Fatalf("unexpected playlist rows: %v", rows)
+		}
+		call(a, "reorder_playlist", args{"playlist_id": id, "track_ids": []string{saved.String(), "tidal:" + tid}}, false)
+		call(a, "remove_from_playlist", args{"playlist_id": id, "position": 0, "track_id": "tidal:" + tid}, true)
+		call(a, "remove_from_playlist", args{"playlist_id": id, "position": 1, "track_id": "tidal:" + tid}, false)
+	})
 	t.Run("upload, search and retrieve", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "TestSong.wav")
 		writeWAV(t, path, uuid.NewString(), 2)

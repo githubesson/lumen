@@ -58,7 +58,7 @@ func (h *MCP) Handler() http.Handler {
 	registerTool(server, "remove_from_playlist", "Remove one occurrence using the position and track ID from get_playlist. Later positions shift.", nil, h.RequestTimeout, h.removeTrack)
 	registerTool(server, "reorder_playlist", "Set the full order of all visible tracks. Include every occurrence, including duplicates.", nil, h.RequestTimeout, h.reorder)
 	registerTool(server, "get_file", "Get file details and a bearer-authenticated download path on this server. Set max_bytes to read local audio. Use the returned file_version for subsequent chunks.", read, h.RequestTimeout, h.getFile)
-	registerTool(server, "upload_file", "Upload audio to your personal library. Send base64 in chunks up to 512 KiB decoded. For multiple calls, set total_bytes, repeat the filename, size and upload_id and use next_offset as offset. Retry a lost response with the same chunk. The last chunk imports the track.", add, h.UploadTimeout, h.uploadFile)
+	registerTool(server, "upload_file", "Upload audio to your personal library. Send base64 in chunks up to 512 KiB decoded. Start with a fresh UUID as upload_id for safe retries. Set total_bytes from the first chunk or it is imported as the entire file. Repeat the filename, size and upload_id and use next_offset as offset. Retry a lost response with the same chunk.", add, h.UploadTimeout, h.uploadFile)
 	registerTool(server, "cancel_upload", "Discard an incomplete upload by its upload_id. Does not delete imported files.", nil, h.RequestTimeout, h.cancelUpload)
 	registerTool(server, "get_lyrics", "Find synced or plain lyrics by title and artist via Lumen's lyrics providers.", read, h.RequestTimeout, h.lyrics)
 
@@ -128,8 +128,10 @@ func mcpStoreError(err error) error {
 		return errors.New("track_ids must contain every visible playlist entry exactly once")
 	case errors.Is(err, errTIDALLookup), errors.Is(err, tidal.ErrNotConfigured):
 		return errors.New("TIDAL track unavailable")
-	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
-		return err
+	case errors.Is(err, context.DeadlineExceeded):
+		return context.DeadlineExceeded
+	case errors.Is(err, context.Canceled):
+		return context.Canceled
 	default:
 		return errors.New("internal error")
 	}

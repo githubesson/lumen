@@ -158,12 +158,15 @@ func (h *MCP) removeTrack(ctx context.Context, c *mcpCaller, in mcpRemove) (any,
 	if err != nil {
 		return nil, err
 	}
-	p := h.Playlists
-	track, err := resolveTrackRowID(ctx, p.Library, p.TIDAL, c.user.ID, in.TrackID, false)
+	ref, err := trackref.Parse(in.TrackID)
 	if err != nil {
-		return nil, mcpStoreError(err)
+		return nil, mcpStoreError(errBadTrackRef)
 	}
-	err = p.Store.RemoveMatchingTrack(ctx, id, in.Position, track)
+	store := h.Playlists.Store
+	ids, err := store.EntryIDs(ctx, id, c.user.ID, []trackref.Ref{ref})
+	if err == nil {
+		err = store.RemoveMatchingTrack(ctx, id, in.Position, ids[0])
+	}
 	if errors.Is(err, playlists.ErrNotFound) {
 		return nil, errors.New("entry no longer matches, refresh with get_playlist")
 	}
@@ -178,17 +181,20 @@ func (h *MCP) reorder(ctx context.Context, c *mcpCaller, in mcpTracks) (any, err
 	if err != nil {
 		return nil, err
 	}
-	p := h.Playlists
-	rows, err := resolveTrackEntries(ctx, p.Library, p.TIDAL, c.user.ID, in.TrackIDs, false)
+	refs := make([]trackref.Ref, len(in.TrackIDs))
+	for i, raw := range in.TrackIDs {
+		refs[i], err = trackref.Parse(raw)
+		if err != nil {
+			return nil, mcpStoreError(errBadTrackRef)
+		}
+	}
+	store := h.Playlists.Store
+	ids, err := store.EntryIDs(ctx, id, c.user.ID, refs)
 	if err != nil {
 		return nil, mcpStoreError(err)
 	}
-	ids := make([]uuid.UUID, len(rows))
-	for i, row := range rows {
-		ids[i] = row.ID
-	}
-	if err := p.Store.ReplaceOrder(ctx, id, c.user.ID, ids); err != nil {
+	if err := store.ReplaceOrder(ctx, id, c.user.ID, ids); err != nil {
 		return nil, mcpStoreError(err)
 	}
-	return map[string]int{"ordered": len(rows)}, nil
+	return map[string]int{"ordered": len(ids)}, nil
 }
