@@ -12,6 +12,7 @@ import (
 
 	"github.com/githubesson/lumen/internal/ingest"
 	"github.com/githubesson/lumen/internal/models"
+	"github.com/githubesson/lumen/internal/tidal"
 )
 
 func testMCPUploads() *MCP {
@@ -19,9 +20,11 @@ func testMCPUploads() *MCP {
 }
 
 func TestMCPDownloadWithoutTIDAL(t *testing.T) {
-	h := &MCP{Tracks: &Tracks{}}
-	if _, err := h.getFile(t.Context(), nil, mcpFile{TrackID: "tidal:123"}); err == nil || !strings.Contains(err.Error(), "not configured") {
-		t.Fatalf("expected a configuration error, got %v", err)
+	for _, client := range []*tidal.Client{nil, tidal.NewClient(tidal.Config{})} {
+		h := &MCP{Tracks: &Tracks{TIDAL: client}}
+		if _, err := h.getFile(t.Context(), nil, mcpFile{TrackID: "tidal:123"}); err == nil || !strings.Contains(err.Error(), "not configured") {
+			t.Fatalf("expected a configuration error, got %v", err)
+		}
 	}
 }
 

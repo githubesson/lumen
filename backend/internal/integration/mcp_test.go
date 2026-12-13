@@ -112,6 +112,24 @@ func TestMCP(t *testing.T) {
 				t.Errorf("status %d, want %d", rec.Code, tc.status)
 			}
 		}
+		// Reject discovery batches before the SDK dispatches any messages.
+		// Leading whitespace spans several reads, and old clients can omit
+		// the protocol header entirely.
+		for _, version := range []string{"", "2025-03-26", "2025-11-25"} {
+			const batch = `[{"jsonrpc":"2.0","id":1,"method":"tools/list"},{"jsonrpc":"2.0","id":2,"method":"tools/list"}]`
+			req := httptest.NewRequest("POST", "/api/mcp", strings.NewReader(strings.Repeat(" \t\r\n", 1024)+batch))
+			req.Header.Set("Authorization", "Bearer "+key)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Accept", "application/json, text/event-stream")
+			if version != "" {
+				req.Header.Set("MCP-Protocol-Version", version)
+			}
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "one JSON-RPC message") {
+				t.Errorf("discovery batch with version %q: %d %.150s", version, rec.Code, rec.Body.String())
+			}
+		}
 		// A same-host proxy can reach Lumen over loopback while preserving
 		// its public Host header. Also exercise a pre-2026 MCP client.
 		for host, status := range map[string]int{"music.example.com": 200, "other.example.com": 403} {
@@ -135,6 +153,9 @@ func TestMCP(t *testing.T) {
 				continue
 			}
 			if status == 200 {
+				if header := res.Header.Get("Cache-Control"); !strings.Contains(header, "no-store") {
+					t.Errorf("MCP reply can be cached: %q", header)
+				}
 				var reply struct {
 					Result struct {
 						StructuredContent map[string]any `json:"structuredContent"`

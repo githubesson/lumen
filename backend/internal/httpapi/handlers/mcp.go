@@ -1,17 +1,18 @@
 package handlers
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
 	"slices"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -43,10 +44,52 @@ type mcpCaller struct {
 	request *http.Request
 	user    *models.User
 	key     uuid.UUID
-	called  atomic.Bool
 }
 
 type callerKey struct{}
+
+// Inspect the first JSON token while the SDK reads its size-limited body.
+// Older clients can send arrays even for discovery. Reject them before the
+// SDK builds a separate reply for every message in the array.
+type mcpMessageBody struct {
+	io.ReadCloser
+	started bool
+}
+
+func (b *mcpMessageBody) Read(buf []byte) (int, error) {
+	n, err := b.ReadCloser.Read(buf)
+	if !b.started {
+		if data := bytes.TrimLeft(buf[:n], " \t\r\n"); len(data) > 0 {
+			if data[0] == '[' {
+				return 0, errors.New("send one JSON-RPC message per request")
+			}
+			b.started = true
+		}
+	}
+	return n, err
+}
+
+// The SDK sets no-cache on successful responses. Keep personal audio,
+// lyrics and library data out of HTTP caches altogether.
+type mcpResponse struct {
+	http.ResponseWriter
+	sent bool
+}
+
+func (w *mcpResponse) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *mcpResponse) WriteHeader(status int) {
+	if !w.sent {
+		w.Header().Set("Cache-Control", "no-store, no-transform")
+		w.sent = true
+		w.ResponseWriter.WriteHeader(status)
+	}
+}
+
+func (w *mcpResponse) Write(data []byte) (int, error) {
+	w.WriteHeader(http.StatusOK)
+	return w.ResponseWriter.Write(data)
+}
 
 func (h *MCP) Handler() http.Handler {
 	server := mcp.NewServer(&mcp.Implementation{Name: "lumen", Version: "1.0.0"}, nil)
@@ -66,6 +109,7 @@ func (h *MCP) Handler() http.Handler {
 
 	getServer := func(*http.Request) *mcp.Server { return server }
 	options := mcp.StreamableHTTPOptions{
+		Logger:    slog.Default(),
 		Stateless: true, JSONResponse: true, MaxRequestBodyBytes: maxJSONBodyBytes, PropagateRequestCancellation: true,
 	}
 	transport := mcp.NewStreamableHTTPHandler(getServer, &options)
@@ -83,7 +127,11 @@ func (h *MCP) Handler() http.Handler {
 		if slices.Contains(publicHosts, strings.ToLower(r.Host)) {
 			handler = publicTransport
 		}
-		handler.ServeHTTP(w, r.WithContext(ctx))
+		req := r.WithContext(ctx)
+		if req.Method == http.MethodPost && req.Body != nil {
+			req.Body = &mcpMessageBody{ReadCloser: req.Body}
+		}
+		handler.ServeHTTP(&mcpResponse{ResponseWriter: w}, req)
 	}))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -100,11 +148,6 @@ func registerTool[In any](server *mcp.Server, name, description string, hints *m
 	mcp.AddTool(server, &mcp.Tool{Name: name, Description: description, Annotations: hints},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in In) (*mcp.CallToolResult, any, error) {
 			caller := ctx.Value(callerKey{}).(*mcpCaller)
-			// Old protocol versions can batch requests. Never multiply one
-			// authenticated request's file reads or mutations across a batch.
-			if caller.called.Swap(true) {
-				return nil, nil, errors.New("send one tool call per request")
-			}
 			// Older SDK transports detach tool work from HTTP cancellation.
 			ctx, cancel := context.WithTimeout(ctx, timeout)
 			defer cancel()

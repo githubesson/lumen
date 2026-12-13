@@ -20,8 +20,9 @@ If the proxy connects over loopback, list the exact public Host in
 
 The server replies to POST with JSON and has no standalone event stream. A
 browser GET won't open a setup page. Clients must support a bearer key
-or custom headers. There is no OAuth sign-in flow. Send one tool call per
-request. Use a desktop or server-side client, since Lumen refuses
+or custom headers. There is no OAuth sign-in flow. Send one JSON-RPC
+message per POST. Batches are rejected, including for discovery. Use
+a desktop or server-side client, since Lumen refuses
 cross-origin requests from web pages.
 
 ## Tools
@@ -64,7 +65,8 @@ change the download size.
 
 For uploads, send `filename` and `data_base64`. Each call accepts up to
 512 KiB of decoded audio. For larger files, include `total_bytes` from the
-first call. Use a new UUID as `upload_id` to make the first chunk retryable,
+first call. Without it, Lumen treats the first chunk as the entire file.
+Use a new UUID as `upload_id` to make the first chunk retryable,
 or omit it to let Lumen generate one. On subsequent calls, repeat the
 filename, total size and returned `upload_id`, and set `offset` to the
 returned `next_offset`. Encode each chunk independently. The last call
@@ -86,3 +88,7 @@ The server allows two pending uploads per user and eight overall. If a
 transfer expires, start again from byte zero. Clients with direct file
 access can also use the
 [API's multipart upload](api-keys.md#routes) to avoid base64 overhead.
+
+Lumen stages pending files in the server's temporary directory. Allow up
+to 4 GiB for eight simultaneous transfers. On Linux, set `TMPDIR` to a
+disk-backed directory if the default temporary filesystem is small.

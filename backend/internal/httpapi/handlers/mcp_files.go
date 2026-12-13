@@ -94,7 +94,7 @@ func (h *MCP) tidalDownload(id string, in mcpFile) (any, error) {
 	if err != nil || n == 0 {
 		return nil, errors.New("invalid TIDAL track ID")
 	}
-	if h.Tracks.TIDAL == nil {
+	if !h.Tracks.TIDAL.Configured() {
 		return nil, mcpStoreError(tidal.ErrNotConfigured)
 	}
 	if in.MaxBytes != 0 || in.Offset != 0 {
