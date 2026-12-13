@@ -144,7 +144,7 @@ func TestMCP(t *testing.T) {
 			}
 		}
 		tools, err := a.ListTools(ctx, nil)
-		if err != nil || len(tools.Tools) != 10 {
+		if err != nil || len(tools.Tools) != 11 {
 			t.Fatalf("discovery: %+v %v", tools, err)
 		}
 	})
@@ -215,9 +215,25 @@ func TestMCP(t *testing.T) {
 		const split = 512 << 10
 		encoded := base64.StdEncoding.EncodeToString
 		call(a, "upload_file", args{"filename": "../bad.wav", "data_base64": "YQ=="}, true)
-		in := args{"filename": "TestSong.wav", "data_base64": encoded(data[:split]), "total_bytes": len(data)}
+		in := args{"filename": "TestSong.wav", "data_base64": encoded(data[:4]), "total_bytes": len(data)}
+		cancelID := call(a, "upload_file", in, false)["upload_id"]
+		cancel := args{"upload_id": cancelID}
+		call(b, "cancel_upload", cancel, true)
+		call(a, "cancel_upload", cancel, false)
+		call(a, "cancel_upload", cancel, true)
+		in["upload_id"] = uuid.NewString()
+		first := call(a, "upload_file", in, false)
+		if retry := call(a, "upload_file", in, false); retry["upload_id"] != first["upload_id"] || retry["next_offset"] != first["next_offset"] {
+			t.Fatal("first chunk retry changed the transfer")
+		}
+		in["offset"], in["data_base64"] = first["next_offset"], encoded(data[4:split+4])
 		part := call(a, "upload_file", in, false)
-		in["upload_id"], in["offset"], in["data_base64"] = part["upload_id"], part["next_offset"], encoded(data[split:])
+		if retry := call(a, "upload_file", in, false); retry["next_offset"] != part["next_offset"] {
+			t.Fatal("retry advanced the offset")
+		}
+		in["data_base64"] = encoded([]byte{1, 2, 3})
+		call(a, "upload_file", in, true)
+		in["offset"], in["data_base64"] = part["next_offset"], encoded(data[split+4:])
 		call(b, "upload_file", in, true)
 		second, _, _, _ := client(owner)
 		call(second, "upload_file", in, true)
@@ -225,7 +241,11 @@ func TestMCP(t *testing.T) {
 		if complete["complete"] != true || complete["inserted"] != true {
 			t.Fatalf("upload: %v", complete)
 		}
-		call(a, "upload_file", in, true)
+		if retry := call(a, "upload_file", in, false); retry["track_id"] != complete["track_id"] || retry["inserted"] != true {
+			t.Fatal("lost the final receipt")
+		}
+		call(second, "upload_file", in, true)
+		call(a, "cancel_upload", args{"upload_id": in["upload_id"]}, true)
 		call(a, "upload_file", args{"filename": "More.wav", "data_base64": encoded(data[:100000])}, true)
 		id := complete["track_id"].(string)
 		for _, tc := range []struct {
@@ -242,9 +262,10 @@ func TestMCP(t *testing.T) {
 		if meta["download_path"] != "/api/tracks/"+id+"/stream?download=1" || meta["data_base64"] != nil {
 			t.Fatalf("metadata: %v", meta)
 		}
+		call(a, "get_file", args{"track_id": id, "max_bytes": 1, "file_version": "stale"}, true)
 		var got []byte
 		for len(got) < len(data) {
-			page := call(a, "get_file", args{"track_id": "local:" + id, "max_bytes": split, "offset": len(got)}, false)
+			page := call(a, "get_file", args{"track_id": "local:" + id, "max_bytes": split, "offset": len(got), "file_version": meta["file_version"]}, false)
 			chunk, err := base64.StdEncoding.DecodeString(page["data_base64"].(string))
 			if err != nil || len(chunk) == 0 || len(chunk) > split {
 				t.Fatal("bad chunk")

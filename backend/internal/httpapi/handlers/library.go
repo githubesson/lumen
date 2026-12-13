@@ -95,6 +95,10 @@ func (h *Library) Upload(w http.ResponseWriter, r *http.Request) {
 		files = append(files, uploadFile{part.Filename, part.Size, func() (io.ReadCloser, error) { return part.Open() }})
 	}
 	results, status, err := h.uploadFiles(r.Context(), u, scope, files)
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		// Let the timeout middleware supply the 504 after cancellation cleanup.
+		return
+	}
 	if err != nil {
 		http.Error(w, err.Error(), status)
 		return
@@ -276,7 +280,7 @@ func (h *Library) uploadFiles(ctx context.Context, u *models.User, scope string,
 		// Nobody will see the results, so nothing this request added may stay
 		// behind taking up space (and quota) the user didn't mean to use.
 		h.undoCancelledUpload(context.WithoutCancel(ctx), u.ID, ownerID, destDir, added)
-		return nil, http.StatusServiceUnavailable, errors.New("upload cancelled")
+		return nil, 0, ctx.Err()
 	}
 
 	// Summary line: one glance at the logs shows whether an upload batch went

@@ -57,8 +57,9 @@ func (h *MCP) Handler() http.Handler {
 	registerTool(server, "add_to_playlist", "Append up to 1000 tracks in order. Duplicate IDs add repeated entries.", add, h.RequestTimeout, h.addTracks)
 	registerTool(server, "remove_from_playlist", "Remove one occurrence using the position and track ID from get_playlist. Later positions shift.", nil, h.RequestTimeout, h.removeTrack)
 	registerTool(server, "reorder_playlist", "Set the full order of all visible tracks. Include every occurrence, including duplicates.", nil, h.RequestTimeout, h.reorder)
-	registerTool(server, "get_file", "Get file details and a bearer-authenticated download path on this server. Set max_bytes to read a local file as base64 chunks.", read, h.RequestTimeout, h.getFile)
-	registerTool(server, "upload_file", "Upload audio to your personal library. Send base64 in chunks up to 512 KiB decoded. For multiple calls, set total_bytes and repeat the filename and size with the returned upload_id and next_offset. The last chunk imports the track.", add, h.UploadTimeout, h.uploadFile)
+	registerTool(server, "get_file", "Get file details and a bearer-authenticated download path on this server. Set max_bytes to read local audio. Use the returned file_version for subsequent chunks.", read, h.RequestTimeout, h.getFile)
+	registerTool(server, "upload_file", "Upload audio to your personal library. Send base64 in chunks up to 512 KiB decoded. For multiple calls, set total_bytes, repeat the filename, size and upload_id and use next_offset as offset. Retry a lost response with the same chunk. The last chunk imports the track.", add, h.UploadTimeout, h.uploadFile)
+	registerTool(server, "cancel_upload", "Discard an incomplete upload by its upload_id. Does not delete imported files.", nil, h.RequestTimeout, h.cancelUpload)
 	registerTool(server, "get_lyrics", "Find synced or plain lyrics by title and artist via Lumen's lyrics providers.", read, h.RequestTimeout, h.lyrics)
 
 	getServer := func(*http.Request) *mcp.Server { return server }
