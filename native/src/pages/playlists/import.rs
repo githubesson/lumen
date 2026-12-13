@@ -103,13 +103,14 @@ impl State {
         }
     }
 
-    fn selected(&self) -> impl Iterator<Item = &Match> {
+    fn selected(&self) -> impl Iterator<Item = (usize, &Match)> {
         self.preview
             .iter()
             .flat_map(|p| &p.rows)
             .zip(&self.included)
-            .filter(|(_, included)| **included)
-            .filter_map(|(r, _)| r.candidate.as_ref())
+            .enumerate()
+            .filter(|(_, (_, included))| **included)
+            .filter_map(|(i, (r, _))| r.candidate.as_ref().map(|m| (i + 1, m)))
     }
 }
 
@@ -210,6 +211,40 @@ fn retry(app: &mut App) {
     }
 }
 
+// Keep the open review alive without downloading all the rows again.
+// Headless scenes drain every timer immediately.
+fn renew_later(app: &App, visit: u64) {
+    if !app.net.is_sync() {
+        app.net.after(Duration::from_secs(5 * 60), move |app| renew(app, visit));
+    }
+}
+
+fn renew(app: &mut App, visit: u64) {
+    let s = state(app);
+    if s.visit != visit || s.preview.is_none() {
+        return;
+    }
+    let Some(id) = s.job.clone() else { return };
+    let Some(client) = app.client.clone() else { return };
+    app.net.run(
+        move || api::keep_alive(&client, &id),
+        move |app, result| {
+            let s = state(app);
+            if s.visit != visit {
+                return;
+            }
+            if let Err(e) = result
+                && e.status == 404
+                && !s.saving()
+            {
+                s.error = Some(error_message(&e, "Preview expired. Start a new import."));
+                return;
+            }
+            renew_later(app, visit);
+        },
+    );
+}
+
 fn receive(app: &mut App, result: ApiResult<Job>) {
     let s = state(app);
     let error = match result {
@@ -226,6 +261,8 @@ fn receive(app: &mut App, result: ApiResult<Job>) {
                 s.included = preview.rows.iter().map(|r| r.candidate.is_some() && !r.review).collect();
                 s.preview = Some(preview);
                 s.busy = false;
+                let visit = s.visit;
+                renew_later(app, visit);
                 return;
             }
             job.error.unwrap_or_else(|| "Could not load this playlist.".into())
@@ -253,7 +290,7 @@ fn save(app: &mut App) {
     let s = state(app);
     let Some(job) = s.job.clone() else { return };
     let name = s.name.text.trim().to_string();
-    let ids: Vec<_> = s.selected().map(|m| m.id.clone()).collect();
+    let (positions, ids): (Vec<_>, Vec<_>) = s.selected().map(|(i, m)| (i, m.id.clone())).unzip();
     if s.busy || name.is_empty() || ids.is_empty() {
         return;
     }
@@ -261,7 +298,7 @@ fn save(app: &mut App) {
     s.busy = true;
     s.error = None;
     app.net.run(
-        move || api::save(&client, &job, &name, &ids),
+        move || api::save(&client, &job, &name, &ids, &positions),
         move |app, result| match result {
             Ok(playlist) => {
                 app.load_playlists();
@@ -390,6 +427,7 @@ mod tests {
             }
             ("GET", path) if path.starts_with("/api/search?") => Res::json(r#"{"tracks":[{"id":"local:2","title":"Replacement"}]}"#),
             ("POST", "/api/playlist-imports/job") => Res::json(r#"{"id":"created","name":"Edited"}"#).status(201),
+            ("POST", "/api/playlist-imports/job/keep-alive") => Res::new(204),
             ("DELETE", "/api/playlist-imports/job") => Res::new(204),
             _ => Res::new(404),
         });
@@ -432,7 +470,7 @@ mod tests {
                 .find(|r| r.method == "POST" && r.path.ends_with("/job"))
                 .unwrap()
                 .json(),
-            json!({"name":"Edited","track_ids":["local:1","local:1","local:2"]})
+            json!({"name":"Edited","track_ids":["local:1","local:1","local:2"],"positions":[2,3,4]})
         );
         assert!(!requests.iter().any(|r| r.method == "DELETE"));
         assert!(state(&mut app).preview.is_none());
@@ -475,6 +513,21 @@ mod tests {
             server.requests().iter().map(|r| r.method.clone()).collect::<Vec<_>>(),
             ["POST", "GET", "GET", "GET", "GET"]
         );
+    }
+
+    #[test]
+    fn renews_only_the_open_review() {
+        let (mut app, server) = importer();
+        app.settle_sync();
+        let visit = state(&mut app).visit;
+        state(&mut app).toggle(0);
+        renew(&mut app, visit);
+        app.settle_sync();
+        assert!(!state(&mut app).included[0]);
+        reset(&mut app);
+        renew(&mut app, visit);
+        app.settle_sync();
+        assert_eq!(server.requests().iter().filter(|r| r.path.ends_with("/keep-alive")).count(), 1);
     }
 
     #[test]

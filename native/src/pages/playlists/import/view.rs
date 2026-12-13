@@ -122,7 +122,7 @@ fn review(t: &Theme, s: &State, p: &Preview) -> El {
         form = form.child(note(t, w))
     }
     let included = s.included.iter().filter(|v| **v).count();
-    let remote = s.selected().filter(|m| m.id.starts_with("tidal:")).count();
+    let remote = s.selected().filter(|(_, m)| m.id.starts_with("tidal:")).count();
     let skipped = p.rows.len() - included;
     let counts = format!("{} in library · {remote} on TIDAL · {skipped} skipped", included - remote);
     let filter = Btn::new("import-filter", if s.skipped_only { "Show all" } else { "Review skipped" })

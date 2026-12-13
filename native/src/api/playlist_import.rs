@@ -60,12 +60,16 @@ pub fn status(c: &Client, id: &str) -> ApiResult<Job> {
     c.get(&path(id))
 }
 
+pub fn keep_alive(c: &Client, id: &str) -> ApiResult<()> {
+    c.post_void(&format!("{}/keep-alive", path(id)), None)
+}
+
 pub fn cancel(c: &Client, id: &str) -> ApiResult<()> {
     c.delete_void(&path(id))
 }
 
-pub fn save(c: &Client, id: &str, name: &str, ids: &[String]) -> ApiResult<Playlist> {
-    let body = Body::Json(json!({ "name": name, "track_ids": ids }));
+pub fn save(c: &Client, id: &str, name: &str, ids: &[String], positions: &[usize]) -> ApiResult<Playlist> {
+    let body = Body::Json(json!({ "name": name, "track_ids": ids, "positions": positions }));
     c.request("POST", &path(id), body, &[], &Behavior::timeout(Duration::from_secs(125)))?
         .json()
 }
