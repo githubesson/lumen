@@ -93,7 +93,7 @@ type Catalog interface {
 	SearchTracks(context.Context, string, int, int) ([]tidal.Track, error)
 }
 
-func Build(ctx context.Context, lib *library.Store, catalog Catalog, viewer uuid.UUID, p Playlist, progress func(int, int)) (*Preview, error) {
+func Build(ctx context.Context, lib *library.Store, catalog Catalog, viewer uuid.UUID, p Playlist, progress func(int, int) bool) (*Preview, error) {
 	titles, codes := []string{}, []string{}
 	for _, s := range p.Tracks {
 		if fold(s.Title) != "" {
@@ -141,7 +141,7 @@ func Build(ctx context.Context, lib *library.Store, catalog Catalog, viewer uuid
 
 // One lookup per distinct unresolved song. Bound concurrent searches and
 // stop early on a broken proxy. Partial results remain reviewable.
-func (p *Preview) search(ctx context.Context, catalog Catalog, pending []Song, missing map[Song][]int, progress func(int, int)) error {
+func (p *Preview) search(ctx context.Context, catalog Catalog, pending []Song, missing map[Song][]int, progress func(int, int) bool) error {
 	type result struct {
 		tracks []tidal.Track
 		err    error
@@ -152,9 +152,12 @@ func (p *Preview) search(ctx context.Context, catalog Catalog, pending []Song, m
 	for _, idx := range missing {
 		done -= len(idx)
 	}
-	progress(done, len(p.Rows))
 	const batch = 3
 	for start := 0; start < len(pending) && ctx.Err() == nil && failures < 6 && !unconfigured; start += batch {
+		if !progress(done, len(p.Rows)) {
+			p.Warning = "TIDAL search stopped after the connection was lost. Review the remaining tracks before importing."
+			return nil
+		}
 		songs := pending[start:min(start+batch, len(pending))]
 		results := make([]chan result, len(songs))
 		for i, s := range songs {
@@ -199,9 +202,9 @@ func (p *Preview) search(ctx context.Context, catalog Catalog, pending []Song, m
 				}
 			}
 			done += len(missing[s])
-			progress(done, len(p.Rows))
 		}
 	}
+	progress(done, len(p.Rows))
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		p.Warning = "TIDAL search timed out. Review the remaining tracks before importing."
 		return nil

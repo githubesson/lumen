@@ -191,10 +191,24 @@ func (t Track) DisplayTitle() string {
 	if version == "" || strings.HasSuffix(title, " - "+version) {
 		return t.Title
 	}
-	// Some titles already end in a longer edition label, such as
-	// "Song (2011 Remaster)" with version "Remaster".
-	if i := strings.LastIndexAny(title, "(["); i >= 0 && strings.Contains(title[i:], version) {
-		return t.Title
+	// Check whole bracketed labels, including a possible remaster year.
+	// An artist credit such as "(feat. Clive)" must not hide "Live".
+	for rest := title; ; {
+		start := strings.IndexAny(rest, "([")
+		if start < 0 {
+			break
+		}
+		rest = rest[start+1:]
+		end := strings.IndexAny(rest, ")]")
+		if end < 0 {
+			break
+		}
+		label := strings.TrimSpace(rest[:end])
+		year, suffix, _ := strings.Cut(label, " ")
+		if label == version || (suffix == version && len(year) == 4 && releaseYear(year) != 0) {
+			return t.Title
+		}
+		rest = rest[end+1:]
 	}
 	return t.Title + " (" + t.Version + ")"
 }

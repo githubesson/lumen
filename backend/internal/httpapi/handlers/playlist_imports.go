@@ -151,10 +151,13 @@ func (h *PlaylistImports) Start(w http.ResponseWriter, r *http.Request) {
 			if req.TIDAL && h.tidal != nil {
 				catalog = h.tidal
 			}
-			return playlistimport.Build(ctx, h.library, catalog, u.ID, p, func(done, total int) {
+			return playlistimport.Build(ctx, h.library, catalog, u.ID, p, func(done, total int) bool {
 				h.mu.Lock()
+				defer h.mu.Unlock()
 				job.status.Done, job.status.Total = done, total
-				h.mu.Unlock()
+				// Stop issuing searches for abandoned imports. A listener
+				// reconnecting after an outage can still review the results.
+				return time.Since(job.lastSeen) < 2*time.Minute
 			})
 		})
 		h.mu.Lock()
@@ -320,7 +323,14 @@ func (h *PlaylistImports) Save(w http.ResponseWriter, r *http.Request) {
 	}
 	j.saving = true
 	h.mu.Unlock()
-	defer func() { h.mu.Lock(); j.saving = false; h.mu.Unlock() }()
+	defer func() {
+		h.mu.Lock()
+		j.saving = false
+		// Even a failed save can take longer than a review check-in.
+		j.lastSeen = time.Now()
+		j.expires = j.lastSeen.Add(previewTTL)
+		h.mu.Unlock()
+	}()
 	ctx := r.Context()
 	// Materialize only selected TIDAL results, never trusting client metadata.
 	// Manually substituted IDs go through the ordinary playlist resolver too.
@@ -373,7 +383,6 @@ func (h *PlaylistImports) Save(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.mu.Lock()
-	j.expires = time.Now().Add(previewTTL)
 	j.saved = p
 	j.status = importStatus{ID: j.status.ID, State: "saved"}
 	h.mu.Unlock()

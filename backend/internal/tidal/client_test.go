@@ -770,6 +770,8 @@ func TestTrackDisplayTitle(t *testing.T) {
 	for _, tc := range [][3]string{
 		{"Song", "Live", "Song (Live)"},
 		{"Alive", "Live", "Alive (Live)"},
+		{"Song (feat. Clive)", "Live", "Song (feat. Clive) (Live)"},
+		{"Song (Live) [feat. A]", "Live", "Song (Live) [feat. A]"},
 		{"Song [Live]", "live", "Song [Live]"},
 		{"Song (2011 Remaster)", "Remaster", "Song (2011 Remaster)"},
 	} {
