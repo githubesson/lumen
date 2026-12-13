@@ -175,6 +175,7 @@ test("a search that finds the card options offers the preview too", async ({ pag
 
 test("now playing api settings", async ({ page }, testInfo) => {
   await openSection(page, "Connections");
+  await expect(page.getByLabel("MCP server URL")).toHaveValue("https://music.example.com/api/mcp");
   const address = page.getByRole("textbox", { name: "Now playing API address" });
   await expect(address).toHaveCount(0);
   await page.getByRole("switch", { name: "Now playing API" }).click();

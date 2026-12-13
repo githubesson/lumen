@@ -11,6 +11,7 @@ import (
 
 	"github.com/githubesson/lumen/internal/dbtext"
 	"github.com/githubesson/lumen/internal/dbutil"
+	"github.com/githubesson/lumen/internal/trackref"
 )
 
 var (
@@ -377,7 +378,7 @@ func (s *Store) TracksWithQueue(ctx context.Context, id, viewerID uuid.UUID) ([]
 		return nil, TIDALQueue{}, err
 	}
 	defer tx.Rollback(ctx)
-	tracks, err := tracksDetailed(ctx, tx, id, viewerID)
+	tracks, err := tracksDetailed(ctx, tx, id, viewerID, maxPlaylistTrackRows, 0)
 	if err != nil {
 		return nil, TIDALQueue{}, err
 	}
@@ -410,10 +411,63 @@ func tidalQueue(ctx context.Context, db queryer, playlistID uuid.UUID) (TIDALQue
 	return q, err
 }
 
-// tracksDetailed returns all tracks in a playlist visible to viewerID (global
+// TrackPage reads only the visible page requested by an already authorized
+// viewer. No auto-download statistics or full playlist are needed for MCP.
+func (s *Store) TrackPage(ctx context.Context, id, viewerID uuid.UUID, limit, offset int) ([]TrackDetail, error) {
+	return tracksDetailed(ctx, s.db, id, viewerID, limit, offset)
+}
+
+// EntryIDs resolves the visible rows exactly as returned by TrackPage. A
+// TIDAL download can exist before its playlist entries switch to the local
+// copy. Never substitute the new ID for a still-remote occurrence.
+func (s *Store) EntryIDs(ctx context.Context, id, viewerID uuid.UUID, refs []trackref.Ref) ([]uuid.UUID, error) {
+	var local []uuid.UUID
+	var remote []string
+	for _, ref := range refs {
+		if ref.Source == trackref.SourceTIDAL {
+			remote = append(remote, ref.ID)
+		} else {
+			local = append(local, ref.LocalID)
+		}
+	}
+	rows, err := s.db.Query(ctx, `
+		SELECT DISTINCT t.id, t.source, t.external_id
+		FROM playlist_tracks pt JOIN tracks t ON t.id = pt.track_id
+		WHERE pt.playlist_id = $1 AND t.deleted_at IS NULL
+		  AND (t.owner_id IS NULL OR t.owner_id = $2)
+		  AND (t.id = ANY($3::uuid[]) OR (t.source = 'tidal' AND t.external_id = ANY($4::text[])))`,
+		id, viewerID, local, remote)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	found := make(map[string]uuid.UUID, len(refs))
+	for rows.Next() {
+		var row uuid.UUID
+		var source, external string
+		if err := rows.Scan(&row, &source, &external); err != nil {
+			return nil, err
+		}
+		found[trackref.Canonical(source, row, external)] = row
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	ids := make([]uuid.UUID, len(refs))
+	for i, ref := range refs {
+		row, ok := found[trackref.Canonical(ref.Source, ref.LocalID, ref.ID)]
+		if !ok {
+			return nil, ErrNotFound
+		}
+		ids[i] = row
+	}
+	return ids, nil
+}
+
+// tracksDetailed returns tracks in a playlist visible to viewerID (global
 // tracks + viewer's own personal tracks). Other users' personal tracks are
 // silently omitted.
-func tracksDetailed(ctx context.Context, db queryer, id, viewerID uuid.UUID) ([]TrackDetail, error) {
+func tracksDetailed(ctx context.Context, db queryer, id, viewerID uuid.UUID, limit, offset int) ([]TrackDetail, error) {
 	rows, err := db.Query(ctx, `
 		SELECT
 			pt.position, pt.track_id, t.title, t.album_id, COALESCE(a.title, ''),
@@ -440,7 +494,7 @@ func tracksDetailed(ctx context.Context, db queryer, id, viewerID uuid.UUID) ([]
 		WHERE pt.playlist_id = $1
 		  AND (t.owner_id IS NULL OR t.owner_id = $2)
 		ORDER BY pt.position ASC
-		LIMIT $3`, id, viewerID, maxPlaylistTrackRows)
+		LIMIT $3 OFFSET $4`, id, viewerID, limit, offset)
 	if err != nil {
 		return nil, err
 	}
@@ -512,11 +566,22 @@ func (s *Store) AddEntries(ctx context.Context, id uuid.UUID, trackIDs []uuid.UU
 
 // RemoveTrackAt deletes one position then compacts remaining positions.
 func (s *Store) RemoveTrackAt(ctx context.Context, id uuid.UUID, position int) error {
+	return s.removeTrackAt(ctx, id, position, nil)
+}
+
+// RemoveMatchingTrack refuses a stale position after an intervening edit.
+// The match and the removal happen under the same playlist lock.
+func (s *Store) RemoveMatchingTrack(ctx context.Context, id uuid.UUID, position int, expected uuid.UUID) error {
+	return s.removeTrackAt(ctx, id, position, &expected)
+}
+
+func (s *Store) removeTrackAt(ctx context.Context, id uuid.UUID, position int, expected *uuid.UUID) error {
 	return dbutil.WithTx(ctx, s.db, func(tx pgx.Tx) error {
 		if err := lockPlaylist(ctx, tx, id); err != nil {
 			return err
 		}
-		tag, err := tx.Exec(ctx, `DELETE FROM playlist_tracks WHERE playlist_id = $1 AND position = $2`, id, position)
+		tag, err := tx.Exec(ctx, `DELETE FROM playlist_tracks WHERE playlist_id = $1 AND position = $2
+			AND ($3::uuid IS NULL OR track_id = $3)`, id, position, expected)
 		if err != nil {
 			return err
 		}

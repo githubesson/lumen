@@ -12,6 +12,8 @@ Go HTTP API for Lumen, the self-hosted, invite-only music library.
   the seeded admin must reset it on first login), and per-user API keys that
   let scripts call the API as their owner (see
   [docs/api-keys.md](docs/api-keys.md)).
+- **[MCP server](docs/mcp.md)** — Streamable HTTP at `/api/mcp` with the
+  same API keys for search, playlists, file transfers and lyrics.
 - **Invite-only registration** — admins mint invite tokens (role, max uses,
   expiry); users register via `/register?token=…`.
 - **Library** — admin-managed music roots, filesystem scanning and ingest with

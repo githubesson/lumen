@@ -151,7 +151,16 @@ func (h *Lyrics) isSearch(q url.Values) bool {
 // can provide synced lyrics. A completed Genius result is held until LRCLIB
 // either returns usable lyrics or definitively fails.
 func (h *Lyrics) Handle(w http.ResponseWriter, r *http.Request) {
-	ctx, cancel := context.WithCancel(r.Context())
+	result, ok := h.lookup(r.Context(), r.URL.Query())
+	if !ok {
+		http.Error(w, "lyrics_not_found", http.StatusNotFound)
+		return
+	}
+	writeLyricsResponse(w, result)
+}
+
+func (h *Lyrics) lookup(ctx context.Context, q url.Values) (lyricsResponse, bool) {
+	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	results := make(chan lyricsResponse, 2)
@@ -168,8 +177,8 @@ func (h *Lyrics) Handle(w http.ResponseWriter, r *http.Request) {
 			results <- run()
 		}()
 	}
-	fetch("lrclib", func() lyricsResponse { return h.fetchLRCLib(ctx, r.URL.Query()) })
-	fetch("genius", func() lyricsResponse { return h.fetchGenius(ctx, r.URL.Query()) })
+	fetch("lrclib", func() lyricsResponse { return h.fetchLRCLib(ctx, q) })
+	fetch("genius", func() lyricsResponse { return h.fetchGenius(ctx, q) })
 
 	var failures []error
 	var geniusFallback *lyricsResponse
@@ -183,20 +192,14 @@ func (h *Lyrics) Handle(w http.ResponseWriter, r *http.Request) {
 			if result.provider == "lrclib" {
 				lrclibDone = true
 				if geniusFallback != nil {
-					writeLyricsResponse(w, cancel, *geniusFallback)
-					return
+					return *geniusFallback, true
 				}
 			}
 			continue
 		}
 
-		if result.provider == "lrclib" {
-			writeLyricsResponse(w, cancel, result)
-			return
-		}
-		if lrclibDone {
-			writeLyricsResponse(w, cancel, result)
-			return
+		if result.provider == "lrclib" || lrclibDone {
+			return result, true
 		}
 		geniusFallback = &result
 	}
@@ -204,11 +207,10 @@ func (h *Lyrics) Handle(w http.ResponseWriter, r *http.Request) {
 	if len(failures) > 0 {
 		slog.Warn("lyrics proxy: all providers failed", "errors", errors.Join(failures...))
 	}
-	http.Error(w, "lyrics_not_found", http.StatusNotFound)
+	return lyricsResponse{}, false
 }
 
-func writeLyricsResponse(w http.ResponseWriter, cancel context.CancelFunc, result lyricsResponse) {
-	cancel()
+func writeLyricsResponse(w http.ResponseWriter, result lyricsResponse) {
 	copyLyricsHeaders(w.Header(), result.header)
 	w.Header().Set("X-Lyrics-Provider", result.provider)
 	w.WriteHeader(result.status)

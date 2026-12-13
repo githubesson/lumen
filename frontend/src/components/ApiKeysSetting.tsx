@@ -113,9 +113,11 @@ export default function ApiKeysSetting({ session }: Props) {
   const focusKey = useRef(false);
   const revokeRefs = useRef(new Map<string, HTMLButtonElement>());
   const { copied, flash, reset } = useCopiedFlag(2000);
+  const addressCopy = useCopiedFlag(2000);
   const desktopServer = useDesktopConfig()?.backendUrl;
   // The desktop app's pages come from a loopback proxy; scripts call the server.
-  const server = (isElectron() ? desktopServer : null) || window.location.origin;
+  const server = isElectron() ? desktopServer?.replace(/\/+$/, "") : window.location.origin;
+  const mcpAddress = server && `${server}/api/mcp`;
 
   // Create disables itself as the request goes out; focus goes on to the new
   // key, selected for copying.
@@ -202,6 +204,34 @@ export default function ApiKeysSetting({ session }: Props) {
 
   return (
     <>
+      {mcpAddress && (
+        <SettingRow
+          label="MCP server"
+          description="Choose Streamable HTTP in your MCP client and use a Lumen API key as the bearer token."
+          below={
+            <div className="settings-copy">
+              <input
+                className="input mono settings-input"
+                aria-label="MCP server URL"
+                readOnly
+                value={mcpAddress}
+                onFocus={(e) => e.currentTarget.select()}
+              />
+              <Button
+                size="sm"
+                onClick={async () => {
+                  if (await copyText(mcpAddress)) addressCopy.flash();
+                }}
+                leadingIcon={
+                  addressCopy.copied ? <CheckIcon className="size-3.5" /> : <ClipboardIcon className="size-3.5" />
+                }
+              >
+                {addressCopy.copied ? "Copied" : "Copy URL"}
+              </Button>
+            </div>
+          }
+        />
+      )}
       <SettingRow
         label="API keys"
         description={
@@ -260,9 +290,14 @@ export default function ApiKeysSetting({ session }: Props) {
                   </Button>
                 </div>
                 <p className="settings-row-desc">
-                  Copy it now: Lumen won't show it again. Send it as{" "}
-                  <span className="font-mono">Authorization: Bearer &lt;key&gt;</span> to{" "}
-                  <span className="font-mono">{server}/api</span>.
+                  Copy it now. Lumen won't show it again. Send it as{" "}
+                  <span className="font-mono">Authorization: Bearer &lt;key&gt;</span>
+                  {server && (
+                    <>
+                      {" "}to <span className="font-mono">{server}/api</span>
+                    </>
+                  )}
+                  .
                 </p>
               </div>
             )}

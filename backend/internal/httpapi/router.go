@@ -217,6 +217,15 @@ func NewRouter(d Deps) http.Handler {
 			_, _ = w.Write([]byte(`{"ok":true}`))
 		})
 
+		lyricsLimit := appmw.NewIPRateLimiter(60, time.Minute)
+		uploadLimit := appmw.NewIPRateLimiter(30, time.Minute)
+		mcpH := &handlers.MCP{
+			Search: searchH, Playlists: plH, Tracks: tracksH, Library: libH, Lyrics: lyricsH,
+			AllowLyrics: lyricsLimit.Allow, AllowUpload: uploadLimit.Allow,
+			RequestTimeout: ordinaryRequestTimeout, UploadTimeout: uploadRequestTimeout,
+		}
+		r.With(appmw.RateLimitByIP(600, time.Minute)).Handle("/mcp", mcpH.Handler())
+
 		// Public
 		ordinary.With(appmw.RateLimitByNetwork(10, time.Minute)).Post("/auth/login", authH.Login)
 		ordinary.With(appmw.RateLimitByNetwork(5, 10*time.Minute)).Post("/auth/register", authH.Register)
@@ -290,7 +299,7 @@ func NewRouter(d Deps) http.Handler {
 			ordinary.With(appmw.RateLimitByIP(6, time.Minute)).Get("/discovery/releases", discoveryH.Releases)
 			ordinary.Get("/tracks", tracksH.List)
 			ordinary.Get("/search", searchH.Search)
-			ordinary.With(appmw.RateLimitByIP(60, time.Minute)).Get("/lyrics", lyricsH.Handle)
+			ordinary.With(lyricsLimit.Middleware).Get("/lyrics", lyricsH.Handle)
 			ordinary.Get("/tidal/albums/{id}", tidalH.Album)
 			ordinary.Get("/tidal/artists/{id}", tidalH.Artist)
 			ordinary.Get("/tidal/tracks/{id}", tidalH.Track)
@@ -337,7 +346,7 @@ func NewRouter(d Deps) http.Handler {
 			ordinary.Get("/artists/{id}", browseH.GetArtist)
 			ordinary.Get("/artists/{id}/tracks", browseH.ListArtistTracks)
 
-			r.With(appmw.Timeout(uploadRequestTimeout), appmw.RateLimitByIP(30, time.Minute)).
+			r.With(appmw.Timeout(uploadRequestTimeout), uploadLimit.Middleware).
 				Post("/library/upload", libH.Upload)
 
 			ordinary.Get("/playlists", plH.List)
