@@ -26,12 +26,16 @@ type ipRateLimiter struct {
 // that do expensive work. It is intentionally local to this process; production
 // deployments should still prefer an edge limiter when one is available.
 func RateLimitByIP(limit int, window time.Duration) func(http.Handler) http.Handler {
-	rl := &ipRateLimiter{
+	return NewIPRateLimiter(limit, window).Middleware
+}
+
+// NewIPRateLimiter lets an API route and its MCP tool share one budget.
+func NewIPRateLimiter(limit int, window time.Duration) *ipRateLimiter {
+	return &ipRateLimiter{
 		limit:   limit,
 		window:  window,
 		buckets: map[string]rateLimitBucket{},
 	}
-	return rl.middleware
 }
 
 // RateLimitByNetwork is RateLimitByIP keyed by ClientNetwork, for routes
@@ -45,19 +49,15 @@ func RateLimitByNetwork(limit int, window time.Duration) func(http.Handler) http
 		buckets: map[string]rateLimitBucket{},
 		key:     ClientNetwork,
 	}
-	return rl.middleware
+	return rl.Middleware
 }
 
-func (rl *ipRateLimiter) middleware(next http.Handler) http.Handler {
+func (rl *ipRateLimiter) Middleware(next http.Handler) http.Handler {
 	if rl.limit <= 0 || rl.window <= 0 {
 		return next
 	}
-	key := rl.key
-	if key == nil {
-		key = clientKey
-	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ok, retryAfter := rl.allow(key(r))
+		ok, retryAfter := rl.Allow(r)
 		if !ok {
 			w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
 			http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
@@ -65,6 +65,14 @@ func (rl *ipRateLimiter) middleware(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// Allow charges one request and returns the retry delay in seconds if refused.
+func (rl *ipRateLimiter) Allow(r *http.Request) (bool, int) {
+	if rl.key != nil {
+		return rl.allow(rl.key(r))
+	}
+	return rl.allow(clientKey(r))
 }
 
 // maxRateLimitBuckets bounds each limiter's memory. Keys are per IPv4

@@ -138,6 +138,15 @@ func (h *Search) Search(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	resp, err := h.runSearch(r.Context(), u.ID, query, limit, sources, streams, q.Get("sources") != "")
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (h *Search) runSearch(ctx context.Context, viewer uuid.UUID, query string, limit int, sources []string, streams []searchStream, explicitSources bool) (searchResp, error) {
 	resp := searchResp{Sources: sources, Tracks: []trackListItemResp{}, Albums: []searchAlbumResp{}, Artists: []searchArtistResp{}, NextOffsets: map[string]int{}}
 	type result struct {
 		data  searchResp
@@ -152,7 +161,7 @@ func (h *Search) Search(w http.ResponseWriter, r *http.Request) {
 			defer wg.Done()
 			// A panic fails this stream (logged) instead of the process.
 			res, err := safego.Call("search "+stream.key, func() (result, error) {
-				data, count, err := h.searchStream(r.Context(), u.ID, query, limit, stream)
+				data, count, err := h.searchStream(ctx, viewer, query, limit, stream)
 				return result{data: data, count: count}, err
 			})
 			res.err = err
@@ -165,11 +174,10 @@ func (h *Search) Search(w http.ResponseWriter, r *http.Request) {
 		stream := streams[i]
 		if result.err != nil {
 			if stream.source == trackref.SourceLocal {
-				writeStoreError(w, result.err)
-				return
+				return searchResp{}, result.err
 			}
 			if errors.Is(result.err, tidal.ErrNotConfigured) {
-				if q.Get("sources") != "" && !warnedNotConfigured {
+				if explicitSources && !warnedNotConfigured {
 					resp.Warnings = append(resp.Warnings, "TIDAL is not configured.")
 					warnedNotConfigured = true
 				}
@@ -190,7 +198,7 @@ func (h *Search) Search(w http.ResponseWriter, r *http.Request) {
 		resp.Albums = append(resp.Albums, result.data.Albums...)
 		resp.Artists = append(resp.Artists, result.data.Artists...)
 	}
-	writeJSON(w, http.StatusOK, resp)
+	return resp, nil
 }
 
 func (h *Search) searchStream(ctx context.Context, viewer uuid.UUID, query string, limit int, stream searchStream) (searchResp, int, error) {

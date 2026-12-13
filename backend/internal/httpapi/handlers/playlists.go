@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -502,6 +503,14 @@ func (h *Playlists) AddTracks(w http.ResponseWriter, r *http.Request) {
 		writeTrackResolveError(w, err)
 		return
 	}
+	if err := h.appendEntries(r.Context(), pid, u.ID, rows); err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *Playlists) appendEntries(ctx context.Context, pid, viewer uuid.UUID, rows []library.TrackRow) error {
 	ids := make([]uuid.UUID, len(rows))
 	var origins []string
 	for i, row := range rows {
@@ -513,14 +522,13 @@ func (h *Playlists) AddTracks(w http.ResponseWriter, r *http.Request) {
 			origins[i] = row.TIDALID
 		}
 	}
-	if err := h.Store.AddEntries(r.Context(), pid, ids, origins, u.ID); err != nil {
-		writeStoreError(w, err)
-		return
+	if err := h.Store.AddEntries(ctx, pid, ids, origins, viewer); err != nil {
+		return err
 	}
 	if origins != nil && h.AutoDownload != nil {
 		h.AutoDownload.Kick()
 	}
-	w.WriteHeader(http.StatusNoContent)
+	return nil
 }
 
 type tidalAutoDownloadReq struct {
