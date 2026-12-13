@@ -765,3 +765,16 @@ func TestTrackQualityCeilingForDownloads(t *testing.T) {
 		}
 	}
 }
+
+func TestTrackDisplayTitle(t *testing.T) {
+	for _, tc := range [][3]string{
+		{"Song", "Live", "Song (Live)"},
+		{"Alive", "Live", "Alive (Live)"},
+		{"Song [Live]", "live", "Song [Live]"},
+		{"Song (2011 Remaster)", "Remaster", "Song (2011 Remaster)"},
+	} {
+		if got := (Track{Title: tc[0], Version: tc[1]}).DisplayTitle(); got != tc[2] {
+			t.Errorf("%s / %s: %s", tc[0], tc[1], got)
+		}
+	}
+}

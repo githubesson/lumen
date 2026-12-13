@@ -47,10 +47,9 @@ type importJob struct {
 	saving   bool
 }
 
-// A reload can orphan a job. At the per-listener limit reclaim the
-// least recently used preview, or cancel the least recently polled job
-// if we need a worker. Never displace a save or another listener's job.
-// Called with mu held.
+// A reload can orphan a job. At either capacity limit reclaim only the
+// caller's stale jobs. Leave time for a missed one-minute check-in or a
+// delayed status poll. Called with mu held.
 func (h *PlaylistImports) reserve(owner uuid.UUID) bool {
 	// Bound even the lightweight error and retry records.
 	if len(h.jobs) >= 512 {
@@ -79,20 +78,19 @@ func (h *PlaylistImports) reserve(owner uuid.UUID) bool {
 			}
 		}
 	}
-	if owned < 3 && (active >= 4 || previews >= 64) {
-		return false
+	if owned < 3 && active < 4 && previews < 64 {
+		return true
 	}
-	if owned >= 3 {
-		if active < 4 && ready != nil {
-			delete(h.jobs, ready.status.ID)
-		} else if working != nil {
-			delete(h.jobs, working.status.ID)
-			working.cancel()
-		} else {
-			return false
-		}
+	if active < 4 && ready != nil && time.Since(ready.lastSeen) > 2*time.Minute {
+		delete(h.jobs, ready.status.ID)
+		return true
 	}
-	return true
+	if working != nil && time.Since(working.lastSeen) > 30*time.Second {
+		delete(h.jobs, working.status.ID)
+		working.cancel()
+		return true
+	}
+	return false
 }
 
 type importStatus struct {
@@ -180,7 +178,8 @@ func (h *PlaylistImports) Start(w http.ResponseWriter, r *http.Request) {
 			job.status.Preview = preview
 			job.status.Done, job.status.Total = len(preview.Rows), len(preview.Rows)
 		}
-		job.expires = time.Now().Add(ttl)
+		job.lastSeen = time.Now()
+		job.expires = job.lastSeen.Add(ttl)
 		time.AfterFunc(ttl, func() { h.expire(initial.ID) })
 	})
 	writeJSON(w, http.StatusAccepted, initial)
@@ -352,7 +351,10 @@ func (h *PlaylistImports) Save(w http.ResponseWriter, r *http.Request) {
 			label := fmt.Sprintf("Selected track %d", missing.index+1)
 			if req.Positions != nil {
 				n := req.Positions[missing.index]
-				label = fmt.Sprintf("Track %d (%s)", n, preview.Rows[n-1].Title)
+				label = fmt.Sprintf("Track %d", n)
+				if title := preview.Rows[n-1].Title; title != "" {
+					label += " (" + title + ")"
+				}
 			}
 			http.Error(w, label+" is no longer available. Skip or change it and try again.", 404)
 			return

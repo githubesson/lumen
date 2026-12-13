@@ -22,6 +22,11 @@ func TestPlaylistImportCapacity(t *testing.T) {
 	saving.saving = true
 	orphan := add(u, "ready")
 	recent := add(u, "ready")
+	orphan.lastSeen, recent.lastSeen = time.Now(), time.Now()
+	if h.reserve(u) {
+		t.Fatal("fresh previews must not be evicted")
+	}
+	orphan.lastSeen = time.Now().Add(-3 * time.Minute)
 	for range 64 {
 		add(u, "failed")
 	}
@@ -44,12 +49,19 @@ func TestPlaylistImportReclaimWorking(t *testing.T) {
 	h := &PlaylistImports{jobs: make(map[uuid.UUID]*importJob)}
 	u := uuid.New()
 	var cancelled []int
-	for i, owner := range []uuid.UUID{uuid.New(), u, u, u} {
+	now := time.Now()
+	for i, owner := range []uuid.UUID{uuid.New(), u, u, uuid.New()} {
 		id := uuid.New()
 		h.jobs[id] = &importJob{
-			owner: owner, status: importStatus{ID: id, State: "working"}, lastSeen: time.Unix(int64(i), 0),
+			owner: owner, status: importStatus{ID: id, State: "working"}, lastSeen: now.Add(time.Duration(i) * time.Second),
 			cancel: func() { cancelled = append(cancelled, i) },
 		}
+	}
+	if h.reserve(u) || len(cancelled) != 0 {
+		t.Fatal("recently polled jobs should keep their slots")
+	}
+	for _, j := range h.jobs {
+		j.lastSeen = j.lastSeen.Add(-time.Minute)
 	}
 	if !h.reserve(u) || len(cancelled) != 1 || cancelled[0] != 1 || len(h.jobs) != 3 {
 		t.Fatalf("cancelled jobs: %v", cancelled)
