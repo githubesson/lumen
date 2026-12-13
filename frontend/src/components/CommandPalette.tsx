@@ -213,6 +213,13 @@ export default function CommandPalette({
           perform: onOpenUpload,
         },
         {
+          id: "import-playlist",
+          label: "Import playlist",
+          keywords: "link spotify apple music tidal deezer youtube lab86",
+          icon: QueueListIcon,
+          perform: () => navigate("/playlists/import"),
+        },
+        {
           id: "new-playlist",
           label: "New playlist",
           keywords: "create playlist",

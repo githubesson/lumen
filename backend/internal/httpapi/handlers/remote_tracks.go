@@ -95,7 +95,11 @@ func fetchTIDALTrack(ctx context.Context, lib *library.Store, tidalClient *tidal
 	if err != nil {
 		return uuid.Nil, fmt.Errorf("%w: %w", errTIDALLookup, err)
 	}
-	return lib.UpsertRemoteTrack(ctx, library.RemoteTrackInput{
+	return lib.UpsertRemoteTrack(ctx, tidalTrackInput(t))
+}
+
+func tidalTrackInput(t tidal.Track) library.RemoteTrackInput {
+	return library.RemoteTrackInput{
 		Source:      trackref.SourceTIDAL,
 		ExternalID:  t.ID,
 		Title:       t.Title,
@@ -110,13 +114,19 @@ func fetchTIDALTrack(ctx context.Context, lib *library.Store, tidalClient *tidal
 		CoverID:     t.CoverID,
 		CoverURL:    t.CoverURL,
 		Metadata:    t.Metadata(),
-	})
+	}
 }
 
 type trackBatch struct {
 	local  map[uuid.UUID]library.TrackRow
 	remote map[string]library.TrackRow
 }
+
+// Preserve the failing selection for callers that can offer a correction.
+type missingTrack struct{ index int }
+
+func (*missingTrack) Error() string { return library.ErrNotFound.Error() }
+func (*missingTrack) Unwrap() error { return library.ErrNotFound }
 
 func lookupTrackBatch(ctx context.Context, lib *library.Store, viewer uuid.UUID, refs []trackref.Ref) (trackBatch, error) {
 	var localIDs []uuid.UUID
@@ -200,7 +210,7 @@ func resolveTrackEntries(ctx context.Context, lib *library.Store, client *tidal.
 		if ref.Source == trackref.SourceLocal {
 			row, ok := batch.local[ref.LocalID]
 			if !ok {
-				return nil, library.ErrNotFound
+				return nil, &missingTrack{index: i}
 			}
 			if row.TIDALID != "" {
 				if saved := batch.remote[strings.TrimSpace(row.TIDALID)]; saved.Saved {

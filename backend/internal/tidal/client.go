@@ -168,6 +168,7 @@ type Track struct {
 	MaxQuality  string `json:"-"` // catalog tier capped by server configuration, when known
 	ID          string
 	Title       string
+	Version     string `json:"-"` // edition suffix returned separately by TIDAL
 	DurationMS  int
 	TrackNo     int
 	DiscNo      int
@@ -182,6 +183,46 @@ type Track struct {
 	// Removed marks a cached release entry TIDAL no longer lists; it can't
 	// be streamed, but its metadata is kept.
 	Removed bool
+}
+
+// DisplayTitle distinguishes editions returned under the same base title.
+func (t Track) DisplayTitle() string {
+	title, version := strings.ToLower(t.Title), strings.ToLower(t.Version)
+	if version == "" {
+		return t.Title
+	}
+	hasVersion := func(label string) bool {
+		label = strings.TrimSpace(label)
+		if label == version {
+			return true
+		}
+		year, suffix, _ := strings.Cut(label, " ")
+		if len(year) == 4 && releaseYear(year) != 0 {
+			label = suffix
+		}
+		return label == version || strings.HasPrefix(label, version+" ")
+	}
+	if i := strings.LastIndex(title, " - "); i >= 0 && hasVersion(title[i+3:]) {
+		return t.Title
+	}
+	// Check bracketed labels, including a possible remaster year.
+	// An artist credit such as "(feat. Clive)" must not hide "Live".
+	for rest := title; ; {
+		start := strings.IndexAny(rest, "([")
+		if start < 0 {
+			break
+		}
+		rest = rest[start+1:]
+		end := strings.IndexAny(rest, ")]")
+		if end < 0 {
+			break
+		}
+		if hasVersion(rest[:end]) {
+			return t.Title
+		}
+		rest = rest[end+1:]
+	}
+	return t.Title + " (" + t.Version + ")"
 }
 
 type Album struct {
@@ -856,6 +897,7 @@ type apiAlbum struct {
 type apiTrack struct {
 	ID           tidalID     `json:"id"`
 	Title        string      `json:"title"`
+	Version      string      `json:"version"`
 	Duration     int         `json:"duration"`
 	TrackNumber  int         `json:"trackNumber"`
 	VolumeNumber int         `json:"volumeNumber"`
@@ -1004,6 +1046,7 @@ func (t apiTrack) track() Track {
 	return Track{
 		ID:          string(t.ID),
 		Title:       t.Title,
+		Version:     strings.TrimSpace(t.Version),
 		DurationMS:  max(0, t.Duration) * 1000,
 		TrackNo:     t.TrackNumber,
 		DiscNo:      t.VolumeNumber,

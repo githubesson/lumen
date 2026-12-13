@@ -29,6 +29,7 @@ surface for invites and library management.
 ### Playlists, favorites & Replay
 
 - Playlists with create/edit, add-tracks flow, and local sorting (title, length, plays)
+- Import public playlists from Spotify, Apple Music, TIDAL, Deezer or YouTube with Lab86 on web and desktop
 - Playlist collaborators — invite others to a shared playlist
 - TIDAL auto-download: admins opt a playlist in, and its TIDAL tracks are saved into the library as tagged files that the playlist then plays
 - Favorites across all clients
@@ -175,6 +176,37 @@ signed-in listener on the same server. The host controls playback. Guests can
 pause locally and catch up. If you run a reverse proxy, enable WebSocket
 upgrades on `/api/rooms/ws`. See [listening rooms](backend/docs/listening-rooms.md)
 for connection limits and reconnect behavior.
+
+## Importing a playlist
+
+On web or desktop, choose **Playlists → Import playlist**. Paste the full
+HTTPS link to a public Spotify, Apple Music, TIDAL, Deezer or YouTube playlist
+of up to 1,000 tracks. Private playlists and shortened links are unsupported.
+
+**Preview playlist** sends the public playlist identifier and storefront to
+[Lab86 Music](https://music.lab86.io/privacy). Lab86 stores a copy including
+the track list and potentially the owner's display name. Anyone with its share
+link can open the copy for 48 hours. The stored copy may remain after the link
+expires. Only submit playlists you have permission to share. Cancelling in
+Lumen discards your preview but cannot recall a copy already sent to Lab86.
+
+Lumen checks the recordings you can access, first by ISRC and then by song
+metadata. Enable **Search TIDAL for missing tracks** to send unresolved titles
+and artists to the server's TIDAL search. You can rename the playlist, check
+skipped tracks and change matches before importing. Confirming creates a new
+private playlist in the order shown, including repeats. It copies no audio and
+doesn't sync future changes. Tracks Lab86 omits (for example unavailable items)
+cannot appear in the preview.
+
+If the client loses contact for two minutes during matching, Lumen stops
+searching TIDAL and keeps the matches it found. You can review those results
+when the connection returns.
+
+Previews stay in memory while the review page is open. They expire after
+30 minutes without a check-in. When space is limited, a new import can replace
+one of your inactive previews or abandoned matching jobs. A server restart
+discards pending previews.
+The backend needs outbound HTTPS access to `music.lab86.io`.
 
 ## TIDAL proxy passthrough
 
