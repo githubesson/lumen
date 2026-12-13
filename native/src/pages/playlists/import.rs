@@ -23,6 +23,7 @@ pub struct State {
     job: Option<String>,
     progress: (usize, usize),
     failures: u32,
+    poll_request: u64,
     name: TextEdit,
     preview: Option<Preview>,
     included: Vec<bool>,
@@ -43,6 +44,7 @@ impl Default for State {
             job: None,
             progress: (0, 0),
             failures: 0,
+            poll_request: 0,
             name: TextEdit::new(""),
             preview: None,
             included: Vec::new(),
@@ -184,17 +186,23 @@ fn start(app: &mut App) {
 fn poll(app: &mut App) {
     let s = state(app);
     let Some(id) = s.job.clone() else { return };
-    let visit = s.visit;
-    let delay = Duration::from_millis(750 << s.failures);
+    // A user-triggered retry supersedes any timer or status call in flight.
+    let request = ticket();
+    s.poll_request = request;
+    let delay = if s.failures >= 3 {
+        Duration::from_secs(15)
+    } else {
+        Duration::from_millis(750 << s.failures)
+    };
     app.net.after(delay, move |app| {
-        if state(app).visit != visit {
+        if state(app).poll_request != request {
             return;
         }
         let Some(client) = app.client.clone() else { return };
         app.net.run(
             move || api::status(&client, &id),
             move |app, result| {
-                if state(app).visit == visit {
+                if state(app).poll_request == request {
                     receive(app, result)
                 }
             },
@@ -250,6 +258,7 @@ fn receive(app: &mut App, result: ApiResult<Job>) {
     let error = match result {
         Ok(job) => {
             s.failures = 0;
+            s.error = None;
             s.job = Some(job.id);
             s.progress = (job.done, job.total);
             if job.state == "working" {
@@ -268,12 +277,16 @@ fn receive(app: &mut App, result: ApiResult<Job>) {
             job.error.unwrap_or_else(|| "Could not load this playlist.".into())
         }
         Err(e) if s.job.is_some() && e.status != 404 => {
-            s.failures += 1;
+            s.failures = (s.failures + 1).min(3);
             if s.failures >= 3 {
-                s.error = Some("Could not check the import. Your preview may still be running.".into());
-            } else {
-                poll(app);
+                s.error = Some("Could not check the import. Retrying automatically.".into());
+                // Headless scene timers fire immediately, so never loop
+                // indefinitely against an offline mock server.
+                if app.net.is_sync() {
+                    return;
+                }
             }
+            poll(app);
             return;
         }
         Err(e) => {
@@ -505,6 +518,8 @@ mod tests {
         app.settle_sync();
         assert_eq!(state(&mut app).failures, 3);
         assert!(state(&mut app).busy);
+        // Schedule the pending background poll, then supersede its timer.
+        poll(&mut app);
         retry(&mut app);
         app.settle_sync();
         assert!(state(&mut app).job.is_none());
