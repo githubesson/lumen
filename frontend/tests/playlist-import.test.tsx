@@ -119,3 +119,25 @@ it("respects the TIDAL opt-in during manual search", async () => {
   await act(async () => { click("Import 3 tracks"); });
   expect(api.savePlaylistImport).toHaveBeenCalledWith("job", "Original", ["local:one", "local:one", "local:two"]);
 });
+
+it("keeps corrections at their original positions when the last skipped page disappears", async () => {
+  const rows = Array.from({ length: 26 }, (_, i) => ({
+    ...local, title: `Song ${i + 1}`, match: { ...local, id: `local:${i + 1}` }, review: true,
+  }));
+  api.playlistImportStatus.mockResolvedValueOnce({
+    ...ready, done: 26, total: 26, preview: { name: "Long playlist", rows },
+  });
+  await preview();
+  click("Review skipped");
+  click("Next");
+  expect(screen.getByText("Page 2 of 2")).toBeTruthy();
+  click("Include");
+  expect(screen.queryByText("Page 2 of 2")).toBeNull();
+  expect(screen.getAllByRole("button", { name: "Include" })).toHaveLength(25);
+  fireEvent.click(screen.getAllByRole("button", { name: "Include" })[0]);
+  click("Show all");
+  expect(screen.getByText("Page 1 of 2")).toBeTruthy();
+  api.savePlaylistImport.mockResolvedValue({ id: "created" });
+  await act(async () => { click("Import 2 tracks"); });
+  expect(api.savePlaylistImport).toHaveBeenCalledWith("job", "Long playlist", ["local:1", "local:26"]);
+});
