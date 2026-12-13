@@ -25,7 +25,7 @@ fn perf_activity_updates() {
         assert!(matches!(s.rest.pop(), Some(Rest::Upsert(_))));
     }
     eprintln!("fallback_ns={}", start.elapsed().as_nanos());
-    let (out, rx) = channel();
+    let (out, rx) = socket::outgoing();
     s.socket = Some(SocketHandle { out, stop: Arc::default(), poller: None });
     s.connected = true;
     let start = Instant::now();

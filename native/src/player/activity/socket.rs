@@ -5,11 +5,13 @@
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError, sync_channel};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::net::LateWaker;
+
+use super::PLAYBACK_SOCKET_MAX_BYTES;
 
 pub(crate) enum Out {
     Send(String),
@@ -24,14 +26,20 @@ pub enum SocketEvent {
 }
 
 pub(super) struct SocketHandle {
-    pub out: Sender<Out>,
+    pub out: SyncSender<Out>,
     pub stop: Arc<AtomicBool>,
     pub poller: Option<Arc<polling::Poller>>,
 }
 
+/// At most 2 MiB of playback messages can wait behind a blocked worker.
+/// Publications fall back to REST when the channel is full.
+pub(super) fn outgoing() -> (SyncSender<Out>, Receiver<Out>) {
+    sync_channel(32)
+}
+
 impl SocketHandle {
     pub fn send(&self, msg: Out) -> bool {
-        let ok = self.out.send(msg).is_ok();
+        let ok = self.out.try_send(msg).is_ok();
         if let Some(p) = &self.poller {
             let _ = p.notify();
         }
@@ -124,6 +132,27 @@ fn tls_config() -> Arc<rustls::ClientConfig> {
 
 type Socket = tungstenite::WebSocket<Stream>;
 
+const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Paused heartbeats are 30 s apart. Wake the poller for a stuck flush
+/// even if there's no more traffic. Only a successful flush resets it.
+fn write_wait(deadline: &mut Option<Instant>, pending: bool, now: Instant) -> Option<Duration> {
+    if !pending {
+        *deadline = None;
+        return None;
+    }
+    Some(deadline.get_or_insert(now + WRITE_TIMEOUT).saturating_duration_since(now))
+}
+
+fn socket_config() -> tungstenite::protocol::WebSocketConfig {
+    // On WouldBlock tungstenite retains the frame and accepts more on
+    // every wake, including paused heartbeats. Leave room for a maximum
+    // frame and headers past the normal flush threshold. WriteBufferFull
+    // ends the connection so the next open republishes current state.
+    tungstenite::protocol::WebSocketConfig::default()
+        .max_write_buffer_size(4 * PLAYBACK_SOCKET_MAX_BYTES)
+}
+
 fn connect(url: &str, cookie: Option<&str>) -> Result<Socket, String> {
     use tungstenite::client::IntoClientRequest;
     let (scheme, rest) = url.split_once("://").ok_or("bad url")?;
@@ -137,6 +166,7 @@ fn connect(url: &str, cookie: Option<&str>) -> Result<Socket, String> {
     let addr = (host.as_str(), port).to_socket_addrs().map_err(|e| e.to_string())?.next().ok_or("no address")?;
     let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(10)).map_err(|e| e.to_string())?;
     tcp.set_read_timeout(Some(Duration::from_secs(15))).map_err(|e| e.to_string())?;
+    tcp.set_write_timeout(Some(WRITE_TIMEOUT)).map_err(|e| e.to_string())?;
     tcp.set_nodelay(true).ok();
     let stream = if tls {
         let name = rustls::pki_types::ServerName::try_from(host.clone()).map_err(|e| e.to_string())?;
@@ -153,7 +183,7 @@ fn connect(url: &str, cookie: Option<&str>) -> Result<Socket, String> {
     if let Ok(ua) = crate::net::USER_AGENT.parse() {
         headers.insert("User-Agent", ua);
     }
-    let mut attempt = tungstenite::client::client(request, stream);
+    let mut attempt = tungstenite::client::client_with_config(request, stream, Some(socket_config()));
     let started = Instant::now();
     let socket = loop {
         match attempt {
@@ -230,6 +260,7 @@ fn run_transport(
             }
             notify(SocketEvent::Open);
             let mut want_write = false;
+            let mut write_deadline = None;
             'live: loop {
                 if stop.load(Ordering::Acquire) {
                     let _ = socket.close(None);
@@ -240,7 +271,8 @@ fn run_transport(
                     match out.try_recv() {
                         Ok(Out::Send(text)) => match socket.write(tungstenite::Message::text(text)) {
                             Ok(()) => want_write = true,
-                            Err(ref e) if is_would_block(e) => {
+                            // On a blocking socket this is already a write timeout.
+                            Err(ref e) if event_driven && is_would_block(e) => {
                                 want_write = true;
                                 break;
                             }
@@ -261,7 +293,7 @@ fn run_transport(
                 if want_write {
                     match socket.flush() {
                         Ok(()) => want_write = false,
-                        Err(ref e) if is_would_block(e) => {}
+                        Err(ref e) if event_driven && is_would_block(e) => {}
                         Err(_) => break 'live,
                     }
                 }
@@ -273,14 +305,14 @@ fn run_transport(
                             // Answer pings / control frames queued by tungstenite.
                             match socket.flush() {
                                 Ok(()) => want_write = false,
-                                Err(ref e) if is_would_block(e) => want_write = true,
+                                Err(ref e) if event_driven && is_would_block(e) => want_write = true,
                                 Err(_) => break 'live,
                             }
                         }
                         Err(ref e) if is_would_block(e) => {
                             match socket.flush() {
                                 Ok(()) => want_write = false,
-                                Err(ref e) if is_would_block(e) => want_write = true,
+                                Err(ref e) if event_driven && is_would_block(e) => want_write = true,
                                 Err(_) => break 'live,
                             }
                             break;
@@ -292,6 +324,10 @@ fn run_transport(
                     }
                 }
                 if event_driven && let Some(p) = &poller {
+                    let timeout = write_wait(&mut write_deadline, want_write, Instant::now());
+                    if timeout == Some(Duration::ZERO) {
+                        break 'live;
+                    }
                     // Re-check outbound queue before blocking so a concurrent send can't be missed.
                     if stop.load(Ordering::Acquire) {
                         let _ = socket.close(None);
@@ -303,7 +339,7 @@ fn run_transport(
                         break 'live;
                     }
                     poll_events.clear();
-                    if let Err(e) = p.wait(&mut poll_events, None)
+                    if let Err(e) = p.wait(&mut poll_events, timeout)
                         && e.kind() != io::ErrorKind::Interrupted
                     {
                         break 'live;
@@ -347,6 +383,47 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::mpsc::channel;
 
+    #[test]
+    fn incoming_wakes_cannot_extend_a_stalled_write() {
+        let mut deadline = None;
+        let start = Instant::now();
+        assert_eq!(write_wait(&mut deadline, false, start), None);
+        assert_eq!(write_wait(&mut deadline, true, start), Some(WRITE_TIMEOUT));
+        assert_eq!(write_wait(&mut deadline, true, start + WRITE_TIMEOUT / 2), Some(WRITE_TIMEOUT / 2));
+        assert_eq!(write_wait(&mut deadline, true, start + WRITE_TIMEOUT), Some(Duration::ZERO));
+        assert_eq!(write_wait(&mut deadline, false, start + WRITE_TIMEOUT), None);
+        assert_eq!(write_wait(&mut deadline, true, start + WRITE_TIMEOUT), Some(WRITE_TIMEOUT));
+    }
+
+    #[test]
+    fn stalled_writes_cannot_accumulate_heartbeats_indefinitely() {
+        struct Stalled;
+        impl Read for Stalled {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::WouldBlock.into())
+            }
+        }
+        impl Write for Stalled {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::WouldBlock.into())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut ws = tungstenite::WebSocket::from_raw_socket(Stalled, tungstenite::protocol::Role::Client, Some(socket_config()));
+        for i in 0..4 {
+            let err = ws.send(tungstenite::Message::text("x".repeat(PLAYBACK_SOCKET_MAX_BYTES))).unwrap_err();
+            match err {
+                tungstenite::Error::WriteBufferFull(_) if i > 0 => return,
+                e if is_would_block(&e) => {}
+                e => panic!("unexpected write error: {e}"),
+            }
+        }
+        panic!("stalled socket kept accepting maximum-size frames");
+    }
+
     fn run_round_trip(use_poller: bool) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -364,7 +441,7 @@ mod tests {
             }
         });
 
-        let (out_tx, out_rx) = channel();
+        let (out_tx, out_rx) = outgoing();
         let (ev_tx, ev_rx) = channel();
         let stop = Arc::new(AtomicBool::new(false));
         let poller = use_poller.then(|| Arc::new(polling::Poller::new().unwrap()));

@@ -138,10 +138,34 @@ fn commands_fail_fast_when_disconnected_and_time_out() {
 }
 
 #[test]
+fn paused_publication_falls_back_when_the_socket_worker_stops_draining() {
+    let mut s = Session::new("desk".into(), LateWaker::default());
+    let (out, rx) = socket::outgoing();
+    s.server = Some("http://h".into());
+    s.socket = Some(SocketHandle { out, stop: Arc::default(), poller: None });
+    s.connected = true;
+    let queue = crate::player::Queue::from(vec![track("a")]);
+    let p = Published {
+        track: queue.get(0), playing: false, volume: 0.9, muted: false, time: (12.7, 199.6), queue: &queue,
+        queue_rev: 1, index: 0, shuffle: false, repeat: Repeat::Off,
+    };
+    for _ in 0..64 {
+        s.publish(&p);
+        if !s.rest.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(s.rest.pop(), Some(Rest::Upsert(s.payload(&p).unwrap())));
+    assert!(matches!(rx.try_recv(), Ok(Out::Send(_))));
+    s.publish(&p);
+    assert!(s.rest.is_empty());
+}
+
+#[test]
 fn activity_messages_reuse_only_the_right_queue_and_preserve_json() {
     use crate::player::Queue;
     let mut s = Session::new("desk\n\"top".into(), LateWaker::default());
-    let (out, rx) = channel();
+    let (out, rx) = socket::outgoing();
     s.server = Some("http://h".into());
     s.socket = Some(SocketHandle { out, stop: Arc::default(), poller: None });
     s.connected = true;
@@ -194,7 +218,7 @@ fn activity_messages_reuse_only_the_right_queue_and_preserve_json() {
 fn a_smaller_socket_budget_trims_a_cached_window_or_falls_back_to_rest() {
     use crate::player::Queue;
     let mut s = Session::new("me".into(), LateWaker::default());
-    let (out, rx) = channel();
+    let (out, rx) = socket::outgoing();
     s.server = Some("http://h".into());
     s.socket = Some(SocketHandle { out, stop: Arc::default(), poller: None });
     s.connected = true;

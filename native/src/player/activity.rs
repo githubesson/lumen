@@ -152,7 +152,7 @@ impl Session {
         self.server = base;
         let Some((base, cookie)) = server else { return };
         let Some(url) = socket_url(base, &self.device_id) else { return };
-        let (out, out_rx) = channel();
+        let (out, out_rx) = socket::outgoing();
         let stop = Arc::new(AtomicBool::new(false));
         let poller = polling::Poller::new().ok().map(Arc::new);
         let (events, waker, stop2, poller2) = (self.events_tx.clone(), self.waker.clone(), stop.clone(), poller.clone());
