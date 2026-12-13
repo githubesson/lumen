@@ -396,7 +396,7 @@ export default function SettingsDialog({ open, onClose }: Props) {
           : []),
         {
           id: "api-keys",
-          keywords: "api keys key token bearer scripts programs automation developer revoke",
+          keywords: "api keys key token bearer scripts programs automation developer revoke mcp server model context protocol streamable http",
           render: () => <ApiKeysSetting session={apiKeySession} />,
         },
       ],

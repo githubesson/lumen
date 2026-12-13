@@ -6,6 +6,7 @@ import { ConfirmProvider } from "../src/context/Confirm";
 import { clearResourceCache } from "../src/lib/resourceCache";
 
 const mock = vi.hoisted(() => ({
+  copyText: vi.fn(),
   listApiKeys: vi.fn(),
   createApiKey: vi.fn(),
   deleteApiKey: vi.fn(),
@@ -14,6 +15,7 @@ vi.mock("../../core/src/api", async (original) => ({
   ...(await original<typeof import("../../core/src/api")>()),
   api: mock,
 }));
+vi.mock("../src/lib/clipboard", () => ({ copyText: mock.copyText }));
 vi.mock("../src/context/Auth", () => ({
   useAuth: () => ({ me: { id: "u1", username: "esson", role: "user", must_reset_password: false } }),
 }));
@@ -67,6 +69,18 @@ async function renderSetting(keys: ApiKey[]) {
   await act(async () => {});
   return view;
 }
+
+it("copies the MCP endpoint without a key, even before creating one", async () => {
+  await renderSetting([]);
+  const url = `${window.location.origin}/api/mcp`;
+  const field = screen.getByLabelText("MCP server URL") as HTMLInputElement;
+  expect(field.readOnly).toBe(true);
+  expect(field.value).toBe(url);
+  mock.copyText.mockResolvedValueOnce(true);
+  fireEvent.click(screen.getByRole("button", { name: "Copy URL" }));
+  expect(await screen.findByRole("button", { name: "Copied" })).toBeTruthy();
+  expect(mock.copyText).toHaveBeenCalledWith(url);
+});
 
 it("lists keys by name and prefix, marking only the expired one", async () => {
   await renderSetting([used, expired]);
