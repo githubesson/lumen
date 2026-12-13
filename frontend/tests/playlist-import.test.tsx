@@ -92,6 +92,21 @@ it("retries status checks without discarding the preview or sharing the link aga
   expect(api.cancelPlaylistImport).not.toHaveBeenCalled();
 });
 
+it("keeps polling after an outage without needing a manual retry", async () => {
+  api.playlistImportStatus.mockRejectedValue(new ApiError(504, "timeout"));
+  await preview();
+  for (const delay of [1500, 3000, 15_000]) {
+    await act(async () => { await vi.advanceTimersByTimeAsync(delay); });
+  }
+  expect(screen.getByRole("alert").textContent).toContain("Retrying automatically");
+  api.playlistImportStatus.mockResolvedValue(ready);
+  await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.getByText("2 in library · 0 on TIDAL · 2 skipped")).toBeTruthy();
+  expect(api.startPlaylistImport).toHaveBeenCalledOnce();
+  expect(api.playlistImportStatus).toHaveBeenCalledTimes(5);
+});
+
 it("allows a new preview when the job has expired", async () => {
   api.playlistImportStatus.mockRejectedValueOnce(new ApiError(404, "Preview expired."));
   await preview();

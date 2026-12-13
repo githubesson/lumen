@@ -198,6 +198,10 @@ private playlist in the order shown, including repeats. It copies no audio and
 doesn't sync future changes. Tracks Lab86 omits (for example unavailable items)
 cannot appear in the preview.
 
+If the client loses contact for two minutes during matching, Lumen stops
+searching TIDAL and keeps the matches it found. You can review those results
+when the connection returns.
+
 Previews stay in memory while the review page is open. They expire after
 30 minutes without a check-in. When space is limited, a new import can replace
 one of your inactive previews or abandoned matching jobs. A server restart

@@ -63,7 +63,7 @@ export default function PlaylistImport() {
   }
 
   useEffect(() => {
-    if (job?.state !== "working" || failures >= 3) return;
+    if (job?.state !== "working") return;
     const controller = new AbortController();
     const { signal } = controller;
     const timer = setTimeout(async () => {
@@ -77,6 +77,7 @@ export default function PlaylistImport() {
         }
         setJob(next);
         setFailures(0);
+        setError("");
         setBusy(next.state === "working");
       } catch (err) {
         if (signal.aborted || active.current !== job.id) return;
@@ -87,9 +88,9 @@ export default function PlaylistImport() {
           return;
         }
         setFailures(failures + 1);
-        if (failures === 2) setError("Could not check the import. Your preview may still be running.");
+        if (failures === 2) setError("Could not check the import. Retrying automatically.");
       }
-    }, 750 * 2 ** failures);
+    }, failures >= 3 ? 15_000 : 750 * 2 ** failures);
     return () => { clearTimeout(timer); controller.abort(); };
   }, [job, failures]);
 
