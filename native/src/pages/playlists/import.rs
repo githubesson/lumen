@@ -118,6 +118,9 @@ impl State {
 
 pub(super) fn enter(app: &mut App) {
     let s = state(app);
+    if s.visit != 0 {
+        return;
+    }
     *s = State {
         visit: ticket(),
         ..Default::default()
@@ -136,7 +139,7 @@ pub(super) fn leave(app: &mut App) {
     }
     let old = std::mem::take(s);
     if !old.saving()
-        && let (Some(client), Some(id)) = (app.client.clone(), old.job)
+        && let (Some(client), Some(id)) = (app.client.as_ref().map(Client::for_session), old.job)
     {
         discard(app, client, id);
     }
@@ -157,7 +160,9 @@ fn reset(app: &mut App) {
 }
 
 fn start(app: &mut App) {
-    let Some(client) = app.client.clone() else { return };
+    let Some(client) = app.client.as_ref().map(Client::for_session) else {
+        return;
+    };
     let s = state(app);
     let url = s.url.text.trim().to_owned();
     if s.busy || url.is_empty() || s.preview.is_some() {
@@ -198,7 +203,9 @@ fn poll(app: &mut App) {
         if state(app).poll_request != request {
             return;
         }
-        let Some(client) = app.client.clone() else { return };
+        let Some(client) = app.client.as_ref().map(Client::for_session) else {
+            return;
+        };
         app.net.run(
             move || api::status(&client, &id),
             move |app, result| {
@@ -233,7 +240,9 @@ fn renew(app: &mut App, visit: u64) {
         return;
     }
     let Some(id) = s.job.clone() else { return };
-    let Some(client) = app.client.clone() else { return };
+    let Some(client) = app.client.as_ref().map(Client::for_session) else {
+        return;
+    };
     app.net.run(
         move || api::keep_alive(&client, &id),
         move |app, result| {
@@ -290,8 +299,12 @@ fn receive(app: &mut App, result: ApiResult<Job>) {
             return;
         }
         Err(e) => {
-            s.job = None;
-            error_message(&e, "Could not load this playlist. Try again.")
+            let fallback = if s.job.take().is_some() {
+                "Preview expired. Start a new import."
+            } else {
+                "Could not start the import."
+            };
+            error_message(&e, fallback)
         }
     };
     reset(app);
@@ -299,7 +312,9 @@ fn receive(app: &mut App, result: ApiResult<Job>) {
 }
 
 fn save(app: &mut App) {
-    let Some(client) = app.client.clone() else { return };
+    let Some(client) = app.client.as_ref().map(Client::for_session) else {
+        return;
+    };
     let s = state(app);
     let Some(job) = s.job.clone() else { return };
     let name = s.name.text.trim().to_string();
@@ -348,7 +363,9 @@ fn edit(app: &mut App, i: usize) {
 }
 
 fn search(app: &mut App) {
-    let Some(client) = app.client.clone() else { return };
+    let Some(client) = app.client.as_ref().map(Client::for_session) else {
+        return;
+    };
     let s = state(app);
     let Some(f) = &mut s.find else { return };
     let query = s.query.text.trim().to_owned();
@@ -449,6 +466,32 @@ mod tests {
         state(&mut app).url = TextEdit::new(" https://music.apple.com/gb/playlist/pl.test ");
         start(&mut app);
         (app, server)
+    }
+
+    #[test]
+    fn revisiting_the_import_command_keeps_pending_and_edited_rows() {
+        let (mut app, server) = importer();
+        app.navigate_to("/playlists/import");
+        app.settle_sync();
+        let s = state(&mut app);
+        s.name = TextEdit::new("Updated");
+        s.toggle(1);
+        app.navigate_to("/playlists/import");
+        app.settle_sync();
+        let s = state(&mut app);
+        assert_eq!(s.name.text, "Updated");
+        assert_eq!(s.included, [true, true, true, false]);
+        assert_eq!(s.job.as_deref(), Some("job"));
+        assert!(!server.requests().iter().any(|r| r.method == "DELETE"));
+    }
+
+    #[test]
+    fn late_start_cannot_discard_with_a_new_session() {
+        let (mut app, server) = importer();
+        app.client.as_ref().unwrap().advance_auth_generation();
+        app.navigate_to("/playlists/new");
+        app.settle_sync();
+        assert_eq!(server.requests().len(), 1);
     }
 
     #[test]

@@ -70,8 +70,11 @@ impl Default for Fields {
 
 /// Only the bounded page cache and any playing queue need the rows after
 /// navigation. Pending edits live separately and finish against their mount.
-pub(super) fn leave(app: &mut App) {
-    import::leave(app);
+pub(super) fn leave(app: &mut App, next: &Location) {
+    // Following the import command twice should keep the existing review.
+    if !next.is("/playlists/import") {
+        import::leave(app);
+    }
     if app.pages.playlists.detail.take().is_some() {
         crate::ui::track_select::clear(app, detail::TRACKS_LIST);
     }

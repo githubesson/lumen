@@ -119,7 +119,7 @@ fn review(t: &Theme, s: &State, p: &Preview) -> El {
         .w_full(),
     );
     if let Some(w) = &p.warning {
-        form = form.child(note(t, w))
+        form = form.child(note(t, w).role("status"))
     }
     let included = s.included.iter().filter(|v| **v).count();
     let remote = s.selected().filter(|(_, m)| m.id.starts_with("tidal:")).count();
@@ -313,7 +313,7 @@ fn find_track(t: &Theme, s: &State, f: &Find) -> El {
             .child(go),
     );
     if let Some(msg) = &f.message {
-        form = form.child(note(t, msg))
+        form = form.child(note(t, msg).role("status"))
     }
     let i = f.index;
     for (n, m) in f.results.iter().enumerate() {
