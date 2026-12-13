@@ -95,6 +95,10 @@ func fetchTIDALTrack(ctx context.Context, lib *library.Store, tidalClient *tidal
 	if err != nil {
 		return uuid.Nil, fmt.Errorf("%w: %w", errTIDALLookup, err)
 	}
+	return storeTIDALTrack(ctx, lib, t)
+}
+
+func storeTIDALTrack(ctx context.Context, lib *library.Store, t tidal.Track) (uuid.UUID, error) {
 	return lib.UpsertRemoteTrack(ctx, library.RemoteTrackInput{
 		Source:      trackref.SourceTIDAL,
 		ExternalID:  t.ID,

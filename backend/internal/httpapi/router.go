@@ -61,7 +61,8 @@ type Deps struct {
 	TrustedProxies []string        // CIDR or IP literals; only these peers may set X-Forwarded-For
 	PublicHosts    []string        // optional allowlist of hostnames permitted in generated absolute URLs
 	// UploadQuotaBytes caps each non-admin user's personal uploads (0 = off).
-	UploadQuotaBytes int64
+	UploadQuotaBytes  int64
+	PlaylistTransport http.RoundTripper // optional transport for Lab86 requests
 }
 
 func NewRouter(d Deps) http.Handler {
@@ -109,6 +110,7 @@ func NewRouter(d Deps) http.Handler {
 
 		UploadQuotaBytes: d.UploadQuotaBytes,
 	}
+	imports := handlers.NewPlaylistImports(d.Library, d.Playlists, d.TIDAL, d.Background, d.StartJob, d.PlaylistTransport)
 	plH := &handlers.Playlists{Store: d.Playlists, Users: d.Users, Library: d.Library, TIDAL: d.TIDAL}
 	if d.TIDALDownload != nil {
 		plH.AutoDownload = d.TIDALDownload
@@ -331,6 +333,10 @@ func NewRouter(d Deps) http.Handler {
 
 			ordinary.Get("/playlists", plH.List)
 			ordinary.Post("/playlists", plH.Create)
+			ordinary.With(appmw.RateLimitByIP(6, time.Minute)).Post("/playlist-imports", imports.Start)
+			ordinary.Get("/playlist-imports/{id}", imports.Status)
+			ordinary.Delete("/playlist-imports/{id}", imports.Cancel)
+			r.With(appmw.Timeout(2*time.Minute), appmw.RateLimitByIP(12, time.Minute)).Post("/playlist-imports/{id}", imports.Save)
 			ordinary.Get("/playlists/invites", plH.PendingInvites)
 			ordinary.Post("/playlists/invites/{id}/accept", plH.AcceptInvite)
 			ordinary.Post("/playlists/invites/{id}/decline", plH.DeclineInvite)

@@ -81,16 +81,24 @@ type Store struct{ db *pgxpool.Pool }
 func NewStore(db *pgxpool.Pool) *Store { return &Store{db: db} }
 
 func (s *Store) Create(ctx context.Context, ownerID uuid.UUID, name, description string, visibility Visibility) (*Playlist, error) {
-	return s.create(ctx, ownerID, name, description, visibility, nil)
+	return s.create(ctx, ownerID, name, description, visibility, nil, nil)
 }
 
 // CreateWithTracks creates a private playlist and its initial entries
 // atomically. No separate playlist lock or tail lookup is needed.
 func (s *Store) CreateWithTracks(ctx context.Context, ownerID uuid.UUID, name string, ids []uuid.UUID) (*Playlist, error) {
-	return s.create(ctx, ownerID, name, "", VisibilityPrivate, ids)
+	return s.CreateWithEntries(ctx, ownerID, name, ids, nil)
 }
 
-func (s *Store) create(ctx context.Context, ownerID uuid.UUID, name, description string, visibility Visibility, ids []uuid.UUID) (*Playlist, error) {
+// CreateWithEntries preserves TIDAL origins just like AddEntries.
+func (s *Store) CreateWithEntries(ctx context.Context, ownerID uuid.UUID, name string, ids []uuid.UUID, origins []string) (*Playlist, error) {
+	if origins != nil && len(origins) != len(ids) {
+		return nil, errors.New("origins must match track ids")
+	}
+	return s.create(ctx, ownerID, name, "", VisibilityPrivate, ids, origins)
+}
+
+func (s *Store) create(ctx context.Context, ownerID uuid.UUID, name, description string, visibility Visibility, ids []uuid.UUID, origins []string) (*Playlist, error) {
 	if visibility == "" {
 		visibility = VisibilityPrivate
 	}
@@ -103,11 +111,11 @@ func (s *Store) create(ctx context.Context, ownerID uuid.UUID, name, description
 	args := []any{ownerID, name, description, visibility}
 	if len(ids) > 0 {
 		query = `WITH created AS (` + insert + `), entries AS (
-			INSERT INTO playlist_tracks (playlist_id, position, track_id, added_by)
-			SELECT c.id, t.ord - 1, t.id, c.owner_id
-			FROM created c CROSS JOIN unnest($5::uuid[]) WITH ORDINALITY AS t(id, ord)
+			INSERT INTO playlist_tracks (playlist_id, position, track_id, added_by, tidal_origin)
+			SELECT c.id, t.ord - 1, t.id, c.owner_id, NULLIF(t.origin, '')
+			FROM created c CROSS JOIN unnest($5::uuid[], $6::text[]) WITH ORDINALITY AS t(id, origin, ord)
 		) SELECT * FROM created`
-		args = append(args, ids)
+		args = append(args, ids, origins)
 	}
 	err := s.db.QueryRow(ctx, query, args...).Scan(&p.ID, &p.OwnerID, &p.Name, &p.Description, &p.Visibility, &p.IsSmart, &p.TIDALAutoDownload, &p.CoverArtPath, &p.CreatedAt, &p.UpdatedAt)
 	if err != nil {
