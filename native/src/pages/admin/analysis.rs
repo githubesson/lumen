@@ -135,8 +135,18 @@ fn summary(s: &Status) -> String {
         Mode::Sample if left == 0 => return "Finishing the sample…".into(),
         Mode::Sample => return format!("Testing up to {}. Lumen will stop after the test.", tracks(s.sample_left.min(left))),
         Mode::Running if left == 0 => return "Watching for new and changed tracks.".into(),
-        Mode::Running if s.estimate_seconds == 0 => return "Analyzing one track at a time…".into(),
-        Mode::Running => return format!("Analyzing one track at a time · {} left", duration(s.estimate_seconds)),
+        Mode::Running => {
+            let label = if s.concurrency > 1 {
+                format!("Analyzing up to {} tracks at a time", s.concurrency)
+            } else {
+                "Analyzing one track at a time".into()
+            };
+            return if s.estimate_seconds == 0 {
+                format!("{label}…")
+            } else {
+                format!("{label} · {} left", duration(s.estimate_seconds))
+            };
+        }
         Mode::Paused => "Paused",
         Mode::Off => "Off",
     };
@@ -245,6 +255,13 @@ mod tests {
         assert_eq!(summary(&s), "Off · The remaining 21,984 tracks should take about 1 hr 53 min.");
         s.mode = Mode::Running;
         assert_eq!(summary(&s), "Analyzing one track at a time · about 1 hr 53 min left");
+        s.concurrency = 4;
+        assert_eq!(
+            summary(&s),
+            "Analyzing up to 4 tracks at a time · about 1 hr 53 min left"
+        );
+        s.estimate_seconds = 0;
+        assert_eq!(summary(&s), "Analyzing up to 4 tracks at a time…");
         s.mode = Mode::Paused;
         assert_eq!(poll_delay(&s), None);
         s.mode = Mode::Running;

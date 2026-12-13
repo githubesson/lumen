@@ -262,6 +262,8 @@ pub struct AnalysisStatus {
     pub total: u64,
     pub completed: u64,
     pub failed: u64,
+    #[serde(default)]
+    pub concurrency: u64,
     pub sample_limit: u64,
     pub sample_left: u64,
     pub estimate_seconds: u64,
