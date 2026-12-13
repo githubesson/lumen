@@ -95,11 +95,11 @@ func fetchTIDALTrack(ctx context.Context, lib *library.Store, tidalClient *tidal
 	if err != nil {
 		return uuid.Nil, fmt.Errorf("%w: %w", errTIDALLookup, err)
 	}
-	return storeTIDALTrack(ctx, lib, t)
+	return lib.UpsertRemoteTrack(ctx, tidalTrackInput(t))
 }
 
-func storeTIDALTrack(ctx context.Context, lib *library.Store, t tidal.Track) (uuid.UUID, error) {
-	return lib.UpsertRemoteTrack(ctx, library.RemoteTrackInput{
+func tidalTrackInput(t tidal.Track) library.RemoteTrackInput {
+	return library.RemoteTrackInput{
 		Source:      trackref.SourceTIDAL,
 		ExternalID:  t.ID,
 		Title:       t.Title,
@@ -114,7 +114,7 @@ func storeTIDALTrack(ctx context.Context, lib *library.Store, t tidal.Track) (uu
 		CoverID:     t.CoverID,
 		CoverURL:    t.CoverURL,
 		Metadata:    t.Metadata(),
-	})
+	}
 }
 
 type trackBatch struct {
