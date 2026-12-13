@@ -285,6 +285,12 @@ fn receive(app: &mut App, result: ApiResult<Job>) {
             }
             job.error.unwrap_or_else(|| "Could not load this playlist.".into())
         }
+        Err(e) if s.job.is_none() && matches!(e.status, 404 | 405) => {
+            "This server doesn’t support playlist imports. Update Lumen on the server and try again.".into()
+        }
+        // A successful HTTP response with unreadable data won't improve on
+        // repeated polls. Leave the job attached so reset can discard it.
+        Err(e) if (200..300).contains(&e.status) => "Could not read the playlist import response from the server.".into(),
         Err(e) if s.job.is_some() && e.status != 404 => {
             s.failures = (s.failures + 1).min(3);
             if s.failures >= 3 {
@@ -542,6 +548,44 @@ mod tests {
         assert_eq!(
             server.requests().iter().map(|r| r.method.clone()).collect::<Vec<_>>(),
             ["POST", "DELETE"]
+        );
+    }
+
+    #[test]
+    fn old_servers_get_a_clear_message_instead_of_the_proxy_body() {
+        for status in [404, 405] {
+            let server = MockServer::start(vec![Res::new(status).body("<html>No route</html>")]);
+            let mut app = App::for_tests(Some(server.client()));
+            app.navigate_to("/playlists/import");
+            state(&mut app).url = TextEdit::new("https://music.apple.com/gb/playlist/pl.test");
+            start(&mut app);
+            app.settle_sync();
+            let s = state(&mut app);
+            assert!(s.error.as_deref().unwrap().contains("Update Lumen"));
+            assert!(!s.busy);
+            assert_eq!(server.requests().len(), 1);
+        }
+    }
+
+    #[test]
+    fn unreadable_status_releases_the_job_without_retrying() {
+        let server = MockServer::start(vec![
+            Res::json(r#"{"id":"job","state":"working","done":0,"total":0}"#).status(202),
+            Res::json(r#"{"state":"ready","preview":{}}"#),
+            Res::new(204),
+        ]);
+        let mut app = App::for_tests(Some(server.client()));
+        app.navigate_to("/playlists/import");
+        state(&mut app).url = TextEdit::new("https://music.apple.com/gb/playlist/pl.test");
+        start(&mut app);
+        app.settle_sync();
+        let s = state(&mut app);
+        assert!(s.error.as_deref().unwrap().contains("Could not read"));
+        assert!(!s.busy);
+        assert!(s.job.is_none());
+        assert_eq!(
+            server.requests().iter().map(|r| r.method.clone()).collect::<Vec<_>>(),
+            ["POST", "GET", "DELETE"]
         );
     }
 

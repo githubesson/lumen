@@ -158,7 +158,7 @@ fn review(t: &Theme, s: &State, p: &Preview) -> El {
         .build(t)
         .on_press(save);
     let back = Btn::new("import-back", "Back").ghost().disabled(s.busy).build(t).on_press(reset);
-    form = form.child(row().gap(8.0).child(submit).child(back));
+    form = form.child(row().gap(8.0).flex_wrap().child(submit).child(back));
     let count = if s.skipped_only { skipped } else { p.rows.len() };
     let pages = count.div_ceil(PAGE_SIZE);
     let current = s.page.min(pages.saturating_sub(1));
@@ -185,7 +185,7 @@ fn review(t: &Theme, s: &State, p: &Preview) -> El {
         );
     }
     if count == 0 {
-        return form.child(label(t, "All tracks included."));
+        return form.child(label(t, "All tracks included.").role("status"));
     }
     let mut list = col().w_full();
     for (i, r) in p
