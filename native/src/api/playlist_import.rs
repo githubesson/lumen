@@ -9,8 +9,11 @@ use super::{ApiResult, Behavior, Body, Client, Playlist, seg};
 #[derive(Deserialize)]
 pub struct Song {
     pub title: String,
+    #[serde(default)]
     pub artist: String,
+    #[serde(default)]
     pub album: String,
+    #[serde(default)]
     pub duration_ms: u64,
 }
 

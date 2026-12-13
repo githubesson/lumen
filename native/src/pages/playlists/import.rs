@@ -7,7 +7,7 @@ use rune::TextEdit;
 use std::time::Duration;
 
 use crate::api::playlist_import::{self as api, Job, Match, Preview, Song};
-use crate::api::{ApiResult, Client, PageParams, TrackSource, error_message, search};
+use crate::api::{ApiResult, Client, ErrorKind, PageParams, TrackSource, error_message, search};
 use crate::app::App;
 use crate::resource::ticket;
 use crate::route::Location;
@@ -288,9 +288,9 @@ fn receive(app: &mut App, result: ApiResult<Job>) {
         Err(e) if s.job.is_none() && matches!(e.status, 404 | 405) => {
             "This server doesn’t support playlist imports. Update Lumen on the server and try again.".into()
         }
-        // A successful HTTP response with unreadable data won't improve on
-        // repeated polls. Leave the job attached so reset can discard it.
-        Err(e) if (200..300).contains(&e.status) => "Could not read the playlist import response from the server.".into(),
+        // Stop on incompatible JSON. A proxy can briefly return HTML with
+        // HTTP 200 instead, so let that status check retry.
+        Err(e) if e.kind == ErrorKind::Decode => "Could not read the playlist import response from the server.".into(),
         Err(e) if s.job.is_some() && e.status != 404 => {
             s.failures = (s.failures + 1).min(3);
             if s.failures >= 3 {
@@ -565,6 +565,28 @@ mod tests {
             assert!(!s.busy);
             assert_eq!(server.requests().len(), 1);
         }
+    }
+
+    #[test]
+    fn temporary_html_does_not_discard_the_preview() {
+        let server = MockServer::start(vec![
+            Res::json(r#"{"id":"job","state":"working","done":0,"total":0}"#).status(202),
+            Res::new(200).header("Content-Type", "text/html").body("<html>Proxy</html>"),
+            Res::json(r#"{"id":"job","state":"ready","done":1,"total":1,"preview":{"name":"Mix","rows":[{"title":"Song"}]}}"#),
+        ]);
+        let mut app = App::for_tests(Some(server.client()));
+        app.navigate_to("/playlists/import");
+        state(&mut app).url = TextEdit::new("https://music.apple.com/gb/playlist/pl.test");
+        start(&mut app);
+        app.settle_sync();
+        let s = state(&mut app);
+        assert!(s.error.is_none());
+        assert_eq!(s.preview.as_ref().unwrap().rows[0].song.title, "Song");
+        assert_eq!(s.failures, 0);
+        assert_eq!(
+            server.requests().iter().map(|r| r.method.clone()).collect::<Vec<_>>(),
+            ["POST", "GET", "GET"]
+        );
     }
 
     #[test]
