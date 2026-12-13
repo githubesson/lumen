@@ -82,10 +82,10 @@ function buildCrumbs(
   if (pathname === "/playlists") {
     return [{ label: "Playlists", current: true }];
   }
-  if (pathname === "/playlists/new") {
+  if (pathname === "/playlists/new" || pathname === "/playlists/import") {
     return [
       { label: "Playlists", to: "/playlists" },
-      { label: "New", current: true },
+      { label: pathname === "/playlists/new" ? "New" : "Import", current: true },
     ];
   }
   if (pathname.startsWith("/playlists/") && params.id) {

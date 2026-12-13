@@ -565,6 +565,21 @@ export const api = {
     }),
   getPlaylist: (id: string, options: RequestOptions = {}) =>
     request<Playlist>(`/api/playlists/${pathID(id)}`, options),
+  startPlaylistImport: (url: string, tidal: boolean) =>
+    request<PlaylistImportStatus>("/api/playlist-imports", {
+      method: "POST",
+      body: JSON.stringify({ url, tidal }),
+    }),
+  playlistImportStatus: (id: string, options: RequestOptions = {}) =>
+    request<PlaylistImportStatus>(`/api/playlist-imports/${pathID(id)}`, options),
+  cancelPlaylistImport: (id: string) =>
+    requestVoid(`/api/playlist-imports/${pathID(id)}`, { method: "DELETE" }),
+  savePlaylistImport: (id: string, name: string, trackIds: string[]) =>
+    request<Playlist>(
+      `/api/playlist-imports/${pathID(id)}`,
+      { method: "POST", body: JSON.stringify({ name, track_ids: trackIds }) },
+      { timeoutMs: 125_000 },
+    ),
   createPlaylist: (input: {
     name: string;
     description?: string;
@@ -739,6 +754,24 @@ export interface ReleaseCheck {
 export interface DiscoveryHome {
   mixes: DiscoveryMix[];
   release_radar: DiscoveryMix;
+}
+
+export interface ImportSong {
+  title: string;
+  artist: string;
+  album: string;
+  duration_ms: number;
+}
+
+export type ImportMatch = ImportSong & { id: string };
+export type ImportRow = ImportSong & { match?: ImportMatch; review?: boolean };
+export interface PlaylistImportStatus {
+  id: string;
+  state: "working" | "ready" | "failed" | "saved";
+  done: number;
+  total: number;
+  error?: string;
+  preview?: { name: string; warning?: string; rows: ImportRow[] };
 }
 
 export interface TrackListItem {

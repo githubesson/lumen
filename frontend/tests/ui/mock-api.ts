@@ -289,6 +289,21 @@ export function apiRoutes(signedIn: boolean): [string, RegExp, Handler][] {
     ["DELETE", new RegExp(`^/api/activity/${id}$`), () => noContent],
     ["GET", /^\/api\/integrations\/lastfm$/, () => ({ json: data.lastfm })],
 
+    // Import previews
+    ["POST", /^\/api\/playlist-imports$/, () => ({ status: 202, json: { id: "job", state: "working", total: 0, done: 0 } })],
+    ["GET", /^\/api\/playlist-imports\/job$/, () => {
+      const song = { title: "Night Drive", artist: "The Ember Trio", album: "Night Drive", duration_ms: 185000 };
+      return { json: { id: "job", state: "ready", total: 3, done: 3, preview: {
+        name: "Midnight",
+        rows: [
+          { ...song, match: { ...song, id: "local:1" } },
+          { ...song, title: "Morning", review: true, match: { ...song, title: "Morning", id: "tidal:1", duration_ms: 210000 } },
+          { ...song, title: "Last stop" },
+        ],
+      } } };
+    }],
+    ["DELETE", /^\/api\/playlist-imports\/job$/, () => noContent],
+    ["POST", /^\/api\/playlist-imports\/job$/, () => ({ status: 201, json: data.playlists[0] })],
     // Playlists
     ["POST", new RegExp(`^/api/playlists/${id}/tidal-auto-download/check-quality$`), () => ({
       json: { total: 0, pending: 0, upgraded: 0, failed: 0 },

@@ -22,6 +22,7 @@ const Favorites = lazy(() => import("./pages/Favorites"));
 const Recent = lazy(() => import("./pages/Recent"));
 const Replay = lazy(() => import("./pages/Replay"));
 const Playlists = lazy(() => import("./pages/Playlists"));
+const PlaylistImport = lazy(() => import("./pages/PlaylistImport"));
 const PlaylistNew = lazy(() => import("./pages/PlaylistNew"));
 const PlaylistDetail = lazy(() => import("./pages/PlaylistDetail"));
 const PendingInvites = lazy(() => import("./pages/PendingInvites"));
@@ -118,6 +119,7 @@ export default function App() {
           <Route path="/recent" element={<Suspense fallback={<PageFallback />}><Recent /></Suspense>} />
           <Route path="/replay" element={<Suspense fallback={<PageFallback />}><Replay /></Suspense>} />
           <Route path="/playlists" element={<Suspense fallback={<PageFallback />}><Playlists /></Suspense>} />
+          <Route path="/playlists/import" element={<Suspense fallback={<PageFallback />}><PlaylistImport /></Suspense>} />
           <Route path="/playlists/new" element={<Suspense fallback={<PageFallback />}><PlaylistNew /></Suspense>} />
           <Route path="/playlists/:id" element={<Suspense fallback={<PageFallback />}><PlaylistDetail /></Suspense>} />
           <Route path="/invites" element={<Suspense fallback={<PageFallback />}><PendingInvites /></Suspense>} />

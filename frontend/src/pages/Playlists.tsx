@@ -1,6 +1,6 @@
 import { useEffect } from "react";
 import { Link } from "react-router-dom";
-import { Plus as PlusIcon } from "lucide-react";
+import { ListMusic, Plus as PlusIcon } from "lucide-react";
 import PageHeader from "../components/PageHeader";
 import PlaylistCard from "../components/PlaylistCard";
 import EmptyState from "../components/EmptyState";
@@ -22,10 +22,16 @@ export default function Playlists() {
         title="Playlists"
         count={rows ? pluralize(rows.length, "list") : "—"}
         actions={
-          <Link to="/playlists/new" className="btn btn-primary">
-            <PlusIcon className="size-4" />
-            New playlist
-          </Link>
+          <div className="flex flex-wrap gap-2">
+            <Link to="/playlists/import" className="btn">
+              <ListMusic className="size-4" />
+              Import playlist
+            </Link>
+            <Link to="/playlists/new" className="btn btn-primary">
+              <PlusIcon className="size-4" />
+              New playlist
+            </Link>
+          </div>
         }
       />
 
@@ -37,7 +43,7 @@ export default function Playlists() {
           <EmptyState
             className="mt-7"
             title="No playlists yet."
-            hint="Create one to start collecting tracks."
+            hint="Create a playlist or import one from a link."
           />
         }
       >
