@@ -366,9 +366,7 @@ pub fn enter(app: &mut App, loc: &Location) {
                     s.query_edit.replace_text(query.clone());
                 }
             }
-            // Release the previous page and its filtered rows. Preserve
-            // request generations so a late reply cannot reach a revisit.
-            mount(app, String::new(), "");
+            leave_detail(app);
             if query.trim().is_empty() {
                 browse::load(app, view);
             } else {
@@ -642,6 +640,12 @@ pub fn refilter(app: &mut App) {
 
 /// The drill-down pages' track lists (their selections reset with the page).
 pub const DETAIL_LISTS: [&str; 3] = [album::TRACKS_LIST, artist::TRACKS_LIST, artist::POPULAR_LIST];
+
+/// Release the page and its filtered rows, advancing request generations
+/// so a late reply cannot reach a revisit.
+pub(super) fn leave_detail(app: &mut App) {
+    mount(app, String::new(), "");
+}
 
 /// Mount a drill-down page: a new key resets its state, a revisit of the
 /// same one keeps it (and reloads behind it).

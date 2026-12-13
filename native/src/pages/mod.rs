@@ -54,6 +54,12 @@ impl Pages {
 pub fn enter(app: &mut App, loc: &Location) {
     crate::overlays::collection_play::close(app);
     let p = loc.path.as_str();
+    // A playlist mounts anew on every visit. Library details can stay
+    // mounted across query changes within the same album or artist.
+    playlists::leave_detail(app);
+    if p != "/library" {
+        library::leave_detail(app);
+    }
     if matches!(p, "/admin" | "/admin/invites" | "/admin/users" | "/admin/library") {
         return admin::enter(app, loc);
     }

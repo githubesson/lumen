@@ -8,7 +8,7 @@
 //! also mirrors another signed-in device's playback while this one plays
 //! nothing (the playback socket's latest activity); the native app doesn't.
 
-use std::collections::HashMap;
+use std::collections::VecDeque;
 
 use crate::api::TrackListItem;
 use crate::api::media::{SignedCoverUrl, sign_album_cover};
@@ -114,6 +114,10 @@ struct Seen {
     at: f64,
 }
 
+/// A long queue can visit thousands of different albums before a URL expires.
+const MAX_COVERS: usize = 128;
+const REFRESH_BEFORE_SEC: i64 = 600;
+
 /// Watches the player and feeds Discord and the now-playing API.
 #[derive(Default)]
 pub struct Presence {
@@ -122,8 +126,8 @@ pub struct Presence {
     ended: bool,
     /// Bumped by every push and clear; a cover signed for an older one is dropped.
     generation: u64,
-    /// Signed album covers by album, until they expire.
-    covers: HashMap<String, SignedCoverUrl>,
+    /// Recently signed album covers, oldest first.
+    covers: VecDeque<(String, SignedCoverUrl)>,
 }
 
 /// What a push needs for its cover.
@@ -146,17 +150,25 @@ fn public_cover_url(cover: &str, origin: &url::Url) -> Option<String> {
 }
 
 impl Presence {
-    fn plan(&self, track: &TrackListItem, origin: &url::Url, now_sec: i64) -> CoverPlan {
+    fn remember(&mut self, album: String, signed: SignedCoverUrl) {
+        if self.covers.len() == MAX_COVERS {
+            self.covers.pop_front();
+        }
+        self.covers.push_back((album, signed));
+    }
+
+    fn plan(&mut self, track: &TrackListItem, origin: &url::Url, now_sec: i64) -> CoverPlan {
+        // Refresh ten minutes before expiry, so a slow sign doesn't ship an expired URL.
+        self.covers.retain(|(_, signed)| signed.expires_at > now_sec + REFRESH_BEFORE_SEC);
         if let Some(public) = track.cover_url.as_deref().and_then(|c| public_cover_url(c, origin)) {
             return CoverPlan::Ready(Some(public));
         }
         let Some(album) = track.album_id.clone().filter(|a| !a.is_empty()) else { return CoverPlan::Ready(None) };
-        // Refreshed ten minutes before expiry, so a slow sign doesn't ship an expired URL.
-        match self.covers.get(&album) {
-            Some(signed) if signed.expires_at - now_sec > 600 => {
+        match self.covers.iter().find(|(id, _)| id == &album) {
+            Some((_, signed)) => {
                 CoverPlan::Ready(origin.join(&signed.url).ok().map(|u| u.to_string()))
             }
-            _ => CoverPlan::Sign(album),
+            None => CoverPlan::Sign(album),
         }
     }
 }
@@ -238,7 +250,7 @@ fn push_local(app: &mut App) {
     };
     let Ok(origin) = url::Url::parse(client.base()) else { return };
     let now_sec = (super::now_playing::now_ms() / 1000.0) as i64;
-    match app.desktop.presence.plan(&track, &origin, now_sec) {
+    match presence.plan(&track, &origin, now_sec) {
         CoverPlan::Ready(cover) => send(app, activity_for(&track, playing, position, duration, cover)),
         CoverPlan::Sign(album) => {
             let started = super::now_playing::now_ms();
@@ -246,19 +258,19 @@ fn push_local(app: &mut App) {
             app.net.run(
                 move || sign_album_cover(&client, &id),
                 move |app, result| {
-                    let cover = match result {
-                        Ok(signed) => {
-                            let url = origin.join(&signed.url).ok().map(|u| u.to_string());
-                            app.desktop.presence.covers.insert(album, signed);
-                            url
-                        }
-                        Err(_) => None,
-                    };
-                    let presence = &app.desktop.presence;
+                    let presence = &mut app.desktop.presence;
                     let current = app.player.current().map(|t| t.id.as_str());
                     if presence.generation != generation || current != Some(track.id.as_str()) {
                         return;
                     }
+                    let cover = match result {
+                        Ok(signed) => {
+                            let url = origin.join(&signed.url).ok().map(|u| u.to_string());
+                            presence.remember(album, signed);
+                            url
+                        }
+                        Err(_) => None,
+                    };
                     // The track played on while the cover was signed.
                     let waited = (super::now_playing::now_ms() - started) / 1000.0;
                     let position = if playing { position + waited } else { position };
@@ -284,6 +296,7 @@ fn send(app: &mut App, activity: Activity) {
 fn clear(app: &mut App) {
     let presence = &mut app.desktop.presence;
     presence.generation += 1;
+    presence.covers.clear();
     presence.sender.clear();
     app.desktop.now_playing.update(None);
     if let Some(discord) = &app.desktop.discord {
@@ -350,15 +363,26 @@ mod tests {
         let mut presence = Presence::default();
         let track = TrackListItem { id: "t1".into(), title: "Song".into(), album_id: Some("a1".into()), ..Default::default() };
         assert_eq!(presence.plan(&track, &origin, 1000), CoverPlan::Sign("a1".into()));
-        presence.covers.insert("a1".into(), SignedCoverUrl { url: "/api/public/covers/album/a1?exp=9&sig=s".into(), expires_at: 5000 });
+        presence.remember("a1".into(), SignedCoverUrl { url: "/api/public/covers/album/a1?exp=9&sig=s".into(), expires_at: 5000 });
         assert_eq!(
             presence.plan(&track, &origin, 1000),
             CoverPlan::Ready(Some("https://music.example.com/api/public/covers/album/a1?exp=9&sig=s".into()))
         );
         // Signed again ten minutes before it expires.
         assert_eq!(presence.plan(&track, &origin, 4500), CoverPlan::Sign("a1".into()));
+        assert!(presence.covers.is_empty());
         let no_album = TrackListItem { album_id: None, ..track };
         assert_eq!(presence.plan(&no_album, &origin, 0), CoverPlan::Ready(None));
+    }
+
+    #[test]
+    fn a_long_queue_keeps_only_recent_cover_signatures() {
+        let mut presence = Presence::default();
+        for i in 0..MAX_COVERS * 2 {
+            presence.remember(i.to_string(), SignedCoverUrl { url: format!("/{i}"), expires_at: 5000 });
+        }
+        assert_eq!(presence.covers.len(), MAX_COVERS);
+        assert_eq!(presence.covers.front().unwrap().0, MAX_COVERS.to_string());
     }
 
     #[test]

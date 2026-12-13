@@ -66,6 +66,14 @@ impl Default for Fields {
     }
 }
 
+/// Only the bounded page cache and any playing queue need the rows after
+/// navigation. Pending edits live separately and finish against their mount.
+pub(super) fn leave_detail(app: &mut App) {
+    if app.pages.playlists.detail.take().is_some() {
+        crate::ui::track_select::clear(app, detail::TRACKS_LIST);
+    }
+}
+
 /// Runs on each navigation to a `/playlists` route.
 pub fn enter(app: &mut App, loc: &Location) {
     match (loc.segment(1), loc.segment(2)) {

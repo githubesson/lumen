@@ -156,7 +156,7 @@ fn reload_playlists(app: &mut App, serial: u64) {
         move || client.get::<Option<Vec<Playlist>>>("/api/playlists"),
         move |app, result| match result {
             Ok(list) => {
-                app.playlists.data = Some(list.unwrap_or_default());
+                app.playlists.set(list.unwrap_or_default());
                 if let Some(m) = menu_for(app, serial) {
                     m.fresh = true;
                     m.playlists_error = None;

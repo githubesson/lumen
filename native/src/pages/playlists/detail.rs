@@ -320,8 +320,7 @@ pub(super) fn current(app: &mut App, mount: u64) -> Option<&mut Detail> {
     app.pages.playlists.detail.as_mut().filter(|d| d.mount == mount)
 }
 
-/// Whether the visit `mount` is still on screen: the state outlives the
-/// page, so leaving it (the web's unmount) is the route moving on.
+/// Whether the visit `mount` is still on screen.
 pub(super) fn on_screen(app: &App, mount: u64) -> bool {
     app.pages.playlists.detail.as_ref().is_some_and(|d| {
         d.mount == mount && app.location().segment(0) == Some("playlists") && app.location().segment(1) == Some(d.id.as_str())
@@ -411,6 +410,14 @@ pub fn enter(app: &mut App, id: &str) {
 /// Load the playlist, its rows and (when it has them) its collaborators.
 /// `then` runs once it settles, whether or not a newer load overtook it.
 pub fn load(app: &mut App, then: Option<Then>) {
+    // An edit can finish after navigation. Refresh the sidebar without
+    // bringing the closed playlist's entire track list back into memory.
+    if detail(app).is_none() {
+        if app.me().is_some() {
+            app.load_playlists();
+        }
+        return;
+    }
     let validation = detail(app).and_then(|d| d.etag.clone().zip(d.download.clone()));
     load_if_changed(app, then, validation);
 }

@@ -278,6 +278,34 @@ fn fetches_covers_only_from_https_or_the_apps_signed_paths_and_serves_only_raste
 }
 
 #[test]
+fn disconnecting_while_idle_releases_event_streams_without_a_player_update() {
+    let s = serve();
+    let p = port(&s.server);
+    for _ in 0..8 {
+        let mut stream = TcpStream::connect(("127.0.0.1", p)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        write!(stream, "GET {} HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\n\r\n", at("/events")).unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        while !line.starts_with("data: ") {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+        }
+    }
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        let state = s.server.lock();
+        if state.conns.is_empty() && state.streams.is_empty() {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{} connections, {} subscriptions left", state.conns.len(), state.streams.len());
+        drop(state);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
 fn streams_each_change_to_events() {
     let s = serve();
     let p = port(&s.server);

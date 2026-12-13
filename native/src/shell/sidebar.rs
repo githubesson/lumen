@@ -277,41 +277,29 @@ fn playlists(app: &App, t: &Theme) -> El {
                     .child(text("None yet").font(ui::mono(12.0, 400.0)).color(t.c.muted_foreground)),
             );
         }
-        for p in pls {
-            let active = loc.path == format!("/playlists/{}", p.id);
-            let to = format!("/playlists/{}", p.id);
-            let art = ui::cover_art_letter_size(
-                t,
-                &app.images,
-                media::playlist_art(p, Some(64)).as_deref(),
-                &p.name,
-                20.0,
-                4.0,
-                11.0,
-            );
-            let mut r = row()
-                .key(format!("sidebar-playlist-{}", p.id))
-                .h(32.0)
-                .items_center()
-                .radius(t.radius_md())
-                .role("link")
-                .cursor(Cursor::Pointer)
-                .focusable(true)
-                .hover(t.c.sidebar_accent)
-                .on_press(move |app: &mut App| app.navigate_to(&to))
-                // `margin: 0 -2px` lets the 20 px cover sit in the 16 px icon column.
-                .child(el().mx(-2.0).child(art));
-            if active {
-                r = r.fill(t.c.sidebar_accent);
-            }
-            if compact(t) {
-                r = r.justify_center().tip_side(&format!("sidebar-playlist-{}", p.id), &p.name, Side::Right);
-            } else {
-                r = r.px(8.0).gap(8.0).child(
-                    line(p.name.clone(), font(14.0, if active { 500.0 } else { 400.0 }), t.c.sidebar_foreground).grow(1.0),
-                );
-            }
-            list = list.child(r);
+        // The sidebar lives on every page. For long lists build only the
+        // visible links and their artwork, even when the main pane changes.
+        if pls.len() <= 32 {
+            list = list.children(pls.iter().map(|p| playlist_link(app, t, p)));
+        } else {
+            let links = col()
+                .key("sidebar-playlist-links")
+                .w_full()
+                .growth(rune::GrowthSpec { edge: rune::edge::NO_MASK, ..Default::default() })
+                .virtual_rows(
+                    pls.len(),
+                    32.0,
+                    |app: &App, i| match playlist_at(app, i) {
+                        Some(p) => format!("sidebar-playlist-{}", p.id).into(),
+                        None => format!("missing-{i}").into(),
+                    },
+                    |app: &App, i| match playlist_at(app, i) {
+                        Some(p) => playlist_link(app, &app.theme(), p),
+                        None => el(),
+                    },
+                )
+                .virtual_rows_version(app.playlists.revision());
+            list = list.child(links);
         }
     }
     col()
@@ -319,6 +307,47 @@ fn playlists(app: &App, t: &Theme) -> El {
         .grow(1.0)
         .min_h(0.0)
         .child(col().grow(1.0).min_h(0.0).scroll(rune::ScrollSpec { stick_bottom: false }).scroll_edge_fade(32.0).child(list))
+}
+
+fn playlist_at(app: &App, index: usize) -> Option<&crate::api::Playlist> {
+    app.playlists.data.as_ref()?.get(index)
+}
+
+fn playlist_link(app: &App, t: &Theme, p: &crate::api::Playlist) -> El {
+    let to = format!("/playlists/{}", p.id);
+    let active = app.location().path == to;
+    let art = ui::cover_art_letter_size(
+        t,
+        &app.images,
+        media::playlist_art(p, Some(64)).as_deref(),
+        &p.name,
+        20.0,
+        4.0,
+        11.0,
+    );
+    let mut r = row()
+        .key(format!("sidebar-playlist-{}", p.id))
+        .h(32.0)
+        .items_center()
+        .radius(t.radius_md())
+        .role("link")
+        .cursor(Cursor::Pointer)
+        .focusable(true)
+        .hover(t.c.sidebar_accent)
+        .on_press(move |app: &mut App| app.navigate_to(&to))
+        // `margin: 0 -2px` lets the 20 px cover sit in the 16 px icon column.
+        .child(el().mx(-2.0).child(art));
+    if active {
+        r = r.fill(t.c.sidebar_accent);
+    }
+    if compact(t) {
+        r = r.justify_center().tip_side(&format!("sidebar-playlist-{}", p.id), &p.name, Side::Right);
+    } else {
+        r = r.px(8.0).gap(8.0).child(
+            line(p.name.clone(), font(14.0, if active { 500.0 } else { 400.0 }), t.c.sidebar_foreground).grow(1.0),
+        );
+    }
+    r
 }
 
 /// `SidebarFooter`.

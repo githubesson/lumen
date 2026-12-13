@@ -13,7 +13,7 @@ mod http;
 
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -87,8 +87,8 @@ struct State {
     app_origin: String,
     current: Option<(Activity, f64)>,
     cover: Option<Arc<CoverSlot>>,
-    /// Open `/events` streams.
-    streams: Vec<Sender<String>>,
+    /// Open `/events` streams by connection ID.
+    streams: Vec<(u64, SyncSender<String>)>,
     conns: Vec<(u64, TcpStream)>,
     listener: Option<Listener>,
     next_id: u64,
@@ -217,7 +217,9 @@ impl NowPlayingServer {
             return;
         }
         let message = format!("data: {}\n\n", snapshot(&state, now_ms()));
-        state.streams.retain(|tx| tx.send(message.clone()).is_ok());
+        // Never block the UI or queue unlimited updates behind a stalled
+        // write. EventSource reconnects with a fresh snapshot on EOF.
+        state.streams.retain(|(_, tx)| tx.try_send(message.clone()).is_ok());
     }
 
     /// `GET /now-playing`'s answer now.
@@ -267,7 +269,7 @@ impl NowPlayingServer {
                 }
             };
             let keep_alive = request.keep_alive();
-            let response = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.route(&request)))
+            let response = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.route(&request, id)))
                 .unwrap_or_else(|_| http::json(500, r#"{"error":"Internal error"}"#.into()));
             match response {
                 Response::Events(rx, first) => {
@@ -282,16 +284,26 @@ impl NowPlayingServer {
                 }
             }
         }
-        self.lock().conns.retain(|(conn_id, _)| *conn_id != id);
+        let mut state = self.lock();
+        state.streams.retain(|(conn_id, _)| *conn_id != id);
+        state.conns.retain(|(conn_id, _)| *conn_id != id);
     }
 
     fn stream_events(&self, conn: &mut http::Conn, rx: Receiver<String>, first: String) -> std::io::Result<()> {
         conn.write_event_head()?;
         conn.write_chunk(&first)?;
-        // Sender dropped: a new token, the API turned off, or a stream it
-        // couldn't write to.
-        while let Ok(message) = rx.recv() {
-            conn.write_chunk(&message)?;
+        // Playback may stay idle indefinitely. Detect a closed overlay
+        // even when there is no next event to fail a write.
+        loop {
+            match rx.recv_timeout(Duration::from_secs(1)) {
+                Ok(message) => conn.write_chunk(&message)?,
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {
+                    if conn.peer_closed()? {
+                        return Ok(());
+                    }
+                }
+            }
         }
         conn.write_last_chunk()?;
         conn.flush()
@@ -299,7 +311,7 @@ impl NowPlayingServer {
 
     // ── Routing ─────────────────────────────────────────────────────────
 
-    fn route(&self, req: &Request) -> Response {
+    fn route(&self, req: &Request, id: u64) -> Response {
         let (port, token) = {
             let state = self.lock();
             (state.port, state.token.clone())
@@ -331,10 +343,10 @@ impl NowPlayingServer {
             },
             "/events" if req.method == "HEAD" => Response::EventsHead,
             "/events" => {
-                let (tx, rx) = channel();
+                let (tx, rx) = sync_channel(32);
                 let mut state = self.lock();
                 let first = format!("data: {}\n\n", snapshot(&state, now_ms()));
-                state.streams.push(tx);
+                state.streams.push((id, tx));
                 Response::Events(rx, first)
             }
             _ => http::error(404, "Not found"),

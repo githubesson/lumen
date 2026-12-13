@@ -231,6 +231,18 @@ impl Conn {
         self.keep_alive = req.keep_alive();
     }
 
+    /// Check for EOF without adding heartbeat bytes to the event stream.
+    pub fn peer_closed(&self) -> std::io::Result<bool> {
+        self.stream.set_nonblocking(true)?;
+        let result = self.stream.peek(&mut [0]);
+        self.stream.set_nonblocking(false)?;
+        match result {
+            Ok(n) => Ok(n == 0),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     pub fn write_chunk(&mut self, data: &str) -> std::io::Result<()> {
         if self.http10 {
             self.out.write_all(data.as_bytes())?;

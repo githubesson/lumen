@@ -214,6 +214,32 @@ fn edits_release_intermediate_snapshots_and_invalidate_old_reads() {
 }
 
 #[test]
+fn leaving_a_playlist_keeps_playback_and_finishes_pending_edits() {
+    use crate::api::testing::{MockServer, Res};
+    let server = MockServer::with_handler(|r| match r.method.as_str() {
+        "DELETE" => Res::new(204),
+        _ => Res::new(404),
+    });
+    let mut app = App::for_tests(Some(server.client()));
+    app.history.replace(crate::route::Location::parse("/playlists/p"));
+    let mut d = Detail::new("p", 1, None, None);
+    d.set_tracks(Some(rows(&["a", "b", "c"]).into()));
+    app.pages.playlists.detail = Some(d);
+    tracks::play(&mut app, "a");
+    super::super::edits::remove(&mut app, 0);
+    super::super::edits::remove(&mut app, 0);
+    assert_eq!(pending(&app, 1), 2);
+
+    app.navigate_to("/playlists/new");
+    app.settle_sync();
+    assert!(detail(&app).is_none());
+    assert_eq!(app.player.current().unwrap().id, "a");
+    assert_eq!(app.player.queue.len(), 3);
+    assert_eq!(pending(&app, 1), 0);
+    assert_eq!(server.requests().iter().filter(|r| r.method == "DELETE").count(), 2);
+}
+
+#[test]
 fn selection_borrows_sorted_and_filtered_entries_without_duplicating_track_metadata() {
     use crate::ui::track_select::{select_all, toggle_row};
     let mut app = App::for_tests(None);

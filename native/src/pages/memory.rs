@@ -143,3 +143,24 @@ fn memory_home() {
         assert_eq!(current.data.as_ref().unwrap().len(), 1250);
     }
 }
+
+#[test]
+fn leaving_details_releases_evicted_rows() {
+    let mut app = fixture(10);
+    app.navigate_to("/library?artist=a");
+    app.settle_sync();
+    let artist = Arc::downgrade(app.pages.library.detail.tracks.as_ref().unwrap());
+    app.pages.cache.remove("artist:a");
+    assert!(artist.upgrade().is_some());
+
+    app.navigate_to("/playlists/p");
+    app.settle_sync();
+    assert!(artist.upgrade().is_none());
+    let detail = app.pages.playlists.detail.as_ref().unwrap();
+    let playlist = std::rc::Rc::downgrade(detail.tracks.as_ref().unwrap());
+    app.pages.cache.remove("playlist:p");
+    assert!(playlist.upgrade().is_some());
+
+    app.navigate_to("/playlists");
+    assert!(playlist.upgrade().is_none());
+}
