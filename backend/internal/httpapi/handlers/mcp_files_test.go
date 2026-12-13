@@ -18,6 +18,13 @@ func testMCPUploads() *MCP {
 	return &MCP{AllowUpload: func(*http.Request) (bool, int) { return true, 0 }}
 }
 
+func TestMCPDownloadWithoutTIDAL(t *testing.T) {
+	h := &MCP{Tracks: &Tracks{}}
+	if _, err := h.getFile(t.Context(), nil, mcpFile{TrackID: "tidal:123"}); err == nil || !strings.Contains(err.Error(), "not configured") {
+		t.Fatalf("expected a configuration error, got %v", err)
+	}
+}
+
 // Idle expiry reclaims a user's slots and closes the staging files. Advancing
 // one transfer refreshes only that transfer's timer.
 func TestMCPUploadExpiry(t *testing.T) {

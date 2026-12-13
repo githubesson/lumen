@@ -20,6 +20,7 @@ import (
 
 	"github.com/githubesson/lumen/internal/ingest"
 	"github.com/githubesson/lumen/internal/models"
+	"github.com/githubesson/lumen/internal/tidal"
 	"github.com/githubesson/lumen/internal/trackref"
 )
 
@@ -39,14 +40,14 @@ func (h *MCP) getFile(ctx context.Context, c *mcpCaller, in mcpFile) (any, error
 		return nil, errors.New("provide a track ID, nonnegative offset and max_bytes up to 524288")
 	}
 	if ref.Source == trackref.SourceTIDAL {
-		return tidalDownload(ref.ID, in)
+		return h.tidalDownload(ref.ID, in)
 	}
 	t, err := h.Tracks.Library.GetTrackPlayback(ctx, ref.LocalID, c.user.ID)
 	if err != nil {
 		return nil, mcpStoreError(err)
 	}
 	if t.Source == trackref.SourceTIDAL {
-		return tidalDownload(t.ExternalID, in)
+		return h.tidalDownload(t.ExternalID, in)
 	}
 	f, _ := h.Tracks.openLocalAudio(ctx, ref.LocalID, c.user.ID, t)
 	if f == nil {
@@ -88,10 +89,13 @@ func (h *MCP) getFile(ctx context.Context, c *mcpCaller, in mcpFile) (any, error
 	return out, nil
 }
 
-func tidalDownload(id string, in mcpFile) (any, error) {
+func (h *MCP) tidalDownload(id string, in mcpFile) (any, error) {
 	n, err := strconv.ParseUint(id, 10, 64)
 	if err != nil || n == 0 {
 		return nil, errors.New("invalid TIDAL track ID")
+	}
+	if h.Tracks.TIDAL == nil {
+		return nil, mcpStoreError(tidal.ErrNotConfigured)
 	}
 	if in.MaxBytes != 0 || in.Offset != 0 {
 		return nil, errors.New("TIDAL files require the authenticated download path, omit max_bytes and offset")

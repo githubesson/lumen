@@ -22,6 +22,7 @@ import (
 	"github.com/githubesson/lumen/internal/library"
 	"github.com/githubesson/lumen/internal/playlists"
 	"github.com/githubesson/lumen/internal/storage"
+	"github.com/githubesson/lumen/internal/tidal"
 )
 
 type mcpBearer string
@@ -55,6 +56,7 @@ func TestMCP(t *testing.T) {
 	router := httpapi.NewRouter(httpapi.Deps{
 		DB: pool, Sessions: sessions, APIKeys: keys, Library: lib, Playlists: pls, CoverSignKey: []byte("test"),
 		Ingest:           &ingest.Service{DB: pool, Library: lib, Storage: storage.NewLocal(root), MusicRoot: root},
+		TIDAL:            tidal.NewClient(tidal.Config{HifiAPIURL: provider.URL}),
 		UploadQuotaBytes: 600000, PublicHosts: []string{"music.example.com"},
 	})
 	server := httptest.NewServer(router)
@@ -167,6 +169,9 @@ func TestMCP(t *testing.T) {
 		return out.StructuredContent.(args)
 	}
 	t.Run("playlists", func(t *testing.T) {
+		call(a, "search", args{"query": "bad\x00query"}, true)
+		call(a, "create_playlist", args{"name": "bad\x00name"}, true)
+		call(a, "create_playlist", args{"name": "Queue", "description": "bad\x00text"}, true)
 		x, y := redteamTrack(t, ctx, pool, nil, nil), redteamTrack(t, ctx, pool, nil, nil)
 		private := redteamTrack(t, ctx, pool, &other, nil)
 		created := call(a, "create_playlist", args{"name": "Queue"}, false)
@@ -190,7 +195,7 @@ func TestMCP(t *testing.T) {
 		call(a, "reorder_playlist", args{"playlist_id": id, "track_ids": []string{y.String(), x.String(), x.String()}}, false)
 		read := call(a, "get_playlist", args{"playlist_id": id, "offset": 1, "limit": 1}, false)
 		tracks := read["tracks"].([]any)
-		if len(tracks) != 1 || tracks[0].(args)["track_id"] != "local:"+x.String() || tracks[0].(args)["position"] != json.Number("1") {
+		if read["next_offset"] != json.Number("2") || len(tracks) != 1 || tracks[0].(args)["track_id"] != "local:"+x.String() || tracks[0].(args)["position"] != json.Number("1") {
 			t.Fatalf("page: %v", read)
 		}
 		del := args{"playlist_id": id, "position": 1, "track_id": y.String()}
@@ -211,6 +216,30 @@ func TestMCP(t *testing.T) {
 		call(b, "remove_from_playlist", del, true)
 		call(b, "add_to_playlist", add, true)
 	})
+	t.Run("edit around a hidden personal entry", func(t *testing.T) {
+		x, y := redteamTrack(t, ctx, pool, nil, nil), redteamTrack(t, ctx, pool, nil, nil)
+		hidden := redteamTrack(t, ctx, pool, &owner, nil)
+		p, err := pls.CreateWithTracks(ctx, owner, "Shared", []uuid.UUID{x, hidden})
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := p.ID.String()
+		mustExec(t, pool, `UPDATE playlists SET visibility='collaborative' WHERE id=$1`, id)
+		mustExec(t, pool, `INSERT INTO playlist_collaborators(playlist_id,user_id,role,status) VALUES($1,$2,'editor','accepted')`, id, other)
+		call(b, "add_to_playlist", args{"playlist_id": id, "track_ids": []string{y.String()}}, false)
+		visible := call(b, "get_playlist", args{"playlist_id": id}, false)["tracks"].([]any)
+		if len(visible) != 2 || visible[1].(args)["position"] != json.Number("2") {
+			t.Fatalf("editor view: %v", visible)
+		}
+		call(b, "remove_from_playlist", args{"playlist_id": id, "position": 1, "track_id": hidden.String()}, true)
+		call(b, "reorder_playlist", args{"playlist_id": id, "track_ids": []string{hidden.String(), y.String(), x.String()}}, true)
+		call(b, "reorder_playlist", args{"playlist_id": id, "track_ids": []string{y.String(), x.String()}}, false)
+		call(b, "remove_from_playlist", args{"playlist_id": id, "position": 2, "track_id": x.String()}, false)
+		all := call(a, "get_playlist", args{"playlist_id": id}, false)["tracks"].([]any)
+		if len(all) != 2 || all[0].(args)["track_id"] != "local:"+y.String() || all[1].(args)["track_id"] != "local:"+hidden.String() {
+			t.Fatalf("owner view: %v", all)
+		}
+	})
 	t.Run("edit remote entries before a downloaded copy is adopted", func(t *testing.T) {
 		remote, saved := redteamTrack(t, ctx, pool, nil, nil), redteamTrack(t, ctx, pool, nil, nil)
 		tid := uuid.NewString()
@@ -224,6 +253,7 @@ func TestMCP(t *testing.T) {
 		// During this window a new addition should use the saved copy, while
 		// edits must still address the existing remote entry independently.
 		id := p.ID.String()
+		call(a, "add_to_playlist", args{"playlist_id": id, "track_ids": []string{"tidal:" + tid + "%00"}}, true)
 		call(a, "add_to_playlist", args{"playlist_id": id, "track_ids": []string{"tidal:" + tid}}, false)
 		rows := call(a, "get_playlist", args{"playlist_id": id}, false)["tracks"].([]any)
 		if len(rows) != 2 || rows[0].(args)["track_id"] != "tidal:"+tid || rows[1].(args)["track_id"] != "local:"+saved.String() {
@@ -232,6 +262,18 @@ func TestMCP(t *testing.T) {
 		call(a, "reorder_playlist", args{"playlist_id": id, "track_ids": []string{saved.String(), "tidal:" + tid}}, false)
 		call(a, "remove_from_playlist", args{"playlist_id": id, "position": 0, "track_id": "tidal:" + tid}, true)
 		call(a, "remove_from_playlist", args{"playlist_id": id, "position": 1, "track_id": "tidal:" + tid}, false)
+	})
+	t.Run("remote download paths", func(t *testing.T) {
+		remote := redteamTrack(t, ctx, pool, nil, nil)
+		tid := fmt.Sprint(time.Now().UnixNano())
+		mustExec(t, pool, `UPDATE tracks SET source='tidal',external_id=$2,library_visible=false WHERE id=$1`, remote, tid)
+		for _, id := range []string{"tidal:" + tid, remote.String()} {
+			file := call(a, "get_file", args{"track_id": id}, false)
+			if file["download_path"] != "/api/tracks/tidal:"+tid+"/stream?download=1" {
+				t.Fatalf("remote path: %v", file)
+			}
+			call(a, "get_file", args{"track_id": id, "max_bytes": 4}, true)
+		}
 	})
 	t.Run("upload, search and retrieve", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "TestSong.wav")
