@@ -18,6 +18,7 @@ import {
   buildNowPlayingMetadata,
   queueProgress,
   shouldExposeNowPlayingSession,
+  useAuth,
   usePlaybackActivityPublisher,
   usePlayerCore,
   useRemotePlaybackController,
@@ -33,7 +34,7 @@ import { useExpoAudioAdapter } from "../adapters/expo-audio-adapter";
 import { asyncStorageAdapter } from "../adapters/async-storage-adapter";
 import { LOCAL_DEVICE_NAME } from "../lib/device-name";
 import { downloadStore } from "../lib/downloads";
-import { isTrackPlayableOffline } from "../lib/offline-mode";
+import { isTrackPlayableOffline, offlineStore, useIsOffline, useOfflineForced } from "../lib/offline-mode";
 import { recordCrashBreadcrumb } from "../lib/crash-reporting";
 import { recordPlaybackDiagnostic } from "../lib/diagnostics/playback";
 import { useSmoothMix } from "../lib/smooth-mix";
@@ -105,7 +106,19 @@ const [RemotePlaybackCtx, useRemotePlaybackCtx] =
 export const usePlayerControls = usePlayerControlsCtx;
 export const usePlayTrack = usePlayTrackCtx;
 export const usePlayNext = usePlayNextCtx;
-export const usePlayerTime = usePlayerTimeCtx;
+const [ClockReadersCtx, useClockReaders] = createRequiredContext<
+  React.Dispatch<React.SetStateAction<number>>
+>("usePlayerTime");
+
+/** Native status and reporting stay live with no visible progress views. */
+export function usePlayerTime(): TimeState {
+  const updateReaders = useClockReaders();
+  useEffect(() => {
+    updateReaders((count) => count + 1);
+    return () => updateReaders((count) => count - 1);
+  }, [updateReaders]);
+  return usePlayerTimeCtx();
+}
 export const useCurrentTrack = useCurrentTrackCtx;
 export const useHasCurrentTrack = useHasCurrentTrackCtx;
 export const useIsPlaying = useIsPlayingCtx;
@@ -176,13 +189,21 @@ function canPlayLocally(track: TrackListItem): boolean {
  * remote playback from the shared `useRemotePlaybackController`.
  */
 export function PlayerProvider({ children }: { children: ReactNode }) {
-  const adapter = useExpoAudioAdapter();
+  const adapter = useExpoAudioAdapter(offlineStore.isForced);
   const [appState, setAppState] = useState(() => AppState.currentState);
   const crossfadeSeconds = useSmoothMix();
+  const { status, me } = useAuth();
+  const suspended = useIsOffline({ waitForSession: true });
+  const forced = useOfflineForced();
+  const authenticated = status === "authed" && !!me?.id && !me.must_reset_password;
+  const canSync = authenticated && !suspended;
+  const [clockReaders, updateClockReaders] = useState(0);
+  const clockEnabled = appState === "active" && clockReaders > 0;
   const { state, controls, time } = usePlayerCore({
     adapter,
     storage: asyncStorageAdapter,
-    interpolateProgress: appState === "active",
+    interpolateProgress: clockEnabled,
+    isOffline: offlineStore.playbackSyncSuspended,
     // Play the offline copy when a track has been downloaded; otherwise stream.
     resolveTrackUri: downloadStore.uriFor,
     // Offline (or forced offline): only downloaded tracks may start, and
@@ -195,6 +216,15 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const { current, index, isPlaying, repeat, shuffle } = state;
   const queueLength = state.queue.length;
   const currentId = current?.id;
+  useEffect(() => {
+    // Drop the network source synchronously on an explicit switch. A brief
+    // loss of connectivity alone can keep playing the already-buffered audio.
+    const enforce = () => {
+      if (offlineStore.isForced()) adapter.stopStreaming();
+    };
+    enforce();
+    return offlineStore.subscribe(enforce);
+  }, [adapter]);
   useEffect(() => {
     recordPlaybackDiagnostic("audio-core-state", {
       isPlaying,
@@ -219,6 +249,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     adapter,
     controls,
     controlEnabled: true,
+    enabled: canSync,
+    isOffline: offlineStore.playbackSyncSuspended,
   });
   const {
     displayedState,
@@ -229,13 +261,19 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     state,
     controls,
     time,
-    // Foreground-gated like `interpolateProgress` above.
-    clockEnabled: appState === "active",
+    enabled: canSync,
+    clockEnabled,
     canPlayLocally,
   });
   const { targetDevice } = remote;
   const remoteTarget = targetDevice != null;
-  const room = useListeningRoom({ state, controls, adapter, enabled: !remoteTarget });
+  const room = useListeningRoom({
+    state, controls, adapter,
+    // Forced offline leaves the room. A temporary outage can rejoin it
+    // once the cookie has been checked and the same account is still active.
+    enabled: authenticated && !remoteTarget && !forced,
+    isOffline: offlineStore.playbackSyncSuspended,
+  });
   useEffect(() => {
     playingRemotely = remoteTarget;
     return () => {
@@ -253,10 +291,18 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   );
 
   const lockScreenActiveRef = useRef(false);
-  const nowPlayingMetadata = useMemo(
-    () => buildNowPlayingMetadata(current),
-    [current],
-  );
+  const coverForCurrent = () =>
+    downloadStore.coverUriFor(currentId) ?? downloadStore.albumCoverUriFor(current?.album_id);
+  const localCover = useSyncExternalStore(downloadStore.subscribe, coverForCurrent, coverForCurrent);
+  const nowPlayingMetadata = useMemo(() => {
+    const metadata = buildNowPlayingMetadata(current);
+    if (!metadata) return null;
+    const missing = current?.has_cover === false && !current.cover_url;
+    return {
+      ...metadata,
+      artworkUrl: localCover ?? (suspended || missing ? undefined : metadata.artworkUrl),
+    };
+  }, [current, localCover, suspended]);
 
   useEffect(() => {
     const subscription = AppState.addEventListener("change", setAppState);
@@ -310,7 +356,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     // to resume.
     const shouldExposeLockScreen = shouldExposeNowPlayingSession({
       hasTrack: nowPlayingMetadata !== null,
-      isCasting: !!targetDevice,
+      isCasting: remoteTarget,
     });
 
     if (!shouldExposeLockScreen || nowPlayingMetadata === null) {
@@ -336,7 +382,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     setLockScreenTrackControlsEnabled(true);
     adapter.updateLockScreenMetadata(nowPlayingMetadata);
     // isPlaying stays in the deps so pause/resume refresh playbackRate.
-  }, [adapter, nowPlayingMetadata, isPlaying, targetDevice]);
+  }, [adapter, nowPlayingMetadata, isPlaying, remoteTarget]);
 
   const { queue: displayedQueue, index: displayedIndex } = displayedState;
   const queueOffset = targetDevice?.queue?.offset;
@@ -377,7 +423,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
                       <PlayerControlsCtx.Provider value={routedControls}>
                         <PlayerTimeCtx.Provider value={displayedTime}>
                           <PlayerErrorCtx.Provider value={displayedState.playbackError}>
-                            <RoomCtx.Provider value={room}>{children}</RoomCtx.Provider>
+                            <ClockReadersCtx.Provider value={updateClockReaders}>
+                              <RoomCtx.Provider value={room}>{children}</RoomCtx.Provider>
+                            </ClockReadersCtx.Provider>
                           </PlayerErrorCtx.Provider>
                         </PlayerTimeCtx.Provider>
                       </PlayerControlsCtx.Provider>

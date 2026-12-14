@@ -1,0 +1,192 @@
+import { ApiError } from "@music-library/core";
+import { QueryClient, dehydrate } from "@tanstack/react-query";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createQueryPersistence } from "../lib/query-persister";
+import { invalidateLibrary, qk } from "../lib/query-keys";
+import { makePollInterval } from "../lib/use-screen-poll";
+
+const disk = vi.hoisted(() => {
+  class Path {
+    uri: string;
+    constructor(parent: Path, name: string) { this.uri = parent.uri + "/" + name; }
+  }
+  return {
+    Path,
+    files: new Map<string, string>(),
+    write: vi.fn(async (uri: string, value: string) => { disk.files.set(uri, value); }),
+  };
+});
+vi.mock("expo-router", () => ({}));
+vi.mock("../lib/offline-mode", () => ({}));
+vi.mock("expo-file-system", () => ({
+  Directory: disk.Path, File: disk.Path, Paths: { document: { uri: "doc" } },
+}));
+vi.mock("expo-file-system/legacy", () => ({
+  getInfoAsync: async () => ({ exists: true }),
+  readAsStringAsync: async (uri: string) => disk.files.get(uri),
+  writeAsStringAsync: disk.write,
+  readDirectoryAsync: async () => Array.from(disk.files.keys(), (key) => key.split("/").at(-1)),
+  deleteAsync: async (uri: string) => {
+    for (const key of disk.files.keys()) {
+      if (key === uri || key.startsWith(uri + "/")) disk.files.delete(key);
+    }
+  },
+  moveAsync: async ({ from, to }: { from: string; to: string }) => {
+    disk.files.set(to, disk.files.get(from)!);
+    disk.files.delete(from);
+  },
+}));
+
+const manifest = "doc/query-cache/react-query.json";
+const favorites = qk.favorites("u");
+const recent = qk.recent("u");
+async function launch() {
+  const client = new QueryClient({ defaultOptions: { queries: { gcTime: Infinity, retry: false } } });
+  const cache = createQueryPersistence(client, "test", 60_000);
+  await cache.start();
+  return { client, cache };
+}
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  disk.files.clear();
+  disk.write.mockClear();
+});
+afterEach(() => vi.useRealTimers());
+
+describe("offline query persistence", () => {
+  it("coalesces a bulk invalidation once and ignores all transient searches", async () => {
+    const { client, cache } = await launch();
+    for (let i = 0; i < 200; i++) client.setQueryData(qk.playlist("u", String(i)), { id: i });
+    await cache.flush();
+    disk.write.mockClear();
+    for (let i = 0; i < 501; i++) client.setQueryData(qk.tracksList(String(i)), [i]);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(disk.write).not.toHaveBeenCalled();
+    invalidateLibrary(client);
+    expect(disk.write).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(disk.write).toHaveBeenCalledOnce();
+    expect(JSON.parse(disk.files.get(manifest)!).clientState.queries).toHaveLength(200);
+    await cache.clear();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(disk.files.size).toBe(0);
+    expect(disk.write).toHaveBeenCalledOnce();
+  });
+
+  it("reuses unchanged collections across saves and launches, and removes only obsolete files", async () => {
+    const { client, cache } = await launch();
+    const tracks = [{ title: "a".repeat(90_000) }];
+    client.setQueryData(favorites, tracks);
+    client.setQueryData(recent, ["a"]);
+    await cache.flush();
+    expect(disk.files.size).toBe(2);
+    expect(disk.files.get(manifest)!.length).toBeLessThan(4000);
+    const next = await launch();
+    expect(next.client.getQueryData(favorites)).toEqual(tracks);
+    disk.write.mockClear();
+    next.client.setQueryData(recent, ["b"]);
+    await next.cache.flush();
+    expect(disk.write).toHaveBeenCalledOnce();
+    next.client.removeQueries({ queryKey: favorites });
+    await next.cache.flush();
+    expect([...disk.files.keys()]).toEqual([manifest]);
+  });
+
+  it("keeps a good refresh fallback on network loss and drops refused data", async () => {
+    const { client, cache } = await launch();
+    client.setQueryData(favorites, ["song"]);
+    await client.prefetchQuery({ queryKey: favorites, queryFn: () => Promise.reject(new Error("network")) });
+    await cache.flush();
+    const next = await launch();
+    expect(next.client.getQueryState(favorites)).toMatchObject({
+      data: ["song"], status: "success", isInvalidated: true, error: null,
+    });
+    await next.client.prefetchQuery({ queryKey: favorites, queryFn: () => Promise.reject(new ApiError(403, "denied")) });
+    await next.cache.flush();
+    expect((await launch()).client.getQueryData(favorites)).toBeUndefined();
+  });
+
+  it("reads legacy and interrupted snapshots, bounds pages and bytes, and expires stale data", async () => {
+    const seed = new QueryClient();
+    seed.setQueryData(favorites, ["legacy"]);
+    disk.files.set(manifest + ".tmp", JSON.stringify({
+      buster: "test", timestamp: Date.now(), clientState: dehydrate(seed),
+    }));
+    const { client, cache } = await launch();
+    expect(client.getQueryData(favorites)).toEqual(["legacy"]);
+    const pages = [0, 1, 2, 3, 4, 5, 6];
+    client.setQueryData(qk.tracksList(""), { pages, pageParams: pages });
+    client.setQueryData(recent, ["水".repeat(800_000)]);
+    await cache.flush();
+    const next = await launch();
+    expect(next.client.getQueryData(qk.tracksList(""))).toEqual({ pages: pages.slice(0, 5), pageParams: pages.slice(0, 5) });
+    expect(next.client.getQueryData(recent)).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(60_001);
+    expect((await launch()).client.getQueryData(favorites)).toBeUndefined();
+    expect(disk.files.size).toBe(0);
+  });
+
+  it("purges an in-flight save before accepting writes for another account", async () => {
+    const { client, cache } = await launch();
+    let release!: () => void;
+    const blocked = new Promise<void>((resolve) => { release = resolve; });
+    disk.write.mockImplementationOnce(async (uri, value) => {
+      await blocked;
+      disk.files.set(uri, value);
+    });
+    client.setQueryData(favorites, ["private"]);
+    void cache.flush();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(disk.write).toHaveBeenCalledOnce();
+    void cache.clear();
+    client.setQueryData(qk.recent("other"), ["new"]);
+    release();
+    await cache.flush();
+    const next = await launch();
+    expect(next.client.getQueryData(favorites)).toBeUndefined();
+    expect(next.client.getQueryData(qk.recent("other"))).toEqual(["new"]);
+  });
+
+  it("isolates unscoped browse data whichever of auth and restore finishes first", async () => {
+    const { client, cache } = await launch();
+    cache.selectAccount("a");
+    client.setQueryData(qk.albumsList(""), ["private"]);
+    await cache.flush();
+    const saved = new Map(disk.files);
+    const next = await launch();
+    expect(next.cache.selectAccount("a")).toBe(false);
+    expect(next.client.getQueryData(qk.albumsList(""))).toEqual(["private"]);
+    expect(next.cache.selectAccount("b")).toBe(true);
+    expect(next.client.getQueryData(qk.albumsList(""))).toBeUndefined();
+    await next.cache.flush();
+    expect(disk.files.size).toBe(0);
+    for (const [uri, value] of saved) disk.files.set(uri, value);
+    const guest = new QueryClient();
+    const boot = createQueryPersistence(guest, "test", 60_000);
+    const restoring = boot.start();
+    boot.selectAccount(null);
+    await restoring;
+    expect(guest.getQueryData(qk.albumsList(""))).toBeUndefined();
+    expect(disk.files.size).toBe(0);
+  });
+
+  it("keeps unrelated lists fresh on a cover edit", async () => {
+    const { client } = await launch();
+    const affected = [qk.albumsList(""), qk.albumTracks("u", "a")];
+    const other = [favorites, recent, qk.albumTracks("u", "b"), qk.playlistTracks("u", "p")];
+    for (const key of [...affected, ...other]) client.setQueryData(key, []);
+    invalidateLibrary(client, { kind: "album-cover", id: "a" });
+    for (const key of affected) expect(client.getQueryState(key)?.isInvalidated).toBe(true);
+    for (const key of other) expect(client.getQueryState(key)?.isInvalidated).toBe(false);
+  });
+});
+
+it("backs off repeated poll responses, not renders, and resets on progress", () => {
+  const poll = makePollInterval();
+  for (let i = 0; i < 10; i++) expect(poll(15000, "queued", 1)).toBe(15000);
+  for (let i = 2; i < 4; i++) expect(poll(15000, "queued", i)).toBe(15000);
+  expect(poll(15000, "queued", 4)).toBe(30000);
+  expect(poll(15000, "saving", 5)).toBe(15000);
+  expect(poll(false, "done", 6)).toBe(false);
+});

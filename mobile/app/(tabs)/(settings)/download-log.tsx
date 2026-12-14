@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import {
   Alert,
   FlatList,
@@ -24,16 +24,12 @@ import { formatBytes } from "../../../lib/format";
  * Viewer for the on-disk diagnostics log — why a download failed, when, and
  * what the server actually said.
  *
- * The file is the source of truth: it is re-read (debounced) whenever the log
- * reports a write, so a sync running in another screen shows up here live.
+ * Only new lines are delivered after the initial snapshot unless files rotate.
  */
 
 type Mode = "recent" | "problems" | "grouped";
 
-/** Rendering every line of a full log is pointless — the tail is what matters. */
-const MAX_ROWS = 500;
-/** Coalesce the burst of writes a playlist sync produces into one re-read. */
-const RELOAD_DEBOUNCE_MS = 250;
+const PAGE_SIZE = 100;
 /** The palette has no warning token; amber matches the iOS system colour. */
 const WARN_COLOR = "#FF9500";
 
@@ -53,34 +49,22 @@ export default function DownloadLogScreen() {
   const [entries, setEntries] = useState<LogEntry[] | null>(null);
   const [sizeBytes, setSizeBytes] = useState(0);
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
-  const version = useSyncExternalStore(
-    diagnosticsLog.subscribe,
-    diagnosticsLog.getVersion,
-    diagnosticsLog.getVersion,
-  );
+  const [limit, setLimit] = useState(PAGE_SIZE);
+  useEffect(() => diagnosticsLog.watch((next) => {
+    setEntries(next);
+    setSizeBytes(diagnosticsLog.sizeBytes());
+  }), []);
 
-  // Parsing is synchronous and blocks the JS thread, so it stays off the
-  // render path and out of the write burst.
-  useEffect(() => {
-    const timer = setTimeout(() => {
-      setEntries(diagnosticsLog.read());
-      setSizeBytes(diagnosticsLog.sizeBytes());
-    }, RELOAD_DEBOUNCE_MS);
-    return () => clearTimeout(timer);
-  }, [version]);
-
-  const rows = useMemo<Row[]>(() => {
+  const available = useMemo(() => {
     const all = entries ?? [];
-    if (mode === "grouped") return groupRows(all).slice(0, MAX_ROWS);
-    const filtered =
-      mode === "problems" ? all.filter((e) => e.level !== "info") : all;
-    return filtered.slice(0, MAX_ROWS).map((entry, index) => ({
-      key: `${entry.at}-${index}`,
-      entry,
-      count: 1,
-      attempts: entry.attempt ?? 1,
-    }));
+    if (mode === "grouped") return groupRows(all);
+    return mode === "problems" ? all.filter((e) => e.level !== "info") : all;
   }, [entries, mode]);
+  const rows = useMemo<Row[]>(() => available.slice(0, limit).map((entry, index) =>
+    "entry" in entry ? entry : {
+      key: `${entry.at}-${available.length - index}`,
+      entry, count: 1, attempts: entry.attempt ?? 1,
+    }), [available, limit]);
 
   const problemCount = useMemo(
     () => (entries ?? []).filter((e) => e.level !== "info").length,
@@ -99,7 +83,7 @@ export default function DownloadLogScreen() {
   const onCopy = useCallback(async (playbackOnly = false) => {
     // Copies the raw file contents, not the current filter — the whole point
     // is to paste the unabridged log somewhere else.
-    const entries = diagnosticsLog.read();
+    const entries = await diagnosticsLog.read();
     const text = playbackOnly
       ? formatPlaybackTrace(entries)
       : entries.map((entry) => JSON.stringify(entry)).join("\n");
@@ -138,6 +122,9 @@ export default function DownloadLogScreen() {
       <Stack.Screen options={{ title: "Download log" }} />
       <FlatList
         data={rows}
+        onEndReached={() => {
+          if (limit < available.length) setLimit((previous) => previous + PAGE_SIZE);
+        }}
         renderItem={renderItem}
         keyExtractor={rowKey}
         contentInsetAdjustmentBehavior="automatic"
@@ -155,7 +142,7 @@ export default function DownloadLogScreen() {
                 { label: "Grouped", value: "grouped" },
               ]}
               value={mode}
-              onChange={setMode}
+              onChange={(next) => { setLimit(PAGE_SIZE); setMode(next); }}
             />
             <Text style={{ color: theme.color.fgMuted, fontSize: 13 }}>
               {entries === null

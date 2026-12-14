@@ -369,3 +369,10 @@ describe("routed player controls: remote volume", () => {
     expect(options.sendCommand).not.toHaveBeenCalled();
   });
 });
+
+it("keeps routed controls stable when only remote playback position changes", () => {
+  const { result, rerender, options } = setup(device);
+  const first = result.current;
+  rerender({ ...options, targetDevice: { ...device, activity: { ...device.activity!, position_sec: 42 } } });
+  expect(result.current).toBe(first);
+});

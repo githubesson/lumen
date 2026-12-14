@@ -1,6 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
-  AppState,
   StyleSheet,
   Text,
   View,
@@ -8,35 +7,45 @@ import {
   type ViewStyle,
 } from "react-native";
 import Slider from "@react-native-community/slider";
-import { extrapolatePosition, type TimeState } from "@music-library/core";
+import type { TimeState } from "@music-library/core";
 import { formatDurationSec } from "../../lib/format";
 import { useTheme } from "../../theme/theme";
 
-const PROGRESS_DISPLAY_INTERVAL_MS = 250;
-
-/**
- * Playback scrubber: a translucent slider with elapsed/remaining labels
- * underneath. Runs its own smooth display clock (see
- * `useEstimatedPlaybackTime`) on top of the core's quantized time, and only
- * calls `onSeek` with the committed position when the drag ends.
- */
+/** The shared clock owns playback time. A gesture overrides it until seek confirmation. */
 export function ProgressScrubber({
-  trackKey,
   time,
-  isPlaying,
   onSeek,
   style,
 }: {
-  trackKey: string | null;
   time: TimeState;
-  isPlaying: boolean;
   /** Receives the committed position in seconds after a drag ends. */
   onSeek: (seconds: number) => void;
   style?: StyleProp<ViewStyle>;
 }) {
   const theme = useTheme();
-  const { displayTime, progress, remaining, beginSeek, previewSeek, commitSeek } =
-    useEstimatedPlaybackTime(time, isPlaying, trackKey);
+  const dragging = useRef(false);
+  const [preview, setPreview] = useState<number | null>(null);
+  const [pending, setPending] = useState<{ from: number; to: number } | null>(null);
+  // A remote seek can land after release. Drop the override on the next
+  // report, or after a short timeout if the device rejected the command.
+  const committed = pending?.from === time.currentTime ? pending.to : null;
+  if (pending && pending.from !== time.currentTime) setPending(null);
+  useEffect(() => {
+    if (!pending) return;
+    const timer = setTimeout(() => setPending(null), 1500);
+    return () => clearTimeout(timer);
+  }, [pending]);
+  const displayTime = preview ?? committed ?? time.currentTime;
+  const progress = time.duration > 0 ? Math.min(1, displayTime / time.duration) : 0;
+  const remaining = Math.max(0, time.duration - displayTime);
+  const commitSeek = (value: number) => {
+    dragging.current = false;
+    setPreview(null);
+    if (time.duration <= 0) return;
+    const to = value * time.duration;
+    setPending({ from: time.currentTime, to });
+    onSeek(to);
+  };
 
   return (
     <View style={[styles.container, style]}>
@@ -48,16 +57,17 @@ export function ProgressScrubber({
         value={progress}
         minimumValue={0}
         maximumValue={1}
-        onSlidingStart={beginSeek}
+        onSlidingStart={() => {
+          dragging.current = true;
+          setPreview(displayTime);
+        }}
         onValueChange={(value) => {
           // Native accessibility adjustments can emit value changes without
           // touch-start/end events. Commit those changes immediately.
-          if (!previewSeek(value) && time.duration > 0) onSeek(commitSeek(value));
+          if (dragging.current) setPreview(value * time.duration);
+          else commitSeek(value);
         }}
-        onSlidingComplete={(value) => {
-          const next = commitSeek(value);
-          if (time.duration > 0) onSeek(next);
-        }}
+        onSlidingComplete={commitSeek}
         minimumTrackTintColor={theme.color.overlayStrong}
         maximumTrackTintColor={theme.color.overlayMuted}
         thumbTintColor="transparent"
@@ -72,104 +82,6 @@ export function ProgressScrubber({
       </View>
     </View>
   );
-}
-
-/**
- * Smooth display time interpolated on top of the core's deliberately
- * quantized 250ms clock. Stays local to this component: an anchor of
- * (core time, wall time) is re-based whenever the core reports, and a UI
- * interval estimates in between while playing in the foreground. While the
- * user drags the scrubber (`beginSeek`..`commitSeek`) the estimator is
- * paused and the dragged value is shown instead.
- */
-function useEstimatedPlaybackTime(
-  time: TimeState,
-  isPlaying: boolean,
-  trackKey: string | null,
-) {
-  const [appState, setAppState] = useState(() => AppState.currentState);
-  const [displayTime, setDisplayTime] = useState(time.currentTime);
-  const seekingRef = useRef(false);
-  const trackKeyRef = useRef(trackKey);
-  const anchorRef = useRef({
-    baseTime: time.currentTime,
-    // The synchronization effect installs the real wall-clock anchor before
-    // any interval or gesture handler consumes it.
-    wallTime: 0,
-  });
-
-  useEffect(() => {
-    const subscription = AppState.addEventListener("change", setAppState);
-    return () => {
-      subscription.remove();
-    };
-  }, []);
-
-  useEffect(() => {
-    const trackChanged = trackKeyRef.current !== trackKey;
-    trackKeyRef.current = trackKey;
-    if (seekingRef.current && !trackChanged) return;
-    anchorRef.current = {
-      baseTime: time.currentTime,
-      wallTime: performance.now(),
-    };
-    if (trackChanged) seekingRef.current = false;
-    if (trackChanged || !isPlaying) {
-      setDisplayTime(time.currentTime);
-    }
-  }, [isPlaying, time.currentTime, trackKey]);
-
-  useEffect(() => {
-    if (appState !== "active" || !isPlaying) {
-      return;
-    }
-    const tick = () => {
-      if (seekingRef.current) return;
-      const { baseTime, wallTime } = anchorRef.current;
-      const elapsed = (performance.now() - wallTime) / 1000;
-      const next = extrapolatePosition(baseTime, elapsed, time.duration);
-      setDisplayTime((prev) => (Math.abs(prev - next) < 0.05 ? prev : next));
-    };
-    tick();
-    const interval = setInterval(tick, PROGRESS_DISPLAY_INTERVAL_MS);
-    return () => clearInterval(interval);
-    // `time.currentTime` is deliberately NOT a dependency: it updates at 4Hz
-    // while playing and would churn the interval. The rebase effect above
-    // already folds each core update into anchorRef, which tick() reads.
-  }, [appState, isPlaying, time.duration]);
-
-  const beginSeek = useCallback(() => {
-    seekingRef.current = true;
-  }, []);
-
-  const previewSeek = useCallback(
-    (value: number) => {
-      if (time.duration > 0) setDisplayTime(value * time.duration);
-      return seekingRef.current;
-    },
-    [time.duration],
-  );
-
-  /** Returns the committed time in seconds; the caller issues the seek. */
-  const commitSeek = useCallback(
-    (value: number) => {
-      const next = time.duration > 0 ? value * time.duration : 0;
-      anchorRef.current = {
-        baseTime: next,
-        wallTime: performance.now(),
-      };
-      setDisplayTime(next);
-      seekingRef.current = false;
-      return next;
-    },
-    [time.duration],
-  );
-
-  const progress =
-    time.duration > 0 ? Math.min(1, displayTime / time.duration) : 0;
-  const remaining = Math.max(0, (time.duration || 0) - displayTime);
-
-  return { displayTime, progress, remaining, beginSeek, previewSeek, commitSeek };
 }
 
 const styles = StyleSheet.create({

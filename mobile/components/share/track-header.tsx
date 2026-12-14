@@ -5,7 +5,7 @@ import {
   type StyleProp,
   type ViewStyle,
 } from "react-native";
-import { primaryArtistName, type TrackDetail } from "@music-library/core";
+import { primaryArtistName, type TrackDetail, type TrackListItem } from "@music-library/core";
 import { CoverArt } from "../cover-art";
 import { formatDurationSec } from "../../lib/format";
 import { useTheme } from "../../theme/theme";
@@ -19,11 +19,11 @@ export function TrackHeader({
   track,
   style,
 }: {
-  track: TrackDetail;
+  track: TrackDetail | TrackListItem;
   style?: StyleProp<ViewStyle>;
 }) {
   const theme = useTheme();
-  const artist = primaryArtistName(track);
+  const artist = "artists" in track ? primaryArtistName(track) : track.artist || "Unknown artist";
 
   return (
     <View style={[styles.header, { gap: theme.space.md }, style]}>

@@ -40,6 +40,9 @@ export function SearchResults({ search }: { search: string }) {
     queryKey: qk.search(me?.id, search, type),
     enabled: !!search && !!me,
     staleTime: QUERY_STALE_TIME.libraryList,
+    // Preserve the full result set while viewing or briefly navigating back.
+    gcTime: 2 * 60_000,
+    refetchOnWindowFocus: false,
     initialPageParam: { offset: 0 } as {
       offset: number;
       searchOffsets?: SearchOffsets;

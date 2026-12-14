@@ -39,6 +39,7 @@ import {
   usePlayerPlayback,
   usePlayTrack,
 } from "../../../../context/player";
+import { useScreenPoll } from "../../../../lib/use-screen-poll";
 import { qk } from "../../../../lib/query-keys";
 import { listPlaybackQueue, usePlayQueue } from "../../../../lib/use-play-queue";
 import { useAlbumDownloadAction } from "../../../../lib/album-download";
@@ -73,6 +74,7 @@ export default function TidalAlbumDetailScreen() {
   const { me } = useAuth();
   const userId = me?.id;
 
+  const pollAlbum = useScreenPoll(qk.tidalAlbum(userId, id));
   const albumQuery = useQuery({
     queryKey: qk.tidalAlbum(userId, id),
     queryFn: ({ signal }) => api.getTidalAlbum(id!, { signal }),
@@ -82,7 +84,7 @@ export default function TidalAlbumDetailScreen() {
     placeholderData: keepPreviousData,
     // While an album download runs, refetch so saved tracks show up.
     refetchInterval: (query) =>
-      query.state.data?.queued_count ? ALBUM_DOWNLOAD_REFRESH_MS : false,
+      pollAlbum(query.state.data?.queued_count ? ALBUM_DOWNLOAD_REFRESH_MS : false, query.state.data?.queued_count),
   });
 
   const tracks = useMemo<TrackListItem[]>(
@@ -212,7 +214,7 @@ export default function TidalAlbumDetailScreen() {
             : undefined
         }
         coverUri={shownCover}
-        coverKey={`${album.id}:${requestSize}`}
+        coverKey={shownCover ? `${album.id}:${shownCover}` : undefined}
         onCoverError={coverFailure.onError}
         metadata={metaLine([
           ...tidalAlbumMetaParts(album),
@@ -241,7 +243,6 @@ export default function TidalAlbumDetailScreen() {
     albumQuery.data,
     shownCover,
     coverFailure.onError,
-    requestSize,
     play,
     shuffle,
     tracks,

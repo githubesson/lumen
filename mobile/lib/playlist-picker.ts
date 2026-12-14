@@ -13,11 +13,10 @@ export type PlaylistPickerRow =
  * each once. A search narrows it in that order, and offers to make a playlist
  * of that name first unless one already has it.
  */
-export function playlistPickerRows(
+export function orderPlaylistPicker(
   playlists: readonly Playlist[],
   recentIds: readonly string[],
-  search: string,
-): PlaylistPickerRow[] {
+) {
   const editable = playlists.filter(canAddToPlaylist);
   const byId = new Map(editable.map((playlist) => [playlist.id, playlist]));
   const recent = [...new Set(recentIds)]
@@ -25,29 +24,31 @@ export function playlistPickerRows(
     .filter((playlist): playlist is Playlist => playlist !== undefined)
     .slice(0, RECENT_PLAYLISTS_SHOWN);
   const recentSet = new Set(recent);
-  const ordered = [
-    ...recent,
-    ...editable
-      .filter((playlist) => !recentSet.has(playlist))
-      .sort((a, b) => dateValue(b.updated_at) - dateValue(a.updated_at)),
-  ];
+  const rest = editable
+    .filter((playlist) => !recentSet.has(playlist))
+    .map((playlist) => ({ playlist, time: dateValue(playlist.updated_at) }))
+    .sort((a, b) => b.time - a.time);
+  return [...recent, ...rest.map(({ playlist }) => playlist)].map((playlist) => ({
+    row: { type: "playlist" as const, id: playlist.id, playlist },
+    name: playlist.name.toLocaleLowerCase(),
+  }));
+}
 
+export function filterPlaylistPicker(
+  ordered: ReturnType<typeof orderPlaylistPicker>,
+  search: string,
+): PlaylistPickerRow[] {
   const name = search.trim();
   const query = name.toLocaleLowerCase();
-  const matches = query
-    ? ordered.filter((playlist) =>
-        playlist.name.toLocaleLowerCase().includes(query),
-      )
-    : ordered;
-  const rows: PlaylistPickerRow[] = matches.map((playlist) => ({
-    type: "playlist",
-    id: playlist.id,
-    playlist,
-  }));
-  const taken = matches.some(
-    (playlist) => playlist.name.trim().toLocaleLowerCase() === query,
-  );
-  return query && !taken ? [{ type: "new", id: "new", name }, ...rows] : rows;
+  const rows: PlaylistPickerRow[] = [];
+  let taken = false;
+  for (const item of ordered) {
+    if (query && !item.name.includes(query)) continue;
+    if (query && item.name.trim() === query) taken = true;
+    rows.push(item.row);
+  }
+  if (query && !taken) rows.unshift({ type: "new", id: "new", name });
+  return rows;
 }
 
 function dateValue(value?: string) {

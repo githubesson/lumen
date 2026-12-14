@@ -1,6 +1,8 @@
 import { memo, useSyncExternalStore, type ReactNode } from "react";
 import { PixelRatio, StyleSheet, View } from "react-native";
-import { Image, type ImageProps } from "expo-image";
+import type { ImageProps } from "expo-image";
+import { CachedArtwork } from "./cached-artwork";
+import { useAlbumCoverRevision } from "../lib/album-cover-revisions";
 import { albumArtUrl, trackArtUrl, type TrackSource } from "@music-library/core";
 import { useTheme } from "../theme/theme";
 import { downloadStore } from "../lib/downloads";
@@ -47,18 +49,24 @@ function CoverArtImpl({
   // A downloaded track keeps its cover on disk; prefer it so offline pages and
   // the now-playing hero render artwork with no network. Per-track selector →
   // only the affected cover re-renders when a download lands.
+  const albumId = track?.album_id ?? album?.id;
+  const revision = useAlbumCoverRevision(albumId);
+  const localArtwork = () =>
+    downloadStore.coverUriFor(track?.id) ?? downloadStore.albumCoverUriFor(albumId);
   const localCover = useSyncExternalStore(
     downloadStore.subscribe,
-    () => downloadStore.coverUriFor(track?.id),
-    () => downloadStore.coverUriFor(track?.id),
+    localArtwork,
+    localArtwork,
   );
-  const uri =
-    localCover ??
-    (track
-      ? trackArtUrl(track, requestSize)
-      : album
-        ? albumArtUrl(album, requestSize)
-        : null);
+  // An album edit supersedes an older downloaded image. Keep the local
+  // copy available offline until its replacement has been downloaded.
+  const uri = localCover && !revision
+    ? localCover
+    : (track
+        ? trackArtUrl(track, requestSize, revision)
+        : album
+          ? albumArtUrl(album, requestSize, revision)
+          : null) ?? localCover;
   const frameSize = fill ? StyleSheet.absoluteFill : { width: size, height: size };
   return (
     <View
@@ -72,8 +80,9 @@ function CoverArtImpl({
       ]}
     >
       {uri ? (
-        <Image
+        <CachedArtwork
           source={{ uri }}
+          offlineUri={localCover}
           style={frameSize}
           contentFit="cover"
           transition={transitionMs}
@@ -82,10 +91,7 @@ function CoverArtImpl({
           allowDownscaling
           decodeFormat="rgb"
           blurRadius={blurRadius}
-          recyclingKey={
-            recyclingKey ??
-            `${track ? (track.album_id ?? track.id) : album?.id}:${requestSize}${localCover ? ":local" : ""}`
-          }
+          recyclingKey={recyclingKey ?? uri}
         />
       ) : fallback ? (
         <View style={styles.fallback}>{fallback}</View>

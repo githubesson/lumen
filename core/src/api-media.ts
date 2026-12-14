@@ -30,9 +30,19 @@ export function probeStreamUrl(id: string): string {
   return id.toLowerCase().startsWith("tidal:") ? downloadStreamUrl(id) : streamUrl(id);
 }
 
+// Match coverThumbSizes in tracks_covers.go. The image cache keys by URL,
+// so two nearby layout sizes can share the thumbnail the server already sends.
+const COVER_SIZES = [64, 128, 256, 384, 512, 768, 1024];
+function coverRequestSize(size?: number): number | undefined {
+  if (!size || !Number.isFinite(size) || size <= 0) return undefined;
+  const pixels = Math.round(size);
+  return COVER_SIZES.find((bucket) => bucket >= pixels) ?? 1024;
+}
+
 function withCoverSize(path: string, size?: number, version?: string | number): string {
   const query = new URLSearchParams();
-  if (size && Number.isFinite(size) && size > 0) query.set("size", String(Math.round(size)));
+  const pixels = coverRequestSize(size);
+  if (pixels) query.set("size", String(pixels));
   if (version) query.set("v", String(version));
   const qs = query.toString();
   return apiUrl(qs ? `${path}?${qs}` : path);
@@ -64,8 +74,8 @@ export function albumCoverUrl(id: string, size?: number, version?: string | numb
 /** A playlist's uploaded cover; `version` is its `custom_cover`. */
 export function playlistCoverUrl(id: string, version: string, size?: number): string {
   const path = `/api/playlists/${pathID(id)}/cover?v=${encodeURIComponent(version)}`;
-  if (!size || !Number.isFinite(size) || size <= 0) return apiUrl(path);
-  return apiUrl(`${path}&size=${Math.round(size)}`);
+  const pixels = coverRequestSize(size);
+  return apiUrl(pixels ? `${path}&size=${pixels}` : path);
 }
 
 /**
@@ -91,11 +101,14 @@ export function playlistArtUrl(
   );
 }
 
+const RESIZABLE_COVER = /^\/api\/(?:covers\/remote|tidal\/cover|(?:albums|playlists|tracks)\/[^/?#]+\/cover)(?:[?#]|$)/;
+
 export function resolveCoverUrl(coverURL: string, size?: number): string {
   // Our cover endpoints support resizing. Leave signed and external URLs intact.
-  if (size && Number.isFinite(size) && size > 0 && coverURL.startsWith("/api/") && !coverURL.includes("sig=")) {
+  const pixels = coverRequestSize(size);
+  if (pixels && RESIZABLE_COVER.test(coverURL) && !coverURL.includes("sig=")) {
     const url = new URL(coverURL, "https://lumen.invalid");
-    url.searchParams.set("size", String(Math.round(size)));
+    url.searchParams.set("size", String(pixels));
     return apiUrl(url.pathname + url.search);
   }
   return apiUrl(coverURL);
@@ -124,8 +137,12 @@ export function trackCoverUrl(track: {
 export function trackArtUrl(
   track: { id: string; album_id?: string | null; cover_url?: string | null; has_cover?: boolean },
   size?: number,
+  albumVersion?: string | number,
 ): string | null {
   if (!track.cover_url && track.has_cover === false) return null;
+  if (track.album_id && !track.cover_url && albumVersion) {
+    return albumCoverUrl(track.album_id, size, albumVersion);
+  }
   return trackCoverUrl(track, size);
 }
 

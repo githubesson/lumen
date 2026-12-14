@@ -44,8 +44,10 @@ export function ArtistDiscography({
           />
         </View>
       ) : null}
-      <HorizontalShelf>
-        {shown.map((release) => {
+      <HorizontalShelf
+        data={shown}
+        tileWidth={TILE_SIZE}
+        renderTile={(release) => {
           const title = displayText(release.title);
           const subtitle = releaseSubtitle(release);
           return (
@@ -64,8 +66,8 @@ export function ArtistDiscography({
               }}
             />
           );
-        })}
-      </HorizontalShelf>
+        }}
+      />
     </Section>
   );
 }

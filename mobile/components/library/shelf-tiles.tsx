@@ -1,13 +1,11 @@
-import { View } from "react-native";
 import * as Haptics from "expo-haptics";
-import { Image } from "expo-image";
-import { albumCoverUrl, displayText, type TrackListItem } from "@music-library/core";
-import type { StyleProp, ViewStyle } from "react-native";
+import { displayText, type TrackListItem } from "@music-library/core";
+import { View, type StyleProp, type ViewStyle } from "react-native";
 import { CoverArt } from "../cover-art";
 import { ShelfTile } from "../shelf-tile";
-import { useTheme } from "../../theme/theme";
 
-const SHELF_TILE_SIZE = 124;
+export const SHELF_TILE_SIZE = 124;
+const placeholder = { width: SHELF_TILE_SIZE, height: SHELF_TILE_SIZE };
 
 /**
  * Track tile for horizontal home shelves. Fires a selection haptic, then
@@ -16,17 +14,22 @@ const SHELF_TILE_SIZE = 124;
 export function TrackTile({
   track,
   onPress,
+  showArtwork = true,
   style,
 }: {
   track: TrackListItem;
   onPress: (t: TrackListItem) => void;
+  showArtwork?: boolean;
   style?: StyleProp<ViewStyle>;
 }) {
   const title = displayText(track.title);
   const artist = displayText(track.artist);
   return (
     <ShelfTile
-      artwork={<CoverArt track={track} size={SHELF_TILE_SIZE} priority="low" />}
+      artwork={showArtwork
+        ? <CoverArt track={track} size={SHELF_TILE_SIZE} priority="low" />
+        : <View style={placeholder} />
+      }
       title={title}
       subtitle={artist || undefined}
       width={SHELF_TILE_SIZE}
@@ -46,41 +49,28 @@ export function TrackTile({
  */
 export function AlbumTile({
   id,
+  hasCover,
   title: rawTitle,
   subtitle: rawSubtitle,
   onPress,
+  showArtwork = true,
   style,
 }: {
   id: string;
+  hasCover?: boolean;
   title: string;
   subtitle?: string;
   onPress: (id: string) => void;
+  showArtwork?: boolean;
   style?: StyleProp<ViewStyle>;
 }) {
-  const theme = useTheme();
   const title = displayText(rawTitle);
   const subtitle = displayText(rawSubtitle) || undefined;
   return (
     <ShelfTile
-      artwork={
-        <View
-          style={{
-            width: SHELF_TILE_SIZE,
-            height: SHELF_TILE_SIZE,
-            borderRadius: theme.radius.sm,
-            borderCurve: "continuous",
-            overflow: "hidden",
-            backgroundColor: theme.color.bgElev2,
-          }}
-        >
-          <Image
-            source={{ uri: albumCoverUrl(id, 256) }}
-            style={{ width: SHELF_TILE_SIZE, height: SHELF_TILE_SIZE }}
-            contentFit="cover"
-            cachePolicy="memory-disk"
-            recyclingKey={`album:${id}:${SHELF_TILE_SIZE}`}
-          />
-        </View>
+      artwork={showArtwork
+        ? <CoverArt album={{ id, has_cover: hasCover }} size={SHELF_TILE_SIZE} priority="low" />
+        : <View style={placeholder} />
       }
       title={title}
       subtitle={subtitle}

@@ -327,6 +327,7 @@ func NewRouter(d Deps) http.Handler {
 			r.With(appmw.Timeout(previewRequestTimeout), appmw.RateLimitByIP(10, time.Minute)).
 				Post("/tracks/{id}/story-background", shareH.CustomStoryBackground)
 			ordinary.Get("/favorites", tracksH.ListFavorites)
+			ordinary.Get("/favorites/summary", tracksH.FavoriteSummary)
 			ordinary.Get("/recent", tracksH.ListRecent)
 
 			ordinary.Get("/stats/replay", statsH.Replay)

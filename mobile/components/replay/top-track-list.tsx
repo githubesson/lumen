@@ -6,7 +6,7 @@ import {
   type ViewStyle,
 } from "react-native";
 import * as Haptics from "expo-haptics";
-import { displayText, type TrackListItem } from "@music-library/core";
+import type { TrackListItem } from "@music-library/core";
 import { Card } from "../primitives";
 import { CoverArt } from "../cover-art";
 import { useTheme } from "../../theme/theme";
@@ -60,16 +60,14 @@ function TopTrackRow({
   onPress: (t: TrackListItem) => void;
 }) {
   const theme = useTheme();
-  const title = displayText(track.title);
-  const artist = displayText(track.artist);
-  // For the hint and the swipe; the row itself keeps its own look.
   const presentation = useTrackRowPresentation(track);
+  const { title, artist } = presentation;
   const handlePress = () => {
     void Haptics.selectionAsync();
     onPress(track);
   };
   return (
-    <SwipeableTrackRow track={track} backgroundColor={theme.color.bgElev1}>
+    <SwipeableTrackRow track={track} presentation={presentation} backgroundColor={theme.color.bgElev1}>
       {(swipe) => (
         <Pressable
           onPress={handlePress}

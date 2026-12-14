@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 import {
   Pressable,
   StyleSheet,
@@ -37,9 +37,11 @@ import {
   type CoverSlotMetrics,
 } from "../../lib/dock-cover-slot";
 import { DOCK, useDockCollapsed, useDockControls } from "./dock-context";
-import { CoverRing } from "./cover-ring";
 import { useOpenNowPlaying } from "./dock-mini-player";
 import { TAB_COUNT } from "./floating-tab-bar";
+
+// The expanded dock needs neither the Skia module nor a canvas.
+const CoverRing = lazy(() => import("./cover-ring").then(({ CoverRing }) => ({ default: CoverRing })));
 
 const COVER_HALF = COVER_SLOT.coverSize / 2;
 const RING_HALF = COVER_SLOT.ringSize / 2;
@@ -127,6 +129,9 @@ export function DockCoverSlot({
   const track = current ?? lastTrack;
   const live = current !== null;
   const [landed, setLanded] = useState(false);
+  // Keep the shell through the exit fade after its first appearance.
+  const [showRing, setShowRing] = useState(live && collapsed);
+  if (!showRing && live && collapsed) setShowRing(true);
 
   const metrics = useMemo<CoverSlotMetrics>(
     () => ({ ...DOCK, tabCount: TAB_COUNT, coverRadius: theme.radius.sm }),
@@ -274,14 +279,18 @@ export function DockCoverSlot({
             />
           </Animated.View>
         </Animated.View>
-        <CoverRing
-          trackKey={track.id}
-          playing={isPlaying}
-          ticking={ringVisible}
-          drawIn={drawIn}
-          paused={paused}
-          style={ringStyle}
-        />
+        {showRing && (
+          <Suspense fallback={null}>
+            <CoverRing
+              trackKey={track.id}
+              playing={isPlaying}
+              ticking={ringVisible}
+              drawIn={drawIn}
+              paused={paused}
+              style={ringStyle}
+            />
+          </Suspense>
+        )}
       </Animated.View>
       {live && collapsed && landed ? (
         <Pressable

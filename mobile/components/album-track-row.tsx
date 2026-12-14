@@ -42,7 +42,7 @@ function AlbumTrackRowImpl({ track, number, albumArtists, current, playing, onPr
     ? `${presentation.accessibilityLabel}, ${playing ? "now playing" : "paused"}`
     : presentation.accessibilityLabel;
   return (
-    <SwipeableTrackRow track={track}>
+    <SwipeableTrackRow track={track} presentation={presentation}>
       {(swipe) => (
         <ListRow
           style={presentation.dimmed ? { opacity: 0.4 } : undefined}

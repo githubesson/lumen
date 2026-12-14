@@ -275,6 +275,27 @@ func (h *Tracks) Unfavorite(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// FavoriteSummary powers the mobile Home shelf and per-track membership checks.
+func (h *Tracks) FavoriteSummary(w http.ResponseWriter, r *http.Request) {
+	u, ok := requireUser(w, r)
+	if !ok {
+		return
+	}
+	ids, items, err := h.Library.FavoriteSummary(r.Context(), u.ID, r.URL.Query().Get("seed"))
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	tracks := make([]trackListItemResp, 0, len(items))
+	for _, it := range items {
+		tracks = append(tracks, makeTrackListItemResp(it, true, true))
+	}
+	writeJSON(w, http.StatusOK, struct {
+		IDs    []string            `json:"ids"`
+		Tracks []trackListItemResp `json:"tracks"`
+	}{ids, tracks})
+}
+
 // ListFavorites returns the user's favorited tracks.
 func (h *Tracks) ListFavorites(w http.ResponseWriter, r *http.Request) {
 	u, ok := requireUser(w, r)

@@ -28,7 +28,7 @@ interface Props {
 function TrackRowImpl({ track, onPress, inFavorites = false, peekable = true }: Props) {
   const presentation = useTrackRowPresentation(track);
   return (
-    <SwipeableTrackRow track={track} inFavorites={inFavorites} peekable={peekable}>
+    <SwipeableTrackRow track={track} presentation={presentation} inFavorites={inFavorites} peekable={peekable}>
       {(swipe) => (
         <ListRow
           style={presentation.dimmed ? { opacity: 0.4 } : undefined}

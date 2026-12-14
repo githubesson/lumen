@@ -9,9 +9,11 @@ import {
   type SyncedLine,
 } from "@music-library/core/lyrics";
 import {
+  createContext,
   forwardRef,
   memo,
   useCallback,
+  useContext,
   useEffect,
   useImperativeHandle,
   useMemo,
@@ -23,9 +25,9 @@ import {
   ScrollView,
   Text,
   View,
-  type LayoutChangeEvent,
   type TextStyle,
 } from "react-native";
+import { FlashList, type FlashListRef, type ListRenderItemInfo } from "@shopify/flash-list";
 import { useQuery } from "@tanstack/react-query";
 import { api, type TrackListItem } from "@music-library/core";
 import Animated, {
@@ -156,10 +158,6 @@ export const LyricsSection = forwardRef<
   ref,
 ) {
   const theme = useTheme();
-  const scrollRef = useRef<ScrollView>(null);
-  const lineOffsets = useRef(new Map<number, number>());
-  const lineHeights = useRef(new Map<number, number>());
-  const [viewportHeight, setViewportHeight] = useState(0);
   const [translation, setTranslation] = useState<LyricsTranslation | null>(() =>
     latestCachedTranslation(track.id),
   );
@@ -322,39 +320,6 @@ export const LyricsSection = forwardRef<
     translate,
   ]);
 
-  /** Centers a line; returns a cleanup that cancels the pending scroll. */
-  const scrollToLine = useCallback(
-    (index: number) => {
-      const frame = requestAnimationFrame(() => {
-        const offset = lineOffsets.current.get(index);
-        if (offset === undefined) return;
-        const lineHeight = lineHeights.current.get(index) ?? 0;
-        // Match frontend: center the active line in the viewport. Waiting one
-        // frame also lets translated rows report their new layout first.
-        scrollRef.current?.scrollTo({
-          y: Math.max(0, offset - viewportHeight / 2 + lineHeight / 2),
-          animated: true,
-        });
-      });
-      return () => cancelAnimationFrame(frame);
-    },
-    [viewportHeight],
-  );
-
-  const onLineLayout = useCallback(
-    (index: number, event: LayoutChangeEvent) => {
-      lineOffsets.current.set(index, event.nativeEvent.layout.y);
-      lineHeights.current.set(index, event.nativeEvent.layout.height);
-    },
-    [],
-  );
-
-  useEffect(() => {
-    lineOffsets.current.clear();
-    lineHeights.current.clear();
-    scrollRef.current?.scrollTo({ y: 0, animated: false });
-  }, [track.id]);
-
   if (lyricsQuery.isPending) {
     return (
       <View style={{ flex: 1, alignItems: "center", justifyContent: "center" }}>
@@ -391,74 +356,68 @@ export const LyricsSection = forwardRef<
     return <LyricsMessage text={LYRICS_NOT_FOUND_MESSAGE} />;
   }
 
+  if (syncedLines.length) {
+    return (
+      <SyncedLyricLines
+        key={track.id}
+        track={track}
+        lines={syncedLines}
+        translatedLines={activeTranslation?.visible ? activeTranslation.lines : null}
+      />
+    );
+  }
+
   return (
     <View style={{ flex: 1 }}>
       <ScrollView
-        ref={scrollRef}
+        key={track.id}
         contentInsetAdjustmentBehavior="automatic"
         showsVerticalScrollIndicator={false}
-        onLayout={(event) => setViewportHeight(event.nativeEvent.layout.height)}
-        contentContainerStyle={{
-          // Frontend `.player-lyrics-scroll-line` uses margin-bottom: 18px.
-          gap: syncedLines.length ? 18 : 10,
-          paddingTop: syncedLines.length ? 48 : 10,
-          paddingHorizontal: 4,
-          paddingBottom: syncedLines.length ? 96 : 40,
-        }}
+        contentContainerStyle={{ gap: 10, paddingTop: 10, paddingHorizontal: 4, paddingBottom: 40 }}
       >
-        {syncedLines.length
-          ? (
-              <SyncedLyricLines
-                track={track}
-                lines={syncedLines}
-                translatedLines={activeTranslation?.visible ? activeTranslation.lines : null}
-                onLineLayout={onLineLayout}
-                scrollToLine={scrollToLine}
-              />
-            )
-          : displayedLines.map((line, index) => (
-              <Animated.View
-                key={`${index}-${line.text}`}
-                entering={FadeIn.duration(180)}
+        {displayedLines.map((line, index) => (
+          <Animated.View
+            key={`${index}-${line.text}`}
+            entering={FadeIn.duration(180)}
+            exiting={FadeOut.duration(120)}
+          >
+            <Text
+              selectable
+              style={
+                line.section
+                  ? {
+                      color: theme.color.accent,
+                      fontSize: 13,
+                      fontWeight: "600",
+                      lineHeight: 18,
+                    }
+                  : {
+                      color: theme.color.fgSubtle,
+                      fontSize: 17,
+                      lineHeight: 25,
+                    }
+              }
+            >
+              {line.text}
+            </Text>
+            {activeTranslation?.visible &&
+            activeTranslation.lines[index] ? (
+              <Animated.Text
+                selectable
+                entering={FadeIn.duration(160)}
                 exiting={FadeOut.duration(120)}
+                style={{
+                  color: theme.color.fgMuted,
+                  fontSize: 14,
+                  lineHeight: 20,
+                  paddingTop: 4,
+                }}
               >
-                <Text
-                  selectable
-                  style={
-                    line.section
-                      ? {
-                          color: theme.color.accent,
-                          fontSize: 13,
-                          fontWeight: "600",
-                          lineHeight: 18,
-                        }
-                      : {
-                          color: theme.color.fgSubtle,
-                          fontSize: 17,
-                          lineHeight: 25,
-                        }
-                  }
-                >
-                  {line.text}
-                </Text>
-                {activeTranslation?.visible &&
-                activeTranslation.lines[index] ? (
-                  <Animated.Text
-                    selectable
-                    entering={FadeIn.duration(160)}
-                    exiting={FadeOut.duration(120)}
-                    style={{
-                      color: theme.color.fgMuted,
-                      fontSize: 14,
-                      lineHeight: 20,
-                      paddingTop: 4,
-                    }}
-                  >
-                    {activeTranslation.lines[index]}
-                  </Animated.Text>
-                ) : null}
-              </Animated.View>
-            ))}
+                {activeTranslation.lines[index]}
+              </Animated.Text>
+            ) : null}
+          </Animated.View>
+        ))}
       </ScrollView>
     </View>
   );
@@ -475,82 +434,86 @@ function LyricsMessage({ text }: { text: string }) {
   );
 }
 
-/**
- * The only part of the lyrics view that reads the player clock. Time ticks
- * every 250ms, but each memoized line re-renders only when its own props
- * change, which in practice is the active line (word progress) plus the two
- * lines that change state when the active line moves on.
- */
+const ActiveWord = createContext<number | null>(null);
+type SyncedLyricsProps = {
+  lines: SyncedLine[];
+  translatedLines: Record<number, string> | null;
+};
+
+/** Only changes of line reach the list. The active row alone observes word changes. */
 function SyncedLyricLines({
   track,
   lines,
   translatedLines,
-  onLineLayout,
-  scrollToLine,
-}: {
-  track: TrackListItem;
-  lines: SyncedLine[];
-  translatedLines: Record<number, string> | null;
-  onLineLayout: (index: number, event: LayoutChangeEvent) => void;
-  scrollToLine: (index: number) => () => void;
-}) {
+}: SyncedLyricsProps & { track: TrackListItem }) {
   const time = usePlayerTime();
-  const activeIndex = useMemo(
-    () => activeLineIndex(lines, time.currentTime),
-    [lines, time.currentTime],
+  const activeIndex = activeLineIndex(lines, time.currentTime);
+  const line = lines[activeIndex];
+  const word = line && !line.section
+    ? activeWordIndexForLine(
+        line, lines[activeIndex + 1], time.currentTime, lyricsTimingDuration(track, time.duration),
+      )
+    : null;
+  return (
+    <ActiveWord.Provider value={word}>
+      <SyncedLyricsList lines={lines} translatedLines={translatedLines} activeIndex={activeIndex} />
+    </ActiveWord.Provider>
   );
-
-  useEffect(() => {
-    if (activeIndex < 0) return;
-    return scrollToLine(activeIndex);
-    // translatedLines: showing or hiding translations moves every line, so the
-    // active one has to be re-centered.
-  }, [activeIndex, scrollToLine, translatedLines]);
-
-  const activeLine = lines[activeIndex];
-  const activeWordIndex =
-    activeLine && !activeLine.section
-      ? activeWordIndexForLine(
-          activeLine,
-          lines[activeIndex + 1],
-          time.currentTime,
-          lyricsTimingDuration(track, time.duration),
-        )
-      : null;
-
-  return lines.map((line, index) => (
-    <SyncedLyricLine
-      key={`${line.time}-${index}`}
-      index={index}
-      line={line}
-      translatedText={translatedLines?.[index]}
-      state={
-        index === activeIndex
-          ? "active"
-          : index < activeIndex
-            ? "past"
-            : "upcoming"
-      }
-      activeWordIndex={index === activeIndex ? activeWordIndex : null}
-      onLineLayout={onLineLayout}
-    />
-  ));
 }
 
+const SyncedLyricsList = memo(function SyncedLyricsList({
+  lines,
+  translatedLines,
+  activeIndex,
+}: SyncedLyricsProps & { activeIndex: number }) {
+  const list = useRef<FlashListRef<SyncedLine>>(null);
+  const [ready, setReady] = useState(false);
+  const [height, setHeight] = useState(0);
+  useEffect(() => {
+    if (!ready || activeIndex < 0) return;
+    // Allow variable-height rows to lay out after a translation or resize.
+    const frame = requestAnimationFrame(() => {
+      void list.current?.scrollToIndex({ index: activeIndex, viewPosition: 0.5, animated: true });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [activeIndex, height, ready, translatedLines]);
+
+  const extraData = useMemo(() => ({ activeIndex, translatedLines }), [activeIndex, translatedLines]);
+  const renderItem = useCallback(({ item, index }: ListRenderItemInfo<SyncedLine>) => (
+    <SyncedLyricLine
+      line={item}
+      translatedText={translatedLines?.[index]}
+      state={index === activeIndex ? "active" : index < activeIndex ? "past" : "upcoming"}
+    />
+  ), [activeIndex, translatedLines]);
+
+  return (
+    <View style={{ flex: 1 }} onLayout={(event) => setHeight(event.nativeEvent.layout.height)}>
+      <FlashList
+        ref={list}
+        data={lines}
+        extraData={extraData}
+        keyExtractor={(item, index) => `${item.time}-${index}`}
+        renderItem={renderItem}
+        onLoad={() => setReady(true)}
+        drawDistance={Math.max(300, height)}
+        maintainVisibleContentPosition={{ disabled: true }}
+        contentInsetAdjustmentBehavior="automatic"
+        showsVerticalScrollIndicator={false}
+        contentContainerStyle={{ paddingTop: 48, paddingHorizontal: 4, paddingBottom: 78 }}
+      />
+    </View>
+  );
+});
+
 const SyncedLyricLine = memo(function SyncedLyricLine({
-  index,
   line,
   translatedText,
   state,
-  activeWordIndex,
-  onLineLayout,
 }: {
-  index: number;
   line: SyncedLine;
   translatedText?: string;
   state: "active" | "past" | "upcoming";
-  activeWordIndex: number | null;
-  onLineLayout: (index: number, event: LayoutChangeEvent) => void;
 }) {
   const theme = useTheme();
   const active = useSharedValue(state === "active" ? 1 : 0);
@@ -592,11 +555,6 @@ const SyncedLyricLine = memo(function SyncedLyricLine({
     () => (isActiveBody ? line.text.trim().split(/\s+/).filter(Boolean) : null),
     [isActiveBody, line.text],
   );
-  const onLayout = useCallback(
-    (event: LayoutChangeEvent) => onLineLayout(index, event),
-    [index, onLineLayout],
-  );
-
   const baseLineText: TextStyle = {
     fontSize: line.section ? 13 : state === "active" ? 19 : 18,
     fontWeight: line.section ? "600" : state === "active" ? "500" : "400",
@@ -607,27 +565,10 @@ const SyncedLyricLine = memo(function SyncedLyricLine({
 
   return (
     <Animated.View
-      onLayout={onLayout}
-      style={[{ transformOrigin: "left center" }, animatedStyle]}
+      style={[{ transformOrigin: "left center", paddingBottom: 18 }, animatedStyle]}
     >
       {words ? (
-        <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
-          {words.map((word, index) => (
-            <AnimatedLyricWord
-              key={`${index}-${word}`}
-              state={
-                activeWordIndex === null || index > activeWordIndex
-                  ? "upcoming"
-                  : index === activeWordIndex
-                    ? "active"
-                    : "past"
-              }
-              trailingSpace={index < words.length - 1}
-            >
-              {word}
-            </AnimatedLyricWord>
-          ))}
-        </View>
+        <ActiveLyricWords words={words} />
       ) : (
         <Animated.Text selectable style={[baseLineText, textStyle]}>
           {line.text}
@@ -653,7 +594,30 @@ const SyncedLyricLine = memo(function SyncedLyricLine({
   );
 });
 
-function AnimatedLyricWord({
+function ActiveLyricWords({ words }: { words: string[] }) {
+  const activeWordIndex = useContext(ActiveWord);
+  return (
+    <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
+      {words.map((word, index) => (
+        <AnimatedLyricWord
+          key={`${index}-${word}`}
+          state={
+            activeWordIndex === null || index > activeWordIndex
+              ? "upcoming"
+              : index === activeWordIndex
+                ? "active"
+                : "past"
+          }
+          trailingSpace={index < words.length - 1}
+        >
+          {word}
+        </AnimatedLyricWord>
+      ))}
+    </View>
+  );
+}
+
+const AnimatedLyricWord = memo(function AnimatedLyricWord({
   children,
   state,
   trailingSpace,
@@ -737,4 +701,4 @@ function AnimatedLyricWord({
       </Animated.Text>
     </View>
   );
-}
+});

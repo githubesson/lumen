@@ -20,7 +20,12 @@ class OfflineStore {
   // banner never flashes during launch. Only an explicit `false` is offline.
   private connected = true;
   private forced = false;
-  private started = false;
+  private hydration?: Promise<void>;
+  private unmetered = false;
+  private chosen = false;
+  private wasOffline = false;
+  private revalidate?: () => Promise<void>;
+  private sessionCheck?: Promise<void>;
   private listeners = new Set<Listener>();
 
   subscribe = (listener: Listener): (() => void) => {
@@ -34,20 +39,45 @@ class OfflineStore {
 
   isForced = (): boolean => this.forced;
 
+  /** Hold playback writes until the app has checked the cached account's cookie. */
+  playbackSyncSuspended = (): boolean => this.isOffline() || !!this.sessionCheck;
+
+  onReconnect(refresh: () => Promise<void>): () => void {
+    this.revalidate = refresh;
+    return () => {
+      if (this.revalidate !== refresh) return;
+      this.revalidate = undefined;
+      this.sessionCheck = undefined;
+    };
+  }
+
+  // Only speculate on a known, inexpensive connection. User-initiated
+  // streams and visible artwork still work on cellular.
+  canPrefetch = (): boolean => this.unmetered && !this.playbackSyncSuspended();
+
+  isOfflineAfterHydration = async (): Promise<boolean> => {
+    this.start();
+    await this.hydration;
+    return this.isOffline();
+  };
+
   /** Idempotent: subscribe to NetInfo and load the persisted forced flag. */
   start(): void {
-    if (this.started) return;
-    this.started = true;
+    if (this.hydration) return;
     NetInfo.addEventListener((state) => {
       const connected = state.isConnected !== false;
-      if (connected === this.connected) return;
+      const unmetered =
+        (state.type === "wifi" || state.type === "ethernet") &&
+        state.details?.isConnectionExpensive !== true;
+      if (connected === this.connected && unmetered === this.unmetered) return;
+      this.unmetered = unmetered;
       this.connected = connected;
       this.emit();
     });
-    void AsyncStorage.getItem(FORCED_KEY)
+    this.hydration = AsyncStorage.getItem(FORCED_KEY)
       .then((raw) => {
         const forced = raw === "1";
-        if (forced === this.forced) return;
+        if (this.chosen || forced === this.forced) return;
         this.forced = forced;
         this.emit();
       })
@@ -57,7 +87,8 @@ class OfflineStore {
   }
 
   setForced(value: boolean): void {
-    if (value === this.forced) return;
+    if (this.chosen && value === this.forced) return;
+    this.chosen = true;
     this.forced = value;
     this.emit();
     // Persistence is best-effort; the in-memory flag drives this session.
@@ -65,6 +96,21 @@ class OfflineStore {
   }
 
   private emit(): void {
+    const offline = this.isOffline();
+    const reconnect = this.wasOffline && !offline;
+    this.wasOffline = offline;
+    if (reconnect && this.revalidate) {
+      // Install the gate before notifying the player, even if React commits
+      // the connection change synchronously. A later check supersedes this one.
+      const check = this.revalidate();
+      this.sessionCheck = check;
+      const finish = () => {
+        if (this.sessionCheck !== check) return;
+        this.sessionCheck = undefined;
+        this.emit();
+      };
+      void check.then(finish, finish);
+    }
     for (const listener of this.listeners) listener();
   }
 }
@@ -89,11 +135,16 @@ export function startableTracks<T extends TrackListItem>(tracks: readonly T[] = 
 // Router prerenders on the server and React throws "Missing getServerSnapshot"
 // for two-argument calls. `useIsOffline` backs the offline banner, so without
 // it `expo export --platform web` fails outright.
-export function useIsOffline(): boolean {
+export function useIsOffline(options?: { waitForSession: boolean }): boolean {
+  const snapshot = options?.waitForSession ? offlineStore.playbackSyncSuspended : offlineStore.isOffline;
+  return useSyncExternalStore(offlineStore.subscribe, snapshot, snapshot);
+}
+
+export function useCanPrefetch(): boolean {
   return useSyncExternalStore(
     offlineStore.subscribe,
-    offlineStore.isOffline,
-    offlineStore.isOffline,
+    offlineStore.canPrefetch,
+    offlineStore.canPrefetch,
   );
 }
 

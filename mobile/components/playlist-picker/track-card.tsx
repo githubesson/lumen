@@ -1,6 +1,6 @@
 import type { Ref } from "react";
 import { StyleSheet, Text, View } from "react-native";
-import { Image } from "expo-image";
+import { CachedArtwork as Image } from "../cached-artwork";
 import { SymbolView } from "expo-symbols";
 import { displayText, type TrackListItem } from "@music-library/core";
 import { formatDurationMs } from "../../lib/format";

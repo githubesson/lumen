@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useMemo,
@@ -31,7 +32,7 @@ import {
 } from "@music-library/core";
 import { useFavorite, useFavoriteActions } from "../context/favorites";
 import { useCanPlayNext, usePlayNext, usePlayTrack } from "../context/player";
-import { useTrackUnavailableOffline } from "../lib/offline-mode";
+import { offlineStore, useTrackUnavailableOffline } from "../lib/offline-mode";
 import { AdaptiveGlass } from "./adaptive-glass";
 import { setPlaylistPickerTrack } from "./playlist-picker/subject";
 import { useTheme } from "../theme/theme";
@@ -49,17 +50,24 @@ import {
   swiftOnDisappear,
   type SwiftUIComponents,
 } from "./optional-swift-ui";
+import type { TrackRowPresentation } from "../lib/use-track-row-presentation";
 import { TrackMenuPreview } from "./track-menu-preview";
 
 type TrackActionModel = ReturnType<typeof useTrackActionModel>;
 
-interface ContextMenuHostOptions {
+interface RowActions {
+  favorite: boolean;
+  showPlayNext: boolean;
+  toggleFav: ReturnType<typeof useFavoriteActions>["toggle"];
+  onPlayNext: () => void;
+}
+
+interface ContextMenuHostOptions extends RowActions {
+  presentation: TrackRowPresentation;
   /** The row's height; the theme's row height by default. */
   height?: number;
   /** What the row sits on, behind its press morph; the list background by default. */
   backgroundColor?: string;
-  /** Play Next from the menu, when the row confirms it itself (swipe rows). */
-  onPlayNext?: () => void;
 }
 
 export function TrackActionsContextMenu({
@@ -89,15 +97,15 @@ function TrackActionsContextMenuHost({
   children,
   height,
   backgroundColor,
-  onPlayNext,
+  presentation,
+  ...rowActions
 }: {
   track: TrackListItem;
   swiftUI: SwiftUIComponents;
   children: ReactElement;
 } & ContextMenuHostOptions) {
   const theme = useTheme();
-  const actions = useTrackActionModel(track, { onPlayNext });
-  const preview = useHeldMenuPreview();
+  const preview = useHeldMenuPreview(track.id);
   const { ContextMenu, Group, Host, RNHostView } = swiftUI;
 
   return (
@@ -110,7 +118,12 @@ function TrackActionsContextMenuHost({
     >
       <ContextMenu>
         <ContextMenu.Items>
-          <TrackActionItems actions={actions} swiftUI={swiftUI} />
+          <RowActionItems
+            track={track}
+            swiftUI={swiftUI}
+            dimmed={presentation.dimmed}
+            {...rowActions}
+          />
         </ContextMenu.Items>
         <ContextMenu.Trigger>
           <RNHostView>
@@ -134,7 +147,7 @@ function TrackActionsContextMenuHost({
         <ContextMenu.Preview>
           <Group modifiers={preview.modifiers}>
             <RNHostView matchContents>
-              <TrackMenuPreview track={track} active={preview.active} />
+              <TrackMenuPreview track={track} presentation={presentation} active={preview.active} />
             </RNHostView>
           </Group>
         </ContextMenu.Preview>
@@ -142,6 +155,18 @@ function TrackActionsContextMenuHost({
     </Host>
   );
 }
+
+// SwiftUI needs actual menu items even before a touch (including VoiceOver
+// activation). Keep the native menu intact while the row animates, the preview
+// opens, or the swipe changes state. All availability comes from the row.
+const RowActionItems = memo(function RowActionItems({
+  track,
+  swiftUI,
+  ...state
+}: RowActions & { track: TrackListItem; swiftUI: SwiftUIComponents; dimmed: boolean }) {
+  const actions = useResolvedTrackActionModel(track, state);
+  return <TrackActionItems actions={actions} swiftUI={swiftUI} />;
+});
 
 /**
  * Hold time before the preview mounts: longer than a tap, and well short of
@@ -159,10 +184,17 @@ const PREVIEW_UNMOUNT_DELAY_MS = 600;
  * over cancels the row's touch where it started; a scroll cancels it after
  * moving. The preview's own appear/disappear marks the menu open and closed.
  */
-function useHeldMenuPreview() {
+function useHeldMenuPreview(trackId: string) {
   const [held, setHeld] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [closing, setClosing] = useState(false);
+  const [previewFor, setPreviewFor] = useState(trackId);
+  if (previewFor !== trackId) {
+    setPreviewFor(trackId);
+    setHeld(false);
+    setMenuOpen(false);
+    setClosing(false);
+  }
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const origin = useRef({ x: 0, y: 0 });
 
@@ -170,7 +202,7 @@ function useHeldMenuPreview() {
     () => () => {
       if (timer.current) clearTimeout(timer.current);
     },
-    [],
+    [trackId],
   );
 
   useEffect(() => {
@@ -214,6 +246,9 @@ function useHeldMenuPreview() {
         }
         clearTimer();
         setHeld(true);
+        // If a non-menu gesture cancelled the touch, no disappear event
+        // follows. Once the menu appears, menuOpen keeps the preview alive.
+        timer.current = setTimeout(release, PREVIEW_UNMOUNT_DELAY_MS);
       },
     };
   }, []);
@@ -443,20 +478,30 @@ function TrackActionItems({
   );
 }
 
-export function useTrackActionModel(
+/** Standalone menu buttons resolve their own state. Rows already have it. */
+export function useTrackActionModel(track: TrackListItem) {
+  const playNextTrack = usePlayNext();
+  const onPlayNext = useCallback(() => {
+    if (playNextTrack([track])) {
+      void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    }
+  }, [playNextTrack, track]);
+  const showPlayNext = useCanPlayNext(track.id);
+  const dimmed = useTrackUnavailableOffline(track.id);
+  const favorite = useFavorite(track.id);
+  const { toggle: toggleFav } = useFavoriteActions();
+  return useResolvedTrackActionModel(track, {
+    onPlayNext, showPlayNext, dimmed, favorite, toggleFav,
+  });
+}
+
+function useResolvedTrackActionModel(
   track: TrackListItem,
-  { onPlayNext }: { onPlayNext?: () => void } = {},
+  { onPlayNext, showPlayNext, dimmed, favorite, toggleFav }: RowActions & { dimmed: boolean },
 ) {
   const router = useRouter();
   const navigation = useNavigationContainerRef();
   const playTrack = usePlayTrack();
-  const playNextTrack = usePlayNext();
-  // Not while controlling another device (no command for it yet), and not
-  // for the track that's playing.
-  const showPlayNext = useCanPlayNext(track.id);
-  const unavailableOffline = useTrackUnavailableOffline(track.id);
-  const favorite = useFavorite(track.id);
-  const { toggle: toggleFav } = useFavoriteActions();
   const { me } = useAuth();
   const actions = trackActions(track, { isAdmin: me?.role === "admin" });
   const [downloading, setDownloading] = useState(false);
@@ -467,16 +512,6 @@ export function useTrackActionModel(
     if (track.unavailable) return;
     playTrack(track);
   }, [playTrack, track]);
-
-  const playNext = useCallback(() => {
-    if (onPlayNext) {
-      onPlayNext();
-      return;
-    }
-    if (playNextTrack([track])) {
-      void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-    }
-  }, [onPlayNext, playNextTrack, track]);
 
   const toggleFavorite = useCallback(() => {
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
@@ -563,6 +598,10 @@ export function useTrackActionModel(
 
   const download = useCallback(async () => {
     if (downloading || track.unavailable) return;
+    if (offlineStore.playbackSyncSuspended()) {
+      Alert.alert("Download unavailable", "Connect to the server to save a tagged copy.");
+      return;
+    }
     // Ask for the folder before any network work, so the picker opens at once
     // and backing out of it costs nothing.
     let selectedDir: Directory;
@@ -576,9 +615,11 @@ export function useTrackActionModel(
       );
       return;
     }
+    if (offlineStore.playbackSyncSuspended()) return;
     setDownloading(true);
     try {
       const { filename } = await prepareTrackDownload(track);
+      if (offlineStore.playbackSyncSuspended()) return;
       const destination = new File(selectedDir, filename);
       const file = await downloadStreamToFile(downloadStreamUrl(track.id), destination);
 
@@ -655,8 +696,8 @@ export function useTrackActionModel(
     available: actions.play,
     play,
     // A track that can't play here can't be queued either.
-    canPlayNext: actions.play && !unavailableOffline,
-    playNext,
+    canPlayNext: actions.play && !dimmed,
+    playNext: onPlayNext,
     showPlayNext,
     toggleFavorite,
   };

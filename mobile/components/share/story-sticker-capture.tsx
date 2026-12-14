@@ -6,7 +6,7 @@ import {
   type StyleProp,
   type ViewStyle,
 } from "react-native";
-import { Image } from "expo-image";
+import { CachedArtwork as Image } from "../cached-artwork";
 import { type PublicTrackShare } from "@music-library/core";
 
 /** Logical sticker canvas size; capture multiplies by the scale below. */

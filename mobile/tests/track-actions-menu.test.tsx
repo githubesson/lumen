@@ -45,7 +45,17 @@ vi.mock("../theme/theme", () => ({
 it("opts the track's SwiftUI menu trigger out of the navigation bar inset", () => {
   const track = { id: "t1", title: "Intro", duration_ms: 1000 };
   const html = renderToStaticMarkup(
-    <TrackActionsContextMenu track={track}>
+    <TrackActionsContextMenu
+      track={track}
+      presentation={{
+        title: track.title, artist: "", subtitle: "", dimmed: false, removed: false,
+        accessibilityLabel: track.title, accessibilityHint: undefined,
+      }}
+      favorite={false}
+      showPlayNext={false}
+      toggleFav={vi.fn()}
+      onPlayNext={vi.fn()}
+    >
       <button>{track.title}</button>
     </TrackActionsContextMenu>,
   );

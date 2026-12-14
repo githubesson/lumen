@@ -116,6 +116,119 @@ afterEach(() => {
 });
 
 describe("usePlayerCore", () => {
+  it("keeps local playback and listening time live without sending reports while offline", async () => {
+    let offline = true;
+    const now = vi.spyOn(performance, "now").mockReturnValue(0);
+    try {
+      const { result, state, emit, rerender } = await setup({
+        isOffline: () => offline, resolveTrackUri: (id) => `file:///${id}`,
+      });
+      act(() => result.current.controls.play(t("a")));
+      state.time = 95;
+      state.dur = 180;
+      now.mockReturnValue(95_000);
+      act(() => emit("timeupdate"));
+      expect(api.updateNowPlaying).not.toHaveBeenCalled();
+      expect(api.recordPlay).not.toHaveBeenCalled();
+      expect(api.scrobbleTrack).not.toHaveBeenCalled();
+      offline = false;
+      rerender();
+      act(() => { emit("timeupdate"); emit("timeupdate"); });
+      expect(api.updateNowPlaying).toHaveBeenCalledExactlyOnceWith("a");
+      expect(api.recordPlay).toHaveBeenCalledOnce();
+      expect(api.scrobbleTrack).toHaveBeenCalledOnce();
+      offline = true;
+      act(() => result.current.controls.setRepeat("one"));
+      act(() => emit("ended"));
+      expect(api.updateNowPlaying).toHaveBeenCalledOnce();
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  it("checks live offline and paused state before preparing, reporting or probing", async () => {
+    let offline = false;
+    const { result, state, emit, adapter } = await setup({ isOffline: () => offline });
+    const tracks = queue4();
+    act(() => result.current.controls.play(tracks[0], tracks));
+    state.time = 140;
+    state.dur = 180;
+    offline = true; // Native callbacks can run before the provider re-renders.
+    act(() => emit("timeupdate"));
+    expect(adapter.prepareNext).not.toHaveBeenCalled();
+    expect(api.recordPlay).not.toHaveBeenCalled();
+    act(() => emit("error"));
+    expect(fetch).not.toHaveBeenCalled();
+    offline = false;
+    act(() => result.current.controls.play(tracks[0], tracks));
+    state.time = 140;
+    act(() => { emit("pause"); emit("timeupdate"); });
+    expect(adapter.prepareNext).not.toHaveBeenCalled();
+    act(() => { emit("play"); emit("timeupdate"); });
+    expect(adapter.prepareNext).toHaveBeenCalledExactlyOnceWith("test://stream/b");
+  });
+
+  it("drops obsolete preparation, reselects an offline file and hands it off gaplessly", async () => {
+    let offline = false;
+    const { result, state, emit, adapter, rerender } = await setup({
+      isOffline: () => offline,
+      isTrackPlayable: (id) => !offline || id !== "b",
+      resolveTrackUri: (id) => id !== "b" ? `file:///${id}` : null,
+    });
+    adapter.clearPrepared = vi.fn();
+    adapter.activatePrepared = vi.fn(() => true);
+    const tracks = queue4();
+    act(() => result.current.controls.play(tracks[0], tracks));
+    state.time = 150;
+    state.dur = 180;
+    act(() => emit("timeupdate"));
+    expect(adapter.prepareNext).toHaveBeenCalledWith("test://stream/b");
+    offline = true;
+    rerender();
+    expect(adapter.clearPrepared).toHaveBeenCalledOnce();
+    act(() => emit("timeupdate"));
+    expect(adapter.prepareNext).toHaveBeenLastCalledWith("file:///c");
+    act(() => emit("ended"));
+    expect(adapter.activatePrepared).toHaveBeenCalledExactlyOnceWith("file:///c");
+    expect(result.current.state.current?.id).toBe("c");
+  });
+
+  it("separates volume and mute writes during slider changes", async () => {
+    const { result, adapter } = await setup();
+    vi.mocked(adapter.setMuted).mockClear();
+    vi.mocked(adapter.setVolume).mockClear();
+    for (let i = 1; i <= 30; i++) act(() => result.current.controls.setVolume(i / 100));
+    expect(adapter.setVolume).toHaveBeenCalledTimes(30);
+    expect(adapter.setMuted).not.toHaveBeenCalled();
+    act(() => result.current.controls.setMuted(true));
+    expect(adapter.setVolume).toHaveBeenCalledTimes(30);
+    expect(adapter.setMuted).toHaveBeenCalledExactlyOnceWith(true);
+  });
+
+  it("reads each native sample only once and learns duration without loadedmetadata", async () => {
+    vi.useFakeTimers();
+    try {
+      const { result, state, emit, adapter, unmount } = await setup({ interpolateProgress: true });
+      const readTime = vi.spyOn(adapter, "currentTime");
+      const readDuration = vi.spyOn(adapter, "duration");
+      act(() => result.current.controls.play(t("a")));
+      state.dur = 180;
+      for (let i = 0; i < 60; i++) {
+        state.time = i;
+        act(() => emit("timeupdate"));
+        act(() => vi.advanceTimersByTime(1000));
+      }
+      expect(readTime).toHaveBeenCalledTimes(60);
+      expect(readDuration).toHaveBeenCalledTimes(60);
+      expect(result.current.time).toEqual({ duration: 180, currentTime: 60 });
+      act(() => result.current.controls.play(t("b")));
+      expect(result.current.time.duration).toBe(0);
+      unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("gates direct play calls before changing the queue or loading a stream", async () => {
     let offline = false;
     const { result, adapter } = await setup({
@@ -1064,6 +1177,23 @@ describe("usePlayerCore playback errors", () => {
     expect(result.current.state.playbackError).toBeNull();
   });
 
+  it("does not prepare a local successor while following a room", async () => {
+    const { result, adapter, emit, state } = await setup();
+    act(() => result.current.controls.play(t("a"), queue4()));
+    state.dur = 180;
+    state.time = 150;
+    act(() => {
+      result.current.controls.setFollowingRoom?.(true);
+      emit("timeupdate");
+    });
+    expect(adapter.prepareNext).not.toHaveBeenCalled();
+    act(() => {
+      result.current.controls.setFollowingRoom?.(false);
+      emit("timeupdate");
+    });
+    expect(adapter.prepareNext).toHaveBeenCalledExactlyOnceWith("test://stream/b");
+  });
+
   it.each(["one", "all"] as const)("suspends repeat %s and auto-advance only while following a room", async (repeat) => {
     const { result, adapter, emit } = await setup();
     act(() => {
@@ -1368,6 +1498,32 @@ describe("usePlayerCore playNext", () => {
 describe("song radio continuation", () => {
   const options = { radio: { seed: "a", nextPage: 1, station: "8e92dcd7-f5d9-4ad6-a793-82706bc2470a" } };
   const page = { id: "radio", title: "Radio", subtitle: "", tracks: [t("c"), t("e"), t("e")] };
+
+  it("suspends radio paging offline and resumes from the same cursor after reconnect", async () => {
+    let offline = true;
+    const { result, rerender } = await setup({
+      isOffline: () => offline,
+      resolveTrackUri: (id) => `file:///${id}`,
+    });
+    let finish!: (value: typeof page) => void;
+    vi.mocked(api.getSongRadio)
+      .mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }))
+      .mockResolvedValueOnce(page);
+    act(() => result.current.controls.play(t("a"), queue4(), options));
+    expect(api.getSongRadio).not.toHaveBeenCalled();
+    offline = false;
+    rerender();
+    expect(api.getSongRadio).toHaveBeenCalledOnce();
+    offline = true;
+    rerender();
+    expect(vi.mocked(api.getSongRadio).mock.calls[0][2]?.signal?.aborted).toBe(true);
+    await act(async () => finish(page));
+    expect(ids(result.current.state.queue)).toEqual(["a", "b", "c", "d"]);
+    offline = false;
+    await act(async () => rerender());
+    expect(vi.mocked(api.getSongRadio).mock.calls.map(([, cursor]) => cursor)).toEqual([1, 1]);
+    expect(ids(result.current.state.queue)).toEqual(["a", "b", "c", "d", "e"]);
+  });
 
   it("appends unseen songs as the queue runs low and keeps the current song", async () => {
     const { result } = await setup();

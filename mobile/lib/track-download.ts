@@ -5,44 +5,43 @@ import { File } from "expo-file-system";
 // as a .mp3. The filename and audio-format helpers live in
 // `core/src/audio-format.ts`.
 
-/**
- * Fetch a track stream and return its validated bytes plus the server's
- * content type. Throws on a non-2xx response, a non-audio content type, or
- * bytes that do not look like a media file — so the "save to Files" export
- * never writes an error page as audio. Offline downloads run the same checks
- * on their background transfers with the helpers below.
- */
-async function fetchStreamBytes(
-  url: string,
-): Promise<{ bytes: Uint8Array; contentType?: string }> {
-  const response = await fetch(url, { credentials: "include" });
-  if (!response.ok) {
-    const message = await response.text().catch(() => "");
-    throw new Error(message.trim() || response.statusText);
-  }
-
-  const contentType = response.headers.get("content-type") ?? undefined;
-  if (isRejectedStreamContentType(contentType)) {
-    const message = await response.text().catch(() => "");
-    throw new Error(
-      message.trim() ||
-        `Expected an audio stream, got ${contentType ?? "unknown content"}.`,
-    );
-  }
-
-  const bytes = new Uint8Array(await response.arrayBuffer());
-  if (!looksLikeMediaBytes(bytes, contentType)) {
-    throw new Error("Downloaded stream was not a valid audio file.");
-  }
-
-  return { bytes, contentType };
-}
-
+/** Validate the prefix and type before writing into the user-selected folder.
+ * URLSession streams straight to a temporary file on iOS. Other platforms
+ * consume the Expo response stream with bounded memory. */
 export async function downloadStreamToFile(url: string, destination: File) {
-  const { bytes } = await fetchStreamBytes(url);
-  destination.create({ intermediates: true, overwrite: true });
-  destination.write(bytes);
-  return destination;
+  const { mediaTempFile, writeResponse } = await import("./media-files");
+  const native = process.env.EXPO_OS === "ios" ? await import("../modules/lumen-transfers") : null;
+  let temp: File | undefined;
+  try {
+    let contentType: string | undefined;
+    if (native?.transfer) {
+      const result = await native.transfer(url, []);
+      if (!result.file) throw new Error(result.text || "Download failed.");
+      contentType = result.contentType;
+      temp = new File(result.file);
+    } else {
+      const response = await fetch(url, { credentials: "include" });
+      contentType = response.headers.get("content-type") ?? undefined;
+      if (!response.ok || isRejectedStreamContentType(contentType)) {
+        await response.body?.cancel().catch(() => {});
+        throw new Error(response.ok ? "Expected an audio stream." : `Download failed (${response.status}).`);
+      }
+      temp = mediaTempFile();
+      await writeResponse(response, temp);
+    }
+    const reader = temp.open();
+    try {
+      if (isRejectedStreamContentType(contentType) || !looksLikeMediaBytes(reader.readBytes(16), contentType)) {
+        throw new Error("Downloaded stream was not a valid audio file.");
+      }
+    } finally {
+      reader.close();
+    }
+    await temp.copy(destination, { overwrite: true });
+    return destination;
+  } finally {
+    try { temp?.delete(); } catch { /* The cache sweeper will retry. */ }
+  }
 }
 
 export function isRejectedStreamContentType(contentType?: string) {

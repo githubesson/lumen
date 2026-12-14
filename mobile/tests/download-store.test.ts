@@ -4,8 +4,8 @@
  * faked in-memory; the store itself is the real module under test.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { TrackListItem } from "@music-library/core";
-import { createDownloadTask, getExistingDownloadTasks } from "@kesha-antonov/react-native-background-downloader";
+import type { PlaylistTracks, TrackListItem } from "@music-library/core";
+import { completeHandler, createDownloadTask, getExistingDownloadTasks } from "@kesha-antonov/react-native-background-downloader";
 import type { downloadStore as storeType } from "../lib/downloads/download-store";
 
 // ── Shared fake state (hoisted so vi.mock factories can read it) ────────────
@@ -30,6 +30,8 @@ const h = vi.hoisted(() => {
     beforeWrite: async () => {},
     readError: null as Error | null,
     listPlaylistTracks: vi.fn(),
+    conditional: vi.fn(),
+    suspended: false,
     baseUrl: "https://api.test",
     cookieRead: async () => ({}),
     fetchImpl: async (..._args: unknown[]): Promise<Response> =>
@@ -63,7 +65,7 @@ vi.mock("expo-file-system", () => {
       this.uri = name ? `${baseUri}/${name}` : baseUri;
     }
     get exists() {
-      return h.dirs.has(this.uri);
+      return h.dirs.has(this.uri) || [...h.files.keys()].some((path) => path.startsWith(this.uri + "/"));
     }
     create() {
       h.dirs.add(this.uri);
@@ -91,8 +93,16 @@ vi.mock("expo-file-system", () => {
       }
       h.files.set(this.uri, new Uint8Array());
     }
-    write(bytes: Uint8Array) {
-      h.files.set(this.uri, bytes);
+    write(bytes: Uint8Array | string, options?: { append?: boolean }) {
+      if (typeof bytes === "string") {
+        if (this.uri.includes("index.v3")) h.writes.push({ key: this.uri, value: bytes });
+        const previous = options?.append ? new TextDecoder().decode(h.files.get(this.uri)) : "";
+        h.files.set(this.uri, new TextEncoder().encode(previous + bytes));
+      } else h.files.set(this.uri, bytes);
+    }
+    async text() {
+      if (h.readError) throw h.readError;
+      return new TextDecoder().decode(h.files.get(this.uri));
     }
     delete() {
       h.files.delete(this.uri);
@@ -104,7 +114,7 @@ vi.mock("expo-file-system", () => {
         close: () => {},
       };
     }
-    move(destination: FakeFile) {
+    moveSync(destination: FakeFile) {
       const data = h.files.get(this.uri);
       if (data) {
         h.files.set(destination.uri, data);
@@ -118,6 +128,17 @@ vi.mock("expo-file-system", () => {
     Paths: { document: h.DOC },
   };
 });
+
+vi.mock("expo-file-system/legacy", () => ({
+  readDirectoryAsync: vi.fn(async (dir: string) =>
+    [...h.files.keys()].filter((path) => path.startsWith(dir + "/"))
+      .map((path) => path.slice(dir.length + 1)).filter((name) => !name.includes("/"))),
+  writeAsStringAsync: async (key: string, value: string) => {
+    h.writes.push({ key, value });
+    await h.beforeWrite();
+    h.files.set(key, new TextEncoder().encode(value));
+  },
+}));
 
 vi.mock("@kesha-antonov/react-native-background-downloader", () => ({
   directories: { documents: h.DOC },
@@ -161,10 +182,13 @@ vi.mock("@preeternal/react-native-cookie-manager", () => ({
   default: { get: () => h.cookieRead() },
 }));
 
-vi.mock("../lib/offline-mode", () => ({ offlineStore: { isOffline: () => false } }));
+vi.mock("../lib/offline-mode", () => ({ offlineStore: { playbackSyncSuspended: () => h.suspended } }));
 
 vi.mock("@music-library/core", () => ({
-  api: { listPlaylistTracks: (id: string) => h.listPlaylistTracks(id) },
+  api: {
+    listPlaylistTracks: (id: string) => h.listPlaylistTracks(id),
+    listPlaylistTracksIfChanged: (id: string, etag?: string) => h.conditional(id, etag),
+  },
   playlistEntryToTrack: (entry: { track_id: string; title: string; duration_ms: number }) => ({
     ...entry, id: entry.track_id,
   }),
@@ -217,8 +241,7 @@ function partUri(id: string) {
 
 /**
  * Simulate the native layer finishing a task with the given payload, then
- * await the store's own settle signal: finalize() (cover fetch + persist)
- * always ends in exactly one emit, on success or failure.
+ * await the store's audio settle signal. The optional artwork resolves independently.
  */
 async function finishTask(
   store: typeof storeType,
@@ -256,6 +279,8 @@ beforeEach(() => {
   h.writes.length = 0;
   h.beforeWrite = async () => {};
   h.readError = null;
+  h.suspended = false;
+  h.conditional.mockReset();
   h.listPlaylistTracks.mockReset().mockResolvedValue({ tracks: [] });
   h.fetchImpl = async () => new Response(null, { status: 404 });
   vi.clearAllMocks();
@@ -287,7 +312,10 @@ describe("downloadStore", () => {
 
     await store.downloadTrack(t("a"), "track");
     await finishTask(store, "a", MP3_HEAD);
-    expect(JSON.parse(h.kv.get(INDEX_KEY)!).records).toHaveLength(1);
+    expect(h.kv.has(INDEX_KEY)).toBe(false);
+    const restored = await freshStore();
+    await restored.hydrate();
+    expect(restored.isDownloaded("a")).toBe(true);
   });
 
   it("drops hydrated records whose audio file vanished", async () => {
@@ -361,6 +389,7 @@ describe("downloadStore", () => {
     await finishTask(store, "b", MP3_HEAD);
 
     const coverUri = `${h.DOC}/offline-audio-v2/https_3A_2F_2Fapi.test/alice/covers/cover_album1.jpg`;
+    await vi.waitFor(() => expect(store.coverUriFor("b")).toBe(coverUri));
     expect(h.files.has(coverUri)).toBe(true);
     expect(store.coverUriFor("a")).toBe(coverUri);
     expect(store.coverUriFor("b")).toBe(coverUri);
@@ -560,8 +589,9 @@ describe("batched download mutations", () => {
     expect(h.writes).toHaveLength(1);
     gate.resolve();
     await Promise.all([first, second]);
-    const saved = JSON.parse(h.kv.get(`offline-downloads.v2:${store.accountKey}`)!);
-    expect(saved.records[0].owners).toEqual(["playlist:p1", "playlist:p2", "playlist:p3"]);
+    const restored = await freshStore();
+    await restored.hydrate();
+    expect(restored.listRecords()[0].owners).toEqual(["playlist:p1", "playlist:p2", "playlist:p3"]);
   });
 });
 
@@ -585,6 +615,7 @@ describe("artwork reuse", () => {
     await vi.waitFor(() => expect(h.fetchImpl).toHaveBeenCalledOnce());
     gate.resolve(coverResponse());
     await completed;
+    await vi.waitFor(() => expect(store.coverUriFor("a")).toBeDefined());
     const uri = store.coverUriFor("a")!;
     expect(uri).toBe(store.coverUriFor("b"));
     expect(h.files.has(uri)).toBe(true);
@@ -602,7 +633,7 @@ describe("artwork reuse", () => {
     await store.downloadTrack(t("b"), "track");
     await finishTask(store, "b", MP3_HEAD);
     expect(h.fetchImpl).toHaveBeenCalledTimes(2);
-    expect(store.coverUriFor("b")).toBeDefined();
+    await vi.waitFor(() => expect(store.coverUriFor("b")).toBeDefined());
   });
 
   it("does not resurrect removed owners when concurrent downloads complete", async () => {
@@ -619,7 +650,7 @@ describe("artwork reuse", () => {
     expect(store.isDownloaded("a")).toBe(false);
     expect(store.hasOwner("playlist:p1")).toBe(false);
     expect(store.isDownloaded("b")).toBe(true);
-    expect(h.files.has(store.coverUriFor("b")!)).toBe(true);
+    await vi.waitFor(() => expect(h.files.has(store.coverUriFor("b")!)).toBe(true));
     await store.removeOwner("b", "playlist:p2");
     expect([...h.files.keys()].filter((path) => path.includes("/covers/"))).toEqual([]);
   });
@@ -650,7 +681,8 @@ describe("automatic ownership reconciliation", () => {
     await auto.removePlaylist("p2");
     gate.resolve(serverTracks(["a", "new"]));
     await sync;
-    await finishTask(store, "pending", MP3_HEAD);
+    expect(h.tasks[0].stop).toHaveBeenCalledOnce();
+    h.tasks[0].cbs.done?.();
     expect(auto.isEnabled("p2")).toBe(false);
     expect(store.hasOwner("playlist:p2")).toBe(false);
     expect(store.isDownloaded("a")).toBe(false);
@@ -748,9 +780,308 @@ describe("pending ownership after restart", () => {
     ]);
     const restored = await freshStore();
     await restored.hydrate();
-    await finishTask(restored, "a", MP3_HEAD);
+    if (keepSecondOwner) await finishTask(restored, "a", MP3_HEAD);
+    else task.cbs.done?.();
     expect(restored.hasOwner("playlist:p1")).toBe(false);
     expect(restored.hasOwner("playlist:p2")).toBe(keepSecondOwner);
     expect(restored.isDownloaded("a")).toBe(keepSecondOwner);
+  });
+});
+
+describe("journal and transfer scheduling", () => {
+  const index = `${h.DOC}/offline-audio-v2/https_3A_2F_2Fapi.test/alice/index.v3.jsonl`;
+
+  it("writes small deltas, restores a partial batch and only submits missing transfers", async () => {
+    const store = await freshStore();
+    const tracks = Array.from({ length: 1_000 }, (_, i) => ({
+      ...t(`track${i}`, "album" + Math.floor(i / 10)), has_cover: false,
+    }));
+    await store.downloadPlaylist("p", tracks);
+    for (const track of tracks) await finishTask(store, track.id, MP3_HEAD);
+    const bytes = h.writes.reduce((total, write) => total + new TextEncoder().encode(write.value).length, 0);
+    expect(bytes).toBeLessThan(500_000);
+    expect(h.writes.slice(1).every(({ value }) => value.length < 1_000)).toBe(true);
+    await store.downloadPlaylist("p", [t("done"), t("attached"), t("waiting")]);
+    await finishTask(store, "done", MP3_HEAD);
+    const task = h.tasks.find((item) => item.id.endsWith(":attached"))!;
+    vi.mocked(getExistingDownloadTasks).mockResolvedValue([
+      task as unknown as Awaited<ReturnType<typeof getExistingDownloadTasks>>[number],
+    ]);
+    h.tasks.length = 0;
+    const restored = await freshStore();
+    await restored.hydrate();
+    await vi.waitFor(() => expect(h.tasks).toHaveLength(1));
+    expect(h.tasks[0].id).toBe(`${restored.accountKey}:waiting`);
+    expect(restored.isActive("attached")).toBe(true);
+    expect(restored.listRecords()).toHaveLength(1001);
+    expect(restored.hasOwner("playlist:p")).toBe(true);
+    expect(restored.catalog.totalBytes).toBe(MP3_HEAD.length * 1001);
+  });
+
+  it("settles an already-completed background transfer during hydration", async () => {
+    const store = await freshStore();
+    await store.downloadTrack(t("a"), "track");
+    const task = { ...h.tasks[0], state: "DONE" };
+    h.files.set(task.destination, MP3_HEAD);
+    vi.mocked(getExistingDownloadTasks).mockResolvedValue([
+      task as unknown as Awaited<ReturnType<typeof getExistingDownloadTasks>>[number],
+    ]);
+    const restored = await freshStore();
+    await restored.hydrate();
+    expect(restored.isDownloaded("a")).toBe(true);
+    await vi.waitFor(() => expect(completeHandler).toHaveBeenCalledWith(task.id));
+    expect(h.tasks).toHaveLength(1);
+  });
+
+  it("enumerates shared files once and caches local URI objects", async () => {
+    const ids = Array.from({ length: 1_000 }, (_, i) => `id${i}`);
+    seedDownloads(ids, "track", true);
+    const store = await freshStore();
+    const { readDirectoryAsync } = await import("expo-file-system/legacy");
+    const { File } = await import("expo-file-system");
+    const exists = vi.spyOn(File.prototype, "exists", "get");
+    await store.hydrate();
+    expect(readDirectoryAsync).toHaveBeenCalledTimes(2);
+    expect(exists.mock.calls.length).toBeLessThan(10);
+    exists.mockRestore();
+    const uri = vi.spyOn(File.prototype, "uri", "get");
+    for (const id of ids) expect(store.coverUriFor(id)).toBe(store.albumCoverUriFor("album1"));
+    expect(uri).toHaveBeenCalledOnce();
+    uri.mockRestore();
+  });
+
+  it("leaves a readable v2 index in place when the migration write fails", async () => {
+    seedDownloads(["a"]);
+    const store = await freshStore();
+    const before = h.kv.get(INDEX_KEY);
+    h.beforeWrite = async () => { throw new Error("storage full"); };
+    await store.downloadTrack(t("a"), "playlist:p2");
+    expect(h.kv.get(INDEX_KEY)).toBe(before);
+    expect(h.files.has(index)).toBe(false);
+    h.beforeWrite = async () => {};
+    const restored = await freshStore();
+    await restored.hydrate();
+    expect(restored.isDownloaded("a")).toBe(true);
+    await restored.downloadTrack(t("a"), "playlist:p2");
+    expect(h.kv.has(INDEX_KEY)).toBe(false);
+    expect(h.files.has(index)).toBe(true);
+  });
+
+  it("keeps summary and list snapshots stable through activity and ownership checks", async () => {
+    seedDownloads(["a", "b"], "playlist:p", true);
+    const store = await freshStore();
+    await store.hydrate();
+    const { downloadSummarySnapshot } = await import("../lib/downloads/download-summary");
+    const { downloadedTracksSnapshot } = await import("../lib/downloads/downloaded-tracks");
+    const list = vi.spyOn(store, "listRecords");
+    const before = downloadedTracksSnapshot(store);
+    const summary = downloadSummarySnapshot(store);
+    expect(summary).toMatchObject({ count: 2, bytes: MP3_HEAD.length * 2 });
+    expect(summary.recent).toHaveLength(1);
+    expect(before.tracks.map((track) => track.id)).toEqual(["a", "b"]);
+    const cover = deferred<Response>();
+    h.fetchImpl = () => cover.promise;
+    await store.downloadTrack(t("a"), "track");
+    await store.downloadTrack(t("c", "extra"), "track");
+    expect(downloadedTracksSnapshot(store)).toBe(before);
+    expect(downloadSummarySnapshot(store)).toBe(summary);
+    await finishTask(store, "c", MP3_HEAD);
+    const after = downloadedTracksSnapshot(store);
+    expect(after.tracks.map((track) => track.id)).toEqual(["c", "a", "b"]);
+    cover.resolve(coverResponse());
+    await vi.waitFor(() => expect(store.coverUriFor("c")).toBeDefined());
+    expect(downloadedTracksSnapshot(store)).toBe(after);
+    expect(downloadSummarySnapshot(store).recent.map(({ trackId }) => trackId)).toEqual(["c", "a"]);
+    await store.removePlaylist("p");
+    expect(downloadSummarySnapshot(store)).toMatchObject({ count: 2, bytes: MP3_HEAD.length * 2 });
+    expect(downloadedTracksSnapshot(store).tracks.map(({ id }) => id)).toEqual(["c", "a"]);
+    expect(list).not.toHaveBeenCalled();
+  });
+
+  it("keeps the previous checkpoint and ignores only a torn last append", async () => {
+    seedDownloads(["a", "b"]);
+    const store = await freshStore();
+    await store.downloadTrack(t("a"), "playlist:p2");
+    await store.downloadTrack(t("b"), "playlist:p2");
+    const bytes = h.files.get(index)!;
+    h.files.set(index + ".previous", new Uint8Array([...bytes, 91, 91]));
+    h.files.delete(index);
+    const restored = await freshStore();
+    await restored.hydrate();
+    expect(restored.tracksForOwner("playlist:p2")).toHaveLength(2);
+    await restored.removePlaylist("p2");
+    expect(h.files.has(index)).toBe(true);
+    expect(h.files.has(index + ".previous")).toBe(false);
+    const second = await freshStore();
+    await second.hydrate();
+    expect(second.hasOwner("playlist:p2")).toBe(false);
+    expect(second.hasOwner("playlist:p1")).toBe(true);
+  });
+
+  it("withholds the native acknowledgement until a failed write is recovered", async () => {
+    const store = await freshStore();
+    await store.downloadTrack({ ...t("a"), has_cover: false }, "track");
+    const file = (await import("expo-file-system")).File;
+    const fail = vi.spyOn(file.prototype, "write").mockImplementationOnce(() => { throw new Error("no space"); });
+    await finishTask(store, "a", MP3_HEAD);
+    expect(completeHandler).not.toHaveBeenCalled();
+    fail.mockRestore();
+    await store.downloadTrack(t("a"), "playlist:p");
+    expect(completeHandler).toHaveBeenCalledWith(`${store.accountKey}:a`);
+    const restored = await freshStore();
+    await restored.hydrate();
+    expect(restored.hasOwner("playlist:p")).toBe(true);
+  });
+
+  it("skips an unreadable journal without overwriting it on the next action", async () => {
+    const store = await freshStore();
+    await store.downloadTrack(t("a"), "track");
+    await finishTask(store, "a", MP3_HEAD);
+    const bytes = h.files.get(index)!;
+    h.readError = new Error("protected");
+    const restored = await freshStore();
+    await restored.downloadTrack(t("b"), "track");
+    expect(h.files.get(index)).toBe(bytes);
+  });
+
+  it("keeps a shared task until the last owner leaves and ignores a late completion", async () => {
+    const store = await freshStore();
+    await store.downloadTrack(t("a"), "first");
+    await store.downloadTrack(t("a"), "second");
+    const task = h.tasks[0];
+    await store.removeOwner("a", "first");
+    expect(task.stop).not.toHaveBeenCalled();
+    await store.removeOwner("a", "second");
+    expect(task.stop).toHaveBeenCalledOnce();
+    await store.downloadTrack(t("a"), "new");
+    task.cbs.done?.();
+    expect(store.isActive("a")).toBe(true);
+    expect(store.isDownloaded("a")).toBe(false);
+  });
+
+  it("makes audio playable before covers, bounds parallelism and aborts unowned requests", async () => {
+    const store = await freshStore();
+    const signals: AbortSignal[] = [];
+    const gate = deferred<Response>();
+    h.fetchImpl = (_url, init) => {
+      signals.push((init as { signal: AbortSignal }).signal);
+      return gate.promise;
+    };
+    const tracks = ["a", "b", "c", "d"].map((id) => t(id, id));
+    await store.downloadPlaylist("p", tracks);
+    await Promise.all(tracks.map(({ id }) => finishTask(store, id, MP3_HEAD)));
+    expect(store.listRecords()).toHaveLength(4);
+    expect(signals).toHaveLength(3);
+    await store.removeOwner("a", "playlist:p");
+    expect(signals[0].aborted).toBe(true);
+    store.retire();
+    expect(signals.every((signal) => signal.aborted)).toBe(true);
+    gate.resolve(coverResponse());
+  });
+
+  it("shares progress scans, counts duplicate positions and ignores unrelated changes", async () => {
+    const store = await freshStore();
+    await store.hydrate();
+    const { playlistProgress } = await import("../lib/downloads/playlist-progress");
+    const tracks = [t("a"), t("a"), t("b")];
+    const selector = playlistProgress(store, tracks);
+    expect(playlistProgress(store, tracks)).toBe(selector);
+    const changed = vi.fn();
+    const detach = selector.subscribe(changed);
+    const initial = selector.read();
+    const checks = vi.spyOn(store, "isDownloaded");
+    await store.downloadTrack(t("c"), "track");
+    expect(selector.read()).toBe(initial);
+    expect(checks).not.toHaveBeenCalled();
+    await store.downloadTrack(t("a"), "track");
+    expect(selector.read().active).toBe(2);
+    await finishTask(store, "a", MP3_HEAD);
+    expect(selector.read()).toMatchObject({ downloaded: 2, active: 0, total: 3, status: "partial" });
+    detach();
+  });
+});
+
+describe("conditional download reads", () => {
+  it("withholds transfers and sweep reads during account revalidation", async () => {
+    const { setDownloadAccount } = await import("../lib/downloads/download-store");
+    const store = setDownloadAccount("alice", () => h.suspended);
+    h.suspended = true;
+    const auto = await autoStore(store);
+    await auto.syncAll();
+    await store.downloadPlaylist("p", [t("a")]);
+    expect(h.listPlaylistTracks).not.toHaveBeenCalled();
+    expect(h.tasks).toHaveLength(0);
+    h.suspended = false;
+    await store.resumePending();
+    expect(h.tasks).toHaveLength(1);
+  });
+
+  it("coalesces overlapping sweeps and follows up only for dirtied playlists", async () => {
+    const store = await freshStore();
+    h.kv.set(`auto-download.playlists.v1:v2:${store.accountKey}`, JSON.stringify(["a", "b", "c", "d"]));
+    const { setAutoDownloadAccount } = await import("../lib/downloads/auto-download");
+    const auto = setAutoDownloadAccount(store);
+    const gate = deferred<ReturnType<typeof serverTracks>>();
+    h.listPlaylistTracks.mockReturnValueOnce(gate.promise);
+    const first = auto.syncAll();
+    await vi.waitFor(() => expect(h.listPlaylistTracks).toHaveBeenCalledOnce());
+    expect(auto.syncAll()).toBe(first);
+    await auto.syncWithTracks("a", []);
+    await auto.syncWithTracks("a", []);
+    gate.resolve(serverTracks([]));
+    await first;
+    expect(h.listPlaylistTracks.mock.calls.map(([id]) => id)).toEqual(["a", "a", "b", "c", "d"]);
+  });
+
+  it("does not mistake the screen observing our own response for another edit", async () => {
+    const store = await freshStore();
+    const auto = await autoStore(store);
+    const response = serverTracks(["a"]);
+    h.listPlaylistTracks.mockResolvedValue(response);
+    const gate = deferred<Record<string, never>>();
+    const cookies = vi.fn(() => gate.promise);
+    h.cookieRead = cookies;
+    const sync = auto.syncAll();
+    await vi.waitFor(() => expect(cookies).toHaveBeenCalledOnce());
+    await auto.syncWithTracks("p2", [t("a")], {
+      entries: response.tracks as unknown as PlaylistTracks["tracks"],
+    });
+    gate.resolve({});
+    await sync;
+    expect(h.listPlaylistTracks).toHaveBeenCalledOnce();
+    expect(h.tasks).toHaveLength(1);
+  });
+
+  it("joins a screen read and reuses a complete 304 snapshot to repair a missing file", async () => {
+    const store = await freshStore();
+    h.kv.set(`auto-download.playlists.v1:v2:${store.accountKey}`, JSON.stringify(["p"]));
+    const { setAutoDownloadAccount } = await import("../lib/downloads/auto-download");
+    const { playlistTracksOptions } = await import("../lib/playlist-tracks-query");
+    const { QueryClient } = await import("@tanstack/react-query");
+    const client = new QueryClient();
+    const auto = setAutoDownloadAccount(store, client);
+    await auto.hydrate();
+    const gate = deferred<{ etag: string; data: ReturnType<typeof serverTracks> }>();
+    h.conditional.mockReturnValueOnce(gate.promise);
+    const screen = client.fetchQuery(playlistTracksOptions("alice", "p"));
+    const sweep = auto.syncAll();
+    await Promise.resolve();
+    await Promise.resolve();
+    gate.resolve({ etag: "v1", data: serverTracks(["a"]) });
+    await Promise.all([screen, sweep]);
+    expect(h.conditional).toHaveBeenCalledOnce();
+    await finishTask(store, "a", MP3_HEAD);
+    await store.removePlaylist("p");
+    h.conditional.mockResolvedValueOnce({ etag: "v1", data: null });
+    await auto.syncAll();
+    expect(h.conditional).toHaveBeenLastCalledWith("p", "v1");
+    expect(store.isActive("a")).toBe(true);
+    client.clear();
+    h.conditional.mockResolvedValueOnce({ data: null });
+    h.listPlaylistTracks.mockResolvedValueOnce(serverTracks(["b"]));
+    await auto.syncAll();
+    expect(h.listPlaylistTracks).toHaveBeenCalledOnce();
+    expect(store.isActive("b")).toBe(true);
+    client.clear();
   });
 });

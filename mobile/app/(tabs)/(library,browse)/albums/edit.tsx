@@ -11,7 +11,8 @@ import {
 } from "react-native";
 import { Stack, useLocalSearchParams, useRouter } from "expo-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Image } from "expo-image";
+import { CachedArtwork as Image } from "../../../../components/cached-artwork";
+import { updateAlbumCover } from "../../../../lib/album-cover-revisions";
 import * as ImagePicker from "expo-image-picker";
 import * as Haptics from "expo-haptics";
 import {
@@ -98,16 +99,14 @@ function AlbumEditor({ id, album }: { id: string; album: Album }) {
   // Push an updated album back into the caches the album screen reads, and
   // bump the shared cover-bust entry so its <Image> reloads the new artwork.
   const applyAlbumUpdate = useCallback(
-    (updated: Album) => {
-      const nonce = Date.now();
-      setCoverNonce(nonce);
+    (updated: Album, coverChanged = false) => {
+      if (coverChanged) setCoverNonce(updateAlbumCover(id));
       // Update this album + its cover-bust nonce immediately so the album
       // screen underneath reflects the change without a flash; the
       // libraryChanged subscriber handles refreshing the album list and the
       // rest of the library.
       queryClient.setQueryData(qk.album(userId, id), updated);
-      queryClient.setQueryData(qk.albumCoverBust(id), nonce);
-      libraryChanged.emit();
+      libraryChanged.emit({ kind: coverChanged ? "album-cover" : "album", id });
     },
     [queryClient, userId, id],
   );
@@ -136,7 +135,7 @@ function AlbumEditor({ id, album }: { id: string; album: Album }) {
         name: asset.fileName ?? "cover.jpg",
         type: asset.mimeType ?? "image/jpeg",
       });
-      applyAlbumUpdate(updated);
+      applyAlbumUpdate(updated, true);
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
     } catch (err) {
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
@@ -162,7 +161,7 @@ function AlbumEditor({ id, album }: { id: string; album: Album }) {
               setError(null);
               try {
                 const updated = await api.removeAlbumCover(id);
-                applyAlbumUpdate(updated);
+                applyAlbumUpdate(updated, true);
                 void Haptics.notificationAsync(
                   Haptics.NotificationFeedbackType.Success,
                 );

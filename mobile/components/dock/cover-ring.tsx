@@ -17,6 +17,7 @@ import {
   RING_CLOCK_START,
   ringFraction,
   ringNeedsRedraw,
+  ringRedrawDelay,
   stepRingClock,
   type RingAnchor,
 } from "../../lib/dock-cover-slot";
@@ -72,8 +73,14 @@ export function CoverRing({
     duration: 0,
     playing: false,
   });
+  // Keep the sequence on JS across feed remounts. Updating a shared value
+  // with a callback would synchronously read the UI thread on each report.
+  const sequence = useRef(0);
+  const nextSequence = useCallback(() => ++sequence.current, []);
   const clock = useSharedValue(RING_CLOCK_START);
   const fraction = useSharedValue(0);
+  const lastStep = useSharedValue(0);
+  const delayMs = useSharedValue(0);
 
   // Stable worklets: a new frame callback each render would re-register
   // with Reanimated every time.
@@ -85,16 +92,21 @@ export function CoverRing({
       clock.set(next);
       const f = ringFraction(next.shown, a.duration);
       if (ringNeedsRedraw(fraction.get(), f)) fraction.set(f);
+      delayMs.set(1000 * ringRedrawDelay(a.duration, next.shown));
     },
-    [anchor, clock, fraction],
+    [anchor, clock, delayMs, fraction],
   );
 
   const onFrame = useCallback(
     (info: FrameInfo) => {
       "worklet";
-      advance((info.timeSincePreviousFrame ?? 0) / 1000);
+      const last = lastStep.get();
+      const elapsed = info.timestamp - last;
+      if (last && elapsed < delayMs.get()) return;
+      lastStep.set(info.timestamp);
+      if (last) advance(elapsed / 1000);
     },
-    [advance],
+    [advance, delayMs, lastStep],
   );
 
   const frame = useFrameCallback(onFrame, false);
@@ -103,12 +115,13 @@ export function CoverRing({
     frame.setActive(ticking && playing);
   }, [frame, playing, ticking]);
 
-  // While playing the frame clock owns the arc; otherwise each report (a
-  // pause, a seek, a track change) is applied as it lands.
+  // Apply fresh reports (including seeks and track changes) immediately.
+  // Only extrapolation between reports waits for a visible arc step.
   useAnimatedReaction(
     () => anchor.value,
-    (a) => {
-      if (!a.playing) advance(0);
+    () => {
+      lastStep.set(0);
+      advance(0);
     },
   );
 
@@ -141,7 +154,14 @@ export function CoverRing({
           opacity={arcOpacity}
         />
       </Canvas>
-      <RingClockFeed anchor={anchor} trackKey={trackKey} playing={playing} />
+      {ticking && (
+        <RingClockFeed
+          anchor={anchor}
+          nextSequence={nextSequence}
+          trackKey={trackKey}
+          playing={playing}
+        />
+      )}
     </Animated.View>
   );
 }
@@ -154,26 +174,26 @@ export function CoverRing({
  */
 function RingClockFeed({
   anchor,
+  nextSequence,
   trackKey,
   playing,
 }: {
   anchor: SharedValue<RingAnchor>;
+  nextSequence: () => number;
   trackKey: string | null;
   playing: boolean;
 }) {
   const { currentTime, duration } = usePlayerTime();
-  const seqRef = useRef(0);
 
   useEffect(() => {
-    seqRef.current += 1;
     anchor.set({
-      seq: seqRef.current,
+      seq: nextSequence(),
       track: trackKey,
       position: currentTime,
       duration,
       playing,
     });
-  }, [anchor, currentTime, duration, playing, trackKey]);
+  }, [anchor, currentTime, duration, nextSequence, playing, trackKey]);
 
   return null;
 }

@@ -36,6 +36,8 @@ function isPlaybackActive(status: AudioStatus): boolean {
 }
 
 export interface ExpoAudioAdapter extends AudioAdapter {
+  /** Release an active network source when the user explicitly disables streaming. */
+  stopStreaming(): void;
   setActiveForLockScreen(
     active: boolean,
     metadata?: AudioMetadata,
@@ -64,7 +66,7 @@ export interface ExpoAudioAdapter extends AudioAdapter {
  * statuses become events, and the lock screen moves with it. Without smooth
  * mix only the first player ever plays.
  */
-export function useExpoAudioAdapter(): ExpoAudioAdapter {
+export function useExpoAudioAdapter(streamingDisabled?: () => boolean): ExpoAudioAdapter {
   // We only need coarse native ticks because the UI smooths progress locally.
   const first = useCompatibleAudioPlayer(1000);
   const second = useCompatibleAudioPlayer(1000);
@@ -92,6 +94,8 @@ export function useExpoAudioAdapter(): ExpoAudioAdapter {
   // failure could already be on its way when the swap happened.
   const outgoingMayFailRef = useRef(false);
   const hasSourceRef = useRef(false);
+  const sourceRef = useRef<string | null>(null);
+  const suspendedRef = useRef<{ url: string; position: number; duration: number } | null>(null);
   // In-flight seekTo(). expo-audio's seekTo is an async native function while
   // play() is sync, so an unawaited seek(0)+play() pair reaches the native
   // player in reverse order. At a natural track end (repeat-one restart) the
@@ -184,6 +188,12 @@ export function useExpoAudioAdapter(): ExpoAudioAdapter {
         // native restarting the other (Android resuming every player when
         // audio focus returns) would put an old song under the current one.
         if (status.playing && fadeRef.current?.outgoing !== player) player.pause();
+        return;
+      }
+      if (suspendedRef.current) {
+        // Ignore outgoing statuses. Android can retain a paused item after
+        // replace({}), so a system resume must also be stopped.
+        if (status.playing) player.pause();
         return;
       }
       diagnostics.observe(status, Boolean(pendingPreparedPlaybackRef.current), Boolean(pendingSeekRef.current));
@@ -355,8 +365,43 @@ export function useExpoAudioAdapter(): ExpoAudioAdapter {
       else applyVolume();
     };
 
-    return {
+    const blocked = (url: string) => !url.startsWith("file:") && streamingDisabled?.();
+    const permittedMetadata = (metadata: AudioMetadata): AudioMetadata => {
+      if (!metadata.artworkUrl || !blocked(metadata.artworkUrl)) return metadata;
+      const local = { ...metadata };
+      delete local.artworkUrl;
+      return local;
+    };
+    const implementation: ExpoAudioAdapter = {
+      stopStreaming() {
+        // Replacing an AVPlayerItem immediately resets expo-audio's artwork
+        // cache and retry deadline. Remove the old network URL before any
+        // native item changes, ahead of the provider's next React commit.
+        const metadata = lockScreenRef.current?.metadata;
+        if (metadata?.artworkUrl && !metadata.artworkUrl.startsWith("file:")) {
+          implementation.updateLockScreenMetadata(permittedMetadata(metadata));
+        }
+        finishFade();
+        const url = sourceRef.current;
+        if (!url || url.startsWith("file:") || suspendedRef.current) return;
+        const player = activePlayer();
+        suspendedRef.current = { url, position: player.currentTime || 0, duration: player.duration || 0 };
+        playbackGenerationRef.current += 1;
+        pendingSeekRef.current = null;
+        pendingPreparedPlaybackRef.current = null;
+        hasSourceRef.current = false;
+        player.pause();
+        player.replace({});
+        resetStatusDiff();
+        dispatch("pause");
+      },
       load(url) {
+        sourceRef.current = url;
+        suspendedRef.current = null;
+        if (blocked(url)) {
+          implementation.stopStreaming();
+          return;
+        }
         diagnostics.source(url.startsWith("file:") ? "local" : "stream", false);
         finishFade();
         const player = activePlayer();
@@ -388,6 +433,7 @@ export function useExpoAudioAdapter(): ExpoAudioAdapter {
         resetStatusDiff();
       },
       prepareNext(url) {
+        if (blocked(url)) return;
         if (preparedRef.current?.url === url) return;
         const previous = preparedRef.current;
         if (previous) void clearPreloadedSource(previous.url).catch(() => {});
@@ -408,6 +454,7 @@ export function useExpoAudioAdapter(): ExpoAudioAdapter {
           });
       },
       activatePrepared(url) {
+        if (blocked(url)) return false;
         const prepared = preparedRef.current;
         if (!prepared || prepared.url !== url || !prepared.ready) return false;
         diagnostics.source(url.startsWith("file:") ? "local" : "stream", true);
@@ -430,6 +477,8 @@ export function useExpoAudioAdapter(): ExpoAudioAdapter {
           noteOutgoingSource();
           awaitingSourceStatusRef.current = true;
           player.replace({ uri: url });
+          sourceRef.current = url;
+          suspendedRef.current = null;
           diagnostics.record("audio-source-replaced");
           resetStatusDiff();
           startPreparedPlaybackIfReady(player.currentStatus);
@@ -446,6 +495,7 @@ export function useExpoAudioAdapter(): ExpoAudioAdapter {
         }
       },
       crossfadeToPrepared(url, seconds) {
+        if (blocked(url)) return false;
         const prepared = preparedRef.current;
         if (!prepared || prepared.url !== url || !prepared.ready || !(seconds > 0)) return false;
         // A paused song has nothing to fade from. The live status matters: a
@@ -470,6 +520,8 @@ export function useExpoAudioAdapter(): ExpoAudioAdapter {
           return false;
         }
         playbackGenerationRef.current += 1;
+        sourceRef.current = url;
+        suspendedRef.current = null;
         activeIndexRef.current = incomingIndex;
         fadeRef.current = {
           outgoing,
@@ -504,6 +556,17 @@ export function useExpoAudioAdapter(): ExpoAudioAdapter {
         if (prepared) void clearPreloadedSource(prepared.url).catch(() => {});
       },
       async play() {
+        if (sourceRef.current && blocked(sourceRef.current)) {
+          implementation.stopStreaming();
+          throw new Error("Streaming is disabled in offline mode");
+        }
+        const suspended = suspendedRef.current;
+        if (suspended) {
+          // Reconnecting alone must not resume audio. Only a play command
+          // can recreate this source and restore the old position.
+          implementation.load(suspended.url);
+          if (suspended.position > 0) implementation.seek(suspended.position);
+        }
         diagnostics.record("audio-play-request", {
           pendingStart: Boolean(pendingPreparedPlaybackRef.current),
           pendingSeek: Boolean(pendingSeekRef.current),
@@ -539,6 +602,11 @@ export function useExpoAudioAdapter(): ExpoAudioAdapter {
         activePlayer().pause();
       },
       seek(seconds) {
+        if (suspendedRef.current) {
+          suspendedRef.current.position = seconds;
+          dispatch("seeked");
+          return;
+        }
         diagnostics.record("audio-seek-request", { seconds });
         finishFade();
         const seekPromise = activePlayer().seekTo(seconds).then(
@@ -565,18 +633,20 @@ export function useExpoAudioAdapter(): ExpoAudioAdapter {
         for (const player of players) player.muted = m;
       },
       currentTime() {
-        return activePlayer().currentTime ?? 0;
+        return suspendedRef.current?.position ?? activePlayer().currentTime ?? 0;
       },
       duration() {
-        return activePlayer().duration ?? 0;
+        return suspendedRef.current?.duration ?? activePlayer().duration ?? 0;
       },
       setActiveForLockScreen(active, metadata, options) {
-        lockScreenRef.current = active ? { metadata, options } : null;
-        activePlayer().setActiveForLockScreen(active, metadata, options);
+        const safe = metadata && permittedMetadata(metadata);
+        lockScreenRef.current = active ? { metadata: safe, options } : null;
+        activePlayer().setActiveForLockScreen(active, safe, options);
       },
       updateLockScreenMetadata(metadata) {
-        if (lockScreenRef.current) lockScreenRef.current.metadata = metadata;
-        activePlayer().updateLockScreenMetadata(metadata);
+        const safe = permittedMetadata(metadata);
+        if (lockScreenRef.current) lockScreenRef.current.metadata = safe;
+        activePlayer().updateLockScreenMetadata(safe);
       },
       clearLockScreenControls() {
         lockScreenRef.current = null;
@@ -600,7 +670,8 @@ export function useExpoAudioAdapter(): ExpoAudioAdapter {
         listeners.clear();
       },
     };
-  }, [activePlayer, diagnostics, dispatch, listeners, noteOutgoingSource, players, startPreparedPlaybackIfReady]);
+    return implementation;
+  }, [activePlayer, diagnostics, dispatch, listeners, noteOutgoingSource, players, startPreparedPlaybackIfReady, streamingDisabled]);
 
   return adapter;
 }

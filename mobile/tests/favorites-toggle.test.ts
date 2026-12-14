@@ -1,9 +1,11 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { QueryClient } from "@tanstack/react-query";
+import { onlineManager, QueryClient, QueryObserver } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { TrackListItem } from "@music-library/core";
+import { ApiError, type TrackListItem } from "@music-library/core";
 import {
+  favoriteSummaryOptions,
+  favoritesQueryOptions,
   FAVORITE_REMOVAL_CLOSE_MS,
   FAVORITE_UNDO_MS,
   flushPendingFavoriteRemovals,
@@ -17,6 +19,8 @@ const state = vi.hoisted(() => ({
   client: null as unknown as QueryClient,
   favorite: vi.fn(),
   unfavorite: vi.fn(),
+  list: vi.fn(),
+  summary: vi.fn(),
   appState: null as ((status: string) => void) | null,
 }));
 vi.mock("react-native", () => ({
@@ -38,7 +42,7 @@ vi.mock("@tanstack/react-query", async (importOriginal) => ({
 }));
 vi.mock("@music-library/core", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@music-library/core")>()),
-  api: { favorite: state.favorite, unfavorite: state.unfavorite, listFavorites: vi.fn(() => new Promise(() => {})) },
+  api: { favorite: state.favorite, unfavorite: state.unfavorite, listFavorites: state.list, favoriteSummary: state.summary },
   useAuth: () => ({ me: { id: "user" } }),
 }));
 
@@ -61,6 +65,8 @@ beforeEach(() => {
   state.client.setQueryData(qk.favorites("user"), []);
   state.favorite.mockReset();
   state.unfavorite.mockReset();
+  state.list.mockReset();
+  state.summary.mockReset();
 });
 
 it("drops a second toggle of a track while the first is in flight", async () => {
@@ -240,4 +246,121 @@ describe("removing with Undo", () => {
     // Nothing left waiting, so nothing watches the app any more.
     expect(state.appState).toBeNull();
   });
+});
+
+describe("compact favorites", () => {
+  const other = { ...track, id: "t2" };
+  const key = qk.favoriteSummary("user");
+  const snapshot = () => state.client.getQueryData<{ ids: string[]; tracks: TrackListItem[] }>(key);
+  const options = () => favoriteSummaryOptions(state.client, "user");
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    state.client.clear();
+  });
+  afterEach(() => {
+    state.client.clear();
+    vi.useRealTimers();
+  });
+
+  it("uses only the summary on Home, including optimistic edits before opening Favorites", async () => {
+    state.summary.mockResolvedValue({ ids: [track.id, other.id], tracks: [track] });
+    await state.client.fetchQuery(options());
+    await useFavoriteActions().toggle(other);
+    expect(state.unfavorite).toHaveBeenCalledWith(other.id);
+    expect(snapshot()?.ids).toEqual([track.id]);
+    expect(rows()).toBeUndefined();
+    expect(state.list).not.toHaveBeenCalled();
+  });
+
+  it("supports older servers without treating auth or transport errors as missing endpoints", async () => {
+    state.summary.mockRejectedValueOnce(new ApiError(404, "missing"));
+    state.list.mockResolvedValue([track, other]);
+    const data = await state.client.fetchQuery(options());
+    expect(data.ids).toEqual([track.id, other.id]);
+    expect(rows()).toEqual([track, other]);
+    state.summary.mockRejectedValueOnce(new ApiError(401, "unauthorized"));
+    await expect(state.client.fetchQuery(options())).rejects.toMatchObject({ status: 401 });
+    expect(snapshot()).toBe(data);
+    expect(state.list).toHaveBeenCalledOnce();
+  });
+
+  it("rolls back only the failed track in both caches", async () => {
+    state.client.setQueryData(qk.favorites("user"), [track]);
+    state.client.setQueryData(key, { ids: [track.id], tracks: [track], seed: "today" });
+    state.unfavorite.mockRejectedValueOnce(new Error("offline"));
+    const { toggle } = useFavoriteActions();
+    await Promise.all([toggle(track), toggle(other)]);
+    expect(snapshot()?.ids.slice().sort()).toEqual(["t1", "t2"]);
+    expect(snapshot()?.tracks.map((row) => row.id).sort()).toEqual(["t1", "t2"]);
+    expect(rows()?.map((row) => row.id).sort()).toEqual(["t1", "t2"]);
+  });
+
+  it("reconciles once after a burst without reloading pages for matching IDs", async () => {
+    state.client.setQueryData(qk.favorites("user"), []);
+    state.client.setQueryData(key, { ids: [], tracks: [], seed: "today" });
+    const full = new QueryObserver(state.client, { ...favoritesQueryOptions("user"), staleTime: Infinity });
+    const summary = new QueryObserver(state.client, { ...options(), staleTime: Infinity });
+    const stopFull = full.subscribe(() => {});
+    const stopSummary = summary.subscribe(() => {});
+    state.summary.mockResolvedValue({ ids: [other.id, track.id], tracks: [other, track] });
+    const { toggle } = useFavoriteActions();
+    await toggle(track);
+    await vi.advanceTimersByTimeAsync(300);
+    await toggle(other);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(state.summary).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(state.summary).toHaveBeenCalledOnce();
+    expect(state.list).not.toHaveBeenCalled();
+    expect(rows()).toEqual([other, track]);
+    stopFull();
+    stopSummary();
+  });
+
+  it("refreshes the open full list when a different device added an unknown favorite", async () => {
+    state.client.setQueryData(qk.favorites("user"), [track]);
+    state.list.mockResolvedValue([other, track]);
+    state.summary.mockResolvedValue({ ids: [other.id, track.id], tracks: [track] });
+    const full = new QueryObserver(state.client, { ...favoritesQueryOptions("user"), staleTime: Infinity });
+    const stop = full.subscribe(() => {});
+    await state.client.fetchQuery(options());
+    await vi.advanceTimersByTimeAsync(50);
+    expect(rows()).toEqual([other, track]);
+    expect(state.list).toHaveBeenCalledOnce();
+    expect(state.summary).toHaveBeenCalledOnce();
+    stop();
+  });
+});
+
+it("reorders and removes known rows on a server edit without reloading pages", async () => {
+  const other = { ...track, id: "other" };
+  state.client.setQueryData(qk.favorites("user"), [track, other]);
+  state.summary.mockResolvedValue({ ids: [other.id], tracks: [other] });
+  await state.client.fetchQuery(favoriteSummaryOptions(state.client, "user"));
+  expect(rows()).toEqual([other]);
+  expect(state.list).not.toHaveBeenCalled();
+});
+
+it("retains row references when editing a hydrated, unopened full list", async () => {
+  const restored = Array.from({ length: 100 }, (_, i) => ({ ...track, id: "old-" + i }));
+  state.client.setQueryData(qk.favorites("user"), restored);
+  const before = rows()!;
+  await useFavoriteActions().toggle(track);
+  const after = rows()!;
+  expect(before.every((row, i) => row === after[i + 1])).toBe(true);
+});
+
+it("does not issue favorite mutations when the app is explicitly offline", async () => {
+  onlineManager.setOnline(false);
+  try {
+    const { toggle, canToggle, removeWithUndo } = useFavoriteActions();
+    expect(canToggle(track)).toBe(false);
+    expect(removeWithUndo(track)).toBe(false);
+    await expect(toggle(track)).resolves.toBe(false);
+    expect(state.favorite).not.toHaveBeenCalled();
+    expect(state.unfavorite).not.toHaveBeenCalled();
+  } finally {
+    onlineManager.setOnline(true);
+  }
 });

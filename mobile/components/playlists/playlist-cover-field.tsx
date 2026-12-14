@@ -7,7 +7,7 @@ import {
   Text,
   View,
 } from "react-native";
-import { Image } from "expo-image";
+import { CachedArtwork as Image } from "../cached-artwork";
 import * as ImagePicker from "expo-image-picker";
 import * as Haptics from "expo-haptics";
 import { useQueryClient } from "@tanstack/react-query";

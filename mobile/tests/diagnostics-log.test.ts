@@ -10,6 +10,7 @@ const h = vi.hoisted(() => ({
   files: new Map<string, string>(),
   dirs: new Set<string>(),
   DOC: "file:///docs",
+  reads: 0,
 }));
 
 vi.mock("expo-file-system", () => {
@@ -47,7 +48,8 @@ vi.mock("expo-file-system", () => {
       const previous = options?.append ? (h.files.get(this.uri) ?? "") : "";
       h.files.set(this.uri, previous + content);
     }
-    textSync() {
+    async text() {
+      h.reads++;
       const text = h.files.get(this.uri);
       if (text === undefined) throw new Error("No such file");
       return text;
@@ -74,6 +76,7 @@ const CURRENT = `${h.DOC}/diagnostics/log.jsonl`;
 const ARCHIVE = `${h.DOC}/diagnostics/log.1.jsonl`;
 
 beforeEach(async () => {
+  h.reads = 0;
   h.files.clear();
   h.dirs.clear();
   // A fresh module gives each test its own session-header and dedupe state.
@@ -91,7 +94,7 @@ function events(entries: LogEntry[]): LogEntry[] {
 }
 
 describe("diagnosticsLog", () => {
-  it("appends entries and reads them back newest first", () => {
+  it("appends entries and reads them back newest first", async () => {
     log.append({
       scope: "download",
       level: "error",
@@ -105,13 +108,13 @@ describe("diagnosticsLog", () => {
       message: "second",
     });
 
-    const entries = events(log.read());
+    const entries = events(await log.read());
     expect(entries.map((e) => e.message)).toEqual(["second", "first"]);
     expect(entries[0]?.v).toBe(1);
     expect(entries[0]?.at).toBeTypeOf("number");
   });
 
-  it("writes the session header once, ahead of the first entry", () => {
+  it("writes the session header once, ahead of the first entry", async () => {
     log.configure({ describeBuild: () => "1.2.3 · ios 18" });
     log.append({
       scope: "download",
@@ -126,7 +129,7 @@ describe("diagnosticsLog", () => {
       message: "b",
     });
 
-    const all = log.read();
+    const all = await log.read();
     const headers = all.filter((e) => e.event === "session-start");
     expect(headers).toHaveLength(1);
     expect(headers[0]?.message).toBe("1.2.3 · ios 18");
@@ -134,7 +137,7 @@ describe("diagnosticsLog", () => {
     expect(all[all.length - 1]?.event).toBe("session-start");
   });
 
-  it("stamps injected context onto every entry", () => {
+  it("stamps injected context onto every entry", async () => {
     log.configure({
       context: () => ({ net: "offline", appState: "background" }),
     });
@@ -145,12 +148,12 @@ describe("diagnosticsLog", () => {
       message: "boom",
     });
 
-    const [entry] = events(log.read());
+    const [entry] = events(await log.read());
     expect(entry?.net).toBe("offline");
     expect(entry?.appState).toBe("background");
   });
 
-  it("collapses repeats inside the window and reports the attempt count", () => {
+  it("collapses repeats inside the window and reports the attempt count", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-08-01T10:00:00Z"));
     const entry = {
@@ -163,39 +166,39 @@ describe("diagnosticsLog", () => {
 
     log.append(entry);
     for (let i = 0; i < 5; i += 1) log.append(entry);
-    expect(events(log.read())).toHaveLength(1);
+    expect(events(await log.read())).toHaveLength(1);
 
     // Past the window the next occurrence is written, carrying the count of
     // everything the window swallowed plus itself.
     vi.setSystemTime(new Date("2026-08-01T10:06:00Z"));
     log.append(entry);
 
-    const written = events(log.read());
+    const written = events(await log.read());
     expect(written).toHaveLength(2);
     expect(written[0]?.attempt).toBe(6);
     expect(written[1]?.attempt).toBeUndefined();
   });
 
-  it("writes every playback record without collapsing", () => {
+  it("writes every playback record without collapsing", async () => {
     const entry = { scope: "playback", level: "info", event: "state", message: "{}" } as const;
     log.append(entry);
     log.append(entry);
 
-    const written = events(log.read()).filter((e) => e.scope === "playback");
+    const written = events(await log.read()).filter((e) => e.scope === "playback");
     expect(written).toHaveLength(2);
     expect(written.every((e) => e.attempt === undefined)).toBe(true);
   });
 
-  it("keeps distinct failures separate while collapsing", () => {
+  it("keeps distinct failures separate while collapsing", async () => {
     const base = { scope: "download", level: "error", event: "not-audio" } as const;
     log.append({ ...base, message: "m", trackId: "a" });
     log.append({ ...base, message: "m", trackId: "a" });
     log.append({ ...base, message: "m", trackId: "b" });
 
-    expect(events(log.read()).map((e) => e.trackId)).toEqual(["b", "a"]);
+    expect(events(await log.read()).map((e) => e.trackId)).toEqual(["b", "a"]);
   });
 
-  it("rotates past the cap and still reads both files", () => {
+  it("rotates past the cap and still reads both files", async () => {
     log.append({
       scope: "download",
       level: "info",
@@ -221,14 +224,14 @@ describe("diagnosticsLog", () => {
     expect(h.files.has(ARCHIVE)).toBe(true);
     expect(h.files.get(CURRENT)).toContain("newest");
     expect(h.files.get(CURRENT)).not.toContain("oldest");
-    expect(events(log.read()).map((e) => e.event)).toEqual([
+    expect(events(await log.read()).map((e) => e.event)).toEqual([
       "new",
       "bulky",
       "old",
     ]);
   });
 
-  it("skips a torn line rather than losing the file", () => {
+  it("skips a torn line rather than losing the file", async () => {
     log.append({
       scope: "download",
       level: "error",
@@ -238,21 +241,57 @@ describe("diagnosticsLog", () => {
     // A process killed mid-append leaves a partial final line.
     h.files.set(CURRENT, `${h.files.get(CURRENT)}{"v":1,"at":123,"sco`);
 
-    const entries = events(log.read());
+    const entries = events(await log.read());
     expect(entries).toHaveLength(1);
     expect(entries[0]?.message).toBe("intact");
   });
 
-  it("counts warnings and errors without parsing", () => {
+  it("updates problem counters across append, rotation and clear without rescanning", async () => {
+    const warning = { scope: "cover", level: "warn", message: "x".repeat(600 * 1024) } as const;
+    expect(await log.problemCount()).toBe(0);
+    expect(h.reads).toBe(2);
+    log.append({ ...warning, event: "first" });
+    log.append({ ...warning, event: "second" });
+    expect(await log.problemCount()).toBe(2);
+    log.append({ scope: "download", level: "info", event: "downloaded", message: "ok" });
+    expect(await log.problemCount()).toBe(1);
+    log.clear();
+    expect(await log.problemCount()).toBe(0);
+    expect(h.reads).toBe(2);
+  });
+
+  it("streams only new lines to an open log and stops when the viewer closes", async () => {
+    vi.useFakeTimers();
+    const entry = { scope: "download", level: "info", message: "ok", event: "downloaded" } as const;
+    log.append({ ...entry, trackId: "a" });
+    const onEntries = vi.fn<(entries: LogEntry[]) => void>();
+    const stop = log.watch(onEntries);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onEntries).toHaveBeenCalledOnce();
+    for (const trackId of ["a", "b", "c"]) log.append({ ...entry, trackId });
+    await vi.advanceTimersByTimeAsync(250);
+    expect(onEntries).toHaveBeenCalledTimes(2);
+    expect(events(onEntries.mock.calls[1][0]).map((line) => line.trackId)).toEqual(["c", "b", "a", "a"]);
+    expect(h.reads).toBe(2);
+    log.clear();
+    await vi.advanceTimersByTimeAsync(250);
+    expect(onEntries).toHaveBeenLastCalledWith([]);
+    stop();
+    log.append(entry);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(onEntries).toHaveBeenCalledTimes(3);
+  });
+
+  it("counts warnings and errors without parsing", async () => {
     log.append({ scope: "download", level: "error", event: "e", message: "e" });
     log.append({ scope: "cover", level: "warn", event: "w", message: "w" });
     log.append({ scope: "download", level: "info", event: "i", message: "i" });
 
     // The session header is an info line, so it doesn't count either.
-    expect(log.problemCount()).toBe(2);
+    expect(await log.problemCount()).toBe(2);
   });
 
-  it("does not miscount a body that quotes a log line", () => {
+  it("does not miscount a body that quotes a log line", async () => {
     log.append({
       scope: "download",
       level: "error",
@@ -261,23 +300,23 @@ describe("diagnosticsLog", () => {
       body: '{"level":"error"} from the server',
     });
 
-    expect(log.problemCount()).toBe(1);
+    expect(await log.problemCount()).toBe(1);
   });
 
-  it("clears both files and re-identifies the build afterwards", () => {
+  it("clears both files and re-identifies the build afterwards", async () => {
     log.configure({ describeBuild: () => "build-a" });
     log.append({ scope: "download", level: "error", event: "e", message: "e" });
-    expect(log.read().length).toBeGreaterThan(0);
+    expect((await log.read()).length).toBeGreaterThan(0);
 
     log.clear();
-    expect(log.read()).toEqual([]);
+    expect(await log.read()).toEqual([]);
     expect(log.sizeBytes()).toBe(0);
 
     log.append({ scope: "download", level: "error", event: "f", message: "f" });
-    expect(log.read().some((e) => e.event === "session-start")).toBe(true);
+    expect((await log.read()).some((e) => e.event === "session-start")).toBe(true);
   });
 
-  it("never throws when the filesystem refuses to write", () => {
+  it("never throws when the filesystem refuses to write", async () => {
     h.dirs.add(`${h.DOC}/diagnostics`);
     h.files.set(CURRENT, "");
     const file = h.files;

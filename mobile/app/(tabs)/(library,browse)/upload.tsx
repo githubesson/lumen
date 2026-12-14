@@ -1,4 +1,8 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { Paths } from "expo-file-system";
+import { deleteAsync } from "expo-file-system/legacy";
+import { isPickerCopy, uploadSelection, type PickedFile } from "../../../lib/mobile-upload";
+import { useIsOffline } from "../../../lib/offline-mode";
 import {
   Alert,
   FlatList,
@@ -13,14 +17,10 @@ import * as Haptics from "expo-haptics";
 import {
   api,
   defaultUploadScope,
-  errorMessage,
   isUploadableFile,
   libraryChanged,
-  planUploadBatches,
   pluralize,
-  sendUploadBatch,
   summarizeUploadResults,
-  tooLargeUploadResult,
   uploadAddedAny,
   uploadResultStatus,
   uploadScope,
@@ -38,11 +38,10 @@ import { useBottomDockInset } from "../../../components/dock/dock-context";
 import { formatBytes } from "../../../lib/format";
 import { useTheme, type ThemeTokens } from "../../../theme/theme";
 
-interface PickedFile {
-  uri: string;
-  name: string;
-  type: string;
-  size?: number;
+function releaseCopies(files: readonly { uri: string }[]) {
+  for (const { uri } of files) {
+    if (isPickerCopy(uri, Paths.cache.uri)) void deleteAsync(uri, { idempotent: true }).catch(() => {});
+  }
 }
 
 /**
@@ -65,6 +64,22 @@ export default function UploadScreen() {
   const [results, setResults] = useState<UploadResult[] | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const offline = useIsOffline();
+  const controller = useRef<AbortController | null>(null);
+  const owned = useRef<PickedFile[]>([]);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      if (controller.current) controller.current.abort();
+      else releaseCopies(owned.current);
+    };
+  }, []);
+  useEffect(() => {
+    if (offline) controller.current?.abort();
+  }, [offline]);
+
   const pickFiles = async () => {
     try {
       const res = await DocumentPicker.getDocumentAsync({
@@ -73,6 +88,8 @@ export default function UploadScreen() {
         copyToCacheDirectory: true,
       });
       if (res.canceled) return;
+      if (!mounted.current) return releaseCopies(res.assets);
+      releaseCopies(res.assets.filter((asset) => !isUploadableFile(asset.name)));
       // The picker offers any audio, but the server only imports some
       // formats; leave the rest out here rather than send them to be skipped.
       const picked: PickedFile[] = res.assets
@@ -87,7 +104,8 @@ export default function UploadScreen() {
         .filter((a) => !isUploadableFile(a.name))
         .map((a) => a.name);
       void Haptics.selectionAsync();
-      setFiles((prev) => dedupeByUri([...prev, ...picked]));
+      owned.current = dedupeByUri([...owned.current, ...picked]);
+      setFiles(owned.current);
       setResults(null);
       setError(unsupported.length ? unsupportedFilesMessage(unsupported) : null);
     } catch {
@@ -96,60 +114,38 @@ export default function UploadScreen() {
   };
 
   const clearFiles = () => {
+    releaseCopies(owned.current);
+    owned.current = [];
     setFiles([]);
     setResults(null);
     setError(null);
   };
 
   const onUpload = async () => {
-    if (files.length === 0 || uploading) return;
+    if (!mounted.current || !files.length || controller.current || offline) return;
+    const run = new AbortController();
+    controller.current = run;
     setUploading(true);
     setError(null);
-    // The server refuses a request over its size cap whole, so the files go
-    // in as many requests as it takes, one after another. A file too large
-    // to go even alone isn't sent, and shows as failed.
-    const { batches, tooLarge } = planUploadBatches(files, (file) => file.size);
-    const uploaded: UploadResult[] = [];
-    let sent = 0;
-    let failure: string | null = null;
-    for (const batch of batches) {
-      try {
-        // A 429 (the server's uploads-a-minute limit) waits and sends again.
-        uploaded.push(
-          ...(await sendUploadBatch(() =>
-            api.uploadMusic(
-              batch.map(({ uri, name, type }) => ({ uri, name, type })),
-              scope,
-            ),
-          )),
-        );
-        sent += batch.length;
-      } catch (err) {
-        failure = errorMessage(err, "Couldn't reach the server.") || "Upload failed.";
-        break;
-      }
-    }
+    const { results: combined, pending, failure } = await uploadSelection(
+      files,
+      (batch) => api.uploadMusic(
+        batch.map(({ uri, name, type }) => ({ uri, name, type })),
+        scope,
+        { signal: run.signal },
+      ),
+      run.signal,
+    );
+    controller.current = null;
+    if (uploadAddedAny(combined)) libraryChanged.emit();
+    if (!mounted.current) return releaseCopies(files);
+    owned.current = pending;
+    const keep = new Set(pending);
+    releaseCopies(files.filter((file) => !keep.has(file)));
     setUploading(false);
-    if (failure && sent === 0) {
-      // Nothing went in: keep the selection to try again.
-      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
-      setError(failure);
-      return;
-    }
-    const combined = [...uploaded];
-    if (failure) {
-      // Files after the failed request were never sent; they fail with its error.
-      for (const file of batches.flat().slice(sent)) {
-        combined.push({ file: file.name, inserted: false, error: failure });
-      }
-    }
-    combined.push(...tooLarge.map((file) => tooLargeUploadResult(file.name)));
+    setFiles(pending);
     setResults(combined);
     setError(failure);
-    // The root layout's libraryChanged subscriber invalidates the browse
-    // lists and user-scoped queries, so emitting is the whole refresh.
-    // Duplicates, skips and failures leave the library as it was.
-    if (uploadAddedAny(combined)) libraryChanged.emit();
     void Haptics.notificationAsync(
       failure
         ? Haptics.NotificationFeedbackType.Error
@@ -244,8 +240,7 @@ export default function UploadScreen() {
               </Pressable>
               {files.length > 0 && !results ? (
                 <Pressable
-                  onPress={clearFiles}
-                  disabled={uploading}
+                  onPress={() => uploading ? controller.current?.abort() : clearFiles()}
                   style={({ pressed }) => ({
                     paddingHorizontal: 16,
                     backgroundColor: theme.color.bgElev1,
@@ -255,10 +250,10 @@ export default function UploadScreen() {
                     borderCurve: "continuous",
                   })}
                   accessibilityRole="button"
-                  accessibilityLabel="Clear selected files"
+                  accessibilityLabel={uploading ? "Cancel upload" : "Clear selected files"}
                 >
                   <Text style={{ color: theme.color.fgMuted, fontSize: 15 }}>
-                    Clear
+                    {uploading ? "Cancel" : "Clear"}
                   </Text>
                 </Pressable>
               ) : null}
@@ -268,6 +263,7 @@ export default function UploadScreen() {
               <PrimaryButton
                 label={`Upload ${pluralize(files.length, "file")}`}
                 onPress={confirmAndUpload}
+                disabled={offline}
                 loading={uploading}
               />
             ) : null}
@@ -303,7 +299,6 @@ export default function UploadScreen() {
                 <View style={{ flexDirection: "row", gap: 12, marginTop: 8 }}>
                   <Pressable
                     onPress={() => {
-                      setFiles([]);
                       setResults(null);
                     }}
                     style={({ pressed }) => ({
@@ -318,7 +313,7 @@ export default function UploadScreen() {
                     <Text
                       style={{ color: theme.color.fg, fontSize: 13 }}
                     >
-                      Upload more
+                      {files.length ? "Review remaining files" : "Upload more"}
                     </Text>
                   </Pressable>
                   <Pressable

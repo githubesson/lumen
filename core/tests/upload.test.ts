@@ -108,6 +108,11 @@ describe("isUploadableFile", () => {
 });
 
 describe("planUploadBatches", () => {
+  it("sends a file above the soft target alone and still respects the hard cap", () => {
+    const sizes = [4, 10, 50, 50, 5, 600, 5];
+    const plan = planUploadBatches(sizes, (size) => size << 20, undefined, 32 << 20);
+    expect(plan).toEqual({ batches: [[4, 10], [50], [50], [5, 5]], tooLarge: [600] });
+  });
   const MiB = 1 << 20;
   const file = (name: string, size?: number) => ({ name, size });
   // These cases are about the server's cap, so group up to it.

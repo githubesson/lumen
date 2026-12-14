@@ -36,6 +36,7 @@ export {
   isApiOrigin,
   setBaseUrl,
   setFormFetch,
+  setOfflineCheck,
   setUnauthorizedHandler,
 } from "./api-transport";
 export * from "./api-media";
@@ -363,6 +364,8 @@ export const api = {
     );
     return api.search({ ...params, type: "track", searchOffsets, sources });
   },
+  getTidalReleases: (id: string, options: RequestOptions = {}) =>
+    request<Pick<TidalArtist, "albums">>(`/api/tidal/artists/${pathID(id)}?releases=1`, options),
   getTidalArtist: (id: string, options: RequestOptions = {}) =>
     request<TidalArtist>(`/api/tidal/artists/${pathID(id)}`, options),
   /** TIDAL can be slow; past 10 s the info view shows what the server stores. */
@@ -497,6 +500,10 @@ export const api = {
     requestVoid(`/api/tracks/${trackPathID(id)}/favorite`, { method: "POST" }),
   unfavorite: (id: string) =>
     requestVoid(`/api/tracks/${trackPathID(id)}/favorite`, { method: "DELETE" }),
+  favoriteSummary: (seed: string, options: RequestOptions = {}) =>
+    request<{ ids: string[]; tracks: TrackListItem[] }>(
+      `/api/favorites/summary${buildQuery({ seed })}`, options,
+    ),
   listFavorites: async (options: RequestOptions = {}) => {
     const tracks: TrackListItem[] = [];
     // The server's largest page; fewer round trips for long lists.

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import { View } from "react-native";
 import type { FlashListRef } from "@shopify/flash-list";
 import { useAnimatedRef, useSharedValue } from "react-native-reanimated";
@@ -21,11 +21,9 @@ import {
   type HeaderGeometry,
   type OwedScroll,
 } from "../../../lib/favorites-header";
+import { useOfflineFavorites } from "../../../lib/use-offline-favorites";
 import { qk } from "../../../lib/query-keys";
 import { useTheme } from "../../../theme/theme";
-
-/** After the first paint, so Recent's rows don't slow the tab's opening. */
-const RECENT_PREMOUNT_MS = 600;
 
 /**
  * Favorites and Recent, two lists behind one header. The native header is
@@ -41,14 +39,8 @@ export default function FavoritesScreen() {
   const { me } = useAuth();
   const userId = me?.id;
   const [mode, setMode] = useState<FavoritesMode>("favorites");
-  // Recent mounts shortly after the screen does (or on the first switch, if
-  // sooner) and stays mounted, so it keeps its scroll position and is laid
-  // out by the time the switch is tapped.
+  // Mount Recent on its first selection. Keep the list and scroll offset after that.
   const [recentMounted, setRecentMounted] = useState(false);
-  useEffect(() => {
-    const timer = setTimeout(() => setRecentMounted(true), RECENT_PREMOUNT_MS);
-    return () => clearTimeout(timer);
-  }, []);
 
   const favoritesQuery = useFavoritesQuery();
   const recentQuery = useQuery({
@@ -58,8 +50,9 @@ export default function FavoritesScreen() {
     enabled: recentMounted && !!userId,
   });
 
-  const favorites = useFavoritesListModel("favorites", favoritesQuery.data);
-  const recent = useFavoritesListModel("recent", recentQuery.data);
+  const favoriteTracks = useOfflineFavorites(userId, favoritesQuery.data);
+  const favorites = useFavoritesListModel("favorites", favoriteTracks);
+  const recent = useFavoritesListModel("recent", recentMounted ? recentQuery.data : undefined);
   const models = { favorites, recent };
 
   // Raw content offsets, written on the UI thread by each list. Under the
@@ -100,7 +93,7 @@ export default function FavoritesScreen() {
   // What each list can scroll to: its content height, and the screen's.
   const contentHeights = useRef<Partial<Record<FavoritesMode, number>>>({});
   const viewportHeight = useRef(0);
-  const favoritesLoaded = favoritesQuery.data !== undefined;
+  const favoritesLoaded = favoriteTracks !== undefined;
   const recentLoaded = recentQuery.data !== undefined;
 
   const maxOffsetOf = useCallback(

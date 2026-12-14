@@ -12,11 +12,12 @@ import {
   StyleSheet,
   Text,
   View,
+  VirtualizedList,
+  type ListRenderItemInfo,
+  type ViewToken,
   type StyleProp,
   type ViewStyle,
 } from "react-native";
-import { FlashList, type ListRenderItemInfo } from "@shopify/flash-list";
-import { Image } from "expo-image";
 import {
   Easing,
   cancelAnimation,
@@ -28,18 +29,18 @@ import {
 import { scheduleOnRN } from "react-native-worklets";
 import {
   repeatModeLabel,
-  trackCoverUrl,
   type TrackListItem,
 } from "@music-library/core";
 import { useTheme } from "../../theme/theme";
-import { sessionCookieHeader } from "../../lib/downloads";
+import { createQueueArtPrefetcher } from "../../lib/queue-artwork";
+import { useCanPrefetch } from "../../lib/offline-mode";
 import { ModePill } from "./mode-pill";
 import { QUEUE_ROW_HEIGHT, QueueRow } from "./queue-row";
 import { repeatModeIcon } from "./repeat-mode";
 
 const QUEUE_EAGER_ROWS = 6;
 const QUEUE_ADVANCE_ANIMATION_MS = 260;
-const QUEUE_PREFETCH_LIMIT = 20;
+const VIEWABILITY = { minimumViewTime: 150, itemVisiblePercentThreshold: 1 };
 
 type DisplayedQueue = {
   queue: TrackListItem[];
@@ -48,10 +49,17 @@ type DisplayedQueue = {
   positionOffset: number;
 };
 
+const itemAt = (data: DisplayedQueue, index: number) => data.queue[data.startIndex + index];
+const itemCount = (data: DisplayedQueue) => Math.max(0, data.queue.length - data.startIndex);
+const itemLayout = (_: unknown, index: number) => ({
+  length: QUEUE_ROW_HEIGHT,
+  offset: QUEUE_ROW_HEIGHT * index,
+  index,
+});
+
 /**
- * Keep the virtualized list ready while the parent animates the panel. Queue
- * changes never gate row rendering; only a natural advance holds the outgoing
- * row briefly so the remaining songs can slide into place.
+ * Keep the animated shell mounted. The first open mounts a window onto the
+ * original queue and subsequent advances just move that window's starting index.
  */
 export const QueueSection = memo(function QueueSection({
   queueOpen,
@@ -93,7 +101,15 @@ export const QueueSection = memo(function QueueSection({
   const displayedQueueRef = useRef(displayedQueue);
   const pendingQueueRef = useRef<DisplayedQueue | null>(null);
   const advanceGenerationRef = useRef(0);
-  const prefetchedArtworkRef = useRef(new Set<string>());
+  const [opened, setOpened] = useState(queueOpen);
+  if (queueOpen && !opened) setOpened(true);
+  const canPrefetch = useCanPrefetch();
+  const [afterViewport, setAfterViewport] = useState<number | null>(null);
+  const onViewableItemsChanged = useCallback(({ viewableItems }: { viewableItems: ViewToken[] }) => {
+    const last = viewableItems.at(-1)?.index;
+    setAfterViewport(last == null ? null : last + 1);
+  }, []);
+  const prefetch = useMemo(() => createQueueArtPrefetcher(queue), [queue]);
   const queueAdvanceOffset = useSharedValue(0);
 
   // Reset the translation after React commits the new rows, so the outgoing
@@ -201,45 +217,12 @@ export const QueueSection = memo(function QueueSection({
   ]);
 
   useEffect(() => {
-    if (!queueOpen || upcomingLength === 0) return;
+    if (!canPrefetch || !queueOpen || afterViewport === null) return;
     const requestSize = Math.max(1, Math.round(44 * PixelRatio.get()));
-    const urls = Array.from(
-      new Set(
-        queue
-          .slice(startIndex, startIndex + QUEUE_PREFETCH_LIMIT)
-          .filter((track) => track.has_cover !== false)
-          .map((track) => trackCoverUrl(track, requestSize)),
-      ),
-    ).filter((url) => !prefetchedArtworkRef.current.has(url));
-    if (urls.length === 0) return;
-    let cancelled = false;
-    // Cover endpoints sit behind RequireUser, and expo-image's prefetch runs on
-    // a native HTTP stack that does not share RN's cookie jar — so an
-    // unauthenticated prefetch 401s and expo-image caches that failure against
-    // the URL. The rows then render nothing, because the <Image> they mount
-    // asks for the very URL now marked as failed. Attach the session cookie
-    // (same reason the downloader does) and only mark a URL as prefetched once
-    // it actually succeeded, so a transient failure can be retried.
-    void (async () => {
-      const headers = await sessionCookieHeader();
-      if (cancelled) return;
-      const ok = await Image.prefetch(urls, {
-        cachePolicy: "memory-disk",
-        headers,
-      }).catch(() => false);
-      if (ok && !cancelled) {
-        for (const url of urls) prefetchedArtworkRef.current.add(url);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [queue, queueOpen, startIndex, upcomingLength]);
-
-  const visibleUpcoming = useMemo(
-    () => displayedQueue.queue.slice(displayedQueue.startIndex),
-    [displayedQueue.queue, displayedQueue.startIndex],
-  );
+    const controller = new AbortController();
+    void prefetch(startIndex + afterViewport, requestSize, controller.signal);
+    return () => controller.abort();
+  }, [afterViewport, canPrefetch, prefetch, queueOpen, startIndex]);
 
   const renderQueueItem = useCallback(
     ({ item, index }: ListRenderItemInfo<TrackListItem>) => (
@@ -301,30 +284,32 @@ export const QueueSection = memo(function QueueSection({
         </View>
       </View>
 
-      <FlashList
-        data={visibleUpcoming}
-        renderItem={renderQueueItem}
-        keyExtractor={keyExtractor}
-        drawDistance={QUEUE_ROW_HEIGHT * 2}
-        maintainVisibleContentPosition={{ disabled: true }}
-        overrideProps={{
-          initialDrawBatchSize: Math.min(
-            QUEUE_EAGER_ROWS,
-            visibleUpcoming.length,
-          ),
-        }}
-        scrollEnabled={queueOpen}
-        showsVerticalScrollIndicator={false}
-        style={styles.list}
-        contentContainerStyle={styles.listContent}
-        ListEmptyComponent={
-          <View style={styles.emptyState}>
-            <Text style={{ color: theme.color.fgMuted }}>
-              Nothing else queued
-            </Text>
-          </View>
-        }
-      />
+      {opened && (
+        <VirtualizedList<TrackListItem>
+          data={displayedQueue}
+          getItem={itemAt}
+          getItemCount={itemCount}
+          getItemLayout={itemLayout}
+          renderItem={renderQueueItem}
+          keyExtractor={keyExtractor}
+          initialNumToRender={QUEUE_EAGER_ROWS}
+          maxToRenderPerBatch={QUEUE_EAGER_ROWS}
+          windowSize={3}
+          viewabilityConfig={VIEWABILITY}
+          onViewableItemsChanged={onViewableItemsChanged}
+          scrollEnabled={queueOpen}
+          showsVerticalScrollIndicator={false}
+          style={styles.list}
+          contentContainerStyle={styles.listContent}
+          ListEmptyComponent={
+            <View style={styles.emptyState}>
+              <Text style={{ color: theme.color.fgMuted }}>
+                Nothing else queued
+              </Text>
+            </View>
+          }
+        />
+      )}
     </View>
   );
 });

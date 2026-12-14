@@ -96,13 +96,16 @@ export function useRoutedPlayerControls({
   sendCommand,
   canPlayLocally,
 }: RoutedPlayerControlsOptions): PlayerControls {
+  const remoteTarget = targetDevice !== null;
+  const remotePlaying = targetDevice?.activity?.is_playing;
+  const remoteQueue = targetDevice?.queue;
   const localPlay = controls.play;
   const play = useCallback<PlayerControls["play"]>(
     (track, queue, options) => {
       // No device can play these, and checking first keeps a platform's
       // offline feedback from misreporting why.
       if (track.unavailable) return false;
-      if (!targetDevice) {
+      if (!remoteTarget) {
         if (canPlayLocally && !canPlayLocally(track)) return false;
         return localPlay(track, queue, options);
       }
@@ -121,14 +124,13 @@ export function useRoutedPlayerControls({
         }
       });
     },
-    [canPlayLocally, localPlay, sendCommand, targetDevice],
+    [canPlayLocally, localPlay, sendCommand, remoteTarget],
   );
   const sendVolume = useThrottledRemoteVolume(sendCommand);
   // Local only: devices have no command to insert into their queue yet, so
   // apps hide Play Next while controlling one. Its own callback, so list
   // rows holding it only re-render when the target comes or goes.
   const localPlayNext = controls.playNext;
-  const remoteTarget = targetDevice !== null;
   const playNext = useCallback<PlayerControls["playNext"]>(
     (tracks) => (remoteTarget ? false : localPlayNext(tracks)),
     [localPlayNext, remoteTarget],
@@ -139,72 +141,72 @@ export function useRoutedPlayerControls({
       play,
       playNext,
       resume: () => {
-        if (targetDevice) void sendCommand("set_playing", { playing: true });
+        if (remoteTarget) void sendCommand("set_playing", { playing: true });
         else controls.resume();
       },
       pause: () => {
-        if (targetDevice) void sendCommand("set_playing", { playing: false });
+        if (remoteTarget) void sendCommand("set_playing", { playing: false });
         else controls.pause();
       },
       toggle: () => {
-        if (targetDevice)
+        if (remoteTarget)
           void sendCommand("set_playing", {
-            playing: !targetDevice.activity?.is_playing,
+            playing: !remotePlaying,
           });
         else controls.toggle();
       },
       next: () => {
-        if (targetDevice) void sendCommand("next");
+        if (remoteTarget) void sendCommand("next");
         else controls.next();
       },
       prev: () => {
-        if (targetDevice) void sendCommand("previous");
+        if (remoteTarget) void sendCommand("previous");
         else controls.prev();
       },
       jumpTo: (index) => {
-        if (!targetDevice) controls.jumpTo(index);
+        if (!remoteTarget) controls.jumpTo(index);
         // Jumps index the device's own queue snapshot. One without a snapshot
         // ignores them rather than have its queue replaced by what's shown.
-        else if (targetDevice.queue?.tracks[index]) {
+        else if (remoteQueue?.tracks[index]) {
           void sendCommand("jump_to", {
-            index: targetDevice.queue.offset + index,
-            track_id: targetDevice.queue.tracks[index].id,
-            queue_revision: targetDevice.queue.revision,
+            index: remoteQueue.offset + index,
+            track_id: remoteQueue.tracks[index].id,
+            queue_revision: remoteQueue.revision,
           });
         }
       },
       seek: (seconds) => {
-        if (targetDevice) void sendCommand("seek", { position_sec: seconds });
+        if (remoteTarget) void sendCommand("seek", { position_sec: seconds });
         else controls.seek(seconds);
       },
       setVolume: (volume) => {
-        if (targetDevice) sendVolume(clampVolume(volume));
+        if (remoteTarget) sendVolume(clampVolume(volume));
         else controls.setVolume(volume);
       },
       setMuted: (muted) => {
-        if (targetDevice) void sendCommand("set_muted", { muted });
+        if (remoteTarget) void sendCommand("set_muted", { muted });
         else controls.setMuted(muted);
       },
       toggleMute: () => {
-        if (targetDevice)
+        if (remoteTarget)
           void sendCommand("set_muted", { muted: !controlled.muted });
         else controls.toggleMute();
       },
       setShuffle: (shuffle) => {
-        if (targetDevice) void sendCommand("set_shuffle", { shuffle });
+        if (remoteTarget) void sendCommand("set_shuffle", { shuffle });
         else controls.setShuffle(shuffle);
       },
       toggleShuffle: () => {
-        if (targetDevice)
+        if (remoteTarget)
           void sendCommand("set_shuffle", { shuffle: !controlled.shuffle });
         else controls.toggleShuffle();
       },
       setRepeat: (repeat) => {
-        if (targetDevice) void sendCommand("set_repeat", { repeat });
+        if (remoteTarget) void sendCommand("set_repeat", { repeat });
         else controls.setRepeat(repeat);
       },
       cycleRepeat: () => {
-        if (targetDevice)
+        if (remoteTarget)
           void sendCommand("set_repeat", {
             repeat: nextRepeatMode(controlled.repeat),
           });
@@ -220,7 +222,9 @@ export function useRoutedPlayerControls({
       playNext,
       sendCommand,
       sendVolume,
-      targetDevice,
+      remoteTarget,
+      remotePlaying,
+      remoteQueue,
     ],
   );
 }

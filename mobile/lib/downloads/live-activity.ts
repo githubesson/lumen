@@ -1,4 +1,4 @@
-import { Platform } from "react-native";
+import { AppState, Platform } from "react-native";
 import { after, type LiveActivity } from "expo-widgets";
 import type { TrackListItem } from "@music-library/core";
 import {
@@ -6,7 +6,7 @@ import {
   type DownloadActivityProps,
 } from "../../widgets/download-live-activity";
 
-/** Min gap between byte-progress pushes; count beats always go through. */
+/** Minimum gap between foreground progress updates. */
 const UPDATE_THROTTLE_MS = 1000;
 /** How long the done/partial summary stays on the lock screen. */
 const END_DISMISS_MS = 4000;
@@ -15,7 +15,8 @@ interface Session {
   /** For the merged title when a second playlist starts mid-download. */
   playlistNames: string[];
   /** Tracks queued this session (only ones that weren't already stored). */
-  tracks: Map<string, TrackListItem>;
+  tracks: Map<string, string>;
+  pendingPush?: ReturnType<typeof setTimeout>;
   completed: Set<string>;
   failed: Set<string>;
   /** Per-track byte fraction 0..1 — only advances while foregrounded. */
@@ -53,7 +54,16 @@ function snapshot(phase: DownloadActivityProps["phase"]): DownloadActivityProps 
 function push(force: boolean): void {
   if (!session?.instance) return;
   const now = Date.now();
-  if (!force && now - session.lastPushAt < UPDATE_THROTTLE_MS) return;
+  const remaining = UPDATE_THROTTLE_MS - (now - session.lastPushAt);
+  if (!force && remaining > 0) {
+    const current = session;
+    current.pendingPush ??= setTimeout(() => {
+      if (session === current) push(true);
+    }, remaining);
+    return;
+  }
+  clearTimeout(session.pendingPush);
+  session.pendingPush = undefined;
   session.lastPushAt = now;
   const instance = session.instance;
   instance.update(snapshot("downloading")).catch(() => {
@@ -68,6 +78,7 @@ function settle(trackId: string, bucket: "completed" | "failed" | "dropped"): vo
   if (bucket === "dropped") {
     session.tracks.delete(trackId);
     if (session.tracks.size === 0) {
+      clearTimeout(session.pendingPush);
       session.instance?.end("immediate").catch(() => {});
       session = null;
       return;
@@ -76,6 +87,7 @@ function settle(trackId: string, bucket: "completed" | "failed" | "dropped"): vo
     session[bucket].add(trackId);
   }
   if (session.completed.size + session.failed.size >= session.tracks.size) {
+    clearTimeout(session.pendingPush);
     const phase = session.failed.size === 0 ? "done" : "partial";
     session.instance
       ?.end(after(new Date(Date.now() + END_DISMISS_MS)), snapshot(phase))
@@ -83,9 +95,8 @@ function settle(trackId: string, bucket: "completed" | "failed" | "dropped"): vo
     session = null;
     return;
   }
-  // Count beats push unthrottled — they're the only updates that land while
-  // the app is woken in the background for finished download tasks.
-  push(true);
+  // An OS wake may be our last chance to publish before suspension.
+  push(AppState.currentState !== "active");
 }
 
 /**
@@ -104,7 +115,7 @@ export const downloadLiveActivity = {
     if (Platform.OS !== "ios" || tracks.length === 0) return;
     if (session) {
       for (const track of tracks) {
-        if (!session.tracks.has(track.id)) session.tracks.set(track.id, track);
+        if (!session.tracks.has(track.id)) session.tracks.set(track.id, track.title);
       }
       if (!session.playlistNames.includes(playlistName)) {
         session.playlistNames.push(playlistName);
@@ -114,12 +125,12 @@ export const downloadLiveActivity = {
     }
     session = {
       playlistNames: [playlistName],
-      tracks: new Map(tracks.map((track) => [track.id, track])),
+      tracks: new Map(tracks.map((track) => [track.id, track.title])),
       completed: new Set(),
       failed: new Set(),
       byteProgress: new Map(),
       currentTrackTitle: "",
-      lastPushAt: 0,
+      lastPushAt: Date.now(),
       instance: null,
     };
     try {
@@ -138,7 +149,7 @@ export const downloadLiveActivity = {
     if (bytesTotal > 0) {
       session.byteProgress.set(trackId, Math.min(1, bytesDownloaded / bytesTotal));
     }
-    session.currentTrackTitle = session.tracks.get(trackId)?.title ?? "";
+    session.currentTrackTitle = session.tracks.get(trackId) ?? "";
     push(false);
   },
 
@@ -161,6 +172,7 @@ export const downloadLiveActivity = {
    *  "downloading" and merge it into the next account's session. */
   cancel(): void {
     if (Platform.OS !== "ios") return;
+    clearTimeout(session?.pendingPush);
     session?.instance?.end("immediate").catch(() => {});
     session = null;
     downloadLiveActivity.clearOrphaned();

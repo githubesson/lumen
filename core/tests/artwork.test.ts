@@ -12,9 +12,9 @@ afterEach(() => setBaseUrl(""));
 describe("albumCoverUrl", () => {
   it("adds a size and a cache-busting version as query parameters", () => {
     expect(albumCoverUrl("a1")).toBe("/api/albums/a1/cover");
-    expect(albumCoverUrl("a1", 300)).toBe("/api/albums/a1/cover?size=300");
+    expect(albumCoverUrl("a1", 300)).toBe("/api/albums/a1/cover?size=384");
     expect(albumCoverUrl("a1", undefined, 1700)).toBe("/api/albums/a1/cover?v=1700");
-    expect(albumCoverUrl("a1", 299.6, 1700)).toBe("/api/albums/a1/cover?size=300&v=1700");
+    expect(albumCoverUrl("a1", 299.6, 1700)).toBe("/api/albums/a1/cover?size=384&v=1700");
   });
 
   it("leaves off a zero version or a bad size", () => {
@@ -30,6 +30,9 @@ describe("albumCoverUrl", () => {
 
 describe("albumArtUrl", () => {
   it("prefers a remote cover, sized when it's one of ours", () => {
+    expect(albumArtUrl({ id: "t1", has_cover: false, cover_url: "/api/tidal/cover?url=x" }, 320)).toBe(
+      "/api/tidal/cover?url=x&size=384",
+    );
     expect(albumArtUrl({ id: "a1", has_cover: false, cover_url: "/api/covers/remote?u=x" }, 64)).toBe(
       "/api/covers/remote?u=x&size=64",
     );
@@ -89,4 +92,20 @@ describe("artistImageUrl", () => {
     expect(artistImageUrl(undefined, [])).toBeNull();
     expect(artistImageUrl({ cover_url: "" }, [{ id: "t1", has_cover: false }])).toBeNull();
   });
+});
+
+it("shares thumbnail URLs across nearby row, queue and hero sizes", () => {
+  for (const [pixels, bucket] of [[108, 128], [120, 128], [132, 256], [252, 256], [723, 768], [747, 768], [2000, 1024]]) {
+    expect(trackArtUrl({ id: "t", album_id: "a" }, pixels, 123)).toBe(
+      `/api/albums/a/cover?size=${bucket}&v=123`,
+    );
+  }
+  for (const cover_url of [
+    "/api/covers/remote?sig=abc&size=100",
+    "/api/public/covers/album/1?sig=abc",
+    "/api/other/resource?size=120",
+    "https://cdn.example/cover?size=120",
+  ]) {
+    expect(trackArtUrl({ id: "t", cover_url }, 132)).toBe(cover_url);
+  }
 });

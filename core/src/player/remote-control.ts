@@ -66,10 +66,10 @@ export function filterRemoteDevices(
  * Preserve the last snapshot while our own connection is down or awaiting its
  * first device list: neither condition confirms that the target went offline.
  */
-export function useRemotePlaybackTarget(session: PlaybackRemoteSessionSnapshot) {
+export function useRemotePlaybackTarget(session: PlaybackRemoteSessionSnapshot, enabled = true) {
   const filteredDevices = useMemo(
-    () => filterRemoteDevices(session.devices, session.deviceId),
-    [session.devices, session.deviceId],
+    () => enabled ? filterRemoteDevices(session.devices, session.deviceId) : [],
+    [enabled, session.devices, session.deviceId],
   );
   // A change to this device's own entry (its heartbeat echo) rebuilds
   // `session.devices`; keep the filtered list when its members are the same.
@@ -81,7 +81,9 @@ export function useRemotePlaybackTarget(session: PlaybackRemoteSessionSnapshot) 
   if (!sameMembers) setStableDevices(filteredDevices);
   const remoteDevices = sameMembers ? stableDevices : filteredDevices;
   const [selectedDevice, setSelectedDevice] = useState<PlaybackDevice | null>(null);
-  const targetDevice = session.connected && session.devicesReady
+  // Explicitly disabling playback sync returns to local controls without
+  // transferring playback or automatically reselecting on reconnect.
+  const targetDevice = !enabled ? null : session.connected && session.devicesReady
     ? remoteDevices.find((device) => device.deviceId === selectedDevice?.deviceId) ?? null
     : selectedDevice;
 

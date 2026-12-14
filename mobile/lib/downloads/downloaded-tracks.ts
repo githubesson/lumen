@@ -29,7 +29,7 @@ export function listDownloadedTracks(
   };
 }
 
-type TracksSource = Pick<DownloadStore, "getVersion" | "listRecords">;
+type TracksSource = Pick<DownloadStore, "getVersion" | "listRecords"> & Partial<Pick<DownloadStore, "catalog">>;
 
 const snapshots = new WeakMap<TracksSource, { version: number; tracks: DownloadedTracks }>();
 
@@ -38,10 +38,19 @@ const snapshots = new WeakMap<TracksSource, { version: number; tracks: Downloade
  * until the store changes again, as `useSyncExternalStore` requires.
  */
 export function downloadedTracksSnapshot(store: TracksSource): DownloadedTracks {
-  const version = store.getVersion();
+  const version = store.catalog?.getTracksVersion() ?? store.getVersion();
   const cached = snapshots.get(store);
   if (cached?.version === version) return cached.tracks;
-  const tracks = listDownloadedTracks(store.listRecords());
+  let tracks: DownloadedTracks;
+  if (store.catalog) {
+    const listed: TrackListItem[] = [];
+    for (const record of store.catalog.newestFirst()) {
+      if (record.track) listed.push(record.track);
+    }
+    tracks = { tracks: listed, unlisted: store.catalog.count - listed.length };
+  } else {
+    tracks = listDownloadedTracks(store.listRecords());
+  }
   snapshots.set(store, { version, tracks });
   return tracks;
 }

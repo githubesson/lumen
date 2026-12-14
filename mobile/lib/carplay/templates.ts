@@ -324,10 +324,10 @@ function trackTile(track: TrackListItem, coverFor: CoverResolver): CarPlayImage 
   };
 }
 
-function albumTile(album: Album): CarPlayImage {
+function albumTile(album: Album, offline: boolean): CarPlayImage {
   return {
     id: encodeDestination({ kind: "album", id: album.id }),
-    imageUrl: albumArtwork(album) ?? "",
+    imageUrl: offline ? "" : albumArtwork(album) ?? "",
   };
 }
 
@@ -454,6 +454,7 @@ function upNextRows(
 const HOME_ROW_LIMIT = 4;
 
 export type HomeTabOptions = {
+  offline?: boolean;
   limits: Limits;
   /** Passed in rather than read from the clock, so the builder stays pure. */
   greeting: string;
@@ -478,6 +479,7 @@ export type HomeTabOptions = {
 export function buildHomeTab({
   limits,
   greeting,
+  offline = false,
   currentTrack,
   recent,
   favorites,
@@ -492,8 +494,8 @@ export function buildHomeTab({
   const favoriteTiles = take(favorites ?? [], shelfSize).map((track) =>
     trackTile(track, coverFor),
   );
-  const albumTiles = take(albums ?? [], shelfSize).map(albumTile);
-  const playlistRows = take(playlists ?? [], HOME_ROW_LIMIT).map(playlistRow);
+  const albumTiles = take(albums ?? [], shelfSize).map((album) => albumTile(album, offline));
+  const playlistRows = take(playlists ?? [], HOME_ROW_LIMIT).map((playlist) => playlistRow(playlist, offline));
 
   return listTemplate(
     {
@@ -591,21 +593,23 @@ export function buildQueueTemplate({
   );
 }
 
-function playlistRow(playlist: Playlist): CarPlayListItem {
+function playlistRow(playlist: Playlist, offline: boolean): CarPlayListItem {
   return browseRow({ kind: "playlist", id: playlist.id }, playlist.name, {
     detailText: playlist.is_smart ? "Smart playlist" : undefined,
     // Its own cover or its first track's; the symbol covers the rest.
-    imageUrl: playlistArtUrl(playlist, COVER_PIXELS) ?? undefined,
+    imageUrl: offline ? undefined : playlistArtUrl(playlist, COVER_PIXELS) ?? undefined,
     symbol: playlist.is_smart ? SYMBOL.smartPlaylist : SYMBOL.playlist,
   });
 }
 
 export function buildPlaylistsTemplate({
   limits,
+  offline = false,
   playlists,
   loading,
   navButton,
 }: {
+  offline?: boolean;
   limits: Limits;
   playlists: Playlist[] | undefined;
   navButton?: CarPlayNavButton;
@@ -624,7 +628,7 @@ export function buildPlaylistsTemplate({
           header: playlists?.length
             ? countLabel(shown.length, playlists.length, "playlist")
             : undefined,
-          items: shown.map(playlistRow),
+          items: shown.map((playlist) => playlistRow(playlist, offline)),
         },
       ],
       ...emptyState(playlists !== undefined, {
@@ -639,10 +643,12 @@ export function buildPlaylistsTemplate({
 /** The Albums tab. */
 export function buildAlbumsTemplate({
   limits,
+  offline = false,
   albums,
   loading,
   navButton,
 }: {
+  offline?: boolean;
   limits: Limits;
   albums: Album[] | undefined;
   navButton?: CarPlayNavButton;
@@ -664,7 +670,7 @@ export function buildAlbumsTemplate({
           items: shown.map((album) =>
             browseRow({ kind: "album", id: album.id }, displayText(album.title), {
               detailText: displayText(album.artist_name) || undefined,
-              imageUrl: albumArtwork(album),
+              imageUrl: offline ? undefined : albumArtwork(album),
               symbol: SYMBOL.album,
             }),
           ),
@@ -685,6 +691,7 @@ export function buildAlbumsTemplate({
  * arrive at the same place.
  */
 export function buildLibraryTabs(options: {
+  offline?: boolean;
   limits: Limits;
   greeting: string;
   currentTrack?: TrackListItem | null;
@@ -706,6 +713,7 @@ export function buildLibraryTabs(options: {
       coverFor,
       navButton,
       greeting: options.greeting,
+      offline: options.offline,
       currentTrack,
       recent: options.recent.tracks,
       favorites: options.favorites.tracks,
@@ -734,8 +742,8 @@ export function buildLibraryTabs(options: {
       loading: options.favorites.loading,
       emptyText: "Tap the heart on a song to keep it here.",
     }),
-    buildPlaylistsTemplate({ limits, navButton, ...options.playlists }),
-    buildAlbumsTemplate({ limits, navButton, ...options.albums }),
+    buildPlaylistsTemplate({ limits, navButton, offline: options.offline, ...options.playlists }),
+    buildAlbumsTemplate({ limits, navButton, offline: options.offline, ...options.albums }),
   ].slice(0, limits.maximumTabCount);
 }
 

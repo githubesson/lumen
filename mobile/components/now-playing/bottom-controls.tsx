@@ -47,7 +47,6 @@ export const NowPlayingBottomControls = memo(function NowPlayingBottomControls({
 }) {
   const controls = usePlayerControls();
   const { isPlaying, shuffle } = usePlayerPlayback();
-  const { volume, muted } = usePlayerVolume();
   const { width, height } = useWindowDimensions();
   const isTabletLayout = Math.min(width, height) >= TABLET_BREAKPOINT;
 
@@ -62,7 +61,7 @@ export const NowPlayingBottomControls = memo(function NowPlayingBottomControls({
 
   return (
     <View style={style}>
-      <ConnectedProgressScrubber isPlaying={isPlaying} onSeek={controls.seek} />
+      <ConnectedProgressScrubber onSeek={controls.seek} />
 
       <TransportControls
         isPlaying={isPlaying}
@@ -72,8 +71,7 @@ export const NowPlayingBottomControls = memo(function NowPlayingBottomControls({
         style={isTabletLayout ? styles.transportTablet : styles.transport}
       />
 
-      <VolumeRow
-        value={muted ? 0 : volume}
+      <ConnectedVolumeRow
         onSetVolume={controls.setVolume}
         style={isTabletLayout ? styles.volumeRowTablet : styles.volumeRow}
       />
@@ -92,20 +90,18 @@ export const NowPlayingBottomControls = memo(function NowPlayingBottomControls({
   );
 });
 
-function ConnectedProgressScrubber({
-  isPlaying,
-  onSeek,
-}: {
-  isPlaying: boolean;
-  onSeek: (seconds: number) => void;
-}) {
+function ConnectedVolumeRow(props: Omit<React.ComponentProps<typeof VolumeRow>, "value">) {
+  const { volume, muted } = usePlayerVolume();
+  return <VolumeRow {...props} value={muted ? 0 : volume} />;
+}
+
+function ConnectedProgressScrubber({ onSeek }: { onSeek: (seconds: number) => void }) {
   const current = useCurrentTrack();
   const time = usePlayerTime();
   return (
     <ProgressScrubber
-      trackKey={current?.id ?? null}
+      key={current?.id}
       time={time}
-      isPlaying={isPlaying}
       onSeek={onSeek}
     />
   );

@@ -32,6 +32,8 @@ export interface UsePlayerCoreOptions {
   adapter: AudioAdapter;
   storage: Storage;
   interpolateProgress?: boolean;
+  /** Read live in native callbacks, including before a connectivity change commits. */
+  isOffline?: () => boolean;
   /**
    * Resolve a playable URI for a track id before falling back to the network
    * stream. Returns a local `file://` URI when the track is available offline,
@@ -203,10 +205,12 @@ export function usePlayerCore({
   adapter,
   storage,
   interpolateProgress = true,
+  isOffline,
   resolveTrackUri,
   isTrackPlayable,
   crossfadeSeconds = 0,
 }: UsePlayerCoreOptions): UsePlayerCoreReturn {
+  const offline = isOffline?.() ?? false;
   const [current, setCurrent] = useState<TrackListItem | null>(null);
   // `queue` is the actual play order — when shuffle is on it's a Fisher-Yates
   // permutation of `sourceQueue`. `sourceQueue` remembers the original order
@@ -293,8 +297,10 @@ export function usePlayerCore({
   // asynchronous storage is still hydrating.
   useEffect(() => {
     adapter.setVolume(volume);
+  }, [adapter, volume]);
+  useEffect(() => {
     adapter.setMuted(muted);
-  }, [adapter, volume, muted]);
+  }, [adapter, muted]);
 
   // Debounced: a slider drag changes the volume on every pointer move.
   const pendingVolumeRef = useRef<number | null>(null);
@@ -352,6 +358,8 @@ export function usePlayerCore({
 
   const startPlayback = useCallback(() => {
     const attempt = ++playbackAttemptRef.current;
+    // Do not count the time spent paused before the first resume event.
+    anchorRef.current.wallTime = performance.now();
     void adapter.play().catch(() => {
       // Replacing a source can reject its pending play promise. Only the
       // latest attempt is allowed to change the current playback state.
@@ -437,11 +445,11 @@ export function usePlayerCore({
   const station = useRef<PlayOptions["radio"]>(undefined);
   const low = queue.length - index <= 5;
   useEffect(() => {
-    if (!radio || !low || !isPlaying) return;
+    if (!radio || !low || !isPlaying || offline || isOffline?.()) return;
     const controller = new AbortController();
     const { signal } = controller;
     void api.getSongRadio(radio.seed, radio.nextPage, { signal, station: radio.station }).then((page) => {
-      if (signal.aborted || station.current !== radio) return;
+      if (signal.aborted || station.current !== radio || isOffline?.()) return;
       const latest = queueStateRef.current;
       const seen = new Set(latest.queue.map((track) => track.id));
       const extra = page.tracks.filter((track) => {
@@ -465,7 +473,7 @@ export function usePlayerCore({
         ? { ...radio, nextPage: next } : undefined;
       setRadio(station.current);
     }).catch((err) => {
-      if (signal.aborted || station.current !== radio) return;
+      if (signal.aborted || station.current !== radio || isOffline?.()) return;
       // Browsing other stations can evict this saved order. Retry the same
       // page once against the current catalog and keep filtering repeats.
       if (radio.station && err instanceof ApiError && err.status === 404) {
@@ -475,7 +483,7 @@ export function usePlayerCore({
       // Other errors leave the page buffered for a later advance to retry.
     });
     return () => controller.abort();
-  }, [radio, low, isPlaying, index]);
+  }, [radio, low, isPlaying, index, offline, isOffline]);
 
   const play = useCallback<PlayerControls["play"]>(
     (track, q, options) => {
@@ -846,30 +854,40 @@ export function usePlayerCore({
     setRepeatState((r) => nextRepeatMode(r));
   }, [notePick]);
 
+  // Reselect the candidate when policy changes, even with a stable live gate.
+  // Downloads can change again before the native event that starts buffering.
   const nextTrackToPrepare = useMemo(() => {
+    const playable = offline
+      ? (id: string) => !!resolveTrackUri?.(id) && (isTrackPlayable?.(id) ?? true)
+      : isTrackPlayable;
     if (!current || repeat === "one" || !queue.length) return null;
     // Same empty-range guard as next(): at the last track the unguarded
     // scan returns the CURRENT track and we'd preload what's playing.
     const ni =
       index + 1 < queue.length
-        ? firstPlayableIndex(queue, index + 1, queue.length - 1, isTrackPlayable)
+        ? firstPlayableIndex(queue, index + 1, queue.length - 1, playable)
         : -1;
     if (ni !== -1) return queue[ni] ?? null;
     // A repeat-all shuffle creates a fresh permutation at the boundary, so
     // its next track is intentionally unknown until then.
     if (repeat === "all" && !shuffle) {
       const first = queue[0];
-      if (first && canStartTrack(first, isTrackPlayable)) return first;
+      if (first && canStartTrack(first, playable)) return first;
     }
     return null;
-  }, [current, index, isTrackPlayable, queue, repeat, shuffle]);
+  }, [current, index, isTrackPlayable, offline, queue, repeat, resolveTrackUri, shuffle]);
 
   useEffect(() => {
     const prepared = preparedNextRef.current;
-    if (prepared && prepared.trackId !== nextTrackToPrepare?.id) {
+    if (prepared && (
+      prepared.trackId !== nextTrackToPrepare?.id ||
+      prepared.uri !== resolvePlayableUri(prepared.trackId) ||
+      (offline && !resolveTrackUri?.(prepared.trackId))
+    )) {
       clearPreparedNext();
     }
-  }, [clearPreparedNext, nextTrackToPrepare?.id]);
+    if (offline) probeRef.current?.abort();
+  }, [clearPreparedNext, nextTrackToPrepare?.id, offline, resolvePlayableUri, resolveTrackUri]);
 
   // Load before the playback effect below. Keeping play() in one effect
   // avoids issuing competing requests for every source change.
@@ -896,10 +914,10 @@ export function usePlayerCore({
   // different TrackListItem objects with the same id — the same track refetched
   // with updated favourite state, say — left the effect holding the old object.
   useEffect(() => {
-    if (currentId && isPlaying) {
+    if (currentId && isPlaying && !offline && !isOffline?.()) {
       void api.updateNowPlaying(currentId).catch(() => {});
     }
-  }, [currentId, isPlaying]);
+  }, [currentId, isPlaying, offline, isOffline]);
 
   // When isPlaying toggles without a track change, sync the adapter.
   useEffect(() => {
@@ -933,6 +951,9 @@ export function usePlayerCore({
     nextTrackToPrepare,
     repeat,
     resolvePlayableUri,
+    resolveTrackUri,
+    isTrackPlayable,
+    isOffline,
     crossfadeSeconds,
   });
   useEffect(() => {
@@ -944,9 +965,12 @@ export function usePlayerCore({
       nextTrackToPrepare,
       repeat,
       resolvePlayableUri,
+      resolveTrackUri,
+      isTrackPlayable,
+      isOffline,
       crossfadeSeconds,
     };
-  }, [isPlaying, current, next, advance, nextTrackToPrepare, repeat, resolvePlayableUri, crossfadeSeconds]);
+  }, [isPlaying, current, next, advance, nextTrackToPrepare, repeat, resolvePlayableUri, resolveTrackUri, isTrackPlayable, isOffline, crossfadeSeconds]);
 
   useEffect(() => {
     committedPicksRef.current = picks;
@@ -964,37 +988,48 @@ export function usePlayerCore({
       listeningTickRef.current = playing ? now : null;
     };
     const syncAnchor = () => {
-      anchorRef.current = {
-        audioTime: adapter.currentTime(),
-        wallTime: performance.now(),
-      };
+      const audioTime = adapter.currentTime();
+      anchorRef.current = { audioTime, wallTime: performance.now() };
+      return audioTime;
     };
     const offTime = adapter.on("timeupdate", () => {
-      // Gently resync the anchor on every native update to prevent drift, but
-      // don't touch React state here — the 250 ms sampler owns currentTime.
-      syncAnchor();
+      // Native events refresh the anchor and can deliver late duration
+      // metadata. Only the visible 250 ms sampler advances currentTime.
+      const now = syncAnchor();
       syncListenedTime();
       // Fire a single /play ping once past 30s OR >=50% of duration.
       const { current: currentTrack, nextTrackToPrepare: toPrepare } =
         eventStateRef.current;
       const trackId = currentTrack?.id;
-      const now = adapter.currentTime();
-      const d = adapter.duration();
+      const d = adapter.duration() || 0;
+      // Some streams only report duration after loadedmetadata.
+      if (d > 0) setDuration(d);
+      const live = eventStateRef.current;
+      const disconnected = live.isOffline?.();
       const selecting = picksRef.current !== committedPicksRef.current;
+      const shouldPrepare = live.isPlaying && d > 0 && now / d >= NEXT_TRACK_PREPARE_RATIO;
       if (
         !selecting &&
         !followingRoom.current &&
         toPrepare &&
         adapter.prepareNext &&
-        d > 0 &&
-        now / d >= NEXT_TRACK_PREPARE_RATIO &&
-        preparedNextRef.current?.trackId !== toPrepare.id
+        (preparedNextRef.current || shouldPrepare)
       ) {
-        const uri = eventStateRef.current.resolvePlayableUri(toPrepare.id);
-        preparedNextRef.current = { trackId: toPrepare.id, uri };
-        adapter.prepareNext(uri);
+        const file = live.resolveTrackUri?.(toPrepare.id);
+        const uri = canStartTrack(toPrepare, live.isTrackPlayable)
+          ? file || (!disconnected ? streamUrl(toPrepare.id) : null)
+          : null;
+        const prepared = preparedNextRef.current;
+        if (prepared && (prepared.trackId !== toPrepare.id || prepared.uri !== uri)) {
+          clearPreparedNext();
+        }
+        if (shouldPrepare && uri && !preparedNextRef.current) {
+          preparedNextRef.current = { trackId: toPrepare.id, uri };
+          adapter.prepareNext(uri);
+        }
       }
       if (
+        !disconnected &&
         trackId &&
         playbackReportedRef.current !== trackId &&
         shouldReportPlay(now, d)
@@ -1005,6 +1040,7 @@ export function usePlayerCore({
       }
       const lastFMThreshold = d > 0 ? Math.min(d / 2, 240) : Infinity;
       if (
+        !disconnected &&
         trackId &&
         d > 30 &&
         listenedSecondsRef.current >= lastFMThreshold &&
@@ -1047,9 +1083,9 @@ export function usePlayerCore({
       }
     });
     const offMeta = adapter.on("loadedmetadata", () => {
-      setDuration(adapter.duration() || 0);
-      syncAnchor();
-      setCurrentTime(quantizeTime(adapter.currentTime(), adapter.duration()));
+      const d = adapter.duration() || 0;
+      setDuration(d);
+      setCurrentTime(quantizeTime(syncAnchor(), d));
     });
     const offEnd = adapter.on("ended", () => {
       // A selection React hasn't committed yet (play, a jump) replaced the
@@ -1072,7 +1108,7 @@ export function usePlayerCore({
         trackStartedAtRef.current = Math.floor(Date.now() / 1000);
         listenedSecondsRef.current = 0;
         listeningTickRef.current = performance.now();
-        if (currentTrack) void api.updateNowPlaying(currentTrack.id).catch(() => {});
+        if (currentTrack && !eventStateRef.current.isOffline?.()) void api.updateNowPlaying(currentTrack.id).catch(() => {});
         adapter.seek(0);
         // Mirror the other play() sites: if the platform refuses to restart
         // (e.g. audio-session activation failed mid-interruption), reflect the
@@ -1083,8 +1119,7 @@ export function usePlayerCore({
       eventStateRef.current.next();
     });
     const offSeeked = adapter.on("seeked", () => {
-      syncAnchor();
-      setCurrentTime(quantizeTime(adapter.currentTime(), adapter.duration()));
+      setCurrentTime(quantizeTime(syncAnchor(), adapter.duration()));
     });
     const offPlay = adapter.on("play", () => {
       listeningTickRef.current = performance.now();
@@ -1099,8 +1134,7 @@ export function usePlayerCore({
     const offPause = adapter.on("pause", () => {
       syncListenedTime();
       listeningTickRef.current = null;
-      syncAnchor();
-      setCurrentTime(quantizeTime(adapter.currentTime(), adapter.duration()));
+      setCurrentTime(quantizeTime(syncAnchor(), adapter.duration()));
       // System-originated pauses (headphones disconnecting, an audio
       // interruption, lock-screen pause) surface only as this event; without
       // mirroring it the UI keeps showing a playing state over silence.
@@ -1145,7 +1179,7 @@ export function usePlayerCore({
       report(PLAYBACK_ERROR_FALLBACK);
       probeRef.current?.abort();
       probeRef.current = null;
-      if (streamed) {
+      if (streamed && !eventStateRef.current.isOffline?.()) {
         const probe = new AbortController();
         probeRef.current = probe;
         void probeStream(url, { firstByte: !isTidalTrack(track), signal: probe.signal }).then(
@@ -1167,7 +1201,7 @@ export function usePlayerCore({
       offPause();
       offError();
     };
-  }, [adapter, startPlayback]);
+  }, [adapter, clearPreparedNext, startPlayback]);
 
   useEffect(() => () => adapter.clearPrepared?.(), [adapter]);
   useEffect(() => () => probeRef.current?.abort(), []);
@@ -1180,13 +1214,13 @@ export function usePlayerCore({
       const { audioTime, wallTime } = anchorRef.current;
       const elapsed = (performance.now() - wallTime) / 1000;
       const estimated = audioTime + elapsed;
-      const d = adapter.duration();
-      const next = quantizeTime(estimated, d);
+      const next = quantizeTime(estimated, duration);
       setCurrentTime((prev) => (prev === next ? prev : next));
     };
+    tick();
     const timer = setInterval(tick, 250);
     return () => clearInterval(timer);
-  }, [adapter, interpolateProgress, isPlaying]);
+  }, [duration, interpolateProgress, isPlaying]);
 
   const state = useMemo<PlayerState>(
     () => ({

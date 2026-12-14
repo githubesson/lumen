@@ -1,34 +1,43 @@
-import { type ReactNode } from "react";
-import { ScrollView, type StyleProp, type ViewStyle } from "react-native";
+import type { ReactElement } from "react";
+import { FlatList, View, type StyleProp, type ViewStyle } from "react-native";
 import { useTheme } from "../theme/theme";
 
-/**
- * Full-bleed horizontal rail for tile shelves (home shelves, replay top
- * artists/albums): hidden scroll indicator, screen-edge content padding, and
- * the standard tile gap.
- */
-export function HorizontalShelf({
+/** Fixed-width tiles keep a long discography cheap to lay out and scroll. */
+export function HorizontalShelf<T extends { id: string }>({
   style,
   inset = 0,
-  children,
+  data,
+  tileWidth,
+  renderTile,
 }: {
   style?: StyleProp<ViewStyle>;
-  /** Extra room before the first tile and after the last (an iPad's centred column). */
+  /** Extra room before and after the shelf for a centred iPad column. */
   inset?: number;
-  children: ReactNode;
+  data: readonly T[];
+  tileWidth: number;
+  renderTile: (item: T, index: number) => ReactElement;
 }) {
   const theme = useTheme();
+  const gap = theme.space.md;
+  const padding = theme.space.lg + inset;
   return (
-    <ScrollView
+    <FlatList
       horizontal
       showsHorizontalScrollIndicator={false}
-      contentContainerStyle={{
-        paddingHorizontal: theme.space.lg + inset,
-        gap: theme.space.md,
-      }}
+      data={data}
+      keyExtractor={(item) => item.id}
+      renderItem={({ item, index }) => renderTile(item, index)}
+      initialNumToRender={4}
+      maxToRenderPerBatch={3}
+      windowSize={2}
+      getItemLayout={(_, index) => ({
+        index,
+        length: tileWidth,
+        offset: padding + index * (tileWidth + gap),
+      })}
+      ItemSeparatorComponent={() => <View style={{ width: gap }} />}
+      contentContainerStyle={{ paddingHorizontal: padding }}
       style={style}
-    >
-      {children}
-    </ScrollView>
+    />
   );
 }
