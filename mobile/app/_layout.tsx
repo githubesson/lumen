@@ -1,5 +1,5 @@
 import CookieManager from "@preeternal/react-native-cookie-manager";
-import { useEffect, useLayoutEffect, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useState, useSyncExternalStore, type ReactNode } from "react";
 import { ActivityIndicator, AppState, View } from "react-native";
 import Constants from "expo-constants";
 import {
@@ -183,12 +183,15 @@ function ThemedNavigation({ children }: { children: ReactNode }) {
 function AccountScopedProviders({ children }: { children: ReactNode }) {
   const { status, me, refresh } = useAuth();
   const accountKey = status === "authed" ? me?.id ?? "authed" : status;
-  // Auth and disk restore run concurrently. Whichever finishes second
-  // checks the owner before displaying cached, unscoped browse results.
+  // Auth and disk restore run concurrently. Select the owner before mounting
+  // observers. Clearing a query after mounting it can leave an observer
+  // displaying the previous account's browse data while offline.
+  const accountId = me?.id ?? null;
+  const owner = useSyncExternalStore(persistence.subscribeAccount, persistence.getAccount, persistence.getAccount);
   useLayoutEffect(() => {
     if (status === "loading") return;
-    if (persistence.selectAccount(me?.id ?? null)) clearAlbumCovers();
-  }, [me?.id, status]);
+    if (persistence.selectAccount(accountId)) clearAlbumCovers();
+  }, [accountId, status]);
 
   // Revalidate the session on the offline → online edge: a cookie that
   // expired while offline turns into a 401 here, which sends AuthGate to
@@ -219,7 +222,7 @@ function AccountScopedProviders({ children }: { children: ReactNode }) {
   // `queryClient` is a module-scoped singleton, so an empty dep array is right.
   useEffect(() => libraryChanged.on((change) => invalidateLibrary(queryClient, change)), []);
 
-  if (status === "loading") return <LoadingSplash />;
+  if (status === "loading" || (owner !== undefined && owner !== accountId)) return <LoadingSplash />;
 
   return (
     <DownloadsProvider key={`downloads:${accountKey}`} accountId={status === "authed" ? me?.id ?? null : null}>

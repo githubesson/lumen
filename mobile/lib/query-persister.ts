@@ -181,6 +181,9 @@ function createDiskCache() {
   }
 
   async function save(snapshot: PersistedClient) {
+    // Account selection can change while a large collection is written.
+    // Keep the original owner even if the app exits before the queued purge.
+    const owner = accountId;
     const dir = cacheDirectory();
     if (!(await FileSystem.getInfoAsync(dir.uri)).exists) {
       await FileSystem.makeDirectoryAsync(dir.uri, { intermediates: true });
@@ -230,7 +233,7 @@ function createDiskCache() {
 
     const manifest: Manifest = {
       ...snapshot,
-      accountId: accountId ?? undefined,
+      accountId: owner ?? undefined,
       clientState: { mutations: [], queries },
       chunks: Object.fromEntries(keep),
     };
@@ -259,13 +262,21 @@ function createDiskCache() {
     chunks.clear();
     await FileSystem.deleteAsync(cacheDirectory().uri, { idempotent: true });
   }
-  return { restore, save, remove, selectAccount };
+  return { restore, save, remove, selectAccount, getAccount: () => accountId };
 }
 
 /** One subscriber per client. TanStack's stock subscription dehydrates on
  * every cache notification, so debouncing only the filesystem is too late. */
 export function createQueryPersistence(client: QueryClient, buster: string, maxAge: number) {
   const disk = createDiskCache();
+  const accountListeners = new Set<() => void>();
+  function subscribeAccount(listener: () => void) {
+    accountListeners.add(listener);
+    return () => { accountListeners.delete(listener); };
+  }
+  function notifyAccount() {
+    for (const listener of accountListeners) listener();
+  }
   let chain = Promise.resolve();
   let epoch = 0;
   let unsubscribe: (() => void) | undefined;
@@ -321,7 +332,7 @@ export function createQueryPersistence(client: QueryClient, buster: string, maxA
     running = true;
     const version = epoch;
     restoring ??= disk.restore(client, buster, maxAge, () => epoch === version)
-      .catch(() => undefined);
+      .catch(() => undefined).finally(notifyAccount);
     return restoring.then(() => {
       if (running && version === epoch && !unsubscribe) subscribe();
     });
@@ -346,10 +357,12 @@ export function createQueryPersistence(client: QueryClient, buster: string, maxA
     void flush();
   }
   function selectAccount(id: string | null) {
-    if (!disk.selectAccount(id)) return false;
-    void clear();
-    return true;
+    if (disk.getAccount() === id) return false;
+    const changed = disk.selectAccount(id);
+    if (changed) void clear();
+    notifyAccount();
+    return changed;
   }
 
-  return { start, clear, flush, stop, selectAccount };
+  return { start, clear, flush, stop, selectAccount, subscribeAccount, getAccount: disk.getAccount };
 }

@@ -148,6 +148,29 @@ describe("offline query persistence", () => {
     expect(next.client.getQueryData(qk.recent("other"))).toEqual(["new"]);
   });
 
+  it("never relabels a pending collection write with the next account", async () => {
+    const { client, cache } = await launch();
+    cache.selectAccount("a");
+    let release!: () => void;
+    const blocked = new Promise<void>((resolve) => { release = resolve; });
+    disk.write.mockImplementationOnce(async (uri, value) => {
+      await blocked;
+      disk.files.set(uri, value);
+    });
+    client.setQueryData(qk.albumsList(""), ["a".repeat(90_000)]);
+    void cache.flush();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(disk.write).toHaveBeenCalledOnce();
+    cache.selectAccount("b");
+    release();
+    await cache.flush();
+    // A kill between the rename and purge must not expose A's library to B.
+    for (const [uri, value] of disk.write.mock.calls) {
+      if (uri === manifest + ".tmp") expect(JSON.parse(value).accountId).toBe("a");
+    }
+    expect(disk.files.size).toBe(0);
+  });
+
   it("isolates unscoped browse data whichever of auth and restore finishes first", async () => {
     const { client, cache } = await launch();
     cache.selectAccount("a");
@@ -155,9 +178,16 @@ describe("offline query persistence", () => {
     await cache.flush();
     const saved = new Map(disk.files);
     const next = await launch();
+    expect(next.cache.getAccount()).toBe("a");
+    const onSwitch = vi.fn(() => next.client.getQueryData(qk.albumsList("")));
+    const unsubscribe = next.cache.subscribeAccount(onSwitch);
     expect(next.cache.selectAccount("a")).toBe(false);
     expect(next.client.getQueryData(qk.albumsList(""))).toEqual(["private"]);
     expect(next.cache.selectAccount("b")).toBe(true);
+    expect(next.cache.getAccount()).toBe("b");
+    expect(onSwitch).toHaveBeenCalledOnce();
+    expect(onSwitch).toHaveReturnedWith(undefined);
+    unsubscribe();
     expect(next.client.getQueryData(qk.albumsList(""))).toBeUndefined();
     await next.cache.flush();
     expect(disk.files.size).toBe(0);
