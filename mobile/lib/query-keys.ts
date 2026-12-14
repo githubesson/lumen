@@ -1,4 +1,4 @@
-import type { SearchType } from "@music-library/core";
+import type { LibraryChange, SearchType, TrackDetail } from "@music-library/core";
 import type { QueryClient } from "@tanstack/react-query";
 
 /**
@@ -20,7 +20,7 @@ import type { QueryClient } from "@tanstack/react-query";
  *  - Library browse lists `["tracks" | "albums" | "artists", search?]` for the
  *    paginated lists (the backend already scopes these to the caller). Call
  *    with no argument for the invalidation root, with a search term for a read.
- *  - A few standalone keys (share fetch, cover-bust, collaborators) and the
+ *  - A few standalone keys (share fetch, collaborators) and the
  *    `["admin", …]` keys.
  */
 
@@ -32,6 +32,7 @@ export const qk = {
   userRoot: ["user"] as const,
 
   search: (userId: UserId, query: string, type: SearchType) => ["user", userId, "search", query, type] as const,
+  tidalReleases: (userId: UserId, id: Id) => ["user", userId, "tidal-releases", id] as const,
   tidalArtist: (userId: UserId, id: Id) => ["user", userId, "tidal-artist", id] as const,
   /** TIDAL's details for a track's info screen; fetched live, never persisted. */
   tidalTrack: (userId: UserId, id: Id) => ["user", userId, "tidal-track", id] as const,
@@ -52,6 +53,7 @@ export const qk = {
   playlistInvites: (userId: UserId) =>
     ["user", userId, "playlist-invites"] as const,
 
+  favoriteSummary: (userId: UserId) => ["user", userId, "favorite-summary"] as const,
   favorites: (userId: UserId) => ["user", userId, "favorites"] as const,
   recent: (userId: UserId) => ["user", userId, "recent"] as const,
 
@@ -81,8 +83,6 @@ export const qk = {
       : (["artists", search] as const),
 
   // ---- standalone ----
-  /** Cache-bust nonce for an album cover <Image>, bumped after artwork replace. */
-  albumCoverBust: (id: Id) => ["album-cover-bust", id] as const,
   /** Public/share track fetch used by the share modal (not user-scoped). */
   shareTrack: (id: Id) => ["track", id] as const,
   /** Keyed on everything the lyrics request sends, duration included. */
@@ -124,7 +124,27 @@ export const qk = {
  * subscribes to {@link libraryChanged} and calls this, so mutation sites only
  * need to `emit()` rather than remember the full invalidation set themselves.
  */
-export function invalidateLibrary(queryClient: QueryClient): void {
+export function invalidateLibrary(queryClient: QueryClient, change?: LibraryChange): void {
+  if (change) {
+    // The edit screen has already written the authoritative album. Exclude
+    // unrelated detail pages, history and account administration queries.
+    const coverOnly = change.kind === "album-cover";
+    void queryClient.invalidateQueries({
+      predicate: ({ queryKey: [root, , kind, id], state }) => {
+        if (root === "albums" || root === "home") return true;
+        if (root !== "user") return !coverOnly && (root === "tracks" || root === "artists");
+        if (kind === "album" || kind === "tidal-album") return false;
+        if (kind === "album-tracks") return id === change.id;
+        if (coverOnly && kind === "track") {
+          return (state.data as TrackDetail | undefined)?.album_id === change.id;
+        }
+        if (kind === "carplay-albums" || kind === "artist") return true;
+        return !coverOnly && ["search", "track", "artist-tracks", "recent", "playlist-tracks",
+          "favorites", "favorite-summary"].includes(String(kind));
+      },
+    });
+    return;
+  }
   void queryClient.invalidateQueries({ queryKey: qk.tracksList() });
   void queryClient.invalidateQueries({ queryKey: qk.albumsList() });
   void queryClient.invalidateQueries({ queryKey: qk.artistsList() });

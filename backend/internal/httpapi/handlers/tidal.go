@@ -199,7 +199,11 @@ func (h *TIDAL) Artist(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "tidal proxy is not configured", http.StatusServiceUnavailable)
 		return
 	}
-	result, err := h.TIDAL.ArtistReleases(r.Context(), chi.URLParam(r, "id"))
+	fetch := h.TIDAL.ArtistReleases
+	if r.URL.Query().Get("releases") == "1" {
+		fetch = h.TIDAL.ReleasesOnly
+	}
+	result, err := fetch(r.Context(), chi.URLParam(r, "id"))
 	if err != nil {
 		writeTIDALError(w, err, "TIDAL refused this artist", "tidal artist unavailable")
 		return

@@ -5,13 +5,13 @@ import {
   type ViewStyle,
 } from "react-native";
 import * as Haptics from "expo-haptics";
-import { Image } from "expo-image";
+import { CachedArtwork as Image } from "../cached-artwork";
 import { SymbolView } from "expo-symbols";
-import { albumCoverUrl } from "@music-library/core";
+import { CoverArt } from "../cover-art";
 import { ShelfTile } from "../shelf-tile";
 import { useTheme } from "../../theme/theme";
 
-const TILE_SIZE = 128;
+export const RANKED_TILE_SIZE = 128;
 
 /**
  * Artwork for a shelf tile: an album's cover, or for an artist a cover from
@@ -59,7 +59,7 @@ export function RankedShelfTile({
       title={title}
       subtitle={subtitle}
       subtitleTabular={subtitleTabular}
-      width={TILE_SIZE}
+      width={RANKED_TILE_SIZE}
       accessibilityLabel={accessibilityLabel}
       onPress={
         onPress
@@ -79,8 +79,8 @@ function ArtistArt({ imageUrl, rank }: { imageUrl: string | null; rank: number }
   return (
     <View
       style={{
-        width: TILE_SIZE,
-        height: TILE_SIZE,
+        width: RANKED_TILE_SIZE,
+        height: RANKED_TILE_SIZE,
         borderRadius: theme.radius.md,
         borderCurve: "continuous",
         overflow: "hidden",
@@ -92,7 +92,7 @@ function ArtistArt({ imageUrl, rank }: { imageUrl: string | null; rank: number }
       {imageUrl ? (
         <Image
           source={{ uri: imageUrl }}
-          style={{ width: TILE_SIZE, height: TILE_SIZE }}
+          style={{ width: RANKED_TILE_SIZE, height: RANKED_TILE_SIZE }}
           contentFit="cover"
           cachePolicy="memory-disk"
           recyclingKey={imageUrl}
@@ -110,21 +110,15 @@ function AlbumArt({ albumId, rank }: { albumId: string; rank: number }) {
   return (
     <View
       style={{
-        width: TILE_SIZE,
-        height: TILE_SIZE,
+        width: RANKED_TILE_SIZE,
+        height: RANKED_TILE_SIZE,
         borderRadius: theme.radius.md,
         borderCurve: "continuous",
         overflow: "hidden",
         backgroundColor: theme.color.bgElev2,
       }}
     >
-      <Image
-        source={{ uri: albumCoverUrl(albumId, 256) }}
-        style={{ width: TILE_SIZE, height: TILE_SIZE }}
-        contentFit="cover"
-        cachePolicy="memory-disk"
-        recyclingKey={`album:${albumId}:${TILE_SIZE}`}
-      />
+      <CoverArt album={{ id: albumId }} size={RANKED_TILE_SIZE} radius={0} priority="low" />
       <RankBadge rank={rank} />
     </View>
   );

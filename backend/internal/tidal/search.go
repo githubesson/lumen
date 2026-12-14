@@ -74,11 +74,23 @@ type ArtistReleases struct {
 }
 
 func (c *Client) ArtistReleases(ctx context.Context, id string) (ArtistReleases, error) {
+	return c.artist(ctx, id, false)
+}
+
+// ReleasesOnly skips profile and song requests for album version pickers.
+func (c *Client) ReleasesOnly(ctx context.Context, id string) (ArtistReleases, error) {
+	return c.artist(ctx, id, true)
+}
+
+func (c *Client) artist(ctx context.Context, id string, releasesOnly bool) (ArtistReleases, error) {
 	if strings.TrimSpace(c.cfg.HifiAPIURL) == "" {
 		return ArtistReleases{}, ErrNotConfigured
 	}
 	u := c.hifiURL("/lumen/artist")
 	q := u.Query()
+	if releasesOnly {
+		q.Set("releases", "1")
+	}
 	q.Set("id", id)
 	u.RawQuery = q.Encode()
 	var out struct {

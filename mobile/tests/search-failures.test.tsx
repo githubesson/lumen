@@ -235,7 +235,7 @@ it("uses the artist profile for the name and picture, falling back to the top tr
   const track = { id: "t1", title: "Hit" };
   mock.query.data = { albums: [], tracks: [track] };
   const fallback = markup();
-  expect(fallback).toContain('data-image="/api/tracks/t1/cover?size=200">Artist</header>');
+  expect(fallback).toContain('data-image="/api/tracks/t1/cover?size=256">Artist</header>');
   mock.query.data = {
     artist: { name: "Profile Name", cover_url: "/api/covers/remote?url=x" },
     albums: [],
@@ -243,7 +243,7 @@ it("uses the artist profile for the name and picture, falling back to the top tr
   };
   // Sized like the fallback, since it's one of our cover endpoints.
   expect(markup()).toContain(
-    'data-image="/api/covers/remote?url=x&amp;size=200">Profile Name</header>',
+    'data-image="/api/covers/remote?url=x&amp;size=256">Profile Name</header>',
   );
 });
 

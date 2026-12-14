@@ -18,7 +18,7 @@ import {
 import type { SearchBarCommands } from "react-native-screens";
 import { FlashList, type ListRenderItemInfo } from "@shopify/flash-list";
 import { useHeaderHeight } from "expo-router/react-navigation";
-import { useInfiniteQuery, type QueryKey } from "@tanstack/react-query";
+import { useInfiniteQuery, type InfiniteData, type QueryKey } from "@tanstack/react-query";
 import { Stack, useLocalSearchParams, useRouter } from "expo-router";
 import * as Haptics from "expo-haptics";
 import {
@@ -72,10 +72,15 @@ function useLibraryListQuery<T>({
     signal: AbortSignal;
   }) => Promise<Page<T>>;
 }) {
-  return useInfiniteQuery({
+  return useInfiniteQuery<Page<T>, Error, InfiniteData<Page<T>>, QueryKey, { offset: number; searchOffsets?: SearchOffsets }>({
     queryKey,
     enabled,
     staleTime: QUERY_STALE_TIME.libraryList,
+    // Refresh shallow lists normally. Replaying a deep cursor chain is
+    // reserved for explicit refresh and actual library changes.
+    refetchOnWindowFocus: (query) => (query.state.data?.pages.length ?? 0) <= 1,
+    refetchOnReconnect: (query) => (query.state.data?.pages.length ?? 0) <= 1,
+    refetchOnMount: (query) => query.state.isInvalidated || (query.state.data?.pages.length ?? 0) <= 1,
     queryFn: ({ pageParam, signal }) =>
       fetchPage({ q: "", limit: PAGE_SIZE, ...pageParam, signal }),
     initialPageParam: { offset: 0 } as { offset: number; searchOffsets?: SearchOffsets },

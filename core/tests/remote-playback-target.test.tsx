@@ -77,3 +77,16 @@ it("keeps the remote list identical when only this device's own entry changes", 
   rerender({ ...session, devices: [renamed, self] });
   expect(result.current.remoteDevices).toEqual([renamed]);
 });
+
+it("releases the remote target on explicit disable and does not reclaim it after reconnect", () => {
+  const { result, rerender } = renderHook((enabled: boolean) => useRemotePlaybackTarget(session, enabled), {
+    initialProps: true,
+  });
+  act(() => result.current.setTargetDeviceId(device.deviceId));
+  expect(result.current.targetDevice).toEqual(device);
+  rerender(false);
+  expect(result.current.targetDevice).toBeNull();
+  expect(result.current.remoteDevices).toEqual([]);
+  rerender(true);
+  expect(result.current.targetDevice).toBeNull();
+});

@@ -1,10 +1,11 @@
-import { useCallback, useMemo, useState } from "react";
-import { RefreshControl, ScrollView, View } from "react-native";
-import { useQuery } from "@tanstack/react-query";
-import { Stack, useRouter } from "expo-router";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Alert, RefreshControl, ScrollView, View } from "react-native";
+import { onlineManager, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Stack, useFocusEffect, useRouter } from "expo-router";
 import * as Haptics from "expo-haptics";
 import {
   api,
+  errorMessage,
   playsById,
   replayAlbumTarget,
   replayRequest,
@@ -16,6 +17,7 @@ import {
   type ReplayAlbum,
   type TrackListItem,
 } from "@music-library/core";
+import { usePlayFromList } from "@music-library/core/player/play-list";
 import { EmptyState } from "../../../components/empty-state";
 import {
   useBottomDockInset,
@@ -26,56 +28,23 @@ import { HorizontalShelf } from "../../../components/horizontal-shelf";
 import { Section } from "../../../components/section";
 import { RankedTrackRow } from "../../../components/library/ranked-track-row";
 import { ResumeCard } from "../../../components/library/resume-card";
-import { AlbumTile, TrackTile } from "../../../components/library/shelf-tiles";
+import { DeferredShelf, useShelfViewport } from "../../../components/library/deferred-shelf";
+import { AlbumTile, TrackTile, SHELF_TILE_SIZE } from "../../../components/library/shelf-tiles";
 import { WelcomeCard } from "../../../components/library/welcome-card";
-import { useFavoritesQuery } from "../../../context/favorites";
 import { MixShelf, useDiscovery } from "../../../components/library/discovery";
 import { useIsOffline } from "../../../lib/offline-mode";
 import { useRoom, usePlayTrack } from "../../../context/player";
+import { downloadStore } from "../../../lib/downloads";
+import { downloadedTracksSnapshot } from "../../../lib/downloads/downloaded-tracks";
+import { knownFavorites, type FavoriteSummary } from "../../../lib/favorite-data";
+import { rediscoverAlbums } from "../../../lib/home-rediscover";
+import { favoritesQueryOptions, useFavoriteShelf } from "../../../context/favorites";
 import { subscribeAppActive } from "../../../lib/app-resume";
 import { qk } from "../../../lib/query-keys";
 import { QUERY_STALE_TIME } from "../../../lib/query-policy";
-import { listPlaybackQueue, usePlayQueue } from "../../../lib/use-play-queue";
+import { listPlaybackQueue } from "../../../lib/use-play-queue";
 import { usePullToRefresh } from "../../../lib/use-pull-to-refresh";
 import { useTheme } from "../../../theme/theme";
-
-const REDISCOVER_COUNT = 10;
-
-// ── Small deterministic helpers ─────────────────────────────────────────────
-// The home page reshuffles once per day, not once per render, so it feels
-// curated rather than jittery. Everything seeds off the local date.
-
-function daySeed(): string {
-  const d = new Date();
-  return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`;
-}
-
-function hashString(seed: string): number {
-  let hash = 0;
-  for (let i = 0; i < seed.length; i++)
-    hash = (hash * 31 + seed.charCodeAt(i)) | 0;
-  return Math.abs(hash);
-}
-
-function mulberry32(seed: number): () => number {
-  let a = seed | 0;
-  return () => {
-    a = (a + 0x6d2b79f5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
-
-function seededShuffle<T>(items: readonly T[], seed: string): T[] {
-  const rand = mulberry32(hashString(seed));
-  const out = [...items];
-  for (let i = out.length - 1; i > 0; i--) {
-    const j = Math.floor(rand() * (i + 1));
-    [out[i], out[j]] = [out[j], out[i]];
-  }
-  return out;
-}
 
 function greetingForNow(): string {
   const h = new Date().getHours();
@@ -94,6 +63,8 @@ export default function HomeScreen() {
   const router = useRouter();
   const dockInset = useBottomDockInset();
   const dockScroll = useDockScrollHandler();
+  const { viewport, onScroll } = useShelfViewport(dockScroll.onScroll);
+  const client = useQueryClient();
   const { me } = useAuth();
   const userId = me?.id;
   const play = usePlayTrack();
@@ -103,7 +74,6 @@ export default function HomeScreen() {
   // Greeting is fixed for the lifetime of the screen so the large title
   // doesn't flip mid-session while the user is looking at it.
   const [greeting] = useState(greetingForNow);
-  const [seed] = useState(daySeed);
 
   const recentQuery = useQuery({
     queryKey: qk.recent(userId),
@@ -113,13 +83,21 @@ export default function HomeScreen() {
     enabled: !!userId,
   });
 
-  const favoritesQuery = useFavoritesQuery();
+  const favoritesQuery = useFavoriteShelf();
 
   // The Replay screen's "Last 30 days" entry: the same key, recomputed when
   // the local day changes, so a persisted answer for an older window isn't
   // shown as the current one. Each fetch still asks for the 30 days up to
   // that moment.
   const today = useLocalDay(subscribeAppActive);
+  const { refetch: refetchFavorites } = favoritesQuery;
+  const shelfDay = favoritesQuery.data?.seed;
+  useEffect(() => {
+    if (shelfDay && shelfDay !== today && userId) {
+      void refetchFavorites({ cancelRefetch: false });
+    }
+  }, [refetchFavorites, shelfDay, today, userId]);
+
   const replayLast30 = useMemo(
     () => ({ asOf: today, cacheKey: replayRequest(LAST_30_DAYS).cacheKey }),
     [today],
@@ -132,27 +110,9 @@ export default function HomeScreen() {
   });
 
   const rediscoverQuery = useQuery({
-    queryKey: qk.homeRediscover(seed),
+    queryKey: qk.homeRediscover(today),
     staleTime: QUERY_STALE_TIME.rediscover,
-    queryFn: async ({ signal }) => {
-      const probe = await api.listAlbumsPage({
-        q: "",
-        limit: 1,
-        offset: 0,
-        signal,
-      });
-      const total = probe.total;
-      if (total === 0) return { items: [], total: 0 };
-      const maxOffset = Math.max(0, total - REDISCOVER_COUNT);
-      const offset = maxOffset > 0 ? hashString(seed) % (maxOffset + 1) : 0;
-      const page = await api.listAlbumsPage({
-        q: "",
-        limit: REDISCOVER_COUNT,
-        offset,
-        signal,
-      });
-      return { items: page.items, total };
-    },
+    queryFn: ({ signal }) => rediscoverAlbums(client, today, signal),
   });
 
   // Recents come back one row per track, latest play first: the resume card
@@ -177,27 +137,49 @@ export default function HomeScreen() {
     [replay?.top_albums],
   );
 
-  const favorites = useMemo<TrackListItem[]>(
-    () => favoritesQuery.data ?? [],
-    [favoritesQuery.data],
-  );
   const favoritesShelf = useMemo(
-    () => seededShuffle(favorites, seed).slice(0, 12),
-    [favorites, seed],
+    () => favoritesQuery.data?.tracks ?? [],
+    [favoritesQuery.data?.tracks],
   );
 
-  const onRecentPress = usePlayQueue(recents);
-  const onTopTrackPress = usePlayQueue(topTracks);
-  const onFavoriteTilePress = usePlayQueue(favoritesShelf);
-
-  // Offline it starts from a downloaded favorite; a refused start (nothing
-  // downloaded) leaves shuffle mode and the queue playing now alone.
-  const onShuffleFavorites = useCallback(() => {
-    const queue = listPlaybackQueue(favorites);
-    if (queue.length === 0) return;
+  // Leave the full list cold until Shuffle. Ignore a delayed result if the
+  // listener has left Home, changed accounts or made another selection.
+  const shuffleRequest = useRef(0);
+  useFocusEffect(useCallback(() => {
+    if (!userId) return;
+    return () => { shuffleRequest.current++; };
+  }, [userId]));
+  const playSelection = useCallback((...args: Parameters<typeof play>) => {
+    shuffleRequest.current++;
+    return play(...args);
+  }, [play]);
+  const onRecentPress = usePlayFromList(playSelection, recents).playTrack;
+  const onTopTrackPress = usePlayFromList(playSelection, topTracks).playTrack;
+  const onFavoriteTilePress = usePlayFromList(playSelection, favoritesShelf).playTrack;
+  const onShuffleFavorites = useCallback(async () => {
+    if (!userId || !favoritesQuery.data) return;
+    const request = ++shuffleRequest.current;
     void Haptics.selectionAsync();
-    startShuffledListPlayback(play, queue);
-  }, [favorites, play]);
+    try {
+      let favorites: TrackListItem[];
+      if (onlineManager.isOnline()) {
+        favorites = await client.fetchQuery(favoritesQueryOptions(userId));
+      } else {
+        const cached = client.getQueryData<TrackListItem[]>(qk.favorites(userId));
+        const summary = client.getQueryData<FavoriteSummary>(qk.favoriteSummary(userId));
+        favorites = cached ?? (summary
+          ? knownFavorites(summary, downloadedTracksSnapshot(downloadStore).tracks)
+          : favoritesQuery.data.tracks);
+      }
+      if (request !== shuffleRequest.current) return;
+      const queue = listPlaybackQueue(favorites);
+      if (queue.length) startShuffledListPlayback(play, queue);
+    } catch (error) {
+      if (request === shuffleRequest.current) {
+        Alert.alert("Couldn't shuffle favorites", errorMessage(error, "Please try again."));
+      }
+    }
+  }, [client, favoritesQuery.data, play, userId]);
 
   const onAlbumPress = useCallback(
     (id: string) => {
@@ -246,7 +228,6 @@ export default function HomeScreen() {
   }, [router]);
 
   const { refetch: refetchRecent } = recentQuery;
-  const { refetch: refetchFavorites } = favoritesQuery;
   const { refetch: refetchReplay } = replayQuery;
   const { refetch: refetchRediscover } = rediscoverQuery;
   const refetchAll = useCallback(
@@ -275,13 +256,15 @@ export default function HomeScreen() {
     !favoritesQuery.isLoading &&
     recents.length === 0 &&
     !hasReplay &&
-    favorites.length === 0;
+    !favoritesQuery.data?.hasFavorites;
 
   return (
     <>
       <Stack.Screen options={{ title: greeting }} />
       <ScrollView
         {...dockScroll}
+        onScroll={onScroll}
+        onLayout={viewport.onLayout}
         style={{ flex: 1, backgroundColor: theme.color.bg }}
         contentInsetAdjustmentBehavior="automatic"
         scrollIndicatorInsets={{ bottom: dockInset }}
@@ -331,17 +314,23 @@ export default function HomeScreen() {
             )}
 
             {recentShelf.length > 0 && (
-              <Section
-                title="Recently played"
-                actionLabel={lastPlayed && !offline ? "Song radio" : undefined}
-                onAction={() => router.push({ pathname: "/(tabs)/radio/[id]", params: { id: lastPlayed.id } })}
-              >
-                <HorizontalShelf>
-                  {recentShelf.map((t) => (
-                    <TrackTile key={t.id} track={t} onPress={onRecentPress} />
-                  ))}
-                </HorizontalShelf>
-              </Section>
+              <DeferredShelf viewport={viewport}>
+                {(visible) => (
+                  <Section
+                    title="Recently played"
+                    actionLabel={lastPlayed && !offline ? "Song radio" : undefined}
+                    onAction={() => router.push({ pathname: "/(tabs)/radio/[id]", params: { id: lastPlayed.id } })}
+                  >
+                    <HorizontalShelf
+                      data={recentShelf}
+                      tileWidth={SHELF_TILE_SIZE}
+                      renderTile={(t) => (
+                        <TrackTile track={t} onPress={onRecentPress} showArtwork={visible} />
+                      )}
+                    />
+                  </Section>
+                )}
+              </DeferredShelf>
             )}
 
             {hasReplay && topTracks.length > 0 && (
@@ -369,58 +358,77 @@ export default function HomeScreen() {
             )}
 
             {hasReplay && topAlbums.length > 0 && (
-              <Section title="Your albums">
-                <HorizontalShelf>
-                  {topAlbums.map((a) => (
-                    <AlbumTile
-                      key={a.id}
-                      id={a.id}
-                      title={a.title}
-                      subtitle={a.artist}
-                      onPress={() => onReplayAlbumPress(a)}
+              <DeferredShelf viewport={viewport}>
+                {(visible) => (
+                  <Section title="Your albums">
+                    <HorizontalShelf
+                      data={topAlbums}
+                      tileWidth={SHELF_TILE_SIZE}
+                      renderTile={(a) => (
+                        <AlbumTile
+                          showArtwork={visible}
+                          id={a.id}
+                          title={a.title}
+                          subtitle={a.artist}
+                          onPress={() => onReplayAlbumPress(a)}
+                        />
+                      )}
                     />
-                  ))}
-                </HorizontalShelf>
-              </Section>
+                  </Section>
+                )}
+              </DeferredShelf>
             )}
 
             {favoritesShelf.length > 0 && (
-              <Section
-                eyebrow="From your favorites"
-                title="Loved by you"
-                actionLabel="Shuffle"
-                actionIcon="shuffle"
-                onAction={onShuffleFavorites}
-              >
-                <HorizontalShelf>
-                  {favoritesShelf.map((t) => (
-                    <TrackTile
-                      key={t.id}
-                      track={t}
-                      onPress={onFavoriteTilePress}
+              <DeferredShelf viewport={viewport}>
+                {(visible) => (
+                  <Section
+                    eyebrow="From your favorites"
+                    title="Loved by you"
+                    actionLabel="Shuffle"
+                    actionIcon="shuffle"
+                    onAction={onShuffleFavorites}
+                  >
+                    <HorizontalShelf
+                      data={favoritesShelf}
+                      tileWidth={SHELF_TILE_SIZE}
+                      renderTile={(t) => (
+                        <TrackTile
+                          showArtwork={visible}
+                          track={t}
+                          onPress={onFavoriteTilePress}
+                        />
+                      )}
                     />
-                  ))}
-                </HorizontalShelf>
-              </Section>
+                  </Section>
+                )}
+              </DeferredShelf>
             )}
 
             {(rediscoverQuery.data?.items.length ?? 0) > 0 && (
-              <Section
-                eyebrow="Changes daily"
-                title="Rediscover"
-              >
-                <HorizontalShelf>
-                  {rediscoverQuery.data!.items.map((a) => (
-                    <AlbumTile
-                      key={a.id}
-                      id={a.id}
-                      title={a.title}
-                      subtitle={a.artist_name ?? undefined}
-                      onPress={onAlbumPress}
+              <DeferredShelf viewport={viewport}>
+                {(visible) => (
+                  <Section
+                    eyebrow="Changes daily"
+                    title="Rediscover"
+                  >
+                    <HorizontalShelf
+                      data={rediscoverQuery.data!.items}
+                      tileWidth={SHELF_TILE_SIZE}
+                      renderTile={(a) => (
+                        <AlbumTile
+                          showArtwork={visible}
+                          id={a.id}
+                          hasCover={a.has_cover}
+                          title={a.title}
+                          subtitle={a.artist_name ?? undefined}
+                          onPress={onAlbumPress}
+                        />
+                      )}
                     />
-                  ))}
-                </HorizontalShelf>
-              </Section>
+                  </Section>
+                )}
+              </DeferredShelf>
             )}
 
             <Section title="Your library">

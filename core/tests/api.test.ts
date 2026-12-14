@@ -13,6 +13,7 @@ import {
   resolveCoverUrl,
   setBaseUrl,
   setFormFetch,
+  setOfflineCheck,
   setUnauthorizedHandler,
   trackSharePreviewVideoUrl,
 } from "../src/api";
@@ -439,6 +440,26 @@ describe("request deadlines", () => {
   it("returns the Replay image bytes", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response(new Uint8Array([1, 2, 3]), { headers: { "Content-Type": "image/png" } })));
     expect(new Uint8Array(await api.getReplayImage())).toEqual(new Uint8Array([1, 2, 3]));
+  });
+});
+
+describe("offline mode", () => {
+  afterEach(() => {
+    setOfflineCheck(null);
+    vi.unstubAllGlobals();
+  });
+
+  it("blocks direct library calls, preserves explicit account actions and checks again on reconnect", async () => {
+    const send = vi.fn(async () => new Response(null, { status: 204 }));
+    vi.stubGlobal("fetch", send);
+    let offline = true;
+    setOfflineCheck(() => offline);
+    await expect(api.favorite("a")).rejects.toMatchObject({ status: 0 });
+    expect(send).not.toHaveBeenCalled();
+    await api.logout();
+    offline = false;
+    await api.favorite("a");
+    expect(send).toHaveBeenCalledTimes(2);
   });
 });
 

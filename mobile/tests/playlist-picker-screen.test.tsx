@@ -77,6 +77,7 @@ vi.mock("expo-router", () => ({
 vi.mock("expo-glass-effect", () => ({ isLiquidGlassAvailable: () => false }));
 vi.mock("expo-haptics", () => ({ selectionAsync: vi.fn(async () => {}) }));
 vi.mock("expo-symbols", () => ({ SymbolView: () => null }));
+vi.mock("../lib/offline-mode", () => ({ useIsOffline: () => false }));
 vi.mock("expo-image", () => ({
   Image: ({ source }: { source: { uri: string } }) => <img src={source.uri} alt="" />,
 }));
@@ -261,7 +262,7 @@ describe("PlaylistPickerScreen", () => {
         created: false,
         trackArt: {
           uri: "/api/albums/a1/cover?size=128",
-          placeholder: "/api/albums/a1/cover?size=96",
+          placeholder: "/api/albums/a1/cover?size=128",
         },
         done: mock.add.mock.results[0].value,
       }),

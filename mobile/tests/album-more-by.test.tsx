@@ -15,7 +15,10 @@ vi.mock("expo-symbols", () => ({ SymbolView: ({ name }: { name: string }) => <i>
 vi.mock("expo-haptics", () => ({ selectionAsync: vi.fn() }));
 vi.mock("../components/cover-art", () => ({ CoverArt: () => null }));
 vi.mock("../components/horizontal-shelf", () => ({
-  HorizontalShelf: ({ children }: { children?: ReactNode }) => <ul>{children}</ul>,
+  HorizontalShelf: ({ data, renderTile }: {
+    data: ArtistRelease[];
+    renderTile: (release: ArtistRelease) => ReactNode;
+  }) => <ul>{data.map(renderTile)}</ul>,
 }));
 vi.mock("../components/shelf-tile", () => ({
   ShelfTile: ({ title, subtitle }: { title: string; subtitle?: string }) => (

@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import Animated, { useReducedMotion } from "react-native-reanimated";
-import { Image } from "expo-image";
+import { CachedArtwork as Image } from "../cached-artwork";
 import { SymbolView } from "expo-symbols";
 import * as Haptics from "expo-haptics";
 import { SETTINGS_INSET, SettingsCard, SettingsTileHeader } from "./settings-card";

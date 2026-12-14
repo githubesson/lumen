@@ -61,6 +61,14 @@ class ArtistTests(unittest.IsolatedAsyncioTestCase):
             transport=httpx.ASGITransport(app=extension.app), base_url="http://test"
         )
 
+    async def test_release_picker_skips_profile_and_top_tracks(self):
+        response = await self.client.get("/lumen/artist?id=123&releases=1")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(response.json()["tracks"], [])
+        self.assertIsNone(response.json()["artist"])
+        self.assertEqual(len(response.json()["albums"]["items"]), 2)
+
     async def asyncTearDown(self):
         await self.client.aclose()
 

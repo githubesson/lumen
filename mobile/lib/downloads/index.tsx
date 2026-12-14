@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from "react";
 import { AppState, Platform } from "react-native";
+import { useQueryClient } from "@tanstack/react-query";
 import Constants from "expo-constants";
 import * as Updates from "expo-updates";
 import type { TrackListItem } from "@music-library/core";
@@ -24,15 +25,11 @@ export { autoDownloadStore, useAutoDownload } from "./auto-download";
  * return to foreground, and whenever connectivity comes back.
  */
 export function DownloadsProvider({ children, accountId }: { children: ReactNode; accountId: string | null }) {
+  const queryClient = useQueryClient();
   const [readyAccount, setReadyAccount] = useState<string | null | undefined>(undefined);
   useEffect(() => {
-    const downloads = setDownloadAccount(accountId);
-    const autoDownloads = setAutoDownloadAccount(downloads);
-    // Children must not render until the module-level stores point at this
-    // account, and that switch happens here, so readiness can only be
-    // recorded after it.
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    setReadyAccount(accountId);
+    const downloads = setDownloadAccount(accountId, offlineStore.playbackSyncSuspended);
+    const autoDownloads = setAutoDownloadAccount(downloads, queryClient);
     // The log deliberately depends on nothing but the filesystem, so the app
     // hands it the ambient context here. `appState` is what identifies a
     // failure that happened during an unattended background sync.
@@ -43,7 +40,19 @@ export function DownloadsProvider({ children, accountId }: { children: ReactNode
       }),
       describeBuild,
     });
-    void downloads.hydrate();
+    // The player resolves URIs synchronously. An offline cold start has no
+    // network fallback, so wait for the local inventory before mounting it.
+    let disposed = false;
+    const hydrating = downloads.hydrate();
+    if (accountId && offlineStore.isOffline()) {
+      void hydrating.then(() => {
+        if (!disposed) setReadyAccount(accountId);
+      });
+    } else {
+      // The module-level account must be switched before mounting children.
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setReadyAccount(accountId);
+    }
     if (accountId) void autoDownloads.syncAll();
 
     // Only a return from the background counts as coming back to the app.
@@ -55,26 +64,32 @@ export function DownloadsProvider({ children, accountId }: { children: ReactNode
       if (state === "background") backgrounded = true;
       if (state !== "active" || !backgrounded) return;
       backgrounded = false;
-      if (accountId) void autoDownloads.syncAll();
+      if (accountId) {
+        void downloads.resumePending();
+        void autoDownloads.syncAll();
+      }
     });
 
-    // The offline store already owns the NetInfo subscription and the user's
-    // forced-offline switch; fire only on transitions back to online so we
-    // don't retry against a connection we know is down.
-    let wasOffline = offlineStore.isOffline();
+    // Reconnect only after the offline account has revalidated its session.
+    // Until then its cached user and the cookie jar can disagree.
+    let wasSuspended = offlineStore.playbackSyncSuspended();
     const unsubscribeOffline = offlineStore.subscribe(() => {
-      const offline = offlineStore.isOffline();
-      if (wasOffline && !offline && accountId) void autoDownloads.syncAll();
-      wasOffline = offline;
+      const suspended = offlineStore.playbackSyncSuspended();
+      if (wasSuspended && !suspended && accountId) {
+        void downloads.resumePending();
+        void autoDownloads.syncAll();
+      }
+      wasSuspended = suspended;
     });
 
     return () => {
+      disposed = true;
       downloads.retire();
       autoDownloads.retire();
       appStateSub.remove();
       unsubscribeOffline();
     };
-  }, [accountId]);
+  }, [accountId, queryClient]);
   return readyAccount === accountId ? <>{children}</> : null;
 }
 
@@ -92,54 +107,8 @@ function describeBuild(): string {
   return `${version} · ${Platform.OS} ${Platform.Version} · update ${update}${channel}`;
 }
 
-export type PlaylistDownloadStatus =
-  | "idle"
-  | "downloading"
-  | "downloaded"
-  | "partial";
-
-export interface PlaylistDownloadState {
-  status: PlaylistDownloadStatus;
-  total: number;
-  downloaded: number;
-  active: number;
-  ready: boolean;
-}
-
-/**
- * Reactive offline state for a set of tracks (a playlist). Re-renders on any
- * store mutation and reports how many of the tracks are already stored, so the
- * download control can show progress and a downloaded/partial state.
- */
-export function usePlaylistDownload(
-  tracks: TrackListItem[],
-): PlaylistDownloadState {
-  const version = useSyncExternalStore(
-    downloadStore.subscribe,
-    downloadStore.getVersion,
-    downloadStore.getVersion,
-  );
-  return useMemo(() => {
-    let downloaded = 0;
-    let active = 0;
-    for (const track of tracks) {
-      if (downloadStore.isDownloaded(track.id)) downloaded += 1;
-      else if (downloadStore.isActive(track.id)) active += 1;
-    }
-    const total = tracks.length;
-    const status: PlaylistDownloadStatus =
-      active > 0
-        ? "downloading"
-        : total > 0 && downloaded === total
-          ? "downloaded"
-          : downloaded > 0
-            ? "partial"
-            : "idle";
-    return { status, total, downloaded, active, ready: downloadStore.ready };
-    // `version` is the external-store snapshot: recompute on every mutation.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tracks, version]);
-}
+export { usePlaylistDownload } from "./playlist-progress";
+export type { PlaylistDownloadState, PlaylistDownloadStatus } from "./playlist-progress";
 
 /** Whether a playlist currently owns at least one downloaded track. */
 export function usePlaylistDownloaded(playlistId: string): boolean {
@@ -155,16 +124,16 @@ export function usePlaylistDownloaded(playlistId: string): boolean {
  * Fallback data source for the playlist screen when the query cache has
  * nothing to show — only stored tracks with snapshots appear.
  */
-export function useDownloadedPlaylistTracks(playlistId: string): TrackListItem[] {
-  const version = useSyncExternalStore(
-    downloadStore.subscribe,
-    downloadStore.getVersion,
-    downloadStore.getVersion,
-  );
+const skipSubscription = () => () => {};
+const unchanged = () => 0;
+
+export function useDownloadedPlaylistTracks(playlistId: string, enabled = true): TrackListItem[] {
+  const store = downloadStore;
+  const snapshot = enabled ? store.getVersion : unchanged;
+  const version = useSyncExternalStore(enabled ? store.subscribe : skipSubscription, snapshot, snapshot);
   return useMemo(
-    () => downloadStore.tracksForOwner(playlistOwner(playlistId)),
-    // `version` is the external-store snapshot: recompute on every mutation.
+    () => enabled ? store.tracksForOwner(playlistOwner(playlistId)) : [],
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [playlistId, version],
+    [store, enabled, playlistId, version],
   );
 }

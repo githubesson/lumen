@@ -113,7 +113,7 @@ it("publishes live audio time while the source UI clock is frozen, including rec
   act(() => vi.advanceTimersByTime(1000));
   const reconnected = Socket.instances[1];
   act(() => reconnected.open());
-  expect(reconnected.sent.at(-1)).toMatchObject({ activity: { position_sec: 65 } });
+  expect(reconnected.sent.at(-1)).toMatchObject({ activity: { position_sec: 65 }, queue: socket.queue() });
 });
 
 it("publishes a completed seek before the UI has committed its new time", async () => {
@@ -135,6 +135,7 @@ it("samples each heartbeat independently of paused rendering", async () => {
     clock.currentTime = seconds;
     act(() => vi.advanceTimersByTime(10_000));
     expect(socket.sent.at(-1)).toMatchObject({ activity: { position_sec: seconds } });
+    expect(socket.sent.at(-1)).not.toHaveProperty("queue");
   }
 });
 
@@ -339,4 +340,67 @@ it("does not send an oversized frame even when the activity envelope itself is t
   rerender({ ...state, queue: largeTracks, current: largeTracks[70] });
   expect(socket.sent).toEqual([]);
   expect(api.upsertPlaybackActivity).toHaveBeenLastCalledWith(expect.objectContaining({ track_id: "t70" }));
+});
+
+it("sends a queue for mode changes but omits it on pause, seek and paused heartbeat", async () => {
+  vi.useFakeTimers();
+  const { adapter, emit } = liveClock();
+  const { socket, rerender } = await setup(adapter);
+  const original = socket.queue();
+  rerender({ ...state, isPlaying: false });
+  expect(socket.sent.at(-1)).not.toHaveProperty("queue");
+  act(() => emit("seeked"));
+  expect(socket.sent.at(-1)).not.toHaveProperty("queue");
+  act(() => vi.advanceTimersByTime(30_000));
+  expect(socket.sent.at(-1)).not.toHaveProperty("queue");
+  rerender({ ...state, isPlaying: false, repeat: "all" });
+  expect(socket.queue()).toMatchObject({ revision: original.revision, repeat: "all" });
+});
+
+it("uses the live offline flag for queued work and avoids REST or socket teardown writes", async () => {
+  vi.stubGlobal("WebSocket", Socket);
+  setBaseUrl("https://lumen.test");
+  const save = vi.spyOn(api, "upsertPlaybackActivity").mockResolvedValue(undefined as never);
+  const clear = vi.spyOn(api, "clearPlaybackActivity").mockResolvedValue(undefined as never);
+  const { adapter, emit } = liveClock();
+  let offline = false;
+  const isOffline = () => offline;
+  const { rerender } = renderHook(() => usePlaybackActivityPublisher({
+    state, time, storage, deviceName: "Test", adapter, enabled: !offline, isOffline,
+  }));
+  await act(async () => {});
+  const socket = Socket.instances[0];
+  act(() => socket.open());
+  save.mockClear();
+  socket.sent = [];
+  offline = true;
+  act(() => emit("seeked"));
+  rerender();
+  expect(socket.readyState).toBe(3);
+  expect(socket.sent).toEqual([]);
+  expect(save).not.toHaveBeenCalled();
+  expect(clear).not.toHaveBeenCalled();
+});
+
+it("retains remote queue and track references across position updates and replaces changed metadata", async () => {
+  const { result, socket } = await setup();
+  const queue = socket.queue();
+  const send = (position: number, snapshot = queue) => act(() => socket.receive({
+    type: "devices.snapshot",
+    devices: [{
+      device_id: "desktop", device_name: "Desktop", online: true, control_enabled: true,
+      capabilities: ["queue"], queue: snapshot, activity: { position_sec: position, is_playing: true },
+    }],
+  }));
+  send(1);
+  const first = result.current.devices[0].queue!;
+  send(11);
+  expect(result.current.devices[0].queue).toBe(first);
+  send(12, { ...queue, index: 25 });
+  expect(result.current.devices[0].queue?.tracks).toBe(first.tracks);
+  send(13, { ...queue, tracks: queue.tracks.map((t, i) => i === 3 ? { ...t, title: "Edited" } : t) });
+  expect(result.current.devices[0].queue?.tracks[3].title).toBe("Edited");
+  expect(result.current.devices[0].queue?.tracks[24]).toBe(first.tracks[24]);
+  send(14, { ...queue, offset: queue.offset + 1, tracks: queue.tracks.slice(1) });
+  expect(result.current.devices[0].queue?.tracks[23]).toBe(first.tracks[24]);
 });

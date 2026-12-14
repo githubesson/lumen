@@ -51,6 +51,7 @@ const mock = vi.hoisted(() => ({
   header: {} as { coverUri?: string | null },
   scrim: {} as { hasCover?: boolean },
 }));
+vi.mock("../lib/use-screen-poll", () => ({ useScreenPoll: () => (base: number | false) => base }));
 vi.mock("react-native", () => ({
   View: ({
     children,
@@ -78,6 +79,7 @@ vi.mock("@tanstack/react-query", () => ({
   keepPreviousData: mock.keepPreviousData,
   useQueryClient: () => ({
     setQueryData: vi.fn(),
+    getQueryData: () => undefined,
     getQueryState: (queryKey: unknown[]) => mock.albumStates[queryKey[3] as string],
     removeQueries: (filters: unknown) => mock.cache.push(["remove", filters]),
   }),

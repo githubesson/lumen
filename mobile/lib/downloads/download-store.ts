@@ -1,4 +1,6 @@
-import AsyncStorage from "@react-native-async-storage/async-storage";
+import { readDirectoryAsync } from "expo-file-system/legacy";
+import { DownloadIndex, yieldToUI } from "./download-index";
+import { DownloadCatalog } from "./download-catalog";
 import { Directory, File, Paths } from "expo-file-system";
 import {
   completeHandler,
@@ -37,8 +39,8 @@ import { downloadLiveActivity } from "./live-activity";
  *
  * A single module-level instance backs both the reactive UI (via
  * `useSyncExternalStore`) and the player's synchronous URI resolver, so the
- * in-memory record map is the source of truth and AsyncStorage is just its
- * durable mirror.
+ * in-memory record map is the source of truth. A per-account journal mirrors
+ * changed records and pending transfers to disk.
  */
 
 const STORAGE_KEY = "offline-downloads.v2";
@@ -49,9 +51,10 @@ const COVER_DIR = "covers";
 /** Pixel size fetched for offline covers — large enough for the now-playing
  *  hero, downscaled by expo-image for rows. */
 const COVER_SIZE = 640;
-const COVER_EXTENSIONS = ["jpg", "png", "webp", "gif", "heic", "avif"];
 /** Artwork is optional; give up on it rather than delay recording the audio. */
 const COVER_FETCH_TIMEOUT_MS = 20_000;
+const COVER_CONCURRENCY = 3;
+const ENQUEUE_BATCH = 16;
 
 /** An owner that keeps a downloaded track alive; a track is deleted only when
  *  its last owner is removed. Playlists own their tracks as `playlist:<id>`. */
@@ -83,18 +86,28 @@ export interface DownloadRecord {
 
 type Listener = () => void;
 
-interface PersistShape {
-  records?: DownloadRecord[];
-  pendingOwners?: [string, DownloadOwner[]][];
+type Task = ReturnType<typeof createDownloadTask>;
+type ChangeListener = (ids: ReadonlySet<string> | null) => void;
+
+interface CoverRequest {
+  track: TrackListItem;
+  targets: Set<DownloadRecord>;
+  abort: AbortController;
 }
 
 export class DownloadStore {
   private enabled: boolean;
   readonly accountKey: string;
   private readonly directoryName: string;
-  private tasks = new Set<ReturnType<typeof createDownloadTask>>();
+  private tasks = new Map<string, Task>();
+  private queued = new Map<string, TrackListItem>();
+  private index = new DownloadIndex();
+  readonly catalog = new DownloadCatalog();
 
-  constructor(accountId: string | null) {
+  constructor(
+    readonly accountId: string | null,
+    private isOffline: () => boolean = () => false,
+  ) {
     this.enabled = accountId !== null;
     this.accountKey = JSON.stringify([getBaseUrl(), accountId]);
     this.directoryName = `${DIR_NAME}/${scopePathSegment(getBaseUrl()) || "local"}/${scopePathSegment(accountId ?? "guest")}`;
@@ -102,25 +115,46 @@ export class DownloadStore {
 
   retire(): void {
     this.enabled = false;
-    for (const task of this.tasks) void task.stop().catch(() => {});
+    for (const task of this.tasks.values()) void task.stop().catch(() => {});
     this.tasks.clear();
     this.records.clear();
+    this.catalog.restore([]);
+    this.ownerCounts.clear();
+    this.queued.clear();
+    this.audioURIs.clear();
+    this.coverURIs.clear();
+    this.coverNames.clear();
+    this.coverAlbums.clear();
+    for (const { abort } of this.coverRequests.values()) abort.abort();
+    this.coverQueue.clear();
+    this.missingCovers.clear();
     this.coverReferences.clear();
     this.coverRequests.clear();
     this.active.clear();
     this.pendingOwners.clear();
     downloadLiveActivity.cancel();
-    this.emit();
+    this.emit(true);
   }
 
   private get storageKey(): string { return `${STORAGE_KEY}:${this.accountKey}`; }
 
   private records = new Map<string, DownloadRecord>();
-  /** References include finalizations awaiting artwork, so shared files stay live. */
-  private coverReferences = new Map<string, number>();
-  private coverRequests = new Map<string, Promise<string | undefined>>();
+  /** Reference counts include every stored record sharing an album cover. */
+  private coverReferences = new Map<string, Set<DownloadRecord>>();
+  private coverRequests = new Map<string, CoverRequest>();
+  private coverQueue = new Set<CoverRequest>();
+  private missingCovers = new Set<DownloadRecord>();
+  private fetchingCovers = 0;
+  private coverNames = new Map<string, string>();
+  readonly coverAlbums = new Map<string, string>();
+  private audioURIs = new Map<string, string>();
+  private coverURIs = new Map<string, string>();
+  private directory?: Directory;
+  private covers?: Directory;
   private persistPending = false;
-  private persisting: Promise<void> | null = null;
+  private uncommitted = new Set<string>();
+  private awaitingAck = new Set<string>();
+  private persisting: Promise<boolean> | null = null;
   /** Track ids with an in-flight download. */
   private active = new Set<string>();
   /** Owners requested for a track while its download is in flight. */
@@ -136,7 +170,9 @@ export class DownloadStore {
   private indexUnreadable = false;
   /** Bumped on every mutation; used as the external-store snapshot. */
   private version = 0;
-  private ownerIndex: { version: number; owners: Set<DownloadOwner> } | null = null;
+  private ownerCounts = new Map<DownloadOwner, number>();
+  private changes = new Set<string>();
+  private changeListeners = new Set<ChangeListener>();
 
   // ── subscription (useSyncExternalStore) ───────────────────────────────────
   subscribe = (listener: Listener): (() => void) => {
@@ -148,8 +184,21 @@ export class DownloadStore {
 
   getVersion = (): number => this.version;
 
-  private emit(): void {
+  subscribeChanges = (listener: ChangeListener) => {
+    this.changeListeners.add(listener);
+    return () => { this.changeListeners.delete(listener); };
+  };
+
+  private mark(trackId: string) {
+    this.index.mark(trackId);
+    this.changes.add(trackId);
+  }
+
+  private emit(reset = false): void {
     this.version += 1;
+    const ids = this.changes;
+    this.changes = new Set();
+    for (const listener of this.changeListeners) listener(reset ? null : ids);
     for (const listener of this.listeners) listener();
   }
 
@@ -159,7 +208,7 @@ export class DownloadStore {
 
   // ── paths ─────────────────────────────────────────────────────────────────
   private get dir(): Directory {
-    return new Directory(Paths.document, this.directoryName);
+    return this.directory ??= new Directory(Paths.document, this.directoryName);
   }
 
   private fileFor(filename: string): File {
@@ -173,7 +222,7 @@ export class DownloadStore {
   }
 
   private get coverDir(): Directory {
-    return new Directory(this.dir, COVER_DIR);
+    return this.covers ??= new Directory(this.dir, COVER_DIR);
   }
 
   private coverFileFor(filename: string): File {
@@ -188,11 +237,18 @@ export class DownloadStore {
   }
 
   // ── synchronous reads (safe for the player resolver) ──────────────────────
+  trackFor = (trackId: string): TrackListItem | undefined => this.records.get(trackId)?.track;
+
   /** Absolute `file://` URI for offline playback, or undefined if not stored. */
   uriFor = (trackId: string): string | undefined => {
     const record = this.records.get(trackId);
     if (!record) return undefined;
-    return this.fileFor(record.filename).uri;
+    let uri = this.audioURIs.get(record.filename);
+    if (!uri) {
+      uri = this.fileFor(record.filename).uri;
+      this.audioURIs.set(record.filename, uri);
+    }
+    return uri;
   };
 
   /** Absolute `file://` URI for a stored offline cover, or undefined. */
@@ -200,8 +256,31 @@ export class DownloadStore {
     if (!trackId) return undefined;
     const record = this.records.get(trackId);
     if (!record?.coverFilename) return undefined;
-    return this.coverFileFor(record.coverFilename).uri;
+    return this.coverURI(record.coverFilename);
   };
+
+  albumCoverUriFor = (albumId: string | undefined): string | undefined => {
+    if (!albumId) return undefined;
+    const name = this.coverNames.get(`cover_${sanitizeId(albumId)}`);
+    return name ? this.coverURI(name) : undefined;
+  };
+
+  /** Resolve a stored sibling immediately when a newer song has no artwork. */
+  albumCoverRecord(albumId: string): DownloadRecord | undefined {
+    const name = this.coverNames.get(`cover_${sanitizeId(albumId)}`);
+    return name ? this.coverReferences.get(name)?.values().next().value : undefined;
+  }
+
+  get storedCoverCount() { return this.coverReferences.size; }
+
+  private coverURI(name: string) {
+    let uri = this.coverURIs.get(name);
+    if (!uri) {
+      uri = this.coverFileFor(name).uri;
+      this.coverURIs.set(name, uri);
+    }
+    return uri;
+  }
 
   isDownloaded(trackId: string): boolean {
     return this.records.has(trackId);
@@ -209,17 +288,13 @@ export class DownloadStore {
 
   /** Whether any downloaded track is owned by `owner` (e.g. a playlist). */
   hasOwner(owner: DownloadOwner): boolean {
-    // Every mounted playlist row calls this on every store change, so the
-    // owner set is built once per version instead of scanned per call. Like
-    // every other read here it reflects the store as of its last emit.
-    if (this.ownerIndex?.version !== this.version) {
-      const owners = new Set<DownloadOwner>();
-      for (const record of this.records.values()) {
-        for (const recordOwner of record.owners) owners.add(recordOwner);
-      }
-      this.ownerIndex = { version: this.version, owners };
-    }
-    return this.ownerIndex.owners.has(owner);
+    return this.ownerCounts.has(owner);
+  }
+
+  private countOwner(owner: DownloadOwner, delta: number) {
+    const next = (this.ownerCounts.get(owner) ?? 0) + delta;
+    if (next > 0) this.ownerCounts.set(owner, next);
+    else this.ownerCounts.delete(owner);
   }
 
   /** Snapshots of `owner`'s downloaded tracks, in stored order. Only records
@@ -261,56 +336,46 @@ export class DownloadStore {
       // A read failure (unlike unparseable JSON, which is unrecoverable
       // anyway) may be transient, so the stored index must survive it.
       this.indexUnreadable = true;
-      const raw = await AsyncStorage.getItem(this.storageKey);
+      const restored = await this.index.load(this.dir, this.storageKey);
       if (!this.enabled) return;
-      let parsed: PersistShape | null = null;
-      try {
-        parsed = raw ? (JSON.parse(raw) as PersistShape) : null;
-      } catch (error) {
-        diagnosticsLog.append({
-          scope: "store",
-          level: "error",
-          event: "index-corrupt",
-          message: `Discarding an unparseable download index: ${describeError(error)}`,
-        });
+      const restoredOwners = restored.pending;
+      let mutated = !!restored.needsCheckpoint;
+      const [audioFiles, coverFiles] = restored.records.size ? await Promise.all([
+        this.filesIn(this.dir),
+        this.filesIn(this.coverDir),
+      ]) : [new Set<string>(), new Set<string>()];
+      if (!this.enabled) return;
+      let processed = 0;
+      for (const record of restored.records.values()) {
+        if (++processed % 256 === 0) {
+          await yieldToUI();
+          if (!this.enabled) return;
+        }
+        if (!record?.trackId || !audioFiles.has(record.filename)) {
+          if (record?.trackId) this.mark(record.trackId);
+          mutated = true;
+          continue;
+        }
+        if (record.coverFilename && !coverFiles.has(record.coverFilename)) {
+          record.coverFilename = undefined;
+          this.mark(record.trackId);
+          mutated = true;
+        }
+        if (record.track?.id !== record.trackId) record.track = undefined;
+        record.size ||= this.fileFor(record.filename).size || 0;
+        record.downloadedAt ||= Date.now();
+        if (!Array.isArray(record.owners) || !record.owners.length) record.owners = ["track"];
+        for (const owner of record.owners) this.countOwner(owner, 1);
+        if (record.coverFilename) this.retainCover(record.coverFilename, record);
+        else if (record.track && record.track.has_cover !== false) this.missingCovers.add(record);
+        this.records.set(record.trackId, record);
       }
-      const restoredOwners = new Map(parsed?.pendingOwners ?? []);
-      const dir = this.dir;
-      let mutated = false;
-      for (const record of parsed?.records ?? []) {
-        if (!record?.trackId || !record?.filename) {
-          mutated = true;
-          continue;
-        }
-        // A record is only valid if its file still exists — the OS can offload
-        // the document dir and app updates can invalidate stale entries.
-        const file = new File(dir, record.filename);
-        if (!file.exists) {
-          mutated = true;
-          continue;
-        }
-        let coverFilename = record.coverFilename;
-        if (
-          coverFilename &&
-          !new File(new Directory(dir, COVER_DIR), coverFilename).exists
-        ) {
-          coverFilename = undefined;
-          mutated = true;
-        }
-        if (coverFilename) this.retainCover(coverFilename.slice(0, coverFilename.lastIndexOf(".")));
-        this.records.set(record.trackId, {
-          trackId: record.trackId,
-          filename: record.filename,
-          size: record.size || file.size || 0,
-          downloadedAt: record.downloadedAt || Date.now(),
-          owners:
-            Array.isArray(record.owners) && record.owners.length
-              ? record.owners
-              : ["track"],
-          coverFilename,
-          track:
-            record.track?.id === record.trackId ? record.track : undefined,
-        });
+      this.catalog.restore(this.records.values());
+      for (const [id, track] of restored.queued) {
+        const owners = restoredOwners.get(id);
+        if (!owners?.length || this.records.has(id)) continue;
+        this.queued.set(id, track);
+        this.pendingOwners.set(id, new Set(owners));
       }
 
       this.indexUnreadable = false;
@@ -337,29 +402,20 @@ export class DownloadStore {
             void completeHandler(task.id);
             continue;
           }
-          this.tasks.add(task);
+          const owners = restoredOwners.get(trackId) ?? (meta.owners?.length ? meta.owners : ["track"]);
+          if (!owners.length) {
+            void task.stop().catch(() => {});
+            void completeHandler(task.id);
+            continue;
+          }
           this.active.add(trackId);
-          this.pendingOwners.set(trackId, new Set(restoredOwners.get(trackId) ?? (meta.owners?.length ? meta.owners : ["track"])));
-          task
-            .done(() => {
-              this.tasks.delete(task);
-              // No content type on restored tasks — finalize's magic-byte
-              // sniffing decides the extension.
-              void this.finalize(trackId, undefined, meta).finally(() =>
-                completeHandler(task.id),
-              );
-            })
-            .error(({ error, errorCode }) => {
-              this.tasks.delete(task);
-              this.fail(trackId, error || "Download failed", {
-                event: "task-error-restored",
-                errorCode,
-                title: trackLabel(meta.track),
-                source: meta.track?.source,
-              });
-              void completeHandler(task.id);
-            });
+          this.pendingOwners.set(trackId, new Set(owners));
+          this.queued.set(trackId, meta.track);
+          this.observe(task, meta.track, meta);
         }
+        // Only advertise restored work as active once we can safely submit
+        // missing tasks. A failed native lookup must leave manual retry usable.
+        for (const id of this.queued.keys()) this.active.add(id);
       } catch (error) {
         // Best effort — an unfinished task is simply re-downloaded later.
         diagnosticsLog.append({
@@ -383,63 +439,47 @@ export class DownloadStore {
     } finally {
       this.hydrated = true;
       this.hydrating = null;
-      this.emit();
+      if (!this.indexUnreadable) void this.resumePending();
+      this.catalog.changed();
+      this.emit(true);
     }
   }
 
-  // Coalesce mutations in the same turn and serialize writes. Callers awaiting
-  // persistence (especially native completion callbacks) wait for the latest
-  // snapshot too; no timer can defer a background completion past suspension.
-  private persist(): Promise<void> {
-    if (!this.enabled) return Promise.resolve();
+  private async filesIn(dir: Directory) {
+    if (!dir.exists) return new Set<string>();
+    return new Set(await readDirectoryAsync(dir.uri));
+  }
+
+  // Coalesce same-turn changes and serialize writes. Each caller waits through
+  // the latest committed change before releasing a native completion.
+  private persist(): Promise<boolean> {
+    if (!this.enabled || this.indexUnreadable) return Promise.resolve(false);
     this.persistPending = true;
     if (!this.persisting) {
       this.persisting = Promise.resolve().then(async () => {
         try {
           while (this.enabled && this.persistPending) {
             this.persistPending = false;
-            await this.writeSnapshot();
+            await this.index.save(this.dir, this.records, this.pendingOwners, this.queued, () => this.enabled);
           }
+          if (this.enabled) {
+            this.uncommitted.clear();
+            for (const id of this.awaitingAck) void completeHandler(id);
+            this.awaitingAck.clear();
+          }
+          return this.enabled;
+        } catch (error) {
+          diagnosticsLog.append({
+            scope: "store", level: "warn", event: "persist-failed",
+            message: `Could not persist the download index: ${describeError(error)}`,
+          });
+          return false;
         } finally {
           this.persisting = null;
         }
       });
     }
     return this.persisting;
-  }
-
-  private async writeSnapshot(): Promise<void> {
-    if (!this.enabled) return;
-    if (this.indexUnreadable) {
-      diagnosticsLog.append({
-        scope: "store",
-        level: "warn",
-        event: "persist-skipped",
-        message: "Not saving the download index: it could not be read at launch.",
-      });
-      return;
-    }
-    try {
-      const records = [...this.records.values()];
-      const pendingOwners: [string, DownloadOwner[]][] = [];
-      for (const [id, owners] of this.pendingOwners) {
-        if (!this.records.has(id)) pendingOwners.push([id, [...owners]]);
-      }
-      await AsyncStorage.setItem(
-        this.storageKey,
-        JSON.stringify({ records, pendingOwners } satisfies PersistShape),
-      );
-    } catch (error) {
-      // Non-fatal for this session, but it means downloads won't survive a
-      // restart — worth a line, since the symptom (re-downloading everything
-      // on launch) looks nothing like the cause.
-      diagnosticsLog.append({
-        scope: "store",
-        level: "warn",
-        event: "persist-failed",
-        message: `Could not persist the download index: ${describeError(error)}`,
-      });
-    }
   }
 
   // ── mutations ───────────────────────────────────────────────────────────
@@ -469,13 +509,17 @@ export class DownloadStore {
     }
 
     this.active.add(track.id);
+    this.queued.set(track.id, track);
     this.queueOwner(track.id, owner);
     this.emit();
 
     try {
       await this.persist();
       if (!this.enabled) return;
-      await this.startTask(track, await this.authHeaders());
+      const headers = await this.authHeaders();
+      if (!this.enabled || this.isOffline()) return;
+      this.ensureDir();
+      this.startTask(track, headers);
     } catch (error) {
       this.fail(track.id, describeError(error, "Download failed"), {
         event: "enqueue-failed",
@@ -487,11 +531,6 @@ export class DownloadStore {
     }
   }
 
-  /**
-   * Hand a track download to the OS as a native background task (survives
-   * app suspension and screen lock). Resolves on ENQUEUE; completion runs
-   * through `finalize`, failure through `fail`, whenever JS resumes.
-   */
   /** Session cookie for the stream endpoint; warns once per call if missing. */
   private async authHeaders(): Promise<Record<string, string>> {
     const headers = await sessionCookieHeader();
@@ -509,19 +548,22 @@ export class DownloadStore {
     return headers;
   }
 
-  private async startTask(
+  private startTask(
     track: TrackListItem,
     headers: Record<string, string>,
-  ): Promise<void> {
+    files?: Set<string>,
+  ): void {
     // Callers await the cookie read first, and the store may have been retired
     // meanwhile. Check before touching the filesystem: a retired store must
     // not delete a .part file that a newer store for the same account owns.
-    if (!this.enabled) return;
-    this.ensureDir();
+    if (!this.enabled || this.isOffline() || this.tasks.has(track.id) ||
+        this.queued.get(track.id) !== track || !this.pendingOwners.get(track.id)?.size) return;
     const partName = `${sanitizeId(track.id)}.part`;
     try {
-      const stale = new File(this.dir, partName);
-      if (stale.exists) stale.delete();
+      if (!files || files.delete(partName)) {
+        const stale = this.fileFor(partName);
+        if (files || stale.exists) stale.delete();
+      }
     } catch {
       // A stale temp file only risks a failed rename; finalize re-checks.
     }
@@ -534,8 +576,6 @@ export class DownloadStore {
       // can render the track, and reads cover fields from it.
       track,
     };
-    let contentType: string | undefined;
-    let expectedBytes: number | undefined;
     const url = downloadStreamUrl(track.id);
     const taskId = `${this.accountKey}:${track.id}`;
     const task = createDownloadTask({
@@ -547,7 +587,34 @@ export class DownloadStore {
       destination: `${directories.documents}/${this.directoryName}/${partName}`,
       headers,
       metadata: meta,
-    })
+    });
+    this.observe(task, track, meta, url);
+    task.start();
+  }
+
+  private observe(task: Task, track: TrackListItem, meta: TaskMeta, url?: string) {
+    this.tasks.set(track.id, task);
+    let contentType: string | undefined;
+    let expectedBytes: number | undefined;
+    const done = () => {
+      if (this.tasks.get(track.id) !== task) return;
+      this.tasks.delete(track.id);
+      // Keep the OS completion pending until the audio record is committed.
+      // Failures and cancellations have no playable file to commit.
+      void this.finalize(track.id, contentType, meta, url).then(() => {
+        if (this.uncommitted.has(track.id)) this.awaitingAck.add(task.id);
+        else void completeHandler(task.id);
+      });
+    };
+    // getExistingDownloadTasks can report a completed transfer whose event
+    // arrived before JS registered its callbacks. Its done() setter only
+    // installs a handler, it does not replay the event.
+    if (task.state === "DONE") {
+      if (this.fileFor(`${sanitizeId(track.id)}.part`).exists) done();
+      else this.tasks.delete(track.id); // resumePending will resubmit it
+      return;
+    }
+    task
       .begin(({ headers: responseHeaders, expectedBytes: total }) => {
         contentType = headerValue(responseHeaders, "content-type");
         expectedBytes = total;
@@ -556,22 +623,16 @@ export class DownloadStore {
       // doesn't deliver progress events to a suspended app (the count beats
       // in finalize/fail cover background updates).
       .progress(({ bytesDownloaded, bytesTotal }) => {
-        if (!this.enabled) return;
+        if (this.tasks.get(track.id) !== task) return;
         downloadLiveActivity.noteProgress(track.id, bytesDownloaded, bytesTotal);
       })
-      // completeHandler MUST follow both done and error — iOS throttles
-      // future background time for apps that never report completion.
-      .done(() => {
-        this.tasks.delete(task);
-        void this.finalize(track.id, contentType, meta, url).finally(() =>
-          completeHandler(taskId),
-        );
-      })
+      .done(done)
       // `errorCode` is the native transport's own reason (NSURLError on iOS,
       // DownloadManager reason on Android) and is often the only thing that
       // distinguishes "no network" from "server hung up".
       .error(({ error, errorCode }) => {
-        this.tasks.delete(task);
+        if (this.tasks.get(track.id) !== task) return;
+        this.tasks.delete(track.id);
         this.fail(track.id, error || "Download failed", {
           event: "task-error",
           errorCode,
@@ -581,10 +642,8 @@ export class DownloadStore {
           contentType,
           bytes: expectedBytes,
         });
-        void completeHandler(taskId);
+        void completeHandler(task.id);
       });
-    this.tasks.add(task);
-    task.start();
   }
 
   /**
@@ -664,50 +723,41 @@ export class DownloadStore {
       const filename = `${sanitizeId(trackId)}.${ext}`;
       const file = new File(this.dir, filename);
       if (file.exists) file.delete();
-      await part.move(file);
-
-      // Reserve artwork before awaiting it: removing another track must not
-      // delete a cover that this completion is about to reuse.
-      const coverKey = meta.track ? coverStorageKey(meta.track) : undefined;
-      if (coverKey) this.retainCover(coverKey);
-      try {
-        const coverFilename = meta.track ? await this.downloadCover(meta.track) : undefined;
-        if (!this.enabled) return;
-        // pendingOwners is authoritative, including an explicitly empty set.
-        // Native task metadata may still contain an owner removed during sync.
-        const owners = [...(this.pendingOwners.get(trackId) ?? new Set(meta.owners ?? ["track"]))];
-        if (owners.length === 0) {
-          if (file.exists) file.delete();
-        } else {
-          this.records.set(trackId, {
-            trackId, filename, size: file.size || 0, downloadedAt: Date.now(),
-            owners, coverFilename, track: meta.track,
-          });
-          if (coverFilename && coverKey) this.retainCover(coverKey);
-        }
-      } finally {
-        if (coverKey) this.releaseCover(coverKey);
-      }
-      await this.persist();
-      this.active.delete(trackId);
+      // Rename within the same directory without a gap where logout or a new
+      // owner could race the file move.
+      part.moveSync(file);
+      const owners = [...(this.pendingOwners.get(trackId) ?? [])];
       this.pendingOwners.delete(trackId);
+      this.queued.delete(trackId);
+      this.active.delete(trackId);
+      this.mark(trackId);
+      if (!owners.length) {
+        file.delete();
+        await this.persist();
+        this.emit();
+        return;
+      }
+
+      const coverFilename = meta.track && this.coverNames.get(coverStorageKey(meta.track));
+      const record = {
+        trackId, filename, size, downloadedAt: Date.now(),
+        owners, coverFilename, track: meta.track,
+      };
+      this.records.set(trackId, record);
+      this.catalog.add(record);
+      for (const owner of owners) this.countOwner(owner, 1);
+      if (coverFilename) this.retainCover(coverFilename, record);
+      this.uncommitted.add(trackId);
+      await this.persist();
+      if (!this.enabled || this.records.get(trackId) !== record) return;
       this.emit();
-      // A success line per track is the baseline a failure is read against —
-      // it happens once per track, not once per sync, so it stays cheap.
       diagnosticsLog.append({
-        scope: "download",
-        level: "info",
-        event: this.records.has(trackId) ? "downloaded" : "download-discarded",
-        message: this.records.has(trackId)
-          ? `Stored ${filename} (${file.size || 0} bytes)`
-          : `Discarded ${filename} after its last owner was removed`,
-        trackId,
-        bytes: file.size || 0,
-        ...context,
+        scope: "download", level: "info", event: "downloaded",
+        message: `Stored ${filename} (${size} bytes)`,
+        trackId, bytes: size, ...context,
       });
-      // Runs on background wakes too — this is the Live Activity's only
-      // update beat while the app is suspended.
       downloadLiveActivity.noteDone(trackId);
+      if (!coverFilename && meta.track) this.requestCover(record, meta.track);
     } catch (error) {
       this.fail(trackId, describeError(error, "Download failed"), {
         event: "finalize-failed",
@@ -724,7 +774,11 @@ export class DownloadStore {
   private fail(trackId: string, message: string, details?: FailDetails): void {
     if (!this.enabled) return;
     this.active.delete(trackId);
+    this.tasks.delete(trackId);
+    this.queued.delete(trackId);
     this.pendingOwners.delete(trackId);
+    this.mark(trackId);
+    void this.persist();
     this.emit();
     diagnosticsLog.append({
       ...details,
@@ -748,8 +802,23 @@ export class DownloadStore {
   /** Synchronous mutation; callers persist and notify once after a batch. */
   private removeOwnerRecord(trackId: string, owner: DownloadOwner): boolean {
     const pendingChanged = this.pendingOwners.get(trackId)?.delete(owner) ?? false;
+    if (pendingChanged) {
+      this.mark(trackId);
+      if (!this.pendingOwners.get(trackId)?.size) {
+        // Persist the empty owner list. A native callback after cancellation
+        // (including one reattached after a kill) must not revive the owner.
+        this.active.delete(trackId);
+        this.queued.delete(trackId);
+        const task = this.tasks.get(trackId);
+        this.tasks.delete(trackId);
+        if (task) void task.stop().catch(() => {}).finally(() => completeHandler(task.id));
+        downloadLiveActivity.noteDropped(trackId);
+      }
+    }
     const record = this.records.get(trackId);
     if (!record?.owners.includes(owner)) return pendingChanged;
+    this.mark(trackId);
+    this.countOwner(owner, -1);
     record.owners = record.owners.filter((existing) => existing !== owner);
     if (record.owners.length === 0) this.deleteRecord(trackId, record);
     return true;
@@ -763,30 +832,42 @@ export class DownloadStore {
       // A failed filesystem deletion must not retain an ownerless record.
     }
     this.records.delete(trackId);
-    if (record.coverFilename) {
-      this.releaseCover(record.coverFilename.slice(0, record.coverFilename.lastIndexOf(".")));
-    }
-  }
-
-  private retainCover(key: string): void {
-    this.coverReferences.set(key, (this.coverReferences.get(key) ?? 0) + 1);
-  }
-
-  private releaseCover(key: string): void {
-    if (!this.enabled) return;
-    const remaining = (this.coverReferences.get(key) ?? 0) - 1;
-    if (remaining > 0) {
-      this.coverReferences.set(key, remaining);
-      return;
-    }
-    this.coverReferences.delete(key);
-    for (const extension of COVER_EXTENSIONS) {
-      try {
-        const file = this.coverFileFor(`${key}.${extension}`);
-        if (file.exists) file.delete();
-      } catch {
-        // Artwork cleanup is best effort.
+    this.missingCovers.delete(record);
+    this.audioURIs.delete(record.filename);
+    this.catalog.remove(record);
+    if (record.track) {
+      const key = coverStorageKey(record.track);
+      const request = this.coverRequests.get(key);
+      if (request?.targets.delete(record) && request.targets.size === 0) {
+        this.coverRequests.delete(key);
+        this.coverQueue.delete(request);
+        request.abort.abort();
       }
+    }
+    if (record.coverFilename) this.releaseCover(record.coverFilename, record);
+  }
+
+  private retainCover(name: string, record: DownloadRecord): void {
+    this.missingCovers.delete(record);
+    let refs = this.coverReferences.get(name);
+    if (!refs) this.coverReferences.set(name, refs = new Set());
+    refs.add(record);
+    this.coverNames.set(name.slice(0, name.lastIndexOf(".")), name);
+    if (record.track?.album_id) this.coverAlbums.set(name, record.track.album_id);
+  }
+
+  private releaseCover(name: string, record: DownloadRecord): void {
+    const refs = this.coverReferences.get(name);
+    refs?.delete(record);
+    if (refs?.size) return;
+    this.coverReferences.delete(name);
+    this.coverNames.delete(name.slice(0, name.lastIndexOf(".")));
+    this.coverAlbums.delete(name);
+    this.coverURIs.delete(name);
+    try {
+      this.coverFileFor(name).delete();
+    } catch {
+      // Artwork cleanup is best effort.
     }
   }
 
@@ -837,6 +918,7 @@ export class DownloadStore {
         changed = this.queueOwner(track.id, owner) || changed;
         if (!this.active.has(track.id)) {
           this.active.add(track.id);
+          this.queued.set(track.id, track);
           toStart.push(track);
           changed = true;
         }
@@ -852,22 +934,44 @@ export class DownloadStore {
       await this.persist();
       this.emit();
     }
-    // One cookie-jar read for the whole batch, not one native call per track.
-    const headers = toStart.length ? await this.authHeaders() : {};
-    for (const track of toStart) {
-      if (!this.enabled) return;
-      if (this.pendingOwners.get(track.id)?.size === 0) {
-        this.active.delete(track.id);
-        this.pendingOwners.delete(track.id);
-        downloadLiveActivity.noteDropped(track.id);
-        this.emit();
-        continue;
-      }
+    await this.submit(toStart);
+  }
+
+  /** Re-submit durable work that had not reached the OS before suspension. */
+  async resumePending() {
+    if (this.hydrating) return; // hydration resumes the inventory once complete
+    if (this.awaitingAck.size) await this.persist();
+    if (!this.enabled || this.isOffline()) return;
+    // Audio may have been acknowledged just before the OS suspended us.
+    // Reuse the shared request queue and only revisit records still missing art.
+    for (const record of this.missingCovers) {
+      if (record.track) this.requestCover(record, record.track);
+    }
+    this.drainCovers();
+    const missing = [...this.queued.values()].filter((track) =>
+      this.active.has(track.id) && !this.tasks.has(track.id));
+    await this.submit(missing);
+  }
+
+  private async submit(tracks: TrackListItem[]) {
+    if (!tracks.length || !this.enabled || this.isOffline()) return;
+    const headers = await this.authHeaders();
+    if (!this.enabled || this.isOffline()) return;
+    let files: Set<string> | undefined;
+    try {
+      files = await this.filesIn(this.ensureDir());
+    } catch {
+      // An unavailable listing falls back to checking individual partials.
+    }
+    for (let i = 0; i < tracks.length; i++) {
+      if (i && i % ENQUEUE_BATCH === 0) await yieldToUI();
+      if (!this.enabled || this.isOffline()) return;
+      const track = tracks[i];
       try {
-        await this.startTask(track, headers);
+        this.startTask(track, headers, files);
       } catch (error) {
         this.fail(track.id, describeError(error, "Download failed"), {
-          event: "enqueue-failed", title: trackLabel(track), source: track.source, owner,
+          event: "enqueue-failed", title: trackLabel(track), source: track.source,
         });
       }
     }
@@ -891,13 +995,15 @@ export class DownloadStore {
   private retainStoredTrack(record: DownloadRecord, track: TrackListItem, owner: DownloadOwner): boolean {
     let changed = false;
     if (!record.track) {
-      record.track = track;
+      this.backfill(record, track);
       changed = true;
     }
     if (!record.owners.includes(owner)) {
       record.owners = [...record.owners, owner];
+      this.countOwner(owner, 1);
       changed = true;
     }
+    if (changed) this.mark(track.id);
     return changed;
   }
 
@@ -907,11 +1013,17 @@ export class DownloadStore {
    * through them, so old downloads self-heal without a re-download press.
    */
   noteTracks(tracks: TrackListItem[]): void {
+    if (!this.enabled) return;
+    if (!this.hydrated) {
+      void this.hydrate().then(() => this.noteTracks(tracks));
+      return;
+    }
     let mutated = false;
     for (const track of tracks) {
       const record = this.records.get(track.id);
       if (record && !record.track) {
-        record.track = track;
+        this.backfill(record, track);
+        this.mark(track.id);
         mutated = true;
       }
     }
@@ -921,50 +1033,91 @@ export class DownloadStore {
     }
   }
 
+  private backfill(record: DownloadRecord, track: TrackListItem) {
+    record.track = track;
+    if (!record.coverFilename && track.has_cover !== false) this.missingCovers.add(record);
+    this.catalog.changed();
+    if (track.album_id && record.coverFilename) this.coverAlbums.set(record.coverFilename, track.album_id);
+  }
+
   private queueOwner(trackId: string, owner: DownloadOwner): boolean {
     const owners = this.pendingOwners.get(trackId) ?? new Set<DownloadOwner>();
     if (owners.has(owner)) return false;
+    this.mark(trackId);
     owners.add(owner);
     this.pendingOwners.set(trackId, owners);
     return true;
   }
 
-  /**
-   * Best-effort cover download. Returns the stored cover basename, or undefined
-   * when the track has no artwork or the fetch fails — never throws, so audio
-   * downloads succeed regardless. Covers are keyed by album so tracks of the
-   * same album reuse a single file.
-   */
-  private async downloadCover(track: TrackListItem): Promise<string | undefined> {
-    if (!this.enabled || track.has_cover === false) return undefined;
+  private requestCover(record: DownloadRecord, track: TrackListItem) {
+    if (track.has_cover === false) return;
+    this.missingCovers.add(record);
+    if (this.isOffline()) return;
     const key = coverStorageKey(track);
+    const existing = this.coverNames.get(key);
+    if (existing) {
+      this.retainCover(existing, record);
+      record.coverFilename = existing;
+      this.mark(record.trackId);
+      this.catalog.changed(true);
+      void this.persist();
+      this.emit();
+      return;
+    }
     const pending = this.coverRequests.get(key);
-    if (pending) return pending;
-    const request = this.fetchCover(track, key).finally(() => this.coverRequests.delete(key));
+    if (pending) {
+      pending.targets.add(record);
+      return;
+    }
+    const request = { track, targets: new Set([record]), abort: new AbortController() };
     this.coverRequests.set(key, request);
-    return request;
+    this.coverQueue.add(request);
+    this.drainCovers();
   }
 
-  private async fetchCover(track: TrackListItem, key: string): Promise<string | undefined> {
+  private drainCovers() {
+    if (!this.enabled || this.isOffline()) return;
+    for (const request of this.coverQueue) {
+      if (this.fetchingCovers >= COVER_CONCURRENCY) break;
+      this.coverQueue.delete(request);
+      this.fetchingCovers++;
+      const key = coverStorageKey(request.track);
+      void this.fetchCover(request.track, key, request.abort).then(async (name) => {
+        if (!this.enabled || request.abort.signal.aborted || !name) return;
+        for (const record of request.targets) {
+          if (this.records.get(record.trackId) !== record || record.coverFilename) continue;
+          record.coverFilename = name;
+          this.retainCover(name, record);
+          this.mark(record.trackId);
+        }
+        this.catalog.changed(true);
+        await this.persist();
+        if (this.enabled) this.emit();
+      }).finally(() => {
+        if (this.coverRequests.get(key) === request) this.coverRequests.delete(key);
+        this.fetchingCovers--;
+        this.drainCovers();
+      });
+    }
+  }
+
+  private async fetchCover(
+    track: TrackListItem, key: string, abort: AbortController,
+  ): Promise<string | undefined> {
     let timeout: ReturnType<typeof setTimeout> | undefined;
     try {
-      for (const extension of COVER_EXTENSIONS) {
-        const filename = `${key}.${extension}`;
-        if (this.coverFileFor(filename).exists) return filename;
-      }
+      const stored = this.coverNames.get(key);
+      if (stored) return stored;
       // `cover_url` can be a server- (or upstream-TIDAL-) supplied absolute URL,
       // so credentials only go to our own origin. Off-origin artwork is still
       // fetched, just anonymously.
       const coverUrl = trackCoverUrl(track, COVER_SIZE);
-      // finalize() waits on the artwork before it records the audio, so a
-      // stalled cover request must not hold the track in "downloading".
-      const abort = new AbortController();
       timeout = setTimeout(() => abort.abort(), COVER_FETCH_TIMEOUT_MS);
       const response = await fetch(coverUrl, {
         credentials: isApiOrigin(coverUrl) ? "include" : "omit",
         signal: abort.signal,
       });
-      if (!this.enabled) return undefined;
+      if (!this.enabled || abort.signal.aborted) return undefined;
       if (!response.ok) {
         diagnosticsLog.append({
           scope: "cover",
@@ -997,7 +1150,7 @@ export class DownloadStore {
       const file = new File(this.ensureCoverDir(), filename);
       if (!file.exists) {
         const bytes = new Uint8Array(await response.arrayBuffer());
-        if (!this.enabled || bytes.length < 4) return undefined;
+        if (!this.enabled || abort.signal.aborted || bytes.length < 4) return undefined;
         file.create({ intermediates: true, overwrite: true });
         file.write(bytes);
       }
@@ -1118,9 +1271,9 @@ function scopePathSegment(value: string): string {
 
 export let downloadStore = new DownloadStore(null);
 
-export function setDownloadAccount(accountId: string | null): DownloadStore {
+export function setDownloadAccount(accountId: string | null, isOffline?: () => boolean): DownloadStore {
   downloadStore.retire();
-  downloadStore = new DownloadStore(accountId);
+  downloadStore = new DownloadStore(accountId, isOffline);
   return downloadStore;
 }
 

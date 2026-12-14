@@ -50,10 +50,15 @@ vi.mock("expo-image", () => ({
     source.uri ? <img src={source.uri} alt={blurRadius ? "blurred" : "sleeve"} /> : null,
 }));
 vi.mock("../lib/offline-mode", () => ({
+  useIsOffline: () => mock.unavailableOffline || !!mock.local,
   useTrackUnavailableOffline: () => mock.unavailableOffline,
 }));
 vi.mock("../lib/downloads", () => ({
-  downloadStore: { subscribe: () => () => {}, coverUriFor: () => mock.local },
+  downloadStore: {
+    subscribe: () => () => {},
+    coverUriFor: () => mock.local,
+    albumCoverUriFor: () => undefined,
+  },
 }));
 vi.mock("../theme/theme", () => ({
   useTheme: () => ({
@@ -110,6 +115,7 @@ it("dims an undownloaded track offline but keeps the explanation accessible on t
   mock.unavailableOffline = true;
   const html = renderToStaticMarkup(<ResumeCard track={track} onPress={mock.play} />);
   expect(html).toContain("opacity:0.5");
+  expect(html).not.toContain("/api/");
   expect(html).toContain('title="Not downloaded');
   expect(html).not.toContain(' disabled=""');
   expect(html).toContain('aria-disabled="false"');

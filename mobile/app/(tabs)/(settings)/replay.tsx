@@ -51,7 +51,7 @@ import { PeriodPicker } from "../../../components/replay/period-picker";
 import { ReplayActionButton } from "../../../components/replay/replay-action-button";
 import { ReplayEmptyState } from "../../../components/replay/replay-empty-state";
 import { ReplayHero } from "../../../components/replay/replay-hero";
-import { RankedShelfTile } from "../../../components/replay/ranked-shelf-tile";
+import { RankedShelfTile, RANKED_TILE_SIZE } from "../../../components/replay/ranked-shelf-tile";
 import { SummaryGrid } from "../../../components/replay/summary-grid";
 import { TopTrackList } from "../../../components/replay/top-track-list";
 import { qk } from "../../../lib/query-keys";
@@ -235,8 +235,10 @@ export default function ReplayScreen() {
 
           {data.top_artists.length > 0 && (
             <Section title="Top artists">
-              <HorizontalShelf>
-                {data.top_artists.map((a, i) => {
+              <HorizontalShelf
+                data={data.top_artists}
+                tileWidth={RANKED_TILE_SIZE}
+                renderTile={(a, i) => {
                   const own = artistTracks.get(a.id) ?? [];
                   const action = topArtistAction(a, own);
                   const name = displayText(a.name);
@@ -271,15 +273,17 @@ export default function ReplayScreen() {
                       }
                     />
                   );
-                })}
-              </HorizontalShelf>
+                }}
+              />
             </Section>
           )}
 
           {data.top_albums.length > 0 && (
             <Section title="Top albums">
-              <HorizontalShelf>
-                {data.top_albums.map((a, i) => (
+              <HorizontalShelf
+                data={data.top_albums}
+                tileWidth={RANKED_TILE_SIZE}
+                renderTile={(a, i) => (
                   <RankedShelfTile
                     key={a.id}
                     rank={i + 1}
@@ -289,8 +293,8 @@ export default function ReplayScreen() {
                     art={{ kind: "album", albumId: a.id }}
                     onPress={() => onAlbumPress(a)}
                   />
-                ))}
-              </HorizontalShelf>
+                )}
+              />
             </Section>
           )}
 

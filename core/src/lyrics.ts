@@ -51,12 +51,16 @@ export function activeLineIndex(
   lines: SyncedLine[],
   currentTime: number,
 ): number {
-  let active = -1;
-  for (let index = 0; index < lines.length; index += 1) {
-    if (lines[index]!.time > currentTime) break;
-    active = index;
+  // parseSyncedLyrics sorts timestamps. Find the last one at or before
+  // the playhead, including duplicate timestamps and backward seeks.
+  let low = 0;
+  let high = lines.length;
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    if (lines[mid]!.time > currentTime) high = mid;
+    else low = mid + 1;
   }
-  return active;
+  return low - 1;
 }
 
 export function activeWordIndexForLine(

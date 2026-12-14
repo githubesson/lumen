@@ -3,7 +3,7 @@ import {
   shareClipName,
   snippetWindow,
 } from "@music-library/core/share-snippet";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useRef, useState, useSyncExternalStore } from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -14,7 +14,10 @@ import {
   Share as NativeShare,
   type TextStyle,
 } from "react-native";
-import { useAudioPlayer, useAudioPlayerStatus } from "expo-audio";
+import { takeResponseFile } from "../lib/form-fetch";
+import { writeResponse } from "../lib/media-files";
+import { downloadStore } from "../lib/downloads/download-store";
+import { useIsOffline } from "../lib/offline-mode";
 import * as Clipboard from "expo-clipboard";
 import Constants from "expo-constants";
 import { Directory, File, Paths } from "expo-file-system";
@@ -23,7 +26,7 @@ import * as ImagePicker from "expo-image-picker";
 import { Stack, useLocalSearchParams, useRouter } from "expo-router";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import RNShare, { Social } from "react-native-share";
-import { captureRef } from "react-native-view-shot";
+import { captureRef, releaseCapture } from "react-native-view-shot";
 import {
   DEFAULT_SHARE_SNIPPET_DURATION_SEC,
   api,
@@ -31,7 +34,6 @@ import {
   errorMessage,
   getPublicTrackShare,
   parseTrackShareUrl,
-  streamUrl,
   trackSharePreviewVideoUrl,
   useShareLinkSession,
   type PublicTrackShare,
@@ -39,7 +41,7 @@ import {
 } from "@music-library/core";
 import { ShareActionButton } from "../components/share/share-action-button";
 import { ShareLinkBox } from "../components/share/share-link-box";
-import { SnippetPanel } from "../components/share/snippet-panel";
+import { SnippetPreview } from "../components/share/snippet-preview";
 import { StoryBackgroundCropEditor } from "../components/share/story-background-crop-editor";
 import {
   initialStoryCrop,
@@ -91,39 +93,7 @@ export default function ShareTrackScreen() {
   const [customCrop, setCustomCrop] = useState<StoryBackgroundCrop | null>(null);
   const stickerRef = useRef<View>(null);
   const stickerReadyRef = useRef<(() => void) | null>(null);
-  const player = useAudioPlayer(undefined, { updateInterval: 100 });
-  const playerStatus = useAudioPlayerStatus(player);
-  const closingRef = useRef(false);
-
-  const pausePreview = useCallback(() => {
-    try {
-      player.pause();
-    } catch {
-      // The native audio object may already be released during modal dismissal.
-    }
-  }, [player]);
-
-  const seekPreview = useCallback(
-    async (seconds: number) => {
-      try {
-        await player.seekTo(seconds);
-      } catch {
-        // Ignore teardown races; user-visible preview errors are handled on play.
-      }
-    },
-    [player],
-  );
-
-  const replacePreviewSource = useCallback(
-    (id: string) => {
-      try {
-        player.replace({ uri: streamUrl(id) });
-      } catch {
-        // Best effort. Preview remains unavailable if native loading fails.
-      }
-    },
-    [player],
-  );
+  const offline = useIsOffline({ waitForSession: true });
 
   const trackQuery = useQuery({
     queryKey: qk.shareTrack(trackId),
@@ -134,13 +104,12 @@ export default function ShareTrackScreen() {
     enabled: !!trackId,
   });
 
-  const durationSec = useMemo(
-    () =>
-      trackQuery.data
-        ? Math.max(0, trackQuery.data.duration_ms / 1000)
-        : 0,
-    [trackQuery.data],
-  );
+  // The downloaded snapshot is sufficient to choose and preview a clip.
+  // Never send a request just to display a downloaded song offline.
+  const snapshot = () => trackId ? downloadStore.trackFor(trackId) : undefined;
+  const downloaded = useSyncExternalStore(downloadStore.subscribe, snapshot, snapshot);
+  const track = trackQuery.data ?? (offline ? downloaded : undefined);
+  const durationSec = track ? Math.max(0, track.duration_ms / 1000) : 0;
   const {
     maxDurationSec: maxSnippetDurationSec,
     minDurationSec: minSnippetDurationSec,
@@ -149,37 +118,6 @@ export default function ShareTrackScreen() {
     endSec,
     displayDurationSec: displayPreviewSec,
   } = snippetWindow(durationSec, selectedDurationSec, startSec);
-  const currentSec = playerStatus.playing ? playerStatus.currentTime : startSec;
-
-  useEffect(() => {
-    if (!trackId) return;
-    closingRef.current = false;
-    pausePreview();
-    replacePreviewSource(trackId);
-  }, [pausePreview, replacePreviewSource, trackId]);
-
-  useEffect(() => {
-    return () => {
-      closingRef.current = true;
-      pausePreview();
-    };
-  }, [pausePreview]);
-
-  useEffect(() => {
-    if (closingRef.current) return;
-    if (!playerStatus.playing) return;
-    if (playerStatus.currentTime >= endSec || playerStatus.currentTime < startSec - 0.25) {
-      pausePreview();
-      void seekPreview(startSec);
-    }
-  }, [
-    endSec,
-    pausePreview,
-    playerStatus.currentTime,
-    playerStatus.playing,
-    seekPreview,
-    startSec,
-  ]);
 
   // The session mints once per window and drops the link when the window
   // moves; the mutation adds the busy state and the failure alert.
@@ -205,40 +143,9 @@ export default function ShareTrackScreen() {
       setStartSec(nextStart);
       setPicked(true);
       invalidateShareUrl();
-      if (playerStatus.playing) {
-        void seekPreview(nextStart);
-      }
     },
-    [
-      durationSec,
-      invalidateShareUrl,
-      playerStatus.playing,
-      seekPreview,
-    ],
+    [durationSec, invalidateShareUrl],
   );
-
-  const togglePreview = useCallback(async () => {
-    if (!trackQuery.data || durationSec <= 0) return;
-    try {
-      if (playerStatus.playing) {
-        pausePreview();
-        return;
-      }
-      await seekPreview(startSec);
-      player.play();
-      void Haptics.selectionAsync();
-    } catch {
-      Alert.alert("Couldn't preview snippet", "Please try again.");
-    }
-  }, [
-    durationSec,
-    pausePreview,
-    player,
-    playerStatus.playing,
-    seekPreview,
-    startSec,
-    trackQuery.data,
-  ]);
 
   const { mutateAsync: generateShareUrl } = generateMutation;
   const getShareUrl = useCallback(async () => {
@@ -419,7 +326,7 @@ export default function ShareTrackScreen() {
       return;
     }
     try {
-      const title = trackQuery.data?.title ?? "Shared track";
+      const title = track?.title ?? "Shared track";
       await NativeShare.share({
         title,
         message: `${title}\n${url}`,
@@ -430,7 +337,7 @@ export default function ShareTrackScreen() {
       if (isShareDismissal(error)) return;
       Alert.alert("Couldn't share link", "Please try again.");
     }
-  }, [getShareUrl, picked, trackQuery.data]);
+  }, [getShareUrl, picked, track]);
 
   // Downloads the snippet's generated preview video (the MP4 chat apps embed)
   // and hands it to the share sheet, whose "Save video" puts it in Photos.
@@ -447,7 +354,7 @@ export default function ShareTrackScreen() {
     try {
       const shareRef = parseTrackShareUrl(url);
       if (!shareRef) throw new Error("Couldn't read the generated share link.");
-      const name = shareClipName(trackQuery.data);
+      const name = shareClipName(track);
       const dir = new Directory(Paths.cache, "share-videos");
       dir.create({ idempotent: true, intermediates: true });
       const file = await downloadToFile(
@@ -470,7 +377,7 @@ export default function ShareTrackScreen() {
     } finally {
       setVideoBusy(false);
     }
-  }, [getShareUrl, picked, trackQuery.data, videoBusy]);
+  }, [getShareUrl, picked, track, videoBusy]);
 
   const shareInstagramStory = useCallback(async (mode: StoryBackgroundMode) => {
     if (!picked || storyBusy) return;
@@ -479,8 +386,10 @@ export default function ShareTrackScreen() {
       return;
     }
     setStoryBusy(true);
+    let sticker: string | undefined;
     try {
       const { publicShare, videoUri, stickerUri } = await prepareStoryPayload(mode);
+      sticker = stickerUri;
       await RNShare.shareSingle({
         appId: instagramAppId,
         attributionURL: publicShare.canonical_url,
@@ -498,6 +407,7 @@ export default function ShareTrackScreen() {
         error instanceof Error ? error.message : "Please try sharing the link instead.",
       );
     } finally {
+      if (sticker) releaseCapture(sticker);
       setStoryBusy(false);
     }
   }, [
@@ -511,14 +421,12 @@ export default function ShareTrackScreen() {
 
   const close = useCallback(() => {
     void Haptics.selectionAsync();
-    closingRef.current = true;
-    pausePreview();
     router.back();
-  }, [pausePreview, router]);
+  }, [router]);
 
   const busy = generateMutation.isPending;
   const canShare = Boolean(
-    trackQuery.data && picked && !busy && !storyBusy && !videoBusy,
+    track && picked && !offline && !busy && !storyBusy && !videoBusy,
   );
 
   return (
@@ -537,11 +445,11 @@ export default function ShareTrackScreen() {
           gap: theme.space.lg,
         }}
       >
-        {trackQuery.isLoading ? (
+        {!track && trackQuery.isLoading ? (
           <View style={styles.center}>
             <ActivityIndicator color={theme.color.fgMuted} />
           </View>
-        ) : trackQuery.isError || !trackQuery.data ? (
+        ) : !track ? (
           <View style={styles.center}>
             <Text style={{ color: theme.color.fgMuted }}>
               Couldn&apos;t load track
@@ -549,21 +457,20 @@ export default function ShareTrackScreen() {
           </View>
         ) : (
           <>
-            <TrackHeader track={trackQuery.data} />
+            <TrackHeader track={track} />
 
-            <SnippetPanel
+            <SnippetPreview
+              key={track.id}
+              trackId={track.id}
               durationSec={durationSec}
               startSec={startSec}
               endSec={endSec}
-              currentSec={currentSec}
               maxStartSec={maxStartSec}
               displayDurationSec={displayPreviewSec}
               minSnippetDurationSec={minSnippetDurationSec}
               maxSnippetDurationSec={maxSnippetDurationSec}
               picked={picked}
-              playing={playerStatus.playing}
               onWindowChange={onWindowChange}
-              onTogglePreview={() => void togglePreview()}
             />
 
             {customBackground && customCrop ? (
@@ -655,9 +562,10 @@ async function responseToFile(response: Response, destination: File) {
     const message = await response.text().catch(() => "");
     throw new Error(message.trim() || "The backend did not return a story video.");
   }
-  const bytes = new Uint8Array(await response.arrayBuffer());
-  destination.create({ intermediates: true, overwrite: true });
-  destination.write(bytes);
+  const uri = takeResponseFile(response);
+  if (!uri) return writeResponse(response, destination);
+  const temp = new File(uri);
+  await temp.move(destination, { overwrite: true });
   return destination;
 }
 

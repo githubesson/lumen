@@ -1,6 +1,7 @@
 import { useCallback, useSyncExternalStore } from "react";
 import { AppState, type NativeEventSubscription } from "react-native";
 import {
+  onlineManager,
   queryOptions,
   useQuery,
   useQueryClient,
@@ -8,11 +9,20 @@ import {
 } from "@tanstack/react-query";
 import {
   api,
+  ApiError,
   createToggleGuard,
   useAuth,
   withFavorite,
   type TrackListItem,
 } from "@music-library/core";
+import {
+  favoriteIds,
+  knownFavorites,
+  shareFavoriteRows,
+  summarizeFavorites,
+  updateFavoriteSummary,
+  type FavoriteSummary,
+} from "../lib/favorite-data";
 import { qk } from "../lib/query-keys";
 
 /**
@@ -55,25 +65,109 @@ function runGuarded(key: string, task: () => Promise<void>): Promise<boolean> {
 /** A removal that finds its track's request still out tries this often after it. */
 const COMMIT_RETRIES = 3;
 
-/**
- * Id set per favorites snapshot. Every mounted row runs its own `select` when
- * the list changes; building the set once per snapshot makes each of those an
- * O(1) lookup instead of a scan of the whole list.
- */
-const favoriteIdSets = new WeakMap<TrackListItem[], Set<string>>();
-function favoriteIds(tracks: TrackListItem[]): Set<string> {
-  let ids = favoriteIdSets.get(tracks);
-  if (!ids) {
-    ids = new Set(tracks.map((track) => track.id));
-    favoriteIdSets.set(tracks, ids);
-  }
-  return ids;
+/** A read started by a newly opened screen should see any outstanding writes. */
+async function waitForWrites(userId: string | undefined) {
+  if (!inFlight.size) return;
+  const prefix = userId + ":";
+  await Promise.allSettled([...inFlight].filter(([key]) => key.startsWith(prefix)).map(([, request]) => request));
 }
 
-function favoritesQueryOptions(userId: string | undefined) {
+function sameOrder(rows: TrackListItem[], ids: string[]) {
+  return rows.length === ids.length && rows.every((row, i) => row.id === ids[i]);
+}
+
+/** A hydrated full list may not have had an observer yet. Attach the same
+ * sharing policy before the first optimistic write to that restored cache. */
+function updateLoadedFavorites(
+  client: QueryClient,
+  userId: string | undefined,
+  update: (rows: TrackListItem[]) => TrackListItem[],
+  updatedAt?: number,
+) {
+  const queryKey = qk.favorites(userId);
+  const loaded = client.getQueryCache().find({ queryKey, exact: true });
+  if (!loaded?.state.data) return;
+  if (loaded.options.structuralSharing !== shareFavoriteRows) {
+    loaded.setOptions({ ...loaded.options, structuralSharing: shareFavoriteRows });
+  }
+  client.setQueryData<TrackListItem[]>(queryKey, (rows) => rows && update(rows), { updatedAt });
+}
+
+export function favoritesQueryOptions(userId: string | undefined) {
   return queryOptions({
     queryKey: qk.favorites(userId),
-    queryFn: ({ signal }) => api.listFavorites({ signal }),
+    structuralSharing: shareFavoriteRows,
+    queryFn: async ({ client, signal }) => {
+      await waitForWrites(userId);
+      const rows = await api.listFavorites({ signal });
+      if (!signal.aborted) {
+        const key = qk.favoriteSummary(userId);
+        const summary = client.getQueryData<FavoriteSummary>(key);
+        // A refresh in Favorites can be the first to see edits elsewhere.
+        // Avoid bouncing a summary-initiated invalidation back to it.
+        const invalidated = client.getQueryState(qk.favorites(userId))?.isInvalidated;
+        if (summary && !invalidated && !sameOrder(rows, summary.ids)) {
+          void client.invalidateQueries({ queryKey: key, exact: true }, { cancelRefetch: false });
+        }
+      }
+      return rows;
+    },
+  });
+}
+
+export function favoriteSummaryOptions(client: QueryClient, userId: string | undefined) {
+  const fullKey = qk.favorites(userId);
+  return queryOptions({
+    queryKey: qk.favoriteSummary(userId),
+    // A previous app version persisted only the complete list. Show it
+    // immediately offline, but fetch the compact daily shelf when online.
+    initialData: () => {
+      const rows = client.getQueryData<TrackListItem[]>(fullKey);
+      return rows ? summarizeFavorites(rows, new Date().toDateString()) : undefined;
+    },
+    initialDataUpdatedAt: 0,
+    queryFn: async ({ signal }): Promise<FavoriteSummary> => {
+      await waitForWrites(userId);
+      const seed = new Date().toDateString();
+      let summary;
+      try {
+        summary = await api.favoriteSummary(seed, { signal });
+      } catch (error) {
+        // Older deployments may serve the SPA shell for an unknown GET.
+        if (signal.aborted || !(error instanceof ApiError) || ![200, 404, 405, 501].includes(error.status)) {
+          throw error;
+        }
+        const rows = await client.fetchQuery({ ...favoritesQueryOptions(userId), staleTime: 0 });
+        return summarizeFavorites(rows, seed);
+      }
+      const full = client.getQueryState<TrackListItem[]>(fullKey);
+      if (!signal.aborted && full?.data && full.fetchStatus === "idle" && !sameOrder(full.data, summary.ids)) {
+        // Reorder and remove by ID. Only a genuinely new, unknown track needs
+        // more metadata, and a hidden list can wait for its next consumer.
+        const rows = knownFavorites(summary, full.data);
+        if (!full.isInvalidated && rows.length === summary.ids.length) {
+          updateLoadedFavorites(client, userId, () => rows, full.dataUpdatedAt);
+        } else {
+          void client.invalidateQueries({ queryKey: fullKey, exact: true });
+        }
+      }
+      return { ...summary, seed };
+    },
+  });
+}
+
+// Toggling a track outside the shelf should not re-render all of Home.
+function selectShelf({ seed, tracks, ids }: FavoriteSummary) {
+  return { seed, tracks, hasFavorites: ids.length > 0 };
+}
+
+export function useFavoriteShelf() {
+  const { status, me } = useAuth();
+  const client = useQueryClient();
+  return useQuery({
+    ...favoriteSummaryOptions(client, me?.id),
+    select: selectShelf,
+    enabled: status === "authed" && !!me?.id,
   });
 }
 
@@ -112,6 +206,8 @@ let appStateSubscription: NativeEventSubscription | null = null;
 function emitPendingRemovals() {
   for (const listener of pendingListeners) listener();
 }
+
+const noSubscription = () => () => {};
 
 function subscribePendingRemovals(listener: () => void) {
   pendingListeners.add(listener);
@@ -167,7 +263,7 @@ function favoriteKey(userId: string | undefined, trackId: string | null) {
   return userId && trackId ? `${userId}:${trackId}` : null;
 }
 
-/** The canonical favorites list shared by home, the tab and row actions. */
+/** Full metadata, loaded by the Favorites tab, Shuffle and CarPlay. */
 export function useFavoritesQuery(enabled = true) {
   const { status, me } = useAuth();
   return useQuery({
@@ -186,7 +282,7 @@ export function usePendingFavoriteRemoval(
   const { me } = useAuth();
   const key = favoriteKey(me?.id, trackId);
   const snapshot = () => (key ? (pendingRemovals.get(key)?.phase ?? null) : null);
-  return useSyncExternalStore(subscribePendingRemovals, snapshot, snapshot);
+  return useSyncExternalStore(key ? subscribePendingRemovals : noSubscription, snapshot, snapshot);
 }
 
 const NO_PENDING_IDS: ReadonlySet<string> = new Set();
@@ -233,12 +329,13 @@ export function usePendingFavoriteRemovalIds(): ReadonlySet<string> {
  */
 export function useFavorite(id: string): boolean {
   const { status, me } = useAuth();
+  const client = useQueryClient();
   const selectFavorite = useCallback(
-    (tracks: TrackListItem[]) => favoriteIds(tracks).has(id),
+    (summary: FavoriteSummary) => favoriteIds(summary).has(id),
     [id],
   );
   const query = useQuery({
-    ...favoritesQueryOptions(me?.id),
+    ...favoriteSummaryOptions(client, me?.id),
     enabled: status === "authed" && !!me?.id && !!id,
     select: selectFavorite,
   });
@@ -255,6 +352,88 @@ function cancelPendingRemoval(key: string | null): boolean {
   if (!key || !removal || removal.committing) return false;
   settlePendingRemoval(key, removal);
   return true;
+}
+
+// Reconcile membership once the burst settles. A matching server response
+// leaves all metadata alone, including open Favorites and CarPlay observers.
+const reconcileTimers = new WeakMap<QueryClient, Map<string, ReturnType<typeof setTimeout>>>();
+function reconcileFavorites(client: QueryClient, userId: string) {
+  let timers = reconcileTimers.get(client);
+  if (!timers) {
+    timers = new Map();
+    reconcileTimers.set(client, timers);
+  }
+  clearTimeout(timers.get(userId));
+  timers.set(userId, setTimeout(() => {
+    timers.delete(userId);
+    if ([...inFlight.keys()].some((key) => key.startsWith(userId + ":"))) return;
+    const fullKey = qk.favorites(userId);
+    const summaryKey = qk.favoriteSummary(userId);
+    const full = client.getQueryCache().find({ queryKey: fullKey, exact: true });
+    const summary = client.getQueryCache().find({ queryKey: summaryKey, exact: true });
+    // The account may have signed out, clearing both caches.
+    if (!full && !summary) return;
+    if (full?.isActive() && !full.state.data) {
+      // The write interrupted the first load of the visible Favorites tab.
+      void client.invalidateQueries({ queryKey: fullKey, exact: true });
+    }
+    if (!summary?.isActive() && full?.isActive()) {
+      void client.prefetchQuery({ ...favoriteSummaryOptions(client, userId), staleTime: 0 });
+    } else {
+      void client.invalidateQueries({ queryKey: summaryKey, exact: true });
+    }
+  }, 450));
+}
+
+async function changeFavorite(
+  client: QueryClient,
+  userId: string,
+  track: TrackListItem,
+  removeOnly = false,
+) {
+  if (!onlineManager.isOnline()) return;
+  const fullKey = qk.favorites(userId);
+  const summaryKey = qk.favoriteSummary(userId);
+  await Promise.all([
+    client.cancelQueries({ queryKey: fullKey, exact: true }),
+    client.cancelQueries({ queryKey: summaryKey, exact: true }),
+  ]);
+  const rows = client.getQueryData<TrackListItem[]>(fullKey);
+  const summary = client.getQueryData<FavoriteSummary>(summaryKey);
+  const rowAt = rows?.findIndex((item) => item.id === track.id) ?? -1;
+  const before = summary ?? summarizeFavorites(rows ?? [], new Date().toDateString());
+  const idAt = before.ids.indexOf(track.id);
+  const shelfAt = before.tracks.findIndex((item) => item.id === track.id);
+  const wasFavorite = idAt >= 0;
+  if (removeOnly && !wasFavorite) return;
+
+  // Never create a partial full-list cache when only membership is loaded.
+  // Restore just this track on error, retaining concurrent edits to others.
+  function apply(rollback: boolean) {
+    updateLoadedFavorites(client, userId, (current) => withFavorite(
+      current,
+      rollback ? rows?.[rowAt] ?? track : track,
+      rollback ? rowAt >= 0 : !wasFavorite,
+      rollback ? rowAt : 0,
+    ));
+    client.setQueryData<FavoriteSummary>(summaryKey, (current) => {
+      if (!current && rollback) return;
+      return updateFavoriteSummary(
+        current ?? before,
+        rollback ? before.tracks[shelfAt] ?? track : track,
+        rollback ? wasFavorite : !wasFavorite,
+        rollback ? idAt : 0,
+        rollback ? shelfAt : 0,
+      );
+    });
+  }
+  apply(false);
+  try {
+    if (wasFavorite) await api.unfavorite(track.id);
+    else await api.favorite(track.id);
+  } catch {
+    apply(true);
+  }
 }
 
 /**
@@ -282,26 +461,11 @@ async function commitPendingRemoval(
     removal.phase = "closing";
     emitPendingRemovals();
   }
-  const queryKey = qk.favorites(userId);
   let started = false;
   const send = () =>
     runGuarded(key, async () => {
       started = true;
-      await queryClient.cancelQueries({ queryKey, exact: true });
-      const rows = queryClient.getQueryData<TrackListItem[]>(queryKey) ?? [];
-      const at = rows.findIndex((row) => row.id === track.id);
-      // Already gone (a refetch, another device): nothing to send.
-      if (at < 0) return;
-      queryClient.setQueryData<TrackListItem[]>(queryKey, (current = []) =>
-        withFavorite(current, track, false),
-      );
-      try {
-        await api.unfavorite(track.id);
-      } catch {
-        queryClient.setQueryData<TrackListItem[]>(queryKey, (current = []) =>
-          withFavorite(current, track, true, at),
-        );
-      }
+      await changeFavorite(queryClient, userId, track, true);
     });
   try {
     let sent = await send();
@@ -313,7 +477,7 @@ async function commitPendingRemoval(
     // Only now, after the cache has dropped the row: settling first would
     // show it again for a moment.
     settlePendingRemoval(key, removal);
-    if (started) await queryClient.invalidateQueries({ queryKey, exact: true });
+    if (started) reconcileFavorites(queryClient, userId);
   }
 }
 
@@ -325,10 +489,10 @@ export function useFavoriteActions() {
 
   const refresh = useCallback(async () => {
     if (!userId) return;
-    await queryClient.invalidateQueries({
-      queryKey: qk.favorites(userId),
-      exact: true,
-    });
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: qk.favorites(userId), exact: true }),
+      queryClient.invalidateQueries({ queryKey: qk.favoriteSummary(userId), exact: true }),
+    ]);
   }, [queryClient, userId]);
 
   /**
@@ -339,36 +503,19 @@ export function useFavoriteActions() {
   const toggle = useCallback(
     async (track: TrackListItem): Promise<boolean> => {
       if (!userId) return false;
-      const queryKey = qk.favorites(userId);
       // A removal still waiting on Undo reads as not a favorite, so this
       // toggle means "keep it": cancel the removal, and it stays in place.
       if (cancelPendingRemoval(favoriteKey(userId, track.id))) return true;
+      if (!onlineManager.isOnline()) return false;
       let started = false;
       try {
         return await runGuarded(`${userId}:${track.id}`, async () => {
           started = true;
-          await queryClient.cancelQueries({ queryKey, exact: true });
-          const current = queryClient.getQueryData<TrackListItem[]>(queryKey) ?? [];
-          const wasFavorite = current.some((item) => item.id === track.id);
-
-          queryClient.setQueryData<TrackListItem[]>(queryKey, (rows = []) =>
-            withFavorite(rows, track, !wasFavorite),
-          );
-
-          try {
-            if (wasFavorite) await api.unfavorite(track.id);
-            else await api.favorite(track.id);
-          } catch {
-            // Roll back only this track so concurrent toggles for other tracks
-            // are preserved instead of restoring an entire stale array snapshot.
-            queryClient.setQueryData<TrackListItem[]>(queryKey, (rows = []) =>
-              withFavorite(rows, track, wasFavorite),
-            );
-          }
+          await changeFavorite(queryClient, userId, track);
         });
       } finally {
         // Outside the guard, so a tap during the refetch isn't dropped.
-        if (started) await queryClient.invalidateQueries({ queryKey, exact: true });
+        if (started) reconcileFavorites(queryClient, userId);
       }
     },
     [queryClient, userId],
@@ -383,7 +530,7 @@ export function useFavoriteActions() {
     (track: TrackListItem) => {
       const key = favoriteKey(userId, track.id);
       if (!key) return false;
-      return pendingRemovals.has(key) || !inFlight.has(key);
+      return pendingRemovals.has(key) || (onlineManager.isOnline() && !inFlight.has(key));
     },
     [userId],
   );
@@ -398,7 +545,7 @@ export function useFavoriteActions() {
   const removeWithUndo = useCallback(
     (track: TrackListItem): boolean => {
       const key = favoriteKey(userId, track.id);
-      if (!userId || !key || pendingRemovals.has(key)) return false;
+      if (!userId || !key || pendingRemovals.has(key) || !onlineManager.isOnline()) return false;
       let sending: Promise<void> | null = null;
       const removal: PendingRemoval = {
         phase: "holding",

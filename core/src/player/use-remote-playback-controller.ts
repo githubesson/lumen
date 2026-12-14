@@ -42,6 +42,8 @@ export interface UseRemotePlaybackControllerOptions {
    * player's `interpolateProgress`.
    */
   clockEnabled?: boolean;
+  /** When disabled, release the remote selection even during a disconnect. */
+  enabled?: boolean;
   /** Platform policy and feedback, only applied when starting local playback. */
   canPlayLocally?: (track: TrackListItem) => boolean;
 }
@@ -70,11 +72,12 @@ export function useRemotePlaybackController({
   controls,
   time,
   clockEnabled = true,
+  enabled = true,
   canPlayLocally,
 }: UseRemotePlaybackControllerOptions): UseRemotePlaybackControllerReturn {
   const session = usePlaybackRemoteSession();
   const { remoteDevices, targetDevice, targetDeviceId, setTargetDeviceId } =
-    useRemotePlaybackTarget(session);
+    useRemotePlaybackTarget(session, enabled);
   // While controlling another device, time consumers (lyrics, most visibly)
   // need the target's clock, not the paused local one — and ticking, since
   // heartbeats only arrive every ~10s.
@@ -133,7 +136,8 @@ export function useRemotePlaybackController({
     canPlayLocally,
   });
 
-  const { deviceId, connected } = session;
+  const { deviceId } = session;
+  const connected = enabled && session.connected;
   const remote = useMemo<RemotePlaybackContextValue>(
     () => ({
       // Fields named outright: the session's full device list (this device

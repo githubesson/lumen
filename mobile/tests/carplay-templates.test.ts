@@ -638,6 +638,22 @@ describe("album links", () => {
 });
 
 describe("CarPlay artwork", () => {
+  it("can build every tab offline with downloaded art and no remote URLs", () => {
+    const tabs = buildLibraryTabs({
+      ...emptyLists,
+      limits: LIMITS,
+      offline: true,
+      currentTrack: track("a"),
+      coverFor: () => "file:///download.jpg",
+      favorites: { tracks: [track("a")] },
+      albums: { albums: [{ id: "album", title: "Test", has_cover: true } as Album] },
+      playlists: { playlists: [{ id: "list", name: "Test", custom_cover: "1" } as Playlist] },
+    });
+    const output = JSON.stringify(tabs);
+    expect(output).toContain("file:///download.jpg");
+    expect(output).not.toContain("/api/");
+  });
+
   it("prefers a payload's remote cover over the library endpoint", () => {
     expect(
       trackArtwork({ id: "t1", title: "T", duration_ms: 1, album_id: "a1", cover_url: "/api/covers/remote?u=x" }),

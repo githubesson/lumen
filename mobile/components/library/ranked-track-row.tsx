@@ -1,3 +1,4 @@
+import { memo } from "react";
 import {
   Pressable,
   Text,
@@ -22,7 +23,7 @@ const RANKED_ROW_HEIGHT = RANKED_COVER_SIZE + 16;
  * full width. Swipes for Play Next and Favorite, and the track menu on
  * press-and-hold, as in every song list.
  */
-export function RankedTrackRow({
+export const RankedTrackRow = memo(function RankedTrackRow({
   rank,
   track,
   plays,
@@ -41,7 +42,7 @@ export function RankedTrackRow({
     plays == null ? null : pluralize(plays, "play", undefined, { locale: true });
   const subtitle = [presentation.subtitle, playsLabel].filter(Boolean).join(" · ");
   return (
-    <SwipeableTrackRow track={track} height={RANKED_ROW_HEIGHT}>
+    <SwipeableTrackRow track={track} presentation={presentation} height={RANKED_ROW_HEIGHT}>
       {(swipe) => (
         <Pressable
           onPress={() => {
@@ -105,4 +106,4 @@ export function RankedTrackRow({
       )}
     </SwipeableTrackRow>
   );
-}
+});

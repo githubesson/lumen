@@ -46,9 +46,12 @@ export function AuthProvider({
   intentStorage = sessionCache,
   clearSession,
   beforeLogout,
+  isOffline,
 }: {
   children: ReactNode;
   sessionCache?: Storage;
+  /** Wait for a platform's saved offline preference before checking the cookie. */
+  isOffline?: () => boolean | Promise<boolean>;
   intentStorage?: Storage;
   clearSession?: () => Promise<unknown>;
   /**
@@ -96,6 +99,20 @@ export function AuthProvider({
     return refreshTokenRef.current;
   }, []);
 
+  const readCachedMe = useCallback(async (): Promise<Me | null> => {
+    try {
+      const raw = await sessionCache?.getItem(ME_CACHE_KEY);
+      const m = raw ? JSON.parse(raw) as Me | null : null;
+      if (m && typeof m.id === "string" && m.id && typeof m.username === "string" &&
+          (m.role === "user" || m.role === "admin") && typeof m.must_reset_password === "boolean") {
+        return m;
+      }
+    } catch {
+      // No usable offline session.
+    }
+    return null;
+  }, [sessionCache]);
+
   const runRefresh = useCallback(async () => {
     if (transitioning.current) return;
     setRefreshError(null);
@@ -123,6 +140,18 @@ export function AuthProvider({
         setStatus("guest");
         return;
       }
+      if (isOffline && await isOffline()) {
+        const cached = await readCachedMe();
+        // Reconnect may have joined this refresh while storage was pending.
+        if (await isOffline()) {
+          if (!isCurrent()) return;
+          setMeState(cached);
+          setStatus(cached ? "authed" : "guest");
+          if (!cached) setRefreshError("Connect to your server to sign in.");
+          return;
+        }
+      }
+      if (!isCurrent()) return;
       const m = await api.me();
       if (!isCurrent()) return;
       setMeState(m);
@@ -142,16 +171,7 @@ export function AuthProvider({
       if (!isCurrent()) return;
       // Network error, proxy 5xx, timeout: fall back to the cached session so
       // an offline cold launch stays signed in.
-      let cached: Me | null = null;
-      try {
-        const raw = await sessionCache?.getItem(ME_CACHE_KEY);
-        if (raw) {
-          const parsed = JSON.parse(raw) as Me;
-          if (parsed && typeof parsed === "object") cached = parsed;
-        }
-      } catch {
-        // Unreadable/corrupt cache — treat as no cached session.
-      }
+      const cached = await readCachedMe();
       if (!isCurrent()) return;
       if (cached) {
         setMeState(cached);
@@ -162,7 +182,7 @@ export function AuthProvider({
         setRefreshError("Could not connect to your server. Check your connection and try again.");
       }
     }
-  }, [persistMe, sessionCache, intentStorage]);
+  }, [persistMe, readCachedMe, intentStorage, isOffline]);
 
   const refresh = useCallback(async () => {
     if (inFlightRef.current) return inFlightRef.current;

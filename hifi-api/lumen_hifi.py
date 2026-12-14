@@ -670,12 +670,12 @@ async def search_lumen_catalog(kind: str, q: str, limit: int = 25, offset: int =
 
 
 @app.get("/lumen/artist")
-async def get_lumen_artist(id: int):
+async def get_lumen_artist(id: int, releases: bool = False):
     """Bounded artist results with explicit failures for each upstream section.
 
     The pinned upstream /artist handler hides failures as empty lists. Keep
     successful sections here, report failed_sections on partial success, and
-    return 502 if none of the three requests succeeded.
+    return 502 if none of the requested sections succeeded.
 
     The profile (name and picture) is decoration for the release sections, so
     a failed profile lookup becomes ``artist: null`` instead of a failed
@@ -721,14 +721,15 @@ async def get_lumen_artist(id: int):
             raise ValueError("Invalid TIDAL artist profile")
         return {"name": name, "picture": picture}
 
-    sections = ("albums", "singles", "tracks")
-    *results, profile = await asyncio.gather(
+    sections = ("albums", "singles") if releases else ("albums", "singles", "tracks")
+    calls = [
         fetch_section("albums", limit=100),
         fetch_section("albums", limit=100, filter="EPSANDSINGLES"),
-        fetch_section("toptracks", limit=15),
-        fetch_profile(),
-        return_exceptions=True,
-    )
+    ]
+    if not releases:
+        calls.extend([fetch_section("toptracks", limit=15), fetch_profile()])
+    results = await asyncio.gather(*calls, return_exceptions=True)
+    profile = None if releases else results.pop()
     if isinstance(profile, BaseException):
         if isinstance(profile, asyncio.CancelledError):
             raise profile
@@ -737,7 +738,7 @@ async def get_lumen_artist(id: int):
     failed_sections = []
     # TIDAL's reason for each section it refused, so Lumen can say why.
     refused_sections = {}
-    releases = []
+    release_items = []
     tracks = []
     seen_ids = set()
     for section, result in zip(sections, results):
@@ -755,7 +756,7 @@ async def get_lumen_artist(id: int):
             for item in result:
                 release_id = str(item["id"])
                 if release_id not in seen_ids:
-                    releases.append(item)
+                    release_items.append(item)
                     seen_ids.add(release_id)
     if len(failed_sections) == len(sections):
         # Pass a refusal on as one.
@@ -764,7 +765,7 @@ async def get_lumen_artist(id: int):
         raise HTTPException(status_code=502, detail="TIDAL artist unavailable")
     return {
         "artist": profile,
-        "albums": {"items": releases},
+        "albums": {"items": release_items},
         "tracks": tracks,
         "failed_sections": failed_sections,
         "refused_sections": refused_sections,

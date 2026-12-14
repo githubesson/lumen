@@ -791,3 +791,70 @@ describe("useExpoAudioAdapter smooth mix", () => {
     expect(h.calls).toEqual(["pause"]);
   });
 });
+
+describe("forced offline playback", () => {
+  it("removes a remote cover before the native item changes and rejects stale lock-screen writes", () => {
+    let forced = false;
+    const adapter = createTestAdapter(() => forced);
+    const metadata = { title: "Test", artworkUrl: "https://lumen.test/api/albums/test/cover?size=1024" };
+    adapter.load("https://lumen.test/stream");
+    adapter.setActiveForLockScreen(true, metadata);
+    h.fakePlayer.updateLockScreenMetadata.mockImplementationOnce(() => h.calls.push("metadata"));
+    forced = true;
+    adapter.stopStreaming();
+    expect(h.calls).toEqual(["replace", "metadata", "pause", "empty"]);
+    expect(h.fakePlayer.updateLockScreenMetadata).toHaveBeenLastCalledWith({ title: "Test" });
+    adapter.updateLockScreenMetadata(metadata);
+    expect(h.fakePlayer.updateLockScreenMetadata).toHaveBeenLastCalledWith({ title: "Test" });
+    adapter.setActiveForLockScreen(true, metadata);
+    expect(h.fakePlayer.setActiveForLockScreen).toHaveBeenLastCalledWith(true, { title: "Test" }, undefined);
+    const local = { title: "Test", artworkUrl: "file:///download.jpg" };
+    adapter.updateLockScreenMetadata(local);
+    expect(h.fakePlayer.updateLockScreenMetadata).toHaveBeenLastCalledWith(local);
+    forced = false;
+    adapter.updateLockScreenMetadata(metadata);
+    expect(h.fakePlayer.updateLockScreenMetadata).toHaveBeenLastCalledWith(metadata);
+  });
+
+  it("releases a stream, ignores stale native resume and restores position only on a play command", async () => {
+    let forced = false;
+    const adapter = createTestAdapter(() => forced);
+    const paused = vi.fn();
+    adapter.on("pause", paused);
+    adapter.load("https://lumen.test/stream");
+    await adapter.play();
+    h.fakePlayer.currentTime = 27;
+    h.fakePlayer.duration = 180;
+    forced = true;
+    adapter.stopStreaming();
+    expect(h.calls).toEqual(["replace", "play", "pause", "empty"]);
+    expect(paused).toHaveBeenCalledOnce();
+    h.emitStatus({ playing: true, isLoaded: true, duration: 180 });
+    expect(h.calls.at(-1)).toBe("pause");
+    await expect(adapter.play()).rejects.toThrow("offline");
+    expect(adapter.currentTime()).toBe(27);
+    expect(adapter.duration()).toBe(180);
+    forced = false;
+    expect(h.calls.filter((event) => event === "play")).toHaveLength(1);
+    const playing = adapter.play();
+    expect(h.calls.slice(-2)).toEqual(["replace", "seekTo"]);
+    h.finishSeek();
+    await playing;
+    expect(h.calls.at(-1)).toBe("play");
+    expect(h.fakePlayer.currentTime).toBe(27);
+  });
+
+  it("keeps local files running and rejects attempts to activate a stale remote preload", async () => {
+    let forced = false;
+    const adapter = createTestAdapter(() => forced);
+    adapter.load("file:///download.m4a");
+    await adapter.play();
+    adapter.prepareNext?.("https://lumen.test/stream");
+    await flushMicrotasks();
+    forced = true;
+    adapter.stopStreaming();
+    expect(adapter.activatePrepared?.("https://lumen.test/stream")).toBe(false);
+    expect(adapter.crossfadeToPrepared?.("https://lumen.test/stream", 3)).toBe(false);
+    expect(h.calls).toEqual(["replace", "play"]);
+  });
+});

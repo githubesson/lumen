@@ -19,6 +19,8 @@ import {
   withSpring,
   type SharedValue,
 } from "react-native-reanimated";
+import { useFocusEffect } from "expo-router";
+import { closeOpenSwipeRow } from "../../lib/open-swipe-row";
 import * as Haptics from "expo-haptics";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useHasCurrentTrack } from "../../context/player";
@@ -212,19 +214,22 @@ export function useDockScrollHandler(): {
   scrollEventThrottle: number;
 } {
   const { setCollapsed } = useDockControls();
-  const stateRef = useRef({ y: 0, acc: 0 });
+  const stateRef = useRef({ y: 0, rawY: 0, acc: 0 });
+  useFocusEffect(useCallback(() => () => closeOpenSwipeRow(), []));
 
   const onScroll = useCallback(
     (event: NativeSyntheticEvent<NativeScrollEvent>) => {
       const { contentOffset, contentSize, layoutMeasurement } =
         event.nativeEvent;
+      const state = stateRef.current;
+      if (contentOffset.y !== state.rawY) closeOpenSwipeRow();
+      state.rawY = contentOffset.y;
       const maxY = contentSize.height - layoutMeasurement.height;
       if (maxY < MIN_SCROLLABLE_PX) {
         setCollapsed(false);
         return;
       }
 
-      const state = stateRef.current;
       // Clamp into the real scroll range so rubber-band overscroll and
       // pull-to-refresh don't register as direction changes.
       const y = Math.min(Math.max(contentOffset.y, 0), maxY);

@@ -1,4 +1,5 @@
-type Listener = () => void;
+export type LibraryChange = { kind: "album-cover" | "album"; id: string };
+type Listener = (change?: LibraryChange) => void;
 
 class Emitter {
   private listeners = new Set<Listener>();
@@ -8,8 +9,8 @@ class Emitter {
       this.listeners.delete(fn);
     };
   }
-  emit(): void {
-    for (const fn of this.listeners) fn();
+  emit(change?: LibraryChange): void {
+    for (const fn of this.listeners) fn(change);
   }
 }
 

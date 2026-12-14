@@ -1,16 +1,19 @@
 import { beforeEach, expect, it, vi } from "vitest";
 import type { SearchAlbum, TrackListItem } from "@music-library/core";
+import { useReleaseVersions } from "../lib/release-versions";
 import { useLibraryMoreBy, useTidalMoreBy } from "../lib/album-more-by";
 
 const q = vi.hoisted(() => ({
   options: undefined as { queryKey: unknown[]; enabled?: boolean; staleTime?: number } | undefined,
   data: undefined as unknown,
+  cachedArtist: undefined as unknown,
 }));
 vi.mock("react", async (importOriginal) => ({
   ...(await importOriginal<typeof import("react")>()),
   useMemo: (fn: () => unknown) => fn(),
 }));
 vi.mock("@tanstack/react-query", () => ({
+  useQueryClient: () => ({ getQueryData: () => q.cachedArtist }),
   useQuery: (options: NonNullable<typeof q.options>) => {
     q.options = options;
     return { data: options.enabled ? q.data : undefined };
@@ -25,6 +28,7 @@ vi.mock("@music-library/core", async (importOriginal) => ({
 beforeEach(() => {
   q.options = undefined;
   q.data = undefined;
+  q.cachedArtist = undefined;
 });
 
 const track = (album: number): TrackListItem => ({
@@ -65,9 +69,13 @@ const tidal = (id: string, title: string): SearchAlbum => ({
 });
 
 it("names the TIDAL artist and lists their other releases, without this one", () => {
-  q.data = { artist: { name: "Dua Lipa" }, albums: [tidal("1", "Future Nostalgia"), tidal("2", "Radical Optimism")], tracks: [] };
+  q.data = { albums: [tidal("1", "Future Nostalgia"), tidal("2", "Radical Optimism")] };
+  q.cachedArtist = { artist: { name: "Dua Lipa" } };
+  useReleaseVersions("77", "1");
+  const pickerKey = q.options?.queryKey;
   const more = useTidalMoreBy("77", "1");
-  expect(q.options?.queryKey).toEqual(["user", "me", "tidal-artist", "77"]);
+  expect(q.options?.queryKey).toEqual(["user", "me", "tidal-releases", "77"]);
+  expect(q.options?.queryKey).toEqual(pickerKey);
   expect(more.name).toBe("Dua Lipa");
   expect(more.releases.map((release) => release.source_id)).toEqual(["2"]);
 });

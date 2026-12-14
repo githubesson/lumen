@@ -2,11 +2,8 @@ import { useCallback, useMemo } from "react";
 import { StyleSheet, Text, View, useWindowDimensions } from "react-native";
 import { FlashList, type ListRenderItemInfo } from "@shopify/flash-list";
 import * as Haptics from "expo-haptics";
-import {
-  compareSortableTracks,
-  sortForDisplay,
-  type TrackListItem,
-} from "@music-library/core";
+import type { TrackListItem } from "@music-library/core";
+import { sortTrackRows } from "../../../lib/sort-track-rows";
 import {
   startListPlayback,
   startShuffledListPlayback,
@@ -62,9 +59,7 @@ export default function DownloadsScreen() {
   // Display-only, like Favorites' sort; it resets when the screen closes.
   const tracks = useMemo(
     () =>
-      sortForDisplay(downloaded.tracks, sortKey, sortAsc, (a, b) =>
-        compareSortableTracks(a, b, sortKey),
-      ),
+      sortTrackRows(downloaded.tracks, sortKey, sortAsc, (track) => track),
     [downloaded.tracks, sortKey, sortAsc],
   );
   const onTrackPress = usePlayQueue(tracks);

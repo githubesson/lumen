@@ -93,9 +93,17 @@ for (const [subpath, target] of Object.entries(coreExports)) {
   }
 }
 
+// Keep crash reporting at the entry point when configured. Without a DSN,
+// exclude its JS graph entirely, including the entry point's side-effect import.
+const omitReporting = isBundleBuild && !process.env.EXPO_PUBLIC_SENTRY_DSN?.trim();
+const reportingModule = path.resolve(__dirname, "lib/crash-reporting");
 const defaultResolveRequest = config.resolver.resolveRequest;
 
 config.resolver.resolveRequest = (context, moduleName, platform) => {
+  if (omitReporting && moduleName.endsWith("/crash-reporting") &&
+      path.resolve(path.dirname(context.originModulePath), moduleName) === reportingModule) {
+    return { type: "sourceFile", filePath: reportingModule + ".disabled.ts" };
+  }
   const alias = coreSubpathAliases[moduleName];
   if (alias) {
     return { type: "sourceFile", filePath: alias };

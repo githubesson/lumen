@@ -1,5 +1,5 @@
 import { Text, View } from "react-native";
-import { Image } from "expo-image";
+import { CachedArtwork as Image } from "../cached-artwork";
 import { SymbolView } from "expo-symbols";
 import { Eyebrow } from "../eyebrow";
 import { displayText } from "@music-library/core";

@@ -24,7 +24,7 @@ import { FullWindowOverlay } from "react-native-screens";
 import { BlurView } from "expo-blur";
 import { GlassView, isLiquidGlassAvailable } from "expo-glass-effect";
 import * as Haptics from "expo-haptics";
-import { Image } from "expo-image";
+import { CachedArtwork as Image } from "../cached-artwork";
 import { SymbolView } from "expo-symbols";
 import { useTheme } from "../../theme/theme";
 import { HUD, flightFrame, hudOrigin, trackSlot } from "./flight";

@@ -14,6 +14,38 @@ const observed = vi.hoisted(() => ({
 }));
 
 vi.mock("react-native", () => ({
+  VirtualizedList: ({
+    data: original,
+    getItem,
+    getItemCount,
+    renderItem,
+    keyExtractor,
+    ListEmptyComponent,
+  }: {
+    data: unknown;
+    getItem: (data: unknown, index: number) => TrackListItem;
+    getItemCount: (data: unknown) => number;
+    renderItem: (info: { item: TrackListItem; index: number }) => ReactNode;
+    keyExtractor: (item: TrackListItem, index: number) => string;
+    ListEmptyComponent: ReactNode;
+  }) => {
+    const data = Array.from({ length: getItemCount(original) }, (_, index) => getItem(original, index));
+    observed.data = data;
+    observed.keys = data.map(keyExtractor);
+    return (
+      <div>
+        {data.length
+          ? data
+              .slice(0, 6)
+              .map((item, index) => (
+                <React.Fragment key={keyExtractor(item, index)}>
+                  {renderItem({ item, index })}
+                </React.Fragment>
+              ))
+          : ListEmptyComponent}
+      </div>
+    );
+  },
   View: ({ children }: { children: ReactNode }) => <div>{children}</div>,
   Text: ({ children }: { children: ReactNode }) => <span>{children}</span>,
   Pressable: ({
@@ -47,6 +79,7 @@ vi.mock("react-native-reanimated", () => ({
 vi.mock("react-native-worklets", () => ({ scheduleOnRN: vi.fn() }));
 vi.mock("expo-image", () => ({ Image: { prefetch: vi.fn() } }));
 vi.mock("../lib/downloads", () => ({ sessionCookieHeader: vi.fn() }));
+vi.mock("../lib/offline-mode", () => ({ useCanPrefetch: () => false }));
 vi.mock("../theme/theme", () => ({ useTheme: () => ({ color: {} }) }));
 vi.mock("../components/now-playing/mode-pill", () => ({
   ModePill: () => null,
@@ -56,36 +89,6 @@ vi.mock("../components/cover-art", () => ({
     <span>cover:{track.id}</span>
   ),
 }));
-vi.mock("@shopify/flash-list", () => ({
-  FlashList: ({
-    data,
-    renderItem,
-    keyExtractor,
-    ListEmptyComponent,
-  }: {
-    data: TrackListItem[];
-    renderItem: (info: { item: TrackListItem; index: number }) => ReactNode;
-    keyExtractor: (item: TrackListItem, index: number) => string;
-    ListEmptyComponent: ReactNode;
-  }) => {
-    observed.data = data;
-    observed.keys = data.map(keyExtractor);
-    return (
-      <div>
-        {data.length
-          ? data
-              .slice(0, 6)
-              .map((item, index) => (
-                <React.Fragment key={keyExtractor(item, index)}>
-                  {renderItem({ item, index })}
-                </React.Fragment>
-              ))
-          : ListEmptyComponent}
-      </div>
-    );
-  },
-}));
-
 const track = (id: number) =>
   ({ id: String(id), title: `Song ${id}`, artist: "Artist" }) as TrackListItem;
 const queue = Array.from({ length: 100 }, (_, index) => track(index));
@@ -124,9 +127,11 @@ describe("queue first render", () => {
     expect(html).not.toContain("Song 0");
   });
 
-  it("keeps rows ready while the panel is hidden", () => {
-    expect(render({ queueOpen: false })).toContain("Song 1");
-    expect(observed.data).toHaveLength(99);
+  it("mounts the shell without any list or artwork until the first open", () => {
+    const html = render({ queueOpen: false });
+    expect(html).toContain("Up next");
+    expect(html).not.toContain("cover:");
+    expect(observed.data).toHaveLength(0);
   });
 
   it("does not truncate a short queue to the initial draw batch", () => {

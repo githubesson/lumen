@@ -46,22 +46,26 @@ function MixArt({ mix, size }: { mix: DiscoveryMix; size: number }) {
   );
 }
 
+const MIX_TILE_SIZE = 144;
+
 export function MixShelf({ mixes }: { mixes: DiscoveryMix[] }) {
   const router = useRouter();
   return (
-    <HorizontalShelf>
-      {mixes.map((mix) => (
+    <HorizontalShelf
+      data={mixes}
+      tileWidth={MIX_TILE_SIZE}
+      renderTile={(mix) => (
         <ShelfTile
           key={mix.id}
-          artwork={<MixArt mix={mix} size={144} />}
-          width={144}
+          artwork={<MixArt mix={mix} size={MIX_TILE_SIZE} />}
+          width={MIX_TILE_SIZE}
           title={mix.title}
           subtitle={mix.subtitle}
           accessibilityLabel={`${mix.title}, ${mix.subtitle}`}
           onPress={() => router.push({ pathname: "/(tabs)/mix", params: { id: mix.id } })}
         />
-      ))}
-    </HorizontalShelf>
+      )}
+    />
   );
 }
 

@@ -35,7 +35,7 @@ function detail(id: string): TrackDetail {
   };
 }
 
-async function setup(isTrackPlayable?: (id: string) => boolean) {
+async function setup(isTrackPlayable?: (id: string) => boolean, isOffline?: () => boolean) {
   vi.useFakeTimers();
   vi.stubGlobal("WebSocket", Socket);
   setBaseUrl("https://lumen.test");
@@ -55,10 +55,10 @@ async function setup(isTrackPlayable?: (id: string) => boolean) {
   const storage = asyncifySyncStorage(localStorage);
   const { result, rerender } = renderHook(({ enabled }) => {
     const { state, controls } = usePlayerCore({
-      adapter, storage, interpolateProgress: false, isTrackPlayable,
+      adapter, storage, interpolateProgress: false, isTrackPlayable, isOffline,
       resolveTrackUri: (id) => `file:///offline/${id}`,
     });
-    const room = useListeningRoom({ adapter, state, controls, enabled });
+    const room = useListeningRoom({ adapter, state, controls, enabled, isOffline });
     return { room, state, controls };
   }, { initialProps: { enabled: true } });
   await act(async () => {});
@@ -72,6 +72,58 @@ afterEach(() => {
   vi.useRealTimers();
   setBaseUrl("");
   Socket.instances = [];
+});
+
+it("defers host reconnection without heartbeats until the network and session are ready", async () => {
+  let offline = true;
+  const { result, events, rerender } = await setup(undefined, () => offline);
+  act(() => result.current.room.create());
+  expect(Socket.instances).toHaveLength(0);
+  expect(result.current.room.error).toContain("online");
+  offline = false;
+  rerender({ enabled: true });
+  act(() => result.current.room.create());
+  const ws = Socket.instances[0];
+  act(() => ws.open());
+  act(() => ws.receive({ secret: "private" }));
+  const before = ws.sent.length;
+  // A queued seek and the next heartbeat may fire before React commits.
+  act(() => events.emit("seeked"));
+  offline = true;
+  act(() => vi.advanceTimersByTime(3100));
+  rerender({ enabled: true });
+  expect(ws.readyState).toBe(3);
+  expect(ws.sent).toHaveLength(before);
+  expect(result.current.room.status).toBe("reconnecting");
+  act(() => vi.advanceTimersByTime(30_000));
+  expect(Socket.instances).toHaveLength(1);
+  offline = false;
+  rerender({ enabled: true });
+  const restored = Socket.instances[1];
+  act(() => restored.open());
+  expect(restored.sent).toEqual([{ type: "restore", code: "MUSIC234", secret: "private" }]);
+});
+
+it("drops a queued guest lookup and leaves silently when the user explicitly goes offline", async () => {
+  let offline = false;
+  const { result, rerender, getTrack } = await setup(undefined, () => offline);
+  act(() => result.current.room.join("MUSIC234"));
+  const ws = Socket.instances[0];
+  act(() => ws.open());
+  await act(async () => {
+    ws.receive({ trackId: "a" });
+    offline = true;
+    ws.receive({ trackId: "b" });
+  });
+  expect(getTrack).toHaveBeenCalledOnce();
+  expect(result.current.state.current).toBeNull();
+  rerender({ enabled: false });
+  expect(result.current.room.status).toBe("idle");
+  expect(ws.sent).toEqual([{ type: "join", code: "MUSIC234" }]);
+  offline = false;
+  rerender({ enabled: true });
+  act(() => vi.advanceTimersByTime(10_000));
+  expect(Socket.instances).toHaveLength(1);
 });
 
 it("publishes host transport changes, withholds personal tracks and restores the host session", async () => {

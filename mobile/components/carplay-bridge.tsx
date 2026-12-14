@@ -26,7 +26,7 @@ import {
   type TrackListItem,
 } from "@music-library/core";
 
-import { useFavorite, useFavoriteActions } from "../context/favorites";
+import { favoritesQueryOptions, useFavorite, useFavoriteActions } from "../context/favorites";
 import {
   useCurrentTrack,
   usePlayerControls,
@@ -54,6 +54,7 @@ import {
   offlineStore,
   useIsOffline,
 } from "../lib/offline-mode";
+import { useOfflineFavorites } from "../lib/use-offline-favorites";
 import { startableListTracks } from "../lib/use-play-queue";
 import { qk } from "../lib/query-keys";
 import { QUERY_STALE_TIME, isRefusal } from "../lib/query-policy";
@@ -165,24 +166,44 @@ function useCarPlayConnected(): boolean {
  *    it is the one thing worse than a tab that was slow to open.
  */
 export function CarPlayBridge() {
+  const { refresh } = useAuth();
+  const connected = useCarPlayConnected();
+  const protectedData = useProtectedDataAvailable();
+  // A session cached before the phone last booted can't be read until the
+  // driver unlocks it, and `useAuth` can only report that as `guest`. Ask again
+  // the moment the files come back — nothing else would, so the car would
+  // otherwise spend the whole drive claiming the driver is signed out. Held
+  // from the first render rather than set in the effect, so the wrong root is
+  // never installed for the frame in between.
+  const [recheckingSession, setRecheckingSession] = useState(
+    () => !isCarPlayProtectedDataAvailable(),
+  );
+
+  useEffect(() => {
+    if (!protectedData || !recheckingSession) return;
+    // Concurrent calls share one request, so a re-run can't stack them up.
+    void refresh().finally(() => setRecheckingSession(false));
+  }, [protectedData, recheckingSession, refresh]);
+
+  if (!connected) return null;
+  return <ConnectedCarPlayBridge protectedDataReady={protectedData && !recheckingSession} />;
+}
+
+function ConnectedCarPlayBridge({ protectedDataReady }: { protectedDataReady: boolean }) {
   const queryClient = useQueryClient();
-  const { status, me, refresh } = useAuth();
+  const { status, me } = useAuth();
   const controls = usePlayerControls();
   const currentTrack = useCurrentTrack();
   const { queue, index, progress: queueProgress } = usePlayerQueue();
   const { shuffle, repeat } = usePlayerPlayback();
-  const connected = useCarPlayConnected();
-  const protectedData = useProtectedDataAvailable();
-  // Empty id disables the query: with no car attached this component must not
-  // pull the favorites list into the phone's cache on its own.
-  const favorited = useFavorite(connected ? (currentTrack?.id ?? "") : "");
+  const favorited = useFavorite(currentTrack?.id ?? "");
   const { toggle: toggleFavorite } = useFavoriteActions();
   // Rows for tracks that can't play right now are dimmed rather than left to
   // fail silently in the car, so the offline edge has to rebuild them.
   const offline = useIsOffline();
 
   const userId = me?.id;
-  const signedIn = status === "authed" && !!userId;
+  const signedIn = status === "authed" && !!userId && !me.must_reset_password;
   const currentTrackId = currentTrack?.id ?? null;
 
   const limits = useMemo(() => carPlayListLimits(), []);
@@ -194,38 +215,38 @@ export function CarPlayBridge() {
   const tabsRef = useRef<CarPlayListTemplate[]>([]);
   const tabCopiesRef = useRef(new Map<string, string>());
 
-  const enabled = connected && signedIn;
   const recent = useQuery({
     queryKey: qk.recent(userId),
     queryFn: ({ signal }) => api.listRecent(RECENT_LIMIT, { signal }),
     staleTime: QUERY_STALE_TIME.default,
-    enabled,
+    enabled: signedIn,
   });
   const favorites = useQuery({
-    queryKey: qk.favorites(userId),
-    queryFn: ({ signal }) => api.listFavorites({ signal }),
+    ...favoritesQueryOptions(userId),
     staleTime: QUERY_STALE_TIME.default,
-    enabled,
+    enabled: signedIn,
   });
   const playlists = useQuery({
     queryKey: qk.playlists(userId),
     queryFn: ({ signal }) => api.listPlaylists({ signal }),
     staleTime: QUERY_STALE_TIME.default,
-    enabled,
+    enabled: signedIn,
   });
   const albums = useQuery({
     queryKey: qk.carPlayAlbums(userId),
     queryFn: async ({ signal }) =>
       (await api.listAlbumsPage({ limit: ALBUM_PAGE_LIMIT, signal })).items,
     staleTime: QUERY_STALE_TIME.default,
-    enabled,
+    enabled: signedIn,
   });
 
   /** Downloaded covers first: a car is exactly where the network isn't. */
   const coverFor = useCallback(
     (track: TrackListItem) =>
-      downloadStore.coverUriFor(track.id) ?? trackArtwork(track),
-    [],
+      downloadStore.coverUriFor(track.id) ??
+      downloadStore.albumCoverUriFor(track.album_id) ??
+      (offline ? undefined : trackArtwork(track)),
+    [offline],
   );
 
   /** Rebuilt when connectivity flips, which is what makes every list holding
@@ -252,7 +273,7 @@ export function CarPlayBridge() {
   // fresh result object every render, which would rebuild — and re-push — all
   // five tabs on every unrelated state change.
   const recentTracks = recent.data;
-  const favoriteTracks = favorites.data;
+  const favoriteTracks = useOfflineFavorites(userId, favorites.data, signedIn);
   const playlistRows = playlists.data;
   const albumRows = albums.data;
   const recentLoading = isLoading(recent);
@@ -265,6 +286,7 @@ export function CarPlayBridge() {
       buildLibraryTabs({
         limits,
         coverFor,
+        offline,
         greeting,
         currentTrack,
         currentTrackId,
@@ -285,6 +307,7 @@ export function CarPlayBridge() {
       greeting,
       isPlayable,
       limits,
+      offline,
       playlistRows,
       playlistsLoading,
       recentTracks,
@@ -315,40 +338,17 @@ export function CarPlayBridge() {
     });
   }, [favoriteTracks, recentTracks]);
 
-  // A session cached before the phone last booted can't be read until the
-  // driver unlocks it, and `useAuth` can only report that as `guest`. Ask again
-  // the moment the files come back — nothing else would, so the car would
-  // otherwise spend the whole drive claiming the driver is signed out. Held
-  // from the first render rather than set in the effect, so the wrong root is
-  // never installed for the frame in between.
-  const [recheckingSession, setRecheckingSession] = useState(
-    () => !isCarPlayProtectedDataAvailable(),
-  );
-
-  useEffect(() => {
-    if (!protectedData || !recheckingSession) return;
-    // Concurrent calls share one request, so a re-run can't stack them up.
-    void refresh().finally(() => setRecheckingSession(false));
-  }, [protectedData, recheckingSession, refresh]);
-
   /** No readable session yet — not the same as no session, and the car must
    *  not say otherwise while the answer is still out of reach. */
-  const sessionLocked = !signedIn && (!protectedData || recheckingSession);
+  const sessionLocked = !signedIn && !protectedDataReady;
 
   // `installKey` changes only when the whole hierarchy must be rebuilt: a fresh
   // connection, a different account whose lists must not leak across, or the
   // moment an unreadable session becomes readable.
-  const installKey = connected
-    ? `${userId ?? ""}:${signedIn}:${sessionLocked}`
-    : null;
+  const installKey = `${userId ?? ""}:${signedIn}:${sessionLocked}`;
   const installedKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
-    if (installKey === null) {
-      installedKeyRef.current = null;
-      return;
-    }
-
     if (installedKeyRef.current !== installKey) {
       installedKeyRef.current = installKey;
       pushedRef.current.clear();
@@ -368,7 +368,6 @@ export function CarPlayBridge() {
   // Move the playing indicator on lists the user already pushed, and re-dim
   // rows when connectivity changes, without disturbing the navigation stack.
   useEffect(() => {
-    if (!connected) return;
     for (const [id, list] of pushedRef.current) {
       void updateCarPlayList(
         buildTrackListTemplate({
@@ -383,13 +382,12 @@ export function CarPlayBridge() {
         }),
       );
     }
-  }, [connected, coverFor, currentTrackId, isPlayable, limits, navButton]);
+  }, [coverFor, currentTrackId, isPlayable, limits, navButton]);
 
   // What the now-playing screen shows about itself: shuffle and repeat light
   // up when they're on, the heart matches the phone, and the two system
   // buttons only offer what there is to reach.
   useEffect(() => {
-    if (!connected) return;
     void configureCarPlayNowPlaying({
       buttons: [
         { id: "shuffle", symbol: "shuffle", selected: shuffle },
@@ -409,7 +407,7 @@ export function CarPlayBridge() {
       upNextEnabled: queueProgress.upcoming > 0,
       albumArtistEnabled: !!currentTrack && carPlayAlbumId(currentTrack) !== null,
     });
-  }, [connected, currentTrack, favorited, queueProgress.upcoming, repeat, shuffle]);
+  }, [currentTrack, favorited, queueProgress.upcoming, repeat, shuffle]);
 
   const trackList = useCallback(
     (id: string, title: string, tracks: TrackListItem[] | undefined) => {

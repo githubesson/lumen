@@ -57,29 +57,50 @@ export function summarizeDownloads(
     return record.coverFilename ? `cover:${record.coverFilename}` : `track:${record.trackId}`;
   };
 
-  // Newest first, so each album is placed by its latest download.
   const newestFirst = [...records].sort((a, b) => b.downloadedAt - a.downloadedAt);
-  const albums = new Map<string, { record: Readonly<DownloadRecord>; latest: number }>();
+  const local = new Map<string, Readonly<DownloadRecord>>();
+  for (const record of newestFirst) {
+    if (!record.coverFilename) continue;
+    const key = albumKey(record);
+    if (!local.has(key)) local.set(key, record);
+  }
+  return {
+    ready, count: records.length, bytes,
+    recent: recentCovers(newestFirst, coverLimit, albumKey, (key) => local.get(key), local.size),
+  };
+}
+
+function recentCovers(
+  newestFirst: Iterable<Readonly<DownloadRecord>>, coverLimit: number,
+  albumKey: (record: Readonly<DownloadRecord>) => string,
+  storedSibling: (key: string) => Readonly<DownloadRecord> | undefined,
+  storedCount: number,
+): DownloadedCover[] {
+  if (coverLimit <= 0) return [];
+  // The catalog already knows which albums have local art. Keep at most
+  // four local and four fallback candidates, ordered by the newest sibling.
+  type Candidate = { record: Readonly<DownloadRecord>; latest: number };
+  const local = new Map<string, Candidate>();
+  const remote = new Map<string, Candidate>();
   for (const record of newestFirst) {
     if (!record.coverFilename && record.track?.has_cover === false) continue;
     const key = albumKey(record);
-    const album = albums.get(key);
-    if (!album) albums.set(key, { record, latest: record.downloadedAt });
-    else if (!album.record.coverFilename && record.coverFilename) album.record = record;
+    if (local.has(key) || remote.has(key)) continue;
+    const stored = record.coverFilename ? record : storedSibling(key);
+    if (stored) local.set(key, { record: stored, latest: record.downloadedAt });
+    else if (remote.size < coverLimit) remote.set(key, { record, latest: record.downloadedAt });
+    if (local.size >= coverLimit || (
+      local.size >= storedCount && local.size + remote.size >= coverLimit
+    )) break;
   }
-  const candidates = [...albums.values()];
-  const recent = [
-    ...candidates.filter((album) => album.record.coverFilename),
-    ...candidates.filter((album) => !album.record.coverFilename),
-  ]
+  return [...local.values(), ...remote.values()]
     .slice(0, coverLimit)
     .sort((a, b) => b.latest - a.latest)
     .map(({ record }) => ({ trackId: record.trackId, track: record.track }));
-
-  return { ready, count: records.length, bytes, recent };
 }
 
-type SummarySource = Pick<DownloadStore, "getVersion" | "listRecords" | "ready">;
+type SummarySource = Pick<DownloadStore, "getVersion" | "listRecords" | "ready"> &
+  Partial<Pick<DownloadStore, "catalog" | "coverAlbums" | "albumCoverRecord" | "storedCoverCount">>;
 
 const snapshots = new WeakMap<SummarySource, { version: number; summary: DownloadSummary }>();
 
@@ -88,10 +109,17 @@ const snapshots = new WeakMap<SummarySource, { version: number; summary: Downloa
  * back until the store changes again, as `useSyncExternalStore` requires.
  */
 export function downloadSummarySnapshot(store: SummarySource): DownloadSummary {
-  const version = store.getVersion();
+  const version = store.catalog?.getVersion() ?? store.getVersion();
   const cached = snapshots.get(store);
   if (cached?.version === version) return cached.summary;
-  const summary = summarizeDownloads(store.listRecords(), { ready: store.ready });
+  const summary = store.catalog ? {
+    ready: store.ready, count: store.catalog.count, bytes: store.catalog.totalBytes,
+    recent: recentCovers(store.catalog.newestFirst(), RECENT_COVER_LIMIT, (record) => {
+      const album = record.track?.album_id || (record.coverFilename && store.coverAlbums?.get(record.coverFilename));
+      return album ? `album:${album}` : record.coverFilename ? `cover:${record.coverFilename}` : `track:${record.trackId}`;
+    }, (key) => key.startsWith("album:") ? store.albumCoverRecord?.(key.slice(6)) : undefined,
+    store.storedCoverCount ?? Infinity),
+  } : summarizeDownloads(store.listRecords(), { ready: store.ready });
   snapshots.set(store, { version, summary });
   return summary;
 }

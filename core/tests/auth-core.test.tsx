@@ -166,6 +166,60 @@ describe("auth transitions", () => {
     return <AuthProvider sessionCache={storage}>{children}</AuthProvider>;
   }
 
+  it("waits for the saved offline preference and preserves reset-required sessions until revalidation", async () => {
+    const preference = deferred<boolean>();
+    const cached = { ...registeredUser, must_reset_password: true };
+    kv.set("auth.me.v1", JSON.stringify(cached));
+    let online = false;
+    const isOffline = () => online ? false : preference.promise;
+    function Offline({ children }: { children: ReactNode }) {
+      return <AuthProvider sessionCache={storage} isOffline={isOffline}>{children}</AuthProvider>;
+    }
+    const { result } = renderHook(() => useAuth(), { wrapper: Offline });
+    await act(async () => {});
+    expect(result.current.status).toBe("loading");
+    expect(h.me).not.toHaveBeenCalled();
+    await act(async () => preference.resolve(true));
+    expect(result.current.me).toEqual(cached);
+    expect(h.me).not.toHaveBeenCalled();
+    online = true;
+    h.me.mockRejectedValueOnce(new ApiError(401, "unauthorized"));
+    await act(async () => result.current.refresh());
+    expect(result.current.status).toBe("guest");
+    expect(result.current.me).toBeNull();
+    expect(kv.has("auth.me.v1")).toBe(false);
+  });
+
+  it.each([
+    { raw: JSON.stringify(registeredUser), signedOut: true },
+    { raw: JSON.stringify({ id: registeredUser.id }), signedOut: false },
+    { raw: "{", signedOut: false },
+  ])("never restores unsafe offline credentials ($raw, signed out $signedOut)", async ({ raw, signedOut }) => {
+    kv.set("auth.me.v1", raw);
+    if (signedOut) kv.set("auth.signed-out.v1", "1");
+    const isOffline = () => true;
+    function Offline({ children }: { children: ReactNode }) {
+      return <AuthProvider sessionCache={storage} isOffline={isOffline}>{children}</AuthProvider>;
+    }
+    const { result } = renderHook(() => useAuth(), { wrapper: Offline });
+    await act(async () => {});
+    expect(result.current.status).toBe("guest");
+    expect(result.current.me).toBeNull();
+    expect(h.me).not.toHaveBeenCalled();
+  });
+
+  it("rechecks the cookie when the network returns during the offline cache read", async () => {
+    kv.set("auth.me.v1", JSON.stringify(registeredUser));
+    const isOffline = vi.fn().mockReturnValueOnce(true).mockReturnValue(false);
+    function Offline({ children }: { children: ReactNode }) {
+      return <AuthProvider sessionCache={storage} isOffline={isOffline}>{children}</AuthProvider>;
+    }
+    const { result } = renderHook(() => useAuth(), { wrapper: Offline });
+    await act(async () => {});
+    expect(h.me).toHaveBeenCalledOnce();
+    expect(result.current.me).toEqual(staleUser);
+  });
+
   it("ignores a /me response that arrives after login", async () => {
     const old = deferred<Me>();
     h.me.mockReturnValueOnce(old.promise);

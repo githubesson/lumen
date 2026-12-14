@@ -62,7 +62,10 @@ vi.mock("../components/dock/dock-context", () => ({
 }));
 vi.mock("../components/empty-state", () => ({ EmptyState: () => null }));
 vi.mock("../components/horizontal-shelf", () => ({
-  HorizontalShelf: ({ children }: { children: ReactNode }) => <ul>{children}</ul>,
+  HorizontalShelf: ({ data, renderTile }: {
+    data: unknown[];
+    renderTile: (row: unknown, index: number) => ReactNode;
+  }) => <ul>{data.map(renderTile)}</ul>,
 }));
 vi.mock("../components/section", () => ({
   Section: ({ children }: { children: ReactNode }) => <section>{children}</section>,
@@ -85,6 +88,7 @@ vi.mock("../components/replay/replay-hero", () => ({ ReplayHero: () => null }));
 vi.mock("../components/replay/summary-grid", () => ({ SummaryGrid: () => null }));
 vi.mock("../components/replay/top-track-list", () => ({ TopTrackList: () => null }));
 vi.mock("../components/replay/ranked-shelf-tile", () => ({
+  RANKED_TILE_SIZE: 128,
   RankedShelfTile: (props: Tile) => {
     mock.tiles.push(props);
     return null;

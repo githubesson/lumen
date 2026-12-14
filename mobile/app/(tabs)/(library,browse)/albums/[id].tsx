@@ -38,6 +38,8 @@ import {
   usePlayerPlayback,
   usePlayTrack,
 } from "../../../../context/player";
+import { useScreenPoll } from "../../../../lib/use-screen-poll";
+import { useAlbumCoverRevision } from "../../../../lib/album-cover-revisions";
 import { qk } from "../../../../lib/query-keys";
 import { listPlaybackQueue, usePlayQueue } from "../../../../lib/use-play-queue";
 import { useAlbumDownloadAction } from "../../../../lib/album-download";
@@ -74,13 +76,15 @@ export default function AlbumDetailScreen() {
   const userId = me?.id;
   const isAdmin = me?.role === "admin";
 
+  const pollAlbum = useScreenPoll(qk.album(userId, id));
+  const pollTracks = useScreenPoll(qk.albumTracks(userId, id));
   const albumQuery = useQuery({
     queryKey: qk.album(userId, id),
     queryFn: ({ signal }) => api.getAlbum(id!, { signal }),
     enabled: !!userId && !!id,
     // While an album download runs, refetch so saved tracks show up.
     refetchInterval: (query) =>
-      query.state.data?.queued_count ? ALBUM_DOWNLOAD_REFRESH_MS : false,
+      pollAlbum(query.state.data?.queued_count ? ALBUM_DOWNLOAD_REFRESH_MS : false, query.state.data?.queued_count),
   });
   const downloading = !!albumQuery.data?.queued_count;
 
@@ -88,21 +92,10 @@ export default function AlbumDetailScreen() {
     queryKey: qk.albumTracks(userId, id),
     queryFn: ({ signal }) => api.listAlbumTracks(id!, { signal }),
     enabled: !!userId && !!id,
-    refetchInterval: downloading ? ALBUM_DOWNLOAD_REFRESH_MS : false,
+    refetchInterval: () => pollTracks(downloading ? ALBUM_DOWNLOAD_REFRESH_MS : false, albumQuery.data?.queued_count),
   });
 
-  // Local cache-bust for the cover <Image>. The album-edit screen bumps this
-  // (via setQueryData) after replacing the artwork; the cover URL is otherwise
-  // stable so expo-image would keep serving the old cached image.
-  const coverBust =
-    useQuery({
-      queryKey: qk.albumCoverBust(id),
-      queryFn: () => 0,
-      enabled: !!id,
-      staleTime: Infinity,
-      gcTime: Infinity,
-      initialData: 0,
-    }).data ?? 0;
+  const coverBust = useAlbumCoverRevision(id);
 
   const tracks = useMemo<TrackListItem[]>(
     () => tracksQuery.data ?? [],

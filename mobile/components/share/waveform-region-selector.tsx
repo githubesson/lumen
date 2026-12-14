@@ -181,6 +181,25 @@ export function WaveformRegionSelector({
     onWindowChange(next.startSec, next.durationSec);
   };
 
+  const waveform = useMemo(() => bars.map((height, index) => {
+    const center = (index + 0.5) / bars.length;
+    const selected = center >= selectionStart && center <= selectionEnd;
+    return (
+      <View
+        key={index}
+        style={[
+          styles.waveformBar,
+          {
+            height,
+            backgroundColor: selected
+              ? theme.color.accent
+              : theme.color.bgElev2,
+          },
+        ]}
+      />
+    );
+  }), [bars, selectionStart, selectionEnd, theme.color.accent, theme.color.bgElev2]);
+
   return (
     <View
       onLayout={onLayout}
@@ -197,24 +216,7 @@ export function WaveformRegionSelector({
       ]}
     >
       <View style={styles.waveformBars}>
-        {bars.map((height, index) => {
-          const center = (index + 0.5) / bars.length;
-          const selected = center >= selectionStart && center <= selectionEnd;
-          return (
-            <View
-              key={index}
-              style={[
-                styles.waveformBar,
-                {
-                  height,
-                  backgroundColor: selected
-                    ? theme.color.accent
-                    : theme.color.bgElev2,
-                },
-              ]}
-            />
-          );
-        })}
+        {waveform}
       </View>
       {width > 0 ? (
         <>

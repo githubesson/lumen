@@ -226,9 +226,11 @@ it("shows only the most it would stream before the server has streamed it", () =
   expect(out).not.toContain("<span>Format</span>");
 });
 
-it("waits for TIDAL before showing the rows", () => {
+it("shows stored rows while TIDAL is loading", () => {
   mock.tidal = { isLoading: true };
-  expect(html()).toBe("<p>loading</p>");
+  const out = html();
+  expect(out).toContain(pair("Primary artist", "BabyTron"));
+  expect(out).not.toContain("Couldn&#x27;t load more from TIDAL");
   // Nor does it ask for the album before knowing it needs to.
   expect(mock.albumOptions?.enabled).toBe(false);
 });

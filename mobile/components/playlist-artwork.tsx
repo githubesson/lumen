@@ -1,6 +1,6 @@
 import { memo } from "react";
 import { PixelRatio, View } from "react-native";
-import { Image } from "expo-image";
+import { CachedArtwork as Image } from "./cached-artwork";
 import { SymbolView } from "expo-symbols";
 import { playlistArtUrl, type Playlist } from "@music-library/core";
 import { useImageFailure } from "../lib/use-image-failure";

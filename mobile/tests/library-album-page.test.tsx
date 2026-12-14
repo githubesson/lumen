@@ -18,6 +18,7 @@ const mock = vi.hoisted(() => ({
   },
   screen: {} as { scrollEdgeEffects?: { top: string } },
 }));
+vi.mock("../lib/use-screen-poll", () => ({ useScreenPoll: () => (base: number | false) => base }));
 vi.mock("react-native", () => ({
   View: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
   Pressable: ({ children }: { children?: ReactNode }) => <button>{children}</button>,

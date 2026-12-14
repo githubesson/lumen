@@ -197,6 +197,14 @@ export function ringFraction(position: number, duration: number): number {
  */
 export const RING_REDRAW_STEP_PT = 0.1;
 
+/** Seconds until the next visible movement or the final endpoint. */
+export function ringRedrawDelay(duration: number, position: number): number {
+  "worklet";
+  if (duration <= 0 || position >= duration) return RING_MAX_FRAME_SEC;
+  const step = duration * RING_REDRAW_STEP_PT / (2 * Math.PI * COVER_SLOT.ringRadius);
+  return Math.min(step, duration - position, RING_MAX_FRAME_SEC);
+}
+
 /** Whether the arc moved far enough from `from` to `to` to redraw. Empty and full always do. */
 export function ringNeedsRedraw(from: number, to: number): boolean {
   "worklet";

@@ -1,12 +1,17 @@
 package library
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+
+	"github.com/githubesson/lumen/internal/trackref"
 )
 
 type TrackDetail struct {
@@ -1033,23 +1038,113 @@ func (s *Store) ClearFavorite(ctx context.Context, userID, trackID uuid.UUID) er
 	return err
 }
 
+// Rank by track instead of list position so a single toggle displaces at
+// most one cover. Keeping the twelve best ranks takes constant space.
+type shelfEntry struct {
+	id   uuid.UUID
+	rank [32]byte
+}
+
+func addToShelf(shelf []shelfEntry, seed [32]byte, id uuid.UUID) []shelfEntry {
+	var input [sha256.Size + len(id)]byte
+	copy(input[:], seed[:])
+	copy(input[sha256.Size:], id[:])
+	rank := sha256.Sum256(input[:])
+	index := len(shelf)
+	for index > 0 && bytes.Compare(shelf[index-1].rank[:], rank[:]) > 0 {
+		index--
+	}
+	if index >= 12 {
+		return shelf
+	}
+	if len(shelf) < 12 {
+		shelf = append(shelf, shelfEntry{})
+	}
+	copy(shelf[index+1:], shelf[index:])
+	shelf[index] = shelfEntry{id, rank}
+	return shelf
+}
+
+// FavoriteSummary reads membership and the twelve full tracks from one
+// snapshot, so a concurrent edit cannot change the shelf between reads.
+func (s *Store) FavoriteSummary(ctx context.Context, userID uuid.UUID, seed string) ([]string, []TrackListItem, error) {
+	tx, err := s.db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return nil, nil, err
+	}
+	defer tx.Rollback(ctx)
+	rows, err := tx.Query(ctx, `
+		SELECT t.id, t.source, t.external_id
+		FROM user_track_stats uts
+		JOIN tracks t ON t.id = uts.track_id AND t.deleted_at IS NULL
+		WHERE uts.user_id = $1 AND uts.favorited AND `+trackVisibleP1+`
+		ORDER BY uts.favorited_at DESC NULLS LAST, t.id`, userID)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	ids := make([]string, 0)
+	shelf := make([]shelfEntry, 0, 12)
+	salt := sha256.Sum256([]byte(seed))
+	var id uuid.UUID
+	var source, external string
+	dest := []any{&id, &source, &external}
+	for rows.Next() {
+		if err := rows.Scan(dest...); err != nil {
+			return nil, nil, err
+		}
+		ids = append(ids, trackref.Canonical(source, id, external))
+		shelf = addToShelf(shelf, salt, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+	if len(ids) == 0 {
+		return ids, []TrackListItem{}, tx.Commit(ctx)
+	}
+	sample := make([]uuid.UUID, len(shelf))
+	for i, entry := range shelf {
+		sample[i] = entry.id
+	}
+	tracks, err := favoriteTracks(ctx, tx, userID, len(sample), 0, sample)
+	if err != nil {
+		return nil, nil, err
+	}
+	slices.SortFunc(tracks, func(a, b TrackListItem) int { return slices.Index(sample, a.ID) - slices.Index(sample, b.ID) })
+	return ids, tracks, tx.Commit(ctx)
+}
+
 // ListFavorites returns the user's favorited tracks that are still visible
 // to them (global or their own personal), most-recently-favorited first.
 func (s *Store) ListFavorites(ctx context.Context, userID uuid.UUID, limit, offset int) ([]TrackListItem, error) {
+	return favoriteTracks(ctx, s.db, userID, limit, offset, nil)
+}
+
+type statsQueryer interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
+func favoriteTracks(ctx context.Context, q statsQueryer, userID uuid.UUID, limit, offset int, sample []uuid.UUID) ([]TrackListItem, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 200
 	}
 	if offset < 0 {
 		offset = 0
 	}
-	return s.listStatsTracks(ctx, userID, limit, offset, `
+	filter := ""
+	var extra []any
+	if sample != nil {
+		filter = " AND uts.track_id = ANY($4::uuid[])"
+		extra = append(extra, sample)
+	}
+	return listStatsTracks(ctx, q, userID, limit, offset, `
 		SELECT uts.track_id, uts.favorited_at AS at, uts.favorited
 		FROM user_track_stats uts
 		JOIN tracks t ON t.id = uts.track_id
 		WHERE uts.user_id = $1 AND uts.favorited
-		  AND t.deleted_at IS NULL AND `+trackVisibleP1+`
+		  AND t.deleted_at IS NULL AND `+trackVisibleP1+filter+`
 		ORDER BY uts.favorited_at DESC NULLS LAST, uts.track_id
-		LIMIT $2 OFFSET $3`)
+		LIMIT $2 OFFSET $3`, extra...)
 }
 
 // ListRecent reads favorite state alongside the last play timestamp.
@@ -1057,7 +1152,7 @@ func (s *Store) ListRecent(ctx context.Context, userID uuid.UUID, limit int) ([]
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
-	return s.listStatsTracks(ctx, userID, limit, 0, `
+	return listStatsTracks(ctx, s.db, userID, limit, 0, `
 		SELECT uts.track_id, uts.last_played_at AS at, uts.favorited
 		FROM user_track_stats uts
 		JOIN tracks t ON t.id = uts.track_id
@@ -1069,8 +1164,9 @@ func (s *Store) ListRecent(ctx context.Context, userID uuid.UUID, limit int) ([]
 
 // Select the visible page before joining artists and aliases. The track ID
 // breaks ties, including legacy favorites without a timestamp.
-func (s *Store) listStatsTracks(ctx context.Context, userID uuid.UUID, limit, offset int, pageSQL string) ([]TrackListItem, error) {
-	rows, err := s.db.Query(ctx, `
+func listStatsTracks(ctx context.Context, q statsQueryer, userID uuid.UUID, limit, offset int, pageSQL string, extra ...any) ([]TrackListItem, error) {
+	args := append([]any{userID, limit, offset}, extra...)
+	rows, err := q.Query(ctx, `
 		WITH page AS MATERIALIZED (`+pageSQL+`)
 		SELECT
 			t.id, t.title, t.album_id, COALESCE(a.title, ''),
@@ -1086,7 +1182,7 @@ func (s *Store) listStatsTracks(ctx context.Context, userID uuid.UUID, limit, of
 		LEFT JOIN track_artists ta ON ta.track_id = t.id
 		LEFT JOIN artists ar ON ar.id = ta.artist_id
 		GROUP BY t.id, a.title, p.at, p.favorited
-		ORDER BY p.at DESC NULLS LAST, t.id`, userID, limit, offset)
+		ORDER BY p.at DESC NULLS LAST, t.id`, args...)
 	if err != nil {
 		return nil, err
 	}

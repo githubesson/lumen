@@ -89,8 +89,11 @@ export function AlbumMoreBy({
           {heading}
         </View>
       )}
-      <HorizontalShelf inset={inset}>
-        {releases.map((release) => {
+      <HorizontalShelf
+        inset={inset}
+        data={releases}
+        tileWidth={TILE_SIZE}
+        renderTile={(release) => {
           const name = displayText(release.title);
           const subtitle = releaseSubtitle(release);
           return (
@@ -107,8 +110,8 @@ export function AlbumMoreBy({
               }}
             />
           );
-        })}
-      </HorizontalShelf>
+        }}
+      />
     </View>
   );
 }

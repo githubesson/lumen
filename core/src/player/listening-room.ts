@@ -7,6 +7,8 @@ interface RoomPlayer {
   adapter: AudioAdapter;
   state: PlayerState;
   controls: PlayerControls;
+  /** A live platform gate for socket handlers, timers and pending lookups. */
+  isOffline?: () => boolean;
 }
 
 interface RoomStatus {
@@ -64,6 +66,7 @@ class Session {
   private heartbeat?: ReturnType<typeof setInterval>;
   private seekTimer?: ReturnType<typeof setTimeout>;
   private attempts = 0;
+  private suspended = false;
   private unsubscribe: (() => void)[] = [];
 
   constructor(
@@ -121,6 +124,26 @@ class Session {
         }),
       );
     }
+    this.connectAndMonitor();
+  }
+
+  // Keep the room code and host secret through a transient connection loss.
+  // Stop retry and heartbeat timers while waiting for session revalidation.
+  setSuspended(offline: boolean) {
+    if (this.view.status === "idle" || this.suspended === offline) return;
+    this.suspended = offline;
+    if (!offline) {
+      this.connectAndMonitor();
+      return;
+    }
+    const ws = this.detachSocket();
+    ws?.close();
+    this.snapshot = undefined;
+    this.show({ status: "reconnecting", hostOnline: false });
+    if (this.view.role === "guest") this.player().controls.pause();
+  }
+
+  private connectAndMonitor() {
     this.heartbeat = setInterval(() => {
       if (this.socket && Date.now() - this.receivedAt > 15_000 &&
           (this.view.status !== "connected" || this.view.hostOnline)) {
@@ -133,6 +156,7 @@ class Session {
   }
 
   private connect() {
+    if (this.player().isOffline?.()) return;
     let ws: WebSocket;
     try {
       ws = new WebSocket(roomURL());
@@ -143,13 +167,13 @@ class Session {
     this.socket = ws;
     this.receivedAt = Date.now();
     ws.onopen = () => {
-      if (this.socket !== ws) return;
+      if (this.socket !== ws || this.player().isOffline?.()) return;
       const { role, code } = this.view;
       const type = role === "guest" ? "join" : this.secret ? "restore" : "create";
       ws.send(JSON.stringify({ type, code, secret: this.secret }));
     };
     ws.onmessage = ({ data }) => {
-      if (this.socket !== ws) return;
+      if (this.socket !== ws || this.player().isOffline?.()) return;
       let msg: Snapshot | { type: "ended" | "unavailable" | "unauthorized" };
       try {
         msg = JSON.parse(data);
@@ -196,7 +220,7 @@ class Session {
 
   publish() {
     if (this.view.role !== "host" || this.view.status !== "connected" ||
-        this.socket?.readyState !== WebSocket.OPEN) return;
+        this.socket?.readyState !== WebSocket.OPEN || this.player().isOffline?.()) return;
     const { state, adapter } = this.player();
     const trackId = state.current?.owned ? "" : state.current?.id ?? "";
     this.socket.send(JSON.stringify({
@@ -221,13 +245,14 @@ class Session {
   }
 
   private load(id: string) {
+    if (this.player().isOffline?.()) return;
     this.lookup?.abort();
     const read = new AbortController();
     this.lookup = read;
     // The host never supplies a URL, cover or metadata. Resolve the ID
     // through the normal permission-checked endpoint on the guest's account.
     void api.getTrack(id, { signal: read.signal }).then((detail) => {
-      if (read.signal.aborted) return;
+      if (read.signal.aborted || this.player().isOffline?.()) return;
       if (detail.unavailable) throw new Error();
       this.loaded = {
         ...detail,
@@ -242,7 +267,7 @@ class Session {
   private align(force = false) {
     const msg = this.snapshot;
     const { controls, state, adapter } = this.player();
-    if (!msg || this.view.pausedLocally || !this.loaded) return;
+    if (!msg || this.view.pausedLocally || !this.loaded || this.player().isOffline?.()) return;
     const sameTrack = state.current?.id === this.loaded.id;
     const failed = sameTrack && state.playbackError?.trackId === this.loaded.id;
     if (failed && !force) {
@@ -289,15 +314,22 @@ class Session {
     else this.load(this.snapshot.trackId);
   }
 
-  stop(error: string | null = null) {
+  private detachSocket() {
     const ws = this.socket;
     this.socket = undefined;
     clearTimeout(this.retry);
     clearTimeout(this.seekTimer);
     clearInterval(this.heartbeat);
     this.lookup?.abort();
+    return ws;
+  }
+
+  stop(error: string | null = null) {
+    const ws = this.detachSocket();
     for (const off of this.unsubscribe) off();
-    if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "leave" }));
+    if (ws && ws.readyState === WebSocket.OPEN && !this.player().isOffline?.()) {
+      ws.send(JSON.stringify({ type: "leave" }));
+    }
     ws?.close();
     if (this.view.role === "guest") {
       const { controls } = this.player();
@@ -311,14 +343,18 @@ class Session {
 }
 
 export function useListeningRoom({
-  adapter, state, controls, enabled,
+  adapter, state, controls, enabled, isOffline,
 }: RoomPlayer & { enabled: boolean }): ListeningRoom {
   const [view, setView] = useState(idle);
-  const player = useRef({ adapter, state, controls });
+  const offline = isOffline?.() ?? false;
+  const player = useRef({ adapter, state, controls, isOffline });
   const session = useRef<Session | null>(null);
   useEffect(() => {
-    player.current = { adapter, state, controls };
-  }, [adapter, state, controls]);
+    player.current = { adapter, state, controls, isOffline };
+  }, [adapter, state, controls, isOffline]);
+  useEffect(() => {
+    session.current?.setSuspended(offline);
+  }, [offline]);
   useEffect(() => {
     session.current?.publish();
   }, [state.current?.id, state.current?.owned, state.isPlaying]);
@@ -332,7 +368,9 @@ export function useListeningRoom({
   const start = useCallback((role: "host" | "guest", raw = "") => {
     leave();
     const code = raw.toUpperCase().replace(/[\s-]/g, "");
-    if (!enabled) {
+    if (isOffline?.()) {
+      setView({ ...idle, error: "Go online to listen together." });
+    } else if (!enabled) {
       setView({ ...idle, error: "Switch playback to this device first." });
     } else if (role === "guest" && !/^[A-Z2-7]{8}$/.test(code)) {
       setView({ ...idle, error: "Enter the 8-character room code." });
@@ -340,7 +378,7 @@ export function useListeningRoom({
       session.current = new Session(() => player.current, setView, role, code);
       session.current.start();
     }
-  }, [enabled, leave]);
+  }, [enabled, isOffline, leave]);
 
   return useMemo(() => ({
     ...view,

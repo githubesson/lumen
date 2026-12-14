@@ -9,6 +9,7 @@ import {
   pillCoverFrame,
   ringFraction,
   ringNeedsRedraw,
+  ringRedrawDelay,
   slotCoverFrame,
   stepRingClock,
   tabPillWidth,
@@ -191,5 +192,18 @@ describe("ring redraws", () => {
   it("always draws a restart and a full ring", () => {
     expect(ringNeedsRedraw(0.0001, 0)).toBe(true);
     expect(ringNeedsRedraw(0.9999, 1)).toBe(true);
+  });
+});
+
+describe("steady ring pacing", () => {
+  it("waits for a visible step and shortens the last one", () => {
+    const delay = ringRedrawDelay(180, 0);
+    expect(delay).toBeGreaterThan(0.1);
+    expect(delay).toBeLessThan(0.2);
+    expect(ringNeedsRedraw(0, (delay - 0.001) / 180)).toBe(false);
+    expect(ringNeedsRedraw(0, (delay + 0.001) / 180)).toBe(true);
+    expect(ringRedrawDelay(180, 179.99)).toBeCloseTo(0.01);
+    expect(ringRedrawDelay(3600, 0)).toEqual(RING_MAX_FRAME_SEC);
+    expect(ringRedrawDelay(0, 0)).toEqual(RING_MAX_FRAME_SEC);
   });
 });

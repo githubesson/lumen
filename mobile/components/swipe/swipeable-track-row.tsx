@@ -1,4 +1,6 @@
 import {
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -24,18 +26,15 @@ import { Gesture, GestureDetector } from "react-native-gesture-handler";
 import Animated, {
   cancelAnimation,
   Easing,
-  measure,
   ReduceMotion,
   useAnimatedRef,
   useAnimatedStyle,
-  useFrameCallback,
   useReducedMotion,
   useSharedValue,
   withDelay,
   withSequence,
   withSpring,
   withTiming,
-  type AnimatedRef,
 } from "react-native-reanimated";
 import { scheduleOnRN, scheduleOnUI } from "react-native-worklets";
 import * as Haptics from "expo-haptics";
@@ -47,7 +46,8 @@ import {
   type PendingRemovalPhase,
 } from "../../context/favorites";
 import { useCanPlayNext, usePlayNext } from "../../context/player";
-import { useTrackUnavailableOffline } from "../../lib/offline-mode";
+import { closeOpenSwipeRow, registerOpenSwipeRow } from "../../lib/open-swipe-row";
+import type { TrackRowPresentation } from "../../lib/use-track-row-presentation";
 import {
   COMET_LAP_MS,
   COMET_STRIP_LAP_MS,
@@ -61,7 +61,6 @@ import {
 } from "../../lib/swipe-actions";
 import { useTheme } from "../../theme/theme";
 import { TrackActionsContextMenu } from "../track-actions-menu";
-import { CometGlow } from "./comet-glow";
 import { FavoriteMark } from "./favorite-mark";
 import { notePeekTouch, offerPeek } from "../../lib/swipe-peek";
 import { REMOVAL_SLOT_HEIGHT, REMOVAL_STRIP_OUTLINE, RemovalStrip } from "./removal-strip";
@@ -125,8 +124,8 @@ const PEEK_GAP_MS = 200;
 /** The outline the comet runs around: the row, just inside its slot. */
 const ROW_OUTLINE: CometOutlineInset = { insetX: 4, insetY: 4, radius: 14 };
 
-// One row rests open at a time: opening or touching another closes it.
-let openRowClose: (() => void) | null = null;
+// Do not initialize Skia when browsing a list. Only a committed action needs it.
+const CometGlow = lazy(async () => ({ default: (await import("./comet-glow")).CometGlow }));
 // Numbers comet runs, so each mounts fresh.
 let glowRuns = 0;
 
@@ -162,6 +161,7 @@ interface Glow {
  */
 export function SwipeableTrackRow({
   track,
+  presentation,
   height,
   backgroundColor,
   inFavorites = false,
@@ -169,6 +169,7 @@ export function SwipeableTrackRow({
   children,
 }: {
   track: TrackListItem;
+  presentation: TrackRowPresentation;
   /** The row's fixed height; the theme's row height by default. */
   height?: number;
   /** What the row sits on (a card's fill); the list background by default. */
@@ -190,10 +191,9 @@ export function SwipeableTrackRow({
   const { toggle, canToggle, removeWithUndo, undoRemoval } = useFavoriteActions();
   const playNext = usePlayNext();
   const playNextHere = useCanPlayNext(track.id);
-  const unavailableOffline = useTrackUnavailableOffline(track.id);
   // Not for a track that can't play here, the playing one, or while
   // controlling another device.
-  const canPlayNext = playNextHere && !track.unavailable && !unavailableOffline;
+  const canPlayNext = playNextHere && !presentation.dimmed;
   const trailKind: SwipeActionKind = favorite ? "unfavorite" : "favorite";
   const removesInPlace = inFavorites && favorite;
   const swipeable = removal === null;
@@ -226,17 +226,16 @@ export function SwipeableTrackRow({
   // A recycled cell starts clean. Keying alone isn't enough: a comet cut
   // short by recycling never reports done, and a row left open had its
   // offset reset, so either would come back with the track.
+  // Ordinary taps and vertical scrolls never mount the action capsules.
+  const [actionsMounted, setActionsMounted] = useState(false);
   const [stateFor, setStateFor] = useState(trackId);
   if (stateFor !== trackId) {
     setStateFor(trackId);
+    setActionsMounted(false);
     setOpenFor(null);
     setGlow(null);
   }
   const isOpen = openFor?.trackId === trackId;
-  // The capsules mount on the row's first touch (or a peek, or an action
-  // from VoiceOver), well before a swipe uncovers them: most rows are never
-  // swiped and shouldn't carry them.
-  const [actionsMounted, setActionsMounted] = useState(false);
   const [stripFor, setStripFor] = useState<string | null>(null);
   if (inFavorites && removal !== null && stripFor !== trackId) setStripFor(trackId);
   const stripMounted = inFavorites && stripFor === trackId;
@@ -367,10 +366,10 @@ export function SwipeableTrackRow({
   );
 
   const touchBegan = useCallback(() => {
-    setActionsMounted(true);
     notePeekTouch(true);
-    if (openRowClose && openRowClose !== closeRow) openRowClose();
+    closeOpenSwipeRow(closeRow);
   }, [closeRow]);
+  const startSwipe = useCallback(() => setActionsMounted(true), []);
   const touchEnded = useCallback(() => notePeekTouch(false), []);
 
   const pan = useMemo(
@@ -385,6 +384,7 @@ export function SwipeableTrackRow({
           scheduleOnRN(touchBegan);
         })
         .onStart(() => {
+          scheduleOnRN(startSwipe);
           cancelAnimation(offset);
           dragStart.set(offset.get());
         })
@@ -440,21 +440,21 @@ export function SwipeableTrackRow({
       settle,
       slideOut,
       swipeable,
+      startSwipe,
       touchBegan,
       touchEnded,
       trailKind,
     ],
   );
 
-  // One open row at a time.
+  // Parent scroll and blur events close the open row. The mode switch in
+  // Favorites hides its outgoing list without blurring the tab.
   useEffect(() => {
     if (!isOpen) return;
-    if (openRowClose && openRowClose !== closeRow) openRowClose();
-    openRowClose = closeRow;
-    return () => {
-      if (openRowClose === closeRow) openRowClose = null;
-    };
-  }, [closeRow, isOpen]);
+    const unregister = registerOpenSwipeRow(closeRow);
+    if (!peekable) closeOpenSwipeRow();
+    return unregister;
+  }, [closeRow, isOpen, peekable]);
 
   // ...and the row it was open on goes back. Where the row is, the UI thread
   // knows for sure.
@@ -617,6 +617,7 @@ export function SwipeableTrackRow({
   );
   const onAccessibilityAction = useCallback(
     (event: AccessibilityActionEvent) => {
+      setActionsMounted(true);
       if (event.nativeEvent.actionName === "playNext") perform("next", false);
       else if (event.nativeEvent.actionName === "favorite") perform(trailKind, false);
     },
@@ -639,18 +640,20 @@ export function SwipeableTrackRow({
   const shownGlow = glow?.trackId === trackId ? glow : null;
   const glowView = (on: Glow["on"]) =>
     shownGlow?.on === on ? (
-      <CometGlow
-        key={shownGlow.id}
-        outline={on === "strip" ? REMOVAL_STRIP_OUTLINE : ROW_OUTLINE}
-        from={shownGlow.kind === "next" ? "left" : "right"}
-        color={swipeActionStyle(shownGlow.kind, theme).color}
-        lapMs={on === "strip" ? COMET_STRIP_LAP_MS : COMET_LAP_MS}
-        delayMs={shownGlow.delayMs}
-        reducedMotion={reducedMotion}
-        onLight={theme.scheme === "light"}
-        onDone={clearGlow}
-        style={on === "strip" ? styles.stripGlow : undefined}
-      />
+      <Suspense fallback={null}>
+        <CometGlow
+          key={shownGlow.id}
+          outline={on === "strip" ? REMOVAL_STRIP_OUTLINE : ROW_OUTLINE}
+          from={shownGlow.kind === "next" ? "left" : "right"}
+          color={swipeActionStyle(shownGlow.kind, theme).color}
+          lapMs={on === "strip" ? COMET_STRIP_LAP_MS : COMET_LAP_MS}
+          delayMs={shownGlow.delayMs}
+          reducedMotion={reducedMotion}
+          onLight={theme.scheme === "light"}
+          onDone={clearGlow}
+          style={on === "strip" ? styles.stripGlow : undefined}
+        />
+      </Suspense>
     ) : null;
 
   const actionProps = {
@@ -698,6 +701,10 @@ export function SwipeableTrackRow({
           >
             <TrackActionsContextMenu
               track={track}
+              presentation={presentation}
+              favorite={favorite}
+              showPlayNext={playNextHere}
+              toggleFav={toggle}
               height={rowHeight}
               backgroundColor={backgroundColor}
               onPlayNext={menuPlayNext}
@@ -725,39 +732,8 @@ export function SwipeableTrackRow({
         <RemovalStrip track={track} theme={theme} shown={stripShown} onUndo={onUndo} />
       ) : null}
       {glowView("strip")}
-      {isOpen ? <CloseWhenMoved target={containerRef} onMoved={closeRow} /> : null}
     </Animated.View>
   );
-}
-
-/**
- * Closes an open row once its list scrolls: watches where the row is on
- * screen, frame by frame, while it's open (one row at a time).
- */
-function CloseWhenMoved({
-  target,
-  onMoved,
-}: {
-  target: AnimatedRef<Animated.View>;
-  onMoved: () => void;
-}) {
-  const origin = useSharedValue<number | null>(null);
-  const moved = useSharedValue(false);
-  useFrameCallback(() => {
-    if (moved.get()) return;
-    const frame = measure(target);
-    if (!frame) return;
-    const start = origin.get();
-    if (start === null) {
-      origin.set(frame.pageY);
-      return;
-    }
-    if (Math.abs(frame.pageY - start) > 4) {
-      moved.set(true);
-      scheduleOnRN(onMoved);
-    }
-  });
-  return null;
 }
 
 const styles = StyleSheet.create({

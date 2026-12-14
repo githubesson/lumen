@@ -38,7 +38,8 @@ import {
 } from "../components/playlist-picker/track-card";
 import { addTrackToPlaylist, type AddTarget } from "../lib/add-to-playlist";
 import {
-  playlistPickerRows,
+  orderPlaylistPicker,
+  filterPlaylistPicker,
   type PlaylistPickerRow as Row,
 } from "../lib/playlist-picker";
 import { qk } from "../lib/query-keys";
@@ -104,12 +105,13 @@ export default function PlaylistPickerScreen() {
   const marksWait = useMarksWait(marksPending);
   const holdRows = marksPending && marksWait !== "given-up";
 
+  const ordered = useMemo(
+    () => playlists && trackId ? orderPlaylistPicker(playlists, recentIds) : null,
+    [playlists, recentIds, trackId],
+  );
   const rows = useMemo(
-    () =>
-      playlists && trackId
-        ? playlistPickerRows(playlists, recentIds, search)
-        : [],
-    [playlists, recentIds, search, trackId],
+    () => ordered ? filterPlaylistPicker(ordered, search) : [],
+    [ordered, search],
   );
 
   const close = useCallback(() => {

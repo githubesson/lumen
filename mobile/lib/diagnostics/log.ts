@@ -36,7 +36,7 @@ const MAX_BYTES = 512 * 1024;
  */
 const DUPLICATE_WINDOW_MS = 5 * 60_000;
 /** Keeps the suppression map from growing with a large library. */
-const SUPPRESS_PRUNE_AT = 400;
+const MAX_SUPPRESSED_KEYS = 400;
 /**
  * Scopes whose entries are one-off records rather than retried failures.
  * Every playback line carries a fresh state snapshot, so it would never match
@@ -103,11 +103,13 @@ export interface LogContext {
   appState?: string;
 }
 
-type Listener = () => void;
+/** A null entry means the current view must be reloaded after rotation/clear. */
+type Listener = (entry: LogEntry | null) => void;
 
 class DiagnosticsLog {
   private listeners = new Set<Listener>();
   private version = 0;
+  private problems: { current: number; archive: number } | null = null;
   /** key -> when the window closes, and how many hits it swallowed. */
   private suppressed = new Map<string, { until: number; count: number }>();
   private sessionLogged = false;
@@ -152,7 +154,7 @@ class DiagnosticsLog {
     try {
       const now = Date.now();
       let attempt: number | undefined;
-      if (!UNSUPPRESSED_SCOPES.has(input.scope)) {
+      if (!UNSUPPRESSED_SCOPES.has(input.scope) && input.event !== "downloaded") {
         const key = `${input.event}|${input.trackId ?? ""}|${input.message}`;
         const seen = this.suppressed.get(key);
         if (seen && now < seen.until) {
@@ -160,8 +162,13 @@ class DiagnosticsLog {
           return;
         }
         attempt = seen && seen.count > 0 ? seen.count + 1 : undefined;
+        // Evict the least recently inserted key in constant time, including
+        // bursts where all 400 keys are still inside the duplicate window.
+        if (seen) this.suppressed.delete(key);
+        else if (this.suppressed.size >= MAX_SUPPRESSED_KEYS) {
+          this.suppressed.delete(this.suppressed.keys().next().value!);
+        }
         this.suppressed.set(key, { until: now + DUPLICATE_WINDOW_MS, count: 0 });
-        if (this.suppressed.size > SUPPRESS_PRUNE_AT) this.prune(now);
       }
 
       this.writeSessionHeader();
@@ -177,50 +184,87 @@ class DiagnosticsLog {
     }
   }
 
-  /** Every entry on disk, newest first. Parses synchronously — call it from an
-   *  effect, not from render. */
-  read(): LogEntry[] {
+  private async text(name: string): Promise<string> {
+    try {
+      return await new File(this.dir, name).text();
+    } catch {
+      return "";
+    }
+  }
+
+  /** Read asynchronously, yielding while parsing older entries. An interrupted
+   * final line must never hide the preceding intact entries. */
+  async read(): Promise<LogEntry[]> {
     const entries: LogEntry[] = [];
-    // Oldest file first so the combined list is chronological before the flip.
-    for (const name of [ARCHIVE, CURRENT]) {
-      try {
-        const file = new File(this.dir, name);
-        if (!file.exists) continue;
-        for (const line of file.textSync().split("\n")) {
-          if (!line) continue;
-          try {
-            entries.push(JSON.parse(line) as LogEntry);
-          } catch {
-            // A process killed mid-append leaves one torn line; skip it.
-          }
+    const texts = await Promise.all([this.text(ARCHIVE), this.text(CURRENT)]);
+    for (const text of texts) {
+      for (const line of text.split("\n")) {
+        if (!line) continue;
+        try {
+          entries.push(JSON.parse(line) as LogEntry);
+        } catch {
+          continue;
         }
-      } catch {
-        // Unreadable file — show whatever the other one has.
+        if (entries.length % 256 === 0) await new Promise((resolve) => setTimeout(resolve, 0));
       }
     }
     return entries.reverse();
   }
 
-  /**
-   * How many recorded events are warnings or errors, counted by scanning the
-   * raw text rather than parsing every line — cheap enough for a badge on a
-   * settings row. A body that happens to contain the same text can't inflate
-   * this: nested quotes are backslash-escaped by `JSON.stringify`.
-   */
-  problemCount(): number {
-    let total = 0;
-    for (const name of [CURRENT, ARCHIVE]) {
-      try {
-        const file = new File(this.dir, name);
-        if (!file.exists) continue;
-        const text = file.textSync();
-        total += occurrences(text, '"level":"error"');
-        total += occurrences(text, '"level":"warn"');
-      } catch {
-        // Unreadable file contributes nothing.
+  /** Keep parsed entries only for a mounted viewer. After the initial read
+   * normal updates consist exclusively of new lines, batched for rendering. */
+  watch(onEntries: (entries: LogEntry[]) => void): () => void {
+    let rows: LogEntry[] | null = null;
+    let pending: LogEntry[] = [];
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let disposed = false;
+    let loading = false;
+    const flush = async () => {
+      timer = undefined;
+      if (disposed || loading) return;
+      if (rows === null) {
+        const version = this.version;
+        loading = true;
+        const initial = await this.read();
+        loading = false;
+        if (disposed) return;
+        // A rotation or append may have raced the read. Never double-count it.
+        if (version !== this.version) {
+          schedule();
+          return;
+        }
+        rows = initial;
+      } else {
+        rows = [...pending.reverse(), ...rows];
       }
+      pending = [];
+      onEntries(rows);
+    };
+    const schedule = () => { timer ??= setTimeout(() => void flush(), 250); };
+    const unsubscribe = this.subscribe((entry) => {
+      if (!entry) rows = null;
+      else if (rows) pending.push(entry);
+      schedule();
+    });
+    void flush();
+    return () => {
+      disposed = true;
+      unsubscribe();
+      clearTimeout(timer);
+    };
+  }
+
+  /** Read once per process, then maintain counts as files change. */
+  async problemCount(): Promise<number> {
+    while (!this.problems) {
+      const version = this.version;
+      const [current, archive] = await Promise.all([this.text(CURRENT), this.text(ARCHIVE)]);
+      if (this.version !== version) continue;
+      const problems = (text: string) =>
+        occurrences(text, '"level":"error"') + occurrences(text, '"level":"warn"');
+      this.problems = { current: problems(current), archive: problems(archive) };
     }
-    return total;
+    return this.problems.current + this.problems.archive;
   }
 
   /** Bytes on disk across both files. Cheap enough for a settings row. */
@@ -250,7 +294,8 @@ class DiagnosticsLog {
     }
     this.suppressed.clear();
     this.sessionLogged = false;
-    this.emit();
+    this.problems = { current: 0, archive: 0 };
+    this.emit(null);
   }
 
   // ── internals ─────────────────────────────────────────────────────────────
@@ -276,7 +321,8 @@ class DiagnosticsLog {
       this.current = null;
       this.appendLine(line);
     }
-    this.emit();
+    if (this.problems && entry.level !== "info") this.problems.current++;
+    this.emit(entry);
   }
 
   private appendLine(line: string): void {
@@ -299,7 +345,9 @@ class DiagnosticsLog {
       const archive = new File(dir, ARCHIVE);
       if (archive.exists) archive.delete();
       new File(dir, CURRENT).moveSync(archive);
+      if (this.problems) this.problems = { current: 0, archive: this.problems.current };
     } catch {
+      this.problems = null;
       // If the archive swap fails, drop the current file rather than letting
       // it grow without bound.
       try {
@@ -309,6 +357,7 @@ class DiagnosticsLog {
         // Nothing further to try.
       }
     }
+    this.emit(null);
   }
 
   /** One line per process describing the build, so a copied-out log is
@@ -327,15 +376,9 @@ class DiagnosticsLog {
     });
   }
 
-  private prune(now: number): void {
-    for (const [key, value] of this.suppressed) {
-      if (value.until <= now) this.suppressed.delete(key);
-    }
-  }
-
-  private emit(): void {
+  private emit(entry: LogEntry | null): void {
     this.version += 1;
-    for (const listener of this.listeners) listener();
+    for (const listener of this.listeners) listener(entry);
   }
 }
 

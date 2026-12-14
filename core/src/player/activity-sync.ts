@@ -207,6 +207,7 @@ let remoteSessionSnapshot: PlaybackRemoteSessionSnapshot = {
   devices: [],
 };
 let commandTransport: {
+  isOffline?: () => boolean;
   socket: WebSocket;
   deviceId: string;
   revision: { current: number };
@@ -230,6 +231,8 @@ export interface PlaybackActivityPublisherOptions {
   capabilities?: PlaybackCapability[];
   controlEnabled?: boolean;
   enabled?: boolean;
+  /** Also guard timers, queued commands and teardown before React sees the change. */
+  isOffline?: () => boolean;
 }
 
 export async function getOrCreateActivityDeviceId(
@@ -285,7 +288,7 @@ export function sendRemotePlaybackCommand(
 ): Promise<RemotePlaybackCommandResult> {
   const transport = commandTransport;
   const commandId = createCommandId();
-  if (!transport || transport.socket.readyState !== WebSocket.OPEN) {
+  if (!transport || transport.isOffline?.() || transport.socket.readyState !== WebSocket.OPEN) {
     return Promise.resolve({
       commandId,
       sourceDeviceId: remoteSessionSnapshot.deviceId ?? "",
@@ -339,6 +342,7 @@ export function usePlaybackActivityPublisher({
   capabilities = DEFAULT_PLAYBACK_CAPABILITIES,
   controlEnabled = !!controls,
   enabled = true,
+  isOffline,
 }: PlaybackActivityPublisherOptions): string | null {
   const [deviceId, setDeviceId] = useState<string | null>(null);
   // Stable identity for the capability list, so the socket effect below can
@@ -354,6 +358,7 @@ export function usePlaybackActivityPublisher({
   const revisionRef = useRef(0);
   const publishedRef = useRef(false);
   const queueVersionRef = useRef<{ source: TrackListItem[]; revision: string } | null>(null);
+  const sentQueueRef = useRef<Pick<PlaybackQueueSnapshot, "revision" | "index" | "shuffle" | "repeat"> | null>(null);
   const publishRef = useRef<() => void>(() => {});
   const controlsRef = useRef(controls);
   const commandQueueRef = useRef(Promise.resolve());
@@ -388,7 +393,7 @@ export function usePlaybackActivityPublisher({
   }, [enabled, storage]);
 
   const publish = useCallback(() => {
-    if (!enabled || !deviceId) return;
+    if (!enabled || !deviceId || isOffline?.()) return;
     const payload = buildActivityPayload(
       deviceId,
       deviceName,
@@ -404,6 +409,7 @@ export function usePlaybackActivityPublisher({
     );
     const revision = ++revisionRef.current;
     if (!payload) {
+      sentQueueRef.current = null;
       if (!publishedRef.current) return;
       publishedRef.current = false;
       const sent = sendSocketMessage(socketRef.current, {
@@ -416,29 +422,41 @@ export function usePlaybackActivityPublisher({
       return;
     }
 
-    if (queueVersionRef.current?.source !== stateRef.current.queue) {
-      queueVersionRef.current = { source: stateRef.current.queue, revision: createDeviceId() };
-    }
-    const message: PlaybackSyncUpdateMessage = {
-      type: "activity.update",
-      protocol: PLAYBACK_SYNC_PROTOCOL,
-      revision,
-      activity: payload,
-    };
-    // Include the envelope, UTF-8 metadata, queue key and delimiters in the
-    // budget. Reconnect uses this same path, so it cannot resend an oversize frame.
-    const envelopeBytes = utf8ByteLength(JSON.stringify({ ...message, queue: null })) - 4;
-    const queue = buildPlaybackQueueSnapshot(
-      stateRef.current,
-      queueVersionRef.current.revision,
-      PLAYBACK_SOCKET_MAX_BYTES - envelopeBytes,
-    );
     publishedRef.current = true;
-    const sent = queue !== null && sendSocketMessage(socketRef.current, { ...message, queue });
-    // REST remains a compatibility path while the socket connects or when an
-    // older deployment proxy does not yet support WebSocket upgrades.
-    if (!sent) void api.upsertPlaybackActivity(payload).catch(() => {});
-  }, [adapter, deviceId, deviceName, enabled]);
+    const socket = socketRef.current;
+    if (socket && socket.readyState === WebSocket.OPEN) {
+      const current = stateRef.current;
+      if (queueVersionRef.current?.source !== current.queue) {
+        queueVersionRef.current = { source: current.queue, revision: createDeviceId() };
+      }
+      const queueRevision = queueVersionRef.current.revision;
+      const { index, shuffle, repeat } = current;
+      const last = sentQueueRef.current;
+      const message: PlaybackSyncUpdateMessage = {
+        type: "activity.update",
+        protocol: PLAYBACK_SYNC_PROTOCOL,
+        revision,
+        activity: payload,
+      };
+      // The server preserves an omitted queue. Only a successful send on
+      // this connection counts, so the first frame after reconnect is full.
+      if (last?.revision === queueRevision && last.index === index &&
+          last.shuffle === shuffle && last.repeat === repeat) {
+        if (sendSocketMessage(socket, message)) return;
+      } else {
+        const envelopeBytes = utf8ByteLength(JSON.stringify({ ...message, queue: null })) - 4;
+        const queue = buildPlaybackQueueSnapshot(
+          current, queueRevision, PLAYBACK_SOCKET_MAX_BYTES - envelopeBytes,
+        );
+        if (queue && sendSocketMessage(socket, { ...message, queue })) {
+          sentQueueRef.current = { revision: queueRevision, index, shuffle, repeat };
+          return;
+        }
+      }
+    }
+    // REST has no queue field; avoid building the snapshot while connecting.
+    void api.upsertPlaybackActivity(payload).catch(() => {});
+  }, [adapter, deviceId, deviceName, enabled, isOffline]);
 
   // Keep the ref current from an effect: writing refs during render is
   // illegal under concurrent React (and rejected by the React Compiler).
@@ -447,7 +465,7 @@ export function usePlaybackActivityPublisher({
   }, [publish]);
 
   useEffect(() => {
-    if (!enabled || !deviceId) return;
+    if (!enabled || !deviceId || isOffline?.()) return;
     const endpoint = playbackSocketURL(deviceId);
     if (!endpoint) return;
 
@@ -462,17 +480,18 @@ export function usePlaybackActivityPublisher({
     const published = publishedRef;
 
     const connect = () => {
-      if (disposed) return;
+      if (disposed || isOffline?.()) return;
       const socket = new WebSocket(endpoint);
       socketRef.current = socket;
 
       socket.onopen = () => {
-        if (disposed) {
+        if (disposed || isOffline?.()) {
           socket.close(1000, "disposed");
           return;
         }
         attempt = 0;
-        commandTransport = { socket, deviceId, revision: revisionRef };
+        sentQueueRef.current = null;
+        commandTransport = { socket, deviceId, revision: revisionRef, isOffline };
         updateRemoteSession({ connected: true, devicesReady: false });
         if (controlsRef.current) {
           sendSocketMessage(socket, {
@@ -487,6 +506,7 @@ export function usePlaybackActivityPublisher({
         publishRef.current();
       };
       socket.onmessage = (event) => {
+        if (disposed || isOffline?.()) return;
         const message = parseServerMessage(event.data);
         if (!message) return;
         if (message.type === "activity.snapshot") {
@@ -504,7 +524,7 @@ export function usePlaybackActivityPublisher({
         }
         if (message.type === "playback.command") {
           commandQueueRef.current = commandQueueRef.current.then(() =>
-            handlePlaybackCommand(
+            disposed || isOffline?.() ? undefined : handlePlaybackCommand(
               socket,
               message,
               deviceId,
@@ -546,7 +566,7 @@ export function usePlaybackActivityPublisher({
           updateRemoteSession({ connected: false, devicesReady: false, devices: [] });
           failPendingCommands("playback socket disconnected");
         }
-        if (disposed) return;
+        if (disposed || isOffline?.()) return;
         const exponential = Math.min(
           RECONNECT_MAX_MS,
           RECONNECT_BASE_MS * 2 ** attempt++,
@@ -566,7 +586,7 @@ export function usePlaybackActivityPublisher({
         // rather than leave it on other devices until the lease runs out.
         // The unload effect below falls back to REST if this can't send.
         if (
-          published.current &&
+          published.current && !isOffline?.() &&
           sendSocketMessage(socketRef.current, {
             type: "activity.clear",
             protocol: PLAYBACK_SYNC_PROTOCOL,
@@ -590,7 +610,7 @@ export function usePlaybackActivityPublisher({
     // capabilitiesKey, not `capabilities`: a caller passing an inline array
     // literal creates a new identity every render, which would tear down and
     // re-open the WebSocket each time.
-  }, [capabilitiesKey, controlEnabled, deviceId, deviceName, enabled]);
+  }, [capabilitiesKey, controlEnabled, deviceId, deviceName, enabled, isOffline]);
 
   useEffect(() => {
     publish();
@@ -611,14 +631,14 @@ export function usePlaybackActivityPublisher({
   }, [enabled, publish, state.volume, state.muted]);
 
   useEffect(() => {
-    if (!adapter) return;
+    if (!enabled || !adapter) return;
     const offSeeked = adapter.on("seeked", publish);
     const offMetadata = adapter.on("loadedmetadata", publish);
     return () => {
       offSeeked();
       offMetadata();
     };
-  }, [adapter, publish]);
+  }, [adapter, enabled, publish]);
 
   const hasCurrentTrack = state.current != null;
   useEffect(() => {
@@ -636,10 +656,11 @@ export function usePlaybackActivityPublisher({
         // authoritative fallback if the platform suspends networking first.
         // Also runs when publishing is disabled without unmounting.
         publishedRef.current = false;
+        if (isOffline?.()) return;
         void api.clearPlaybackActivity(deviceId).catch(() => {});
       }
     };
-  }, [deviceId, enabled]);
+  }, [deviceId, enabled, isOffline]);
 
   return deviceId;
 }
@@ -754,12 +775,36 @@ function normalizeDevices(
       capabilities: device.capabilities.filter(isPlaybackCapability),
       connectedAt:
         typeof device.connected_at === "string" ? device.connected_at : "",
-      queue: device.queue ?? null,
+      queue: Array.isArray(device.queue?.tracks) ? device.queue : null,
       activity:
         device.activity && typeof device.activity === "object"
           ? device.activity
           : null,
     }));
+}
+
+// Wire tracks and activity contain only scalar fields. Compare every field
+// (including newly added optional metadata) without serializing the window.
+function equalFields<T extends object>(a: T, b: T): boolean {
+  if (a === b) return true;
+  const keys = Object.keys(a) as (keyof T)[];
+  return keys.length === Object.keys(b).length && keys.every((key) => a[key] === b[key]);
+}
+
+function reuseQueue(
+  old: PlaybackQueueSnapshot | null | undefined,
+  next: PlaybackQueueSnapshot | null | undefined,
+) {
+  if (!old || !next) return next;
+  let unchanged = old.tracks.length === next.tracks.length;
+  const tracks = next.tracks.map((track, i) => {
+    const previous = old.tracks[i + next.offset - old.offset];
+    const value = previous && track && equalFields(previous, track) ? previous : track;
+    if (value !== old.tracks[i]) unchanged = false;
+    return value;
+  });
+  const result = { ...next, tracks: unchanged ? old.tracks : tracks };
+  return equalFields(old, result) ? old : result;
 }
 
 function reuseUnchangedDevices(
@@ -769,7 +814,16 @@ function reuseUnchangedDevices(
   const byId = new Map(previous.map((device) => [device.deviceId, device]));
   const merged = next.map((device) => {
     const old = byId.get(device.deviceId);
-    return old && JSON.stringify(old) === JSON.stringify(device) ? old : device;
+    if (!old) return device;
+    const merged = {
+      ...device,
+      queue: reuseQueue(old.queue, device.queue),
+      activity: old.activity && device.activity && equalFields(old.activity, device.activity)
+        ? old.activity : device.activity,
+      capabilities: equalFields(old.capabilities, device.capabilities)
+        ? old.capabilities : device.capabilities,
+    };
+    return equalFields(old, merged) ? old : merged;
   });
   return merged.length === previous.length &&
     merged.every((device, index) => device === previous[index])

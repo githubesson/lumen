@@ -1,5 +1,5 @@
 import CookieManager from "@preeternal/react-native-cookie-manager";
-import { useEffect, useRef, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useState, useSyncExternalStore, type ReactNode } from "react";
 import { ActivityIndicator, AppState, View } from "react-native";
 import Constants from "expo-constants";
 import {
@@ -14,9 +14,11 @@ import { GestureHandlerRootView } from "react-native-gesture-handler";
 import {
   focusManager,
   QueryClient,
+  QueryClientProvider,
+  IsRestoringProvider,
   onlineManager,
 } from "@tanstack/react-query";
-import { PersistQueryClientProvider } from "@tanstack/react-query-persist-client";
+import { clearAlbumCovers } from "../lib/album-cover-revisions";
 import {
   ThemeProvider as NavThemeProvider,
   DarkTheme as NavDarkTheme,
@@ -27,6 +29,7 @@ import {
   libraryChanged,
   setBaseUrl,
   setFormFetch,
+  setOfflineCheck,
   useAuth,
 } from "@music-library/core";
 import { PlayerProvider } from "../context/player";
@@ -39,10 +42,8 @@ import { RemoteControlIndicator } from "../components/remote-control-indicator";
 import { AddConfirmationOverlay } from "../components/add-confirmation/add-confirmation-overlay";
 import { CarPlayBridge } from "../components/carplay-bridge";
 import { SiriMediaBridge } from "../components/siri-media-bridge";
-import {
-  fileSystemPersister,
-  shouldPersistQuery,
-} from "../lib/query-persister";
+import { expireMediaFiles } from "../lib/media-files";
+import { createQueryPersistence } from "../lib/query-persister";
 import { QUERY_STALE_TIME } from "../lib/query-policy";
 import { offlineStore } from "../lib/offline-mode";
 import { asyncStorageAdapter } from "../adapters/async-storage-adapter";
@@ -97,13 +98,16 @@ const queryClient = new QueryClient({
   },
 });
 
+const persistence = createQueryPersistence(queryClient, CACHE_BUSTER, CACHE_MAX_AGE);
+
 // Wire React Query to the offline store so queries pause cleanly while
 // offline instead of spamming retries. Forced offline must also pause React
 // Query, so onlineManager follows the offline store, not NetInfo directly.
 offlineStore.start();
+setOfflineCheck(offlineStore.isForced);
 onlineManager.setEventListener((setOnline) => {
-  setOnline(!offlineStore.isOffline());
-  return offlineStore.subscribe(() => setOnline(!offlineStore.isOffline()));
+  setOnline(!offlineStore.playbackSyncSuspended());
+  return offlineStore.subscribe(() => setOnline(!offlineStore.playbackSyncSuspended()));
 });
 
 /**
@@ -117,51 +121,53 @@ onlineManager.setEventListener((setOnline) => {
  * reading the session cookie for native background downloads.
  */
 export default function RootLayout() {
+  const [restoring, setRestoring] = useState(true);
   useEffect(() => {
+    let alive = true;
+    const cleanup = setTimeout(() => void expireMediaFiles().catch(() => {}), 5000);
+    void persistence.start().then(() => {
+      if (alive) setRestoring(false);
+    });
     focusManager.setFocused(AppState.currentState === "active");
     const subscription = AppState.addEventListener("change", (status) => {
+      if (status === "background") void persistence.flush();
       recordCrashBreadcrumb("app-state", { status });
       focusManager.setFocused(status === "active");
     });
     return () => {
+      alive = false;
+      clearTimeout(cleanup);
+      persistence.stop();
       subscription.remove();
     };
   }, []);
 
   return (
     <GestureHandlerRootView style={{ flex: 1 }}>
-      <PersistQueryClientProvider
-        client={queryClient}
-        persistOptions={{
-          persister: fileSystemPersister,
-          maxAge: CACHE_MAX_AGE,
-          buster: CACHE_BUSTER,
-          dehydrateOptions: {
-            shouldDehydrateMutation: () => false,
-            shouldDehydrateQuery: shouldPersistQuery,
-          },
-        }}
-      >
-        <ThemeProvider>
-          <ThemedNavigation>
-            <AuthProvider
-              sessionCache={asyncStorageAdapter}
-              clearSession={clearSessionCookies}
-              // Favorites swiped away still wait on Undo: send them while the
-              // session lasts, before the account switch clears the cache.
-              beforeLogout={flushPendingFavoriteRemovals}
-            >
-              <AccountScopedProviders>
-                <AuthGate />
-                <ThemedStatusBar />
-                {/* Above every screen and sheet; plays after the playlist
-                    picker closes. */}
-                <AddConfirmationOverlay />
-              </AccountScopedProviders>
-            </AuthProvider>
-          </ThemedNavigation>
-        </ThemeProvider>
-      </PersistQueryClientProvider>
+      <QueryClientProvider client={queryClient}>
+        <IsRestoringProvider value={restoring}>
+          <ThemeProvider>
+            <ThemedNavigation>
+              <AuthProvider
+                isOffline={offlineStore.isOfflineAfterHydration}
+                sessionCache={asyncStorageAdapter}
+                clearSession={clearSessionCookies}
+                // Favorites swiped away still wait on Undo: send them while the
+                // session lasts, before the account switch clears the cache.
+                beforeLogout={flushPendingFavoriteRemovals}
+              >
+                <AccountScopedProviders>
+                  <AuthGate />
+                  <ThemedStatusBar />
+                  {/* Above every screen and sheet; plays after the playlist
+                      picker closes. */}
+                  <AddConfirmationOverlay />
+                </AccountScopedProviders>
+              </AuthProvider>
+            </ThemedNavigation>
+          </ThemeProvider>
+        </IsRestoringProvider>
+      </QueryClientProvider>
     </GestureHandlerRootView>
   );
 }
@@ -177,35 +183,36 @@ function ThemedNavigation({ children }: { children: ReactNode }) {
 function AccountScopedProviders({ children }: { children: ReactNode }) {
   const { status, me, refresh } = useAuth();
   const accountKey = status === "authed" ? me?.id ?? "authed" : status;
-  const previousAccountKey = useRef<string | null>(null);
-
-  useEffect(() => {
+  // Auth and disk restore run concurrently. Select the owner before mounting
+  // observers. Clearing a query after mounting it can leave an observer
+  // displaying the previous account's browse data while offline.
+  const accountId = me?.id ?? null;
+  const owner = useSyncExternalStore(persistence.subscribeAccount, persistence.getAccount, persistence.getAccount);
+  useLayoutEffect(() => {
     if (status === "loading") return;
-    if (previousAccountKey.current === null) {
-      previousAccountKey.current = accountKey;
-      return;
-    }
-    if (previousAccountKey.current !== accountKey) {
-      queryClient.clear();
-      // Drop the on-disk cache too, so a signed-out/switched account can't
-      // restore the previous account's pages on the next cold launch.
-      void fileSystemPersister.removeClient();
-      previousAccountKey.current = accountKey;
-    }
-  }, [accountKey, status]);
+    if (persistence.selectAccount(accountId)) clearAlbumCovers();
+  }, [accountId, status]);
 
   // Revalidate the session on the offline → online edge: a cookie that
   // expired while offline turns into a 401 here, which sends AuthGate to
   // login and the account-switch purge above clears the caches.
+  // The promise returned by refresh can settle before React commits the
+  // new account. Release paused work from the commit, after old subscribers
+  // have been removed, even if the server returned a different user or 401.
+  const [checked, setChecked] = useState<{ release: () => void }>();
+  useEffect(() => offlineStore.onReconnect(async () => {
+    await refresh();
+    await new Promise<void>((release) => setChecked({ release }));
+  }), [refresh]);
+  useEffect(() => { checked?.release(); }, [checked]);
   useEffect(() => {
-    let wasOffline = offlineStore.isOffline();
+    let previous = offlineStore.isOffline();
     return offlineStore.subscribe(() => {
-      const off = offlineStore.isOffline();
-      recordCrashBreadcrumb("connectivity", { offline: off });
-      if (wasOffline && !off) void refresh();
-      wasOffline = off;
+      const offline = offlineStore.isOffline();
+      if (previous !== offline) recordCrashBreadcrumb("connectivity", { offline });
+      previous = offline;
     });
-  }, [refresh]);
+  }, []);
 
   // The library event bus is the single signal that library content changed
   // (upload, delete, metadata edit, admin rescan). One subscriber here turns
@@ -213,7 +220,9 @@ function AccountScopedProviders({ children }: { children: ReactNode }) {
   // favorites, recent and playlists all refresh. Without it the emits were
   // no-ops, which left deleted tracks and post-rescan changes stale on screen.
   // `queryClient` is a module-scoped singleton, so an empty dep array is right.
-  useEffect(() => libraryChanged.on(() => invalidateLibrary(queryClient)), []);
+  useEffect(() => libraryChanged.on((change) => invalidateLibrary(queryClient, change)), []);
+
+  if (status === "loading" || (owner !== undefined && owner !== accountId)) return <LoadingSplash />;
 
   return (
     <DownloadsProvider key={`downloads:${accountKey}`} accountId={status === "authed" ? me?.id ?? null : null}>

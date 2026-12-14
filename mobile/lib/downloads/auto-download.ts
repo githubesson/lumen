@@ -1,6 +1,8 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { useSyncExternalStore } from "react";
-import { api, playlistEntryToTrack, type TrackListItem } from "@music-library/core";
+import type { QueryClient } from "@tanstack/react-query";
+import { playlistTracksOptions } from "../playlist-tracks-query";
+import { api, playlistEntryToTrack, type PlaylistTracks, type TrackListItem } from "@music-library/core";
 import { downloadStore, type DownloadStore } from "./download-store";
 import { describeError, diagnosticsLog } from "../diagnostics/log";
 import { offlineStore } from "../offline-mode";
@@ -26,7 +28,10 @@ type Listener = () => void;
 
 class AutoDownloadStore {
   private retired = false;
-  constructor(private downloads: DownloadStore) {}
+  constructor(
+    private downloads: DownloadStore,
+    private queryClient?: QueryClient,
+  ) {}
   retire(): void { this.retired = true; }
   private get storageKey(): string { return `${STORAGE_KEY}:v2:${this.downloads.accountKey}`; }
 
@@ -34,8 +39,11 @@ class AutoDownloadStore {
   private hydrated = false;
   private hydrating: Promise<void> | null = null;
   private listeners = new Set<Listener>();
-  /** Playlist ids with an in-flight sync, so concurrent triggers coalesce. */
-  private syncing = new Set<string>();
+  /** While fetching, the snapshot is unknown. Once received, the screen can
+   * tell our own response apart from a new edit arriving during a long batch. */
+  private syncing = new Map<string, PlaylistTracks["tracks"] | undefined>();
+  private sweep: Promise<void> | null = null;
+  private dirty = new Set<string>();
   private version = 0;
 
   subscribe = (listener: Listener): (() => void) => {
@@ -123,13 +131,17 @@ class AutoDownloadStore {
       message: `Auto-download ${value ? "enabled" : "disabled"} for ${options?.playlistName ?? playlistId}`,
       playlistId,
     });
-    if (!value) return;
+    if (!value) {
+      this.dirty.delete(playlistId);
+      return;
+    }
     if (options?.tracks?.length) {
       await this.downloads.downloadPlaylist(playlistId, options.tracks, {
         playlistName: options.playlistName,
       });
     }
-    await this.sync(playlistId, { playlistName: options?.playlistName });
+    if (this.syncing.has(playlistId)) this.dirty.add(playlistId);
+    else await this.sync(playlistId, { playlistName: options?.playlistName });
   }
 
   /**
@@ -140,12 +152,12 @@ class AutoDownloadStore {
   async syncWithTracks(
     playlistId: string,
     tracks: TrackListItem[],
-    options?: { playlistName?: string },
+    options?: { playlistName?: string; entries?: PlaylistTracks["tracks"] },
   ): Promise<void> {
     await this.hydrate();
     if (this.retired) return;
     if (!this.enabled.has(playlistId)) return;
-    if (offlineStore.isOffline()) {
+    if (offlineStore.playbackSyncSuspended()) {
       // Worth a line: "auto-download did nothing" and "auto-download thinks
       // it's offline" are indistinguishable from the outside.
       diagnosticsLog.append({
@@ -161,6 +173,8 @@ class AutoDownloadStore {
     if (this.retired || !this.enabled.has(playlistId)) return;
     // Existing downloads also need this playlist's ownership. Screen data may
     // be cached, so only sync()'s complete server response removes old owners.
+    if (options?.entries && this.syncing.get(playlistId) === options.entries) return;
+    if (this.syncing.has(playlistId)) this.dirty.add(playlistId);
     await this.downloads.downloadPlaylist(playlistId, tracks, {
       playlistName: options?.playlistName,
     });
@@ -178,15 +192,22 @@ class AutoDownloadStore {
     await this.hydrate();
     if (this.retired) return;
     if (!this.enabled.has(playlistId)) return;
-    if (offlineStore.isOffline()) return;
+    if (offlineStore.playbackSyncSuspended()) return;
     if (this.syncing.has(playlistId)) return;
-    this.syncing.add(playlistId);
+    this.syncing.set(playlistId, undefined);
     try {
-      const response = await api.listPlaylistTracks(playlistId);
-      if (this.retired || !this.enabled.has(playlistId) || offlineStore.isOffline()) return;
+      const response = this.queryClient
+        ? await this.queryClient.fetchQuery({
+            ...playlistTracksOptions(this.downloads.accountId ?? undefined, playlistId),
+            staleTime: 0,
+            retry: false,
+          })
+        : await api.listPlaylistTracks(playlistId);
+      if (this.retired || !this.enabled.has(playlistId) || offlineStore.playbackSyncSuspended()) return;
       if (!Array.isArray(response.tracks) || response.tracks.some(
         (track) => !track || typeof track.track_id !== "string" || !track.track_id,
       )) throw new Error("Invalid playlist track response");
+      this.syncing.set(playlistId, response.tracks);
       const tracks = response.tracks.map(playlistEntryToTrack);
       await this.downloads.downloadPlaylist(playlistId, tracks, {
         playlistName: options?.playlistName,
@@ -205,6 +226,9 @@ class AutoDownloadStore {
       });
     } finally {
       this.syncing.delete(playlistId);
+      // A membership edit may have overtaken this read. Reconcile only that
+      // playlist once more, never the entire sweep.
+      if (this.dirty.delete(playlistId)) await this.sync(playlistId, options);
     }
   }
 
@@ -229,10 +253,15 @@ class AutoDownloadStore {
   }
 
   /** Sync every opted-in playlist. Sequential to avoid a burst of requests. */
-  async syncAll(): Promise<void> {
+  syncAll(): Promise<void> {
+    this.sweep ??= this.runSweep().finally(() => { this.sweep = null; });
+    return this.sweep;
+  }
+
+  private async runSweep(): Promise<void> {
     await this.hydrate();
     if (this.retired) return;
-    if (offlineStore.isOffline()) return;
+    if (offlineStore.playbackSyncSuspended()) return;
     for (const playlistId of this.enabledIds()) {
       await this.sync(playlistId);
     }
@@ -240,9 +269,9 @@ class AutoDownloadStore {
 }
 
 export let autoDownloadStore = new AutoDownloadStore(downloadStore);
-export function setAutoDownloadAccount(downloads: DownloadStore) {
+export function setAutoDownloadAccount(downloads: DownloadStore, queryClient?: QueryClient) {
   autoDownloadStore.retire();
-  autoDownloadStore = new AutoDownloadStore(downloads);
+  autoDownloadStore = new AutoDownloadStore(downloads, queryClient);
   return autoDownloadStore;
 }
 

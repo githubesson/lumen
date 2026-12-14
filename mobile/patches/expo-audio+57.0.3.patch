@@ -1,8 +1,12 @@
 diff --git a/node_modules/expo-audio/ios/MediaController.swift b/node_modules/expo-audio/ios/MediaController.swift
 --- a/node_modules/expo-audio/ios/MediaController.swift
 +++ b/node_modules/expo-audio/ios/MediaController.swift
-@@ -14,6 +14,9 @@ class MediaController {
+@@ -12,8 +12,13 @@
+   private var currentArtworkUrl: URL?
+   private var cachedArtwork: MPMediaItemArtwork?
    private var artworkLoadToken: UUID?
++  private var artworkTask: URLSessionDataTask?
++  private var artworkRetryAfter: TimeInterval = 0
    private var currentArtworkItemIdentifier: ObjectIdentifier?
    private var isLiveStream = false
 +  // The handlers this controller added, so each command gets one set however
@@ -11,7 +15,81 @@ diff --git a/node_modules/expo-audio/ios/MediaController.swift b/node_modules/ex
  
    func setActivePlayer(_ player: AudioPlayer?, options: LockScreenOptions? = nil) {
      performOnMain {
-@@ -232,7 +235,32 @@ class MediaController {
+@@ -143,9 +148,9 @@
+     }
+
+     if currentArtworkUrl != artworkUrl {
++      resetArtworkState()
+       currentArtworkUrl = artworkUrl
+-      cachedArtwork = nil
+-      artworkLoadToken = nil
++      info.removeValue(forKey: MPMediaItemPropertyArtwork)
+     }
+
+     if let cachedArtwork {
+@@ -153,7 +158,8 @@
+       return
+     }
+
+-    guard artworkLoadToken == nil else {
++    // A one-second status update must not continually fetch a missing cover.
++    guard artworkLoadToken == nil, ProcessInfo.processInfo.systemUptime >= artworkRetryAfter else {
+       return
+     }
+
+@@ -166,6 +172,7 @@
+       }
+
+       self.artworkLoadToken = nil
++      self.artworkTask = nil
+
+       guard self.activePlayer?.id == player.id,
+             self.currentArtworkUrl == artworkUrl,
+@@ -174,6 +181,7 @@
+       }
+
+       guard let artwork else {
++        self.artworkRetryAfter = ProcessInfo.processInfo.systemUptime + 60
+         return
+       }
+
+@@ -202,13 +210,29 @@
+   }
+
+   private func resetArtworkState() {
++    artworkTask?.cancel()
++    artworkTask = nil
++    artworkRetryAfter = 0
+     currentArtworkUrl = nil
+     cachedArtwork = nil
+     artworkLoadToken = nil
+   }
+
+   private func loadArtworkFromURL(url: URL, completion: @escaping (MPMediaItemArtwork?) -> Void) {
+-    URLSession.shared.dataTask(with: url) { data, _, error in
++    // URLSession does not load file:// artwork from the offline library.
++    if url.isFileURL {
++      DispatchQueue.global(qos: .utility).async {
++        let image = UIImage(contentsOfFile: url.path)
++        DispatchQueue.main.async {
++          completion(image.map { cover in
++            MPMediaItemArtwork(boundsSize: cover.size) { _ in cover }
++          })
++        }
++      }
++      return
++    }
++
++    artworkTask = URLSession.shared.dataTask(with: url) { data, _, error in
+       if error != nil {
+         self.performOnMain {
+           completion(nil)
+@@ -228,11 +252,36 @@
+         completion(artwork)
+       }
+     }
+-    .resume()
++    artworkTask?.resume()
    }
  
    private func enableRemoteCommands(options: LockScreenOptions?) {
@@ -45,7 +123,7 @@ diff --git a/node_modules/expo-audio/ios/MediaController.swift b/node_modules/ex
        guard let player = self?.activePlayer else {
          return .commandFailed
        }
-@@ -241,7 +269,7 @@ class MediaController {
+@@ -241,7 +290,7 @@
        return .success
      }
  
@@ -54,7 +132,7 @@ diff --git a/node_modules/expo-audio/ios/MediaController.swift b/node_modules/ex
        guard let player = self?.activePlayer else {
          return .commandFailed
        }
-@@ -250,7 +278,7 @@ class MediaController {
+@@ -250,7 +299,7 @@
        return .success
      }
  
@@ -63,7 +141,7 @@ diff --git a/node_modules/expo-audio/ios/MediaController.swift b/node_modules/ex
        guard let player = self?.activePlayer else {
          return .commandFailed
        }
-@@ -263,7 +291,7 @@ class MediaController {
+@@ -263,7 +312,7 @@
        return .success
      }
  
@@ -72,7 +150,7 @@ diff --git a/node_modules/expo-audio/ios/MediaController.swift b/node_modules/ex
        guard let player = self?.activePlayer,
        let event = event as? MPChangePlaybackPositionCommandEvent else {
          return .commandFailed
-@@ -275,8 +303,7 @@ class MediaController {
+@@ -275,8 +324,7 @@
        return .success
      }
  
@@ -82,7 +160,7 @@ diff --git a/node_modules/expo-audio/ios/MediaController.swift b/node_modules/ex
        guard let player = self?.activePlayer,
        let event = event as? MPSkipIntervalCommandEvent else {
          return .commandFailed
-@@ -289,8 +316,7 @@ class MediaController {
+@@ -289,8 +337,7 @@
        return .success
      }
  
@@ -92,7 +170,7 @@ diff --git a/node_modules/expo-audio/ios/MediaController.swift b/node_modules/ex
        guard let player = self?.activePlayer,
        let event = event as? MPSkipIntervalCommandEvent else {
          return .commandFailed
-@@ -302,13 +328,6 @@ class MediaController {
+@@ -302,13 +349,6 @@
  
        return .success
      }
@@ -106,7 +184,7 @@ diff --git a/node_modules/expo-audio/ios/MediaController.swift b/node_modules/ex
    }
  
    private func disableRemoteCommands() {
-@@ -319,12 +338,11 @@ class MediaController {
+@@ -319,12 +359,11 @@
      remoteCommandCenter.skipForwardCommand.isEnabled = false
      remoteCommandCenter.skipBackwardCommand.isEnabled = false
  

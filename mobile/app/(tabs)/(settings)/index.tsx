@@ -36,15 +36,14 @@ export default function SettingsScreen() {
   const replay = useReplayTeaser();
   const [logProblems, setLogProblems] = useState(0);
 
-  // Counting scans the log file, so it happens after paint rather than during
-  // render. Re-counted on focus so the badge reflects a sync that just ran.
+  // The log maintains the running count after the first asynchronous read.
   useFocusEffect(
     useCallback(() => {
-      const timer = setTimeout(
-        () => setLogProblems(diagnosticsLog.problemCount()),
-        0,
-      );
-      return () => clearTimeout(timer);
+      let focused = true;
+      void diagnosticsLog.problemCount().then((count) => {
+        if (focused) setLogProblems(count);
+      });
+      return () => { focused = false; };
     }, []),
   );
 

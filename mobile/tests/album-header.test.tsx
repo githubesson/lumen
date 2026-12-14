@@ -60,6 +60,7 @@ vi.mock("expo-image", () => ({
 vi.mock("expo-symbols", () => ({
   SymbolView: ({ name }: { name: string }) => <i>{name}</i>,
 }));
+vi.mock("../lib/offline-mode", () => ({ useIsOffline: () => false }));
 vi.mock("expo-haptics", () => ({
   impactAsync: vi.fn(),
   selectionAsync: vi.fn(),

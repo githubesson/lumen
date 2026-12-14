@@ -8,6 +8,7 @@ import {
   type ArtistRelease,
 } from "@music-library/core/artist-releases";
 import { QUERY_STALE_TIME } from "./query-policy";
+import { useTidalReleases } from "./release-versions";
 import { qk } from "./query-keys";
 
 /** At most this many tiles: the artist's page lists the rest. */
@@ -16,30 +17,23 @@ const MORE_BY_LIMIT = 12;
 /**
  * A TIDAL album page's "More by": the other releases of the TIDAL artist the
  * page lists versions from, one tile per release. It shares that artist's
- * query with the version picker and the artist page, so coming from the
- * artist it's there at once. `name` is that artist's, which a compilation's
- * own artist line ("Various Artists") wouldn't be. Empty until it loads, and
- * on failure: only the shelf depends on it.
+ * release query with the version picker. A cached artist profile supplies
+ * the name for compilations whose own artist line is "Various Artists".
  */
 export function useTidalMoreBy(
   artistId: string | undefined,
   albumId: string | undefined,
 ): { name: string; releases: ArtistRelease[] } {
-  const { me } = useAuth();
-  const { data } = useQuery({
-    queryKey: qk.tidalArtist(me?.id, artistId),
-    queryFn: ({ signal }) => api.getTidalArtist(artistId!, { signal }),
-    enabled: !!me && !!artistId,
-  });
+  const { albums, name } = useTidalReleases(artistId);
   return useMemo(
     () => ({
-      name: data?.artist?.name ?? "",
+      name,
       releases:
-        data && albumId
-          ? releasesBesides(tidalArtistReleases(data.albums), albumId).slice(0, MORE_BY_LIMIT)
+        albums && albumId
+          ? releasesBesides(tidalArtistReleases(albums), albumId).slice(0, MORE_BY_LIMIT)
           : [],
     }),
-    [data, albumId],
+    [name, albums, albumId],
   );
 }
 

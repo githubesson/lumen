@@ -19,7 +19,6 @@ import * as Haptics from "expo-haptics";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   api,
-  compareSortableTracks,
   errorMessage,
   playlistEntryToTrack as entryToTrack,
   playlistAutoDownloadRefetchMs,
@@ -28,7 +27,6 @@ import {
   tidalQualitySummary,
   pluralize,
   removePlaylistEntry,
-  sortForDisplay,
   useAuth,
   type Playlist,
   type PlaylistTrackEntry,
@@ -67,6 +65,9 @@ import {
 } from "../../../components/swipe/swipeable-track-row";
 import { SteadyReorderableList } from "../../../components/steady-reorderable-list";
 import { qk } from "../../../lib/query-keys";
+import { playlistTracksOptions } from "../../../lib/playlist-tracks-query";
+import { useScreenPoll } from "../../../lib/use-screen-poll";
+import { sortTrackRows } from "../../../lib/sort-track-rows";
 import {
   numberRepeatedKeys,
   playlistAfterDrop,
@@ -134,21 +135,20 @@ export default function PlaylistDetailScreen() {
   });
 
   const [reorderMode, setReorderMode] = useState(false);
+  const poll = useScreenPoll(playlistTracksQueryKey);
   const tracksQuery = useQuery({
-    queryKey: playlistTracksQueryKey,
-    queryFn: ({ signal }) => api.listPlaylistTracks(id!, { signal }),
+    ...playlistTracksOptions(userId, id),
     enabled: !!userId && !!id,
     // While auto-download saves tracks, refetch so rows flip to their
     // library copies; after a failure, look again when its retry is due.
     // Not while reordering: rows swapped under a drag move the wrong one.
     refetchInterval: (query) =>
       playlistQuery.data?.tidal_auto_download && !reorderMode
-        ? playlistAutoDownloadRefetchMs(query.state.data)
+        ? poll(playlistAutoDownloadRefetchMs(query.state.data), query.state.data?.tidal_queued)
         : false,
   });
 
   const offline = useIsOffline();
-  const downloadedTracks = useDownloadedPlaylistTracks(id ?? "");
   // The playlists list is persisted and is where navigation comes from, so
   // its cache almost always knows this playlist's name/visibility even when
   // the detail query has never resolved (offline with no cached detail).
@@ -170,6 +170,10 @@ export default function PlaylistDetailScreen() {
   const serverData = tracksQuery.data;
   const activeOverride =
     override && override.base === serverData ? override : null;
+  const downloadedTracks = useDownloadedPlaylistTracks(
+    id ?? "",
+    offline && !serverData && !activeOverride,
+  );
   const localTracks = useMemo<PlaylistTrackEntry[]>(() => {
     if (activeOverride) return activeOverride.tracks;
     if (serverData) return serverData.tracks;
@@ -179,11 +183,10 @@ export default function PlaylistDetailScreen() {
     return offline ? downloadedTracks.map(trackToEntry) : [];
   }, [activeOverride, serverData, offline, downloadedTracks]);
 
+  const serverTracks = useMemo(() => serverData?.tracks.map(entryToTrack), [serverData]);
   useEffect(() => {
-    // Fresh server data is the cheapest moment to backfill offline snapshots
-    // onto download records that predate them.
-    if (serverData) downloadStore.noteTracks(serverData.tracks.map(entryToTrack));
-  }, [serverData]);
+    if (serverTracks) downloadStore.noteTracks(serverTracks);
+  }, [serverTracks]);
 
   // Both edits resolve only after the refetch, so their per-call onSuccess
   // runs once fresh server data is in the cache. They also bump the
@@ -306,15 +309,13 @@ export default function PlaylistDetailScreen() {
     return localTracks.map((entry, i) => ({
       key: keys[i],
       entry,
-      track: entryToTrack(entry),
+      track: localTracks === serverData?.tracks && serverTracks ? serverTracks[i] : entryToTrack(entry),
     }));
-  }, [localTracks]);
+  }, [localTracks, serverData, serverTracks]);
   // What the list actually shows; the play queue follows this order too.
   const displayModels = useMemo<PlaylistTrackRowModel[]>(
     () =>
-      sortForDisplay(rowModels, sortKey, sortAsc, (a, b) =>
-        compareSortableTracks(a.entry, b.entry, sortKey),
-      ),
+      sortTrackRows(rowModels, sortKey, sortAsc, (row) => row.entry),
     [rowModels, sortKey, sortAsc],
   );
   const tracks = useMemo<TrackListItem[]>(
@@ -331,11 +332,11 @@ export default function PlaylistDetailScreen() {
   // up here too rather than waiting for the next foreground or reconnect.
   // No-ops unless this playlist is opted in and something is actually missing.
   useEffect(() => {
-    if (!id || tracks.length === 0) return;
-    void autoDownloadStore.syncWithTracks(id, tracks, {
-      playlistName: playlist?.name,
+    if (!id || !serverTracks?.length) return;
+    void autoDownloadStore.syncWithTracks(id, serverTracks, {
+      playlistName: playlist?.name, entries: serverData?.tracks,
     });
-  }, [id, tracks, playlist?.name]);
+  }, [id, serverTracks, serverData?.tracks, playlist?.name]);
 
   // Shuffle is queue-level: start the visible tracks from a random one with
   // shuffle mode on, like CarPlay's and Siri's shuffle play, leaving the saved
@@ -903,7 +904,7 @@ const PlaylistTrackRow = memo(function PlaylistTrackRow({
   // hosting view the menu wraps rows in corrupts (stale solid-color layers,
   // dropped artwork) when Fabric moves cells around during a reorder.
   if (canReorder) return row();
-  return <SwipeableTrackRow track={track}>{row}</SwipeableTrackRow>;
+  return <SwipeableTrackRow track={track} presentation={presentation}>{row}</SwipeableTrackRow>;
 });
 
 function PlaylistEmptyState() {

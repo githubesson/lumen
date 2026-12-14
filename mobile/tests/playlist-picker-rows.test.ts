@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import type { Playlist } from "@music-library/core";
-import { playlistPickerRows } from "../lib/playlist-picker";
+import { filterPlaylistPicker, orderPlaylistPicker } from "../lib/playlist-picker";
+
+const playlistPickerRows = (playlists: Playlist[], recent: string[], query: string) =>
+  filterPlaylistPicker(orderPlaylistPicker(playlists, recent), query);
 
 function playlist(id: string, name: string, extra: Partial<Playlist> = {}): Playlist {
   return {
@@ -65,4 +68,11 @@ describe("playlistPickerRows", () => {
   it("shows everything for a blank search", () => {
     expect(ids(playlistPickerRows(all, [], "   "))).toEqual(["p1", "p2", "p3", "p4", "p5"]);
   });
+});
+
+it("keeps the same ordered row objects across search edits", () => {
+  const ordered = orderPlaylistPicker(all, ["p3"]);
+  const first = filterPlaylistPicker(ordered, "");
+  expect(filterPlaylistPicker(ordered, "ra")[1]).toBe(first[0]);
+  expect(filterPlaylistPicker(ordered, "rage")[0]).toBe(first[0]);
 });

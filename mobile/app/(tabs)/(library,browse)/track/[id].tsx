@@ -83,7 +83,7 @@ export default function TrackInfoScreen() {
   // fetch keeps the last answer beside its error, and a paused one (offline)
   // has none.
   const tidal = tidalTrackInfoResult(
-    tidalId,
+    tidalQuery.isLoading ? null : tidalId,
     tidalQuery.data,
     tidalQuery.isError ? tidalQuery.error : null,
   );
@@ -131,7 +131,7 @@ export default function TrackInfoScreen() {
     [router],
   );
 
-  if (trackQuery.isLoading || tidalQuery.isLoading) {
+  if (trackQuery.isLoading) {
     return <EmptyState fill loading />;
   }
   if (trackQuery.isError || !t || !item) {

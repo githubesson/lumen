@@ -9,7 +9,7 @@ import {
   View,
 } from "react-native";
 import * as Haptics from "expo-haptics";
-import { Image } from "expo-image";
+import { CachedArtwork as Image } from "../cached-artwork";
 import { SymbolView } from "expo-symbols";
 import {
   playlistCoverUrl,

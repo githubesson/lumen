@@ -1,3 +1,4 @@
+import { sortTrackRows } from "../../lib/sort-track-rows";
 import { useCallback, useEffect, useMemo } from "react";
 import { RefreshControl, StyleSheet } from "react-native";
 import {
@@ -15,8 +16,6 @@ import Animated, {
 } from "react-native-reanimated";
 import * as Haptics from "expo-haptics";
 import {
-  compareSortableTracks,
-  sortForDisplay,
   type SortKey,
   type TrackListItem,
 } from "@music-library/core";
@@ -78,9 +77,7 @@ export function useFavoritesListModel(
 
   const tracks = useMemo(
     () =>
-      sortForDisplay(data ?? [], sortKey, sortAsc, (a, b) =>
-        compareSortableTracks(a, b, sortKey),
-      ),
+      sortTrackRows(data ?? [], sortKey, sortAsc, (track) => track),
     [data, sortKey, sortAsc],
   );
   const queue = useMemo(

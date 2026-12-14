@@ -77,6 +77,13 @@ export function setUnauthorizedHandler(handler: UnauthorizedHandler | null): voi
   onUnauthorized = handler;
 }
 
+let isOffline: (() => boolean) | null = null;
+
+/** Optional client policy for requests made outside the query scheduler. */
+export function setOfflineCheck(check: (() => boolean) | null): void {
+  isOffline = check;
+}
+
 let formFetch: typeof fetch | null = null;
 
 /**
@@ -143,6 +150,9 @@ export async function fetchAndRead<T>(
   behavior: RequestBehavior,
   read: (response: Response) => T | Promise<T>,
 ): Promise<T> {
+  if (isOffline?.() && !path.startsWith("/api/auth/")) {
+    throw new ApiError(0, "Offline mode is on.");
+  }
   const generation = authGeneration;
   const isForm =
     typeof FormData !== "undefined" && init.body instanceof FormData;
