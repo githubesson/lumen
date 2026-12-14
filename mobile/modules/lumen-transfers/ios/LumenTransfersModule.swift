@@ -65,7 +65,7 @@ private struct TransferResult: Record {
 
 private func responseInfo(_ response: URLResponse) -> TransferResult {
   let http = response as? HTTPURLResponse
-  var result = TransferResult()
+  let result = TransferResult()
   result.status = http?.statusCode ?? 0
   result.contentType = response.mimeType ?? ""
   result.retryAfter = http?.value(forHTTPHeaderField: "Retry-After")
@@ -107,14 +107,14 @@ private func transfer(_ raw: String, parts: [Part]) async throws -> TransferResu
     } else {
       // Library uploads return only the ordered JSON statuses.
       let (data, reply) = try await session.upload(for: request, fromFile: body)
-      var result = responseInfo(reply)
+      let result = responseInfo(reply)
       result.text = String(decoding: data, as: UTF8.self)
       return result
     }
   }
   defer { try? fm.removeItem(at: temp) }
   try Task.checkCancellation()
-  var result = responseInfo(response)
+  let result = responseInfo(response)
   if (200...299).contains(result.status) && (parts.isEmpty || response.mimeType == "video/mp4") {
     let output = dir.appendingPathComponent(boundary + ".download")
     try fm.moveItem(at: temp, to: output)

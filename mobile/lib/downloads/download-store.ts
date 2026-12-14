@@ -127,6 +127,7 @@ export class DownloadStore {
     this.coverAlbums.clear();
     for (const { abort } of this.coverRequests.values()) abort.abort();
     this.coverQueue.clear();
+    this.missingCovers.clear();
     this.coverReferences.clear();
     this.coverRequests.clear();
     this.active.clear();
@@ -142,6 +143,7 @@ export class DownloadStore {
   private coverReferences = new Map<string, Set<DownloadRecord>>();
   private coverRequests = new Map<string, CoverRequest>();
   private coverQueue = new Set<CoverRequest>();
+  private missingCovers = new Set<DownloadRecord>();
   private fetchingCovers = 0;
   private coverNames = new Map<string, string>();
   readonly coverAlbums = new Map<string, string>();
@@ -337,7 +339,7 @@ export class DownloadStore {
       const restored = await this.index.load(this.dir, this.storageKey);
       if (!this.enabled) return;
       const restoredOwners = restored.pending;
-      let mutated = false;
+      let mutated = !!restored.needsCheckpoint;
       const [audioFiles, coverFiles] = restored.records.size ? await Promise.all([
         this.filesIn(this.dir),
         this.filesIn(this.coverDir),
@@ -365,13 +367,13 @@ export class DownloadStore {
         if (!Array.isArray(record.owners) || !record.owners.length) record.owners = ["track"];
         for (const owner of record.owners) this.countOwner(owner, 1);
         if (record.coverFilename) this.retainCover(record.coverFilename, record);
+        else if (record.track && record.track.has_cover !== false) this.missingCovers.add(record);
         this.records.set(record.trackId, record);
       }
       this.catalog.restore(this.records.values());
       for (const [id, track] of restored.queued) {
         const owners = restoredOwners.get(id);
         if (!owners?.length || this.records.has(id)) continue;
-        this.active.add(id);
         this.queued.set(id, track);
         this.pendingOwners.set(id, new Set(owners));
       }
@@ -384,7 +386,6 @@ export class DownloadStore {
       try {
         const tasks = await getExistingDownloadTasks();
         if (!this.enabled) return;
-        this.canResume = true;
         for (const task of tasks) {
           const meta = (task.metadata ?? {}) as TaskMeta;
           // Legacy/unowned transfers cannot safely be attributed to this account.
@@ -412,6 +413,9 @@ export class DownloadStore {
           this.queued.set(trackId, meta.track);
           this.observe(task, meta.track, meta);
         }
+        // Only advertise restored work as active once we can safely submit
+        // missing tasks. A failed native lookup must leave manual retry usable.
+        for (const id of this.queued.keys()) this.active.add(id);
       } catch (error) {
         // Best effort — an unfinished task is simply re-downloaded later.
         diagnosticsLog.append({
@@ -422,8 +426,6 @@ export class DownloadStore {
         });
       }
       if (mutated) await this.persist();
-      // Only restart transfers missing from the OS when enumeration succeeded.
-      if (this.canResume) void this.resumePending();
     } catch (error) {
       // The session starts empty but the stored index is left alone (see
       // `indexUnreadable`). Log it: an empty store looks identical to
@@ -437,6 +439,7 @@ export class DownloadStore {
     } finally {
       this.hydrated = true;
       this.hydrating = null;
+      if (!this.indexUnreadable) void this.resumePending();
       this.catalog.changed();
       this.emit(true);
     }
@@ -829,6 +832,7 @@ export class DownloadStore {
       // A failed filesystem deletion must not retain an ownerless record.
     }
     this.records.delete(trackId);
+    this.missingCovers.delete(record);
     this.audioURIs.delete(record.filename);
     this.catalog.remove(record);
     if (record.track) {
@@ -844,6 +848,7 @@ export class DownloadStore {
   }
 
   private retainCover(name: string, record: DownloadRecord): void {
+    this.missingCovers.delete(record);
     let refs = this.coverReferences.get(name);
     if (!refs) this.coverReferences.set(name, refs = new Set());
     refs.add(record);
@@ -932,15 +937,19 @@ export class DownloadStore {
     await this.submit(toStart);
   }
 
-  private canResume = false;
-
   /** Re-submit durable work that had not reached the OS before suspension. */
   async resumePending() {
+    if (this.hydrating) return; // hydration resumes the inventory once complete
     if (this.awaitingAck.size) await this.persist();
     if (!this.enabled || this.isOffline()) return;
+    // Audio may have been acknowledged just before the OS suspended us.
+    // Reuse the shared request queue and only revisit records still missing art.
+    for (const record of this.missingCovers) {
+      if (record.track) this.requestCover(record, record.track);
+    }
     this.drainCovers();
-    if (!this.canResume) return;
-    const missing = [...this.queued.values()].filter((track) => !this.tasks.has(track.id));
+    const missing = [...this.queued.values()].filter((track) =>
+      this.active.has(track.id) && !this.tasks.has(track.id));
     await this.submit(missing);
   }
 
@@ -1026,6 +1035,7 @@ export class DownloadStore {
 
   private backfill(record: DownloadRecord, track: TrackListItem) {
     record.track = track;
+    if (!record.coverFilename && track.has_cover !== false) this.missingCovers.add(record);
     this.catalog.changed();
     if (track.album_id && record.coverFilename) this.coverAlbums.set(record.coverFilename, track.album_id);
   }
@@ -1041,6 +1051,8 @@ export class DownloadStore {
 
   private requestCover(record: DownloadRecord, track: TrackListItem) {
     if (track.has_cover === false) return;
+    this.missingCovers.add(record);
+    if (this.isOffline()) return;
     const key = coverStorageKey(track);
     const existing = this.coverNames.get(key);
     if (existing) {

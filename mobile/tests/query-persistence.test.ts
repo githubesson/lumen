@@ -206,7 +206,11 @@ describe("offline query persistence", () => {
     const affected = [qk.albumsList(""), qk.albumTracks("u", "a")];
     const other = [favorites, recent, qk.albumTracks("u", "b"), qk.playlistTracks("u", "p")];
     for (const key of [...affected, ...other]) client.setQueryData(key, []);
+    client.setQueryData(qk.track("u", "1"), { album_id: "a", has_cover: false });
+    client.setQueryData(qk.track("u", "2"), { album_id: "b", has_cover: false });
     invalidateLibrary(client, { kind: "album-cover", id: "a" });
+    expect(client.getQueryState(qk.track("u", "1"))?.isInvalidated).toBe(true);
+    expect(client.getQueryState(qk.track("u", "2"))?.isInvalidated).toBe(false);
     for (const key of affected) expect(client.getQueryState(key)?.isInvalidated).toBe(true);
     for (const key of other) expect(client.getQueryState(key)?.isInvalidated).toBe(false);
   });

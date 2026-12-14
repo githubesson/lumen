@@ -596,6 +596,32 @@ describe("batched download mutations", () => {
 });
 
 describe("artwork reuse", () => {
+  it("recovers interrupted cover downloads after restart and reconnect without retrying audio", async () => {
+    h.fetchImpl = vi.fn().mockRejectedValueOnce(new Error("suspended"))
+      .mockRejectedValueOnce(new Error("network lost")).mockImplementation(coverResponse);
+    const store = await freshStore();
+    await store.downloadTrack(t("a"), "track");
+    await finishTask(store, "a", MP3_HEAD);
+    await vi.waitFor(() => expect(h.fetchImpl).toHaveBeenCalledOnce());
+    store.retire();
+    h.tasks.length = 0;
+    const { DownloadStore } = await import("../lib/downloads/download-store");
+    const next = new DownloadStore("alice", () => h.suspended);
+    await next.hydrate();
+    await vi.waitFor(() => expect(h.fetchImpl).toHaveBeenCalledTimes(2));
+    h.suspended = true;
+    // Let the second failed request settle before bringing the app online.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await next.resumePending();
+    expect(h.fetchImpl).toHaveBeenCalledTimes(2);
+    h.suspended = false;
+    await next.resumePending();
+    await vi.waitFor(() => expect(next.coverUriFor("a")).toBeDefined());
+    expect(h.tasks).toHaveLength(0);
+    await next.resumePending();
+    expect(h.fetchImpl).toHaveBeenCalledTimes(3);
+  });
+
   it("reuses hydrated artwork without a request", async () => {
     seedDownloads(["a"], "track", true);
     const store = await freshStore();
@@ -790,6 +816,53 @@ describe("pending ownership after restart", () => {
 
 describe("journal and transfer scheduling", () => {
   const index = `${h.DOC}/offline-audio-v2/https_3A_2F_2Fapi.test/alice/index.v3.jsonl`;
+
+  it("lets a user retry a queued transfer after the native task search failed", async () => {
+    const store = await freshStore();
+    await store.downloadTrack(t("a"), "playlist:p");
+    h.tasks.length = 0;
+    vi.mocked(getExistingDownloadTasks).mockRejectedValueOnce(new Error("not ready"));
+    const restored = await freshStore();
+    await restored.hydrate();
+    expect(restored.isActive("a")).toBe(false);
+    await restored.downloadTrack(t("a"), "track");
+    expect(h.tasks).toHaveLength(1);
+    await finishTask(restored, "a", MP3_HEAD);
+    expect(restored.hasOwner("playlist:p")).toBe(true);
+    expect(restored.hasOwner("track")).toBe(true);
+  });
+
+  it("repairs a corrupt committed line without losing valid changes on either side", async () => {
+    seedDownloads(["a", "b"]);
+    const store = await freshStore();
+    await store.downloadTrack(t("a"), "playlist:p2");
+    await store.downloadTrack(t("b"), "playlist:p3");
+    const original = new TextDecoder().decode(h.files.get(index));
+    h.files.set(index, new TextEncoder().encode(original.replace("\n", "\nbroken\n")));
+    const restored = await freshStore();
+    await restored.hydrate();
+    expect(restored.hasOwner("playlist:p2")).toBe(true);
+    expect(restored.hasOwner("playlist:p3")).toBe(true);
+    expect(JSON.parse(new TextDecoder().decode(h.files.get(index)))).toHaveLength(2);
+    await restored.downloadTrack(t("a"), "track");
+    const next = await freshStore();
+    await next.hydrate();
+    expect(next.hasOwner("track")).toBe(true);
+    expect(next.listRecords()).toHaveLength(2);
+  });
+
+  it("uses the last checkpoint when the current checkpoint is corrupt", async () => {
+    seedDownloads(["a"]);
+    const store = await freshStore();
+    await store.downloadTrack(t("a"), "playlist:p2");
+    h.files.set(index + ".previous", h.files.get(index)!);
+    h.files.set(index, new TextEncoder().encode("broken\n"));
+    const restored = await freshStore();
+    await restored.hydrate();
+    expect(restored.hasOwner("playlist:p2")).toBe(true);
+    expect(JSON.parse(new TextDecoder().decode(h.files.get(index)))).toHaveLength(1);
+    expect(h.files.has(index + ".previous")).toBe(false);
+  });
 
   it("writes small deltas, restores a partial batch and only submits missing transfers", async () => {
     const store = await freshStore();

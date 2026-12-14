@@ -17,7 +17,17 @@ export type RestoredIndex = {
   records: Map<string, DownloadRecord>;
   pending: Map<string, string[]>;
   queued: Map<string, TrackListItem>;
+  needsCheckpoint?: boolean;
 };
+
+function validChange(item: unknown): item is Change {
+  if (!Array.isArray(item)) return false;
+  const [id, record, owners, track] = item;
+  if (typeof id !== "string" || !id) return false;
+  if (record !== null) return record?.trackId === id && typeof record.filename === "string";
+  return (owners === undefined || (Array.isArray(owners) && owners.every((owner) => typeof owner === "string"))) &&
+    (track === undefined || track?.id === id);
+}
 
 function apply(index: RestoredIndex, [id, record, owners, track]: Change) {
   if (record) index.records.set(id, record);
@@ -33,6 +43,7 @@ function apply(index: RestoredIndex, [id, record, owners, track]: Change) {
  * Before that, a crash leaves either the old file or its backup intact. */
 export class DownloadIndex {
   private journal?: File;
+  private recoveredBackup = false;
   private sinceCheckpoint = 0;
   private legacyKey?: string;
   private dirty = new Set<string>();
@@ -71,18 +82,36 @@ export class DownloadIndex {
     }
 
     const current = file.exists;
-    const lines = (await (current ? file : previous).text()).split("\n");
-    // Discard only an incomplete final append. Refuse to overwrite an unreadable
-    // checkpoint or an invalid *committed* line.
-    const torn = lines.pop();
-    if (!lines.length) throw new Error("Missing download checkpoint");
-    for (let i = 0; i < lines.length; i++) {
-      const changes = JSON.parse(lines[i]) as Change[];
-      for (const change of changes) apply(index, change);
-      if (i > 0) this.sinceCheckpoint += changes.length;
-      if (i % 128 === 127) await yieldToUI();
-    }
-    if (current && !torn) this.journal = file;
+    const replay = async (source: File, backup?: File) => {
+      // I/O failures must propagate. Only repair files we actually read.
+      const lines = (await source.text()).split("\n");
+      const torn = lines.pop();
+      if (torn) index.needsCheckpoint = true;
+      for (let i = 0; i < Math.max(1, lines.length); i++) {
+        try {
+          const changes: unknown = JSON.parse(lines[i]);
+          if (!Array.isArray(changes) || !changes.every(validChange)) throw new Error("Invalid download changes");
+          for (const change of changes) apply(index, change);
+          if (i > 0) this.sinceCheckpoint += changes.length;
+        } catch (error) {
+          // Each later change is a complete replacement for its track, so
+          // retain those too. A damaged checkpoint can use the last backup.
+          index.needsCheckpoint = true;
+          diagnosticsLog.append({
+            scope: "store", level: "error", event: "index-corrupt",
+            message: `Skipping damaged download journal line ${i + 1}: ${describeError(error)}`,
+          });
+          if (i === 0 && backup?.exists) {
+            await replay(backup);
+            this.recoveredBackup = true;
+          }
+        }
+        if (i % 128 === 127) await yieldToUI();
+      }
+    };
+    if (current) await replay(file, previous);
+    else await replay(previous);
+    if (current && !index.needsCheckpoint) this.journal = file;
     return index;
   }
 
@@ -122,11 +151,15 @@ export class DownloadIndex {
       }
       const current = new File(dir, INDEX);
       const previous = new File(dir, BACKUP);
-      if (current.exists) {
+      if (current.exists && this.recoveredBackup) {
+        // Keep the readable backup until the replacement checkpoint lands.
+        current.delete();
+      } else if (current.exists) {
         if (previous.exists) previous.delete();
         current.moveSync(previous);
       }
       stage.moveSync(new File(dir, INDEX));
+      this.recoveredBackup = false;
       this.journal = new File(dir, INDEX);
       this.sinceCheckpoint = 0;
       // The rename already committed the checkpoint. A stale backup is safe

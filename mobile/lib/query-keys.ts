@@ -1,4 +1,4 @@
-import type { LibraryChange, SearchType } from "@music-library/core";
+import type { LibraryChange, SearchType, TrackDetail } from "@music-library/core";
 import type { QueryClient } from "@tanstack/react-query";
 
 /**
@@ -130,11 +130,14 @@ export function invalidateLibrary(queryClient: QueryClient, change?: LibraryChan
     // unrelated detail pages, history and account administration queries.
     const coverOnly = change.kind === "album-cover";
     void queryClient.invalidateQueries({
-      predicate: ({ queryKey: [root, , kind, id] }) => {
+      predicate: ({ queryKey: [root, , kind, id], state }) => {
         if (root === "albums" || root === "home") return true;
         if (root !== "user") return !coverOnly && (root === "tracks" || root === "artists");
         if (kind === "album" || kind === "tidal-album") return false;
         if (kind === "album-tracks") return id === change.id;
+        if (coverOnly && kind === "track") {
+          return (state.data as TrackDetail | undefined)?.album_id === change.id;
+        }
         if (kind === "carplay-albums" || kind === "artist") return true;
         return !coverOnly && ["search", "track", "artist-tracks", "recent", "playlist-tracks",
           "favorites", "favorite-summary"].includes(String(kind));
