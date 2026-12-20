@@ -2,12 +2,13 @@
 //! playback in the OS media controls. On Windows that's the System Media
 //! Transport Controls (the media keys and the volume flyout's player), via
 //! a `MediaPlayer` with its command manager off, so no window handle is
-//! needed. Linux publishes MPRIS on the session bus.
+//! needed. Linux publishes MPRIS on the session bus. macOS uses the
+//! Now Playing and remote command centers in MediaPlayer.
 //!
 //! While another device is controlled the session is withdrawn: these
 //! controls drive this device's audio. Pause keeps it, as music players do.
 
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 use crate::api::{Client, TrackListItem};
@@ -47,12 +48,14 @@ pub fn should_expose(casting: bool) -> bool {
 
 /// A press in the OS controls.
 #[derive(Clone, Copy, Debug, PartialEq)]
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub enum Button {
     Play,
     Pause,
+    Toggle,
     Next,
     Previous,
+    Seek(f64),
 }
 
 /// What the session shows.
@@ -104,13 +107,21 @@ impl Clock {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 enum Update {
     #[cfg_attr(not(windows), allow(dead_code))]
     Show(Shown, Option<Client>),
 }
 
+// MediaPlayer lives on the app's main thread. The other platforms publish
+// from a worker that owns their connection to the OS.
+#[cfg(target_os = "macos")]
+use platform::Session as Backend;
+#[cfg(not(target_os = "macos"))]
+type Backend = std::sync::mpsc::Sender<Update>;
+
 pub struct MediaSession {
-    tx: Option<Sender<Update>>,
+    backend: Option<Backend>,
     buttons: Receiver<Button>,
     shown: Shown,
 }
@@ -118,29 +129,46 @@ pub struct MediaSession {
 impl MediaSession {
     /// No OS session (headless runs and tests).
     pub fn none() -> MediaSession {
-        MediaSession { tx: None, buttons: channel().1, shown: Shown::default() }
+        MediaSession { backend: None, buttons: channel().1, shown: Shown::default() }
     }
 
     pub fn start(waker: LateWaker) -> MediaSession {
         let (buttons_tx, buttons) = channel();
-        let tx = platform::start(buttons_tx, waker);
-        MediaSession { tx, buttons, shown: Shown::default() }
+        let backend = platform::start(buttons_tx, waker);
+        MediaSession { backend, buttons, shown: Shown::default() }
+    }
+
+    /// A cover that arrived asynchronously needs the current playhead too.
+    pub fn poll_artwork(&mut self) -> bool {
+        #[cfg(target_os = "macos")]
+        return self.backend.as_mut().is_some_and(Backend::poll_artwork);
+        #[cfg(not(target_os = "macos"))]
+        false
     }
 
     /// Show `shown` (what's playing, or nothing to withdraw the session).
     pub fn show(&mut self, shown: Shown, client: Option<&Client>) {
-        if shown == self.shown {
-            return;
+        if let Some(backend) = &mut self.backend {
+            #[cfg(target_os = "macos")]
+            backend.show(&shown, &self.shown, client);
+            #[cfg(not(target_os = "macos"))]
+            if shown != self.shown {
+                let _ = backend.send(Update::Show(shown.clone(), client.cloned()));
+            }
         }
-        self.shown = shown.clone();
-        if let Some(tx) = &self.tx {
-            let _ = tx.send(Update::Show(shown, client.cloned()));
-        }
+        self.shown = shown;
     }
 
     /// Presses since the last call.
     pub fn buttons(&self) -> Vec<Button> {
         self.buttons.try_iter().collect()
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_buttons(&mut self) -> std::sync::mpsc::Sender<Button> {
+        let (tx, rx) = channel();
+        self.buttons = rx;
+        tx
     }
 }
 
@@ -253,7 +281,11 @@ mod platform {
 #[path = "media_session_linux.rs"]
 mod platform;
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+#[path = "media_session_macos.rs"]
+mod platform;
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 mod platform {
     use std::sync::mpsc::Sender;
 

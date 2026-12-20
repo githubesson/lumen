@@ -68,9 +68,13 @@ packaging/macos/package.sh target/lumen-universal <version> out/package
 The app isn't signed with a Developer ID or notarized: it opens on the Mac
 that built it, but a downloaded copy is quarantined and Gatekeeper calls it
 damaged until `xattr -dr com.apple.quarantine "Lumen Native.app"`. Both apps
-read the same settings in `~/Library/Application Support/Lumen`. On macOS
-there are no media keys or Now Playing entry yet (`player/media_session.rs`),
-and the updater only knows the Windows installer.
+read the same settings in `~/Library/Application Support/Lumen`. The updater
+only knows the Windows installer.
+
+Local playback appears in macOS Now Playing with artwork and a timeline.
+Control Center and media keys can play, pause and change tracks. The seek
+control is available once the duration is known. Pausing keeps the entry,
+while signing out or controlling another device removes it.
 
 ## Releases and updates
 

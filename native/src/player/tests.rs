@@ -80,6 +80,48 @@ fn shows_the_local_player() {
 }
 
 #[test]
+fn media_commands_control_only_the_local_session() {
+    let (mut p, a) = player();
+    let buttons = p.media.test_buttons();
+    p.play_list(list(&["a", "b"]), 0);
+    a.set(|s| s.duration = 90.0);
+    p.local.handle(adapter::AdapterEvent::LoadedMetadata);
+    buttons.send(Button::Pause).unwrap();
+    buttons.send(Button::Pause).unwrap();
+    buttons.send(Button::Seek(12.5)).unwrap();
+    p.step();
+    assert!(!p.playing);
+    assert_eq!(p.position, 12.5);
+
+    buttons.send(Button::Seek(120.0)).unwrap();
+    buttons.send(Button::Seek(f64::NAN)).unwrap();
+    p.step();
+    assert_eq!(p.position, 90.0);
+    buttons.send(Button::Toggle).unwrap();
+    p.step();
+    assert!(p.playing);
+    buttons.send(Button::Play).unwrap();
+    p.step();
+    assert!(p.playing);
+    buttons.send(Button::Next).unwrap();
+    p.step();
+    assert!(p.playing);
+    assert_eq!(p.index, Some(1));
+    buttons.send(Button::Previous).unwrap();
+    p.step();
+    assert_eq!(p.index, Some(0));
+
+    // A media key queued just before switching devices must not restart local audio.
+    buttons.send(Button::Toggle).unwrap();
+    p.session.connected = true;
+    p.session.set_devices(vec![phone(true)]);
+    p.select_target(Some("phone"));
+    p.step();
+    assert!(!p.local.is_playing());
+    assert!(p.remote.last_result.is_none());
+}
+
+#[test]
 fn seeking_by_keys_stays_in_the_track() {
     let (mut p, a) = player();
     p.play_list(list(&["a"]), 0);
