@@ -68,11 +68,19 @@ impl Player {
             self.local.probe_done(token, tidal, probe);
         }
         for button in self.media.buttons() {
+            // A press may already be queued when we withdraw local playback.
+            if self.controlling() || self.local.current().is_none() {
+                break;
+            }
             match button {
                 Button::Play if !self.local.is_playing() => self.local.toggle(),
                 Button::Pause if self.local.is_playing() => self.local.toggle(),
+                Button::Toggle => self.local.toggle(),
                 Button::Next => self.local.next(),
                 Button::Previous => self.local.prev(),
+                Button::Seek(seconds) if seconds.is_finite() && self.local.duration() > 0.0 => {
+                    self.local.seek(seconds.clamp(0.0, self.local.duration()));
+                }
                 _ => {}
             }
         }
@@ -119,7 +127,8 @@ impl Player {
         let (running, drifted) = self.media_clock.poll(playing, position, now);
         let duration_us = if exposed { (self.local.duration().max(0.0) * 1_000_000.0) as i64 } else { 0 };
         let key = (self.local.current_rev(), exposed, playing, running, duration_us);
-        if self.media_shown == Some(key) && !drifted {
+        let new_artwork = self.media.poll_artwork();
+        if self.media_shown == Some(key) && !drifted && !new_artwork {
             return;
         }
         self.media_shown = Some(key);

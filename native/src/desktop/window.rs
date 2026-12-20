@@ -5,8 +5,8 @@
 //!
 //! On Windows [`super::win32`] gives it what Electron's frameless window has:
 //! resize edges and corners, Aero Snap, Win+arrows, maximized bounds that stop
-//! at the work area, and the mini player's fixed size. Elsewhere the window
-//! is Rune's, and the calls that need the native window do what Rune allows.
+//! at the work area, and the mini player's fixed size. On macOS we change
+//! the AppKit window's size limits and frame together for the mini player.
 //!
 //! Call these on the UI thread (handlers, `poll`, `AppHandle::update`).
 
@@ -14,7 +14,11 @@ use std::cell::RefCell;
 
 use rune::{Tx, WindowHandle};
 
+#[cfg(target_os = "macos")]
+mod macos;
+
 pub const NORMAL_MIN_SIZE: (f64, f64) = (640.0, 480.0);
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub const NORMAL_SIZE: (f64, f64) = (1280.0, 820.0);
 pub const MINI_PLAYER_SIZE: (f64, f64) = (780.0, 184.0);
 /// The mini player with its queue, lyrics or device panel open.
@@ -60,8 +64,10 @@ struct State {
     mini: bool,
     panel_open: bool,
     anchor: PanelAnchor,
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg(windows)]
     normal_bounds: Option<Rect>,
+    #[cfg(target_os = "macos")]
+    normal_bounds: Option<macos::Normal>,
 }
 
 thread_local! {
@@ -231,7 +237,11 @@ pub fn set_mini_player(enabled: bool) -> MiniPlayerResult {
             let normal = super::win32::enter_or_leave_mini(enabled, with(|s| s.normal_bounds));
             with(|s| s.normal_bounds = normal);
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        if macos::set_mini(enabled).is_none() {
+            return MiniPlayerResult { ok: false, mini_player: is_mini_player() };
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
         if let Some(h) = with(|s| s.handle.clone()) {
             // Rune keeps windows above their minimum size here.
             let size = if enabled { MINI_PLAYER_SIZE } else { NORMAL_SIZE };
@@ -256,6 +266,10 @@ pub fn mini_player_panel_anchor() -> PanelAnchor {
     if let Some((bounds, area, scale)) = super::win32::geometry() {
         return panel_anchor(bounds, physical(MINI_PLAYER_PANEL_SIZE, scale).1, area);
     }
+    #[cfg(target_os = "macos")]
+    if let Some(anchor) = macos::anchor() {
+        return anchor;
+    }
     anchor
 }
 
@@ -274,7 +288,11 @@ pub fn set_mini_player_panel(open: bool) -> PanelResult {
         let size = if open { MINI_PLAYER_PANEL_SIZE } else { MINI_PLAYER_SIZE };
         #[cfg(windows)]
         super::win32::resize_mini(size, with(|s| s.anchor), open);
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        if macos::resize_mini(size, with(|s| s.anchor), open).is_none() {
+            return PanelResult { ok: false, open: mini_player_panel_open(), anchor: mini_player_panel_anchor() };
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
         if let Some(h) = with(|s| s.handle.clone()) {
             h.resize_instant((size.0 as f32, size.1 as f32));
         }
