@@ -22,6 +22,10 @@ function isSectionLabel(text: string): boolean {
   return /^\[[^\]]+\]$/.test(text);
 }
 
+function lyricWords(text: string): string[] {
+  return text.trim().split(/\s+/).filter(Boolean);
+}
+
 export function parseSyncedLyrics(text?: string | null): SyncedLine[] {
   if (!text) return [];
   const lines: SyncedLine[] = [];
@@ -83,7 +87,7 @@ export function activeWordIndexForLine(
   currentTime: number,
   duration: number,
 ): number | null {
-  const words = line.text.trim().split(/\s+/).filter(Boolean);
+  const words = lyricWords(line.text);
   if (!words.length) return null;
   if (line.wordTimes?.length === words.length) {
     // Until the first word is due, it is the one to follow.
@@ -139,8 +143,9 @@ export function lyricsRequest(
 }
 
 /**
- * The lines of `wordLyrics`. The server passes some providers' replies on as
- * they are, so a field of that name that isn't ours counts as missing.
+ * The lines of `wordLyrics`, if any has usable word times. The server passes
+ * some providers' replies on as they are, so a field of that name that isn't
+ * ours counts as missing.
  */
 function wordTimedLines(value: unknown): SyncedLine[] {
   if (!Array.isArray(value)) return [];
@@ -149,10 +154,13 @@ function wordTimedLines(value: unknown): SyncedLine[] {
     if (typeof line?.time !== "number" || typeof line.text !== "string") return [];
     const { time, text, words } = line;
     const usable =
-      Array.isArray(words) && words.every((word) => word === null || typeof word === "number");
+      Array.isArray(words) &&
+      words.length === lyricWords(text).length &&
+      words.every((word) => word === null || typeof word === "number") &&
+      words.some((word) => word !== null);
     lines.push({ time, text, section: isSectionLabel(text), ...(usable ? { wordTimes: words } : {}) });
   }
-  return lines;
+  return lines.some((line) => line.wordTimes) ? lines : [];
 }
 
 /** What a lyrics result has to show, with its parsed lines. */

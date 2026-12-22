@@ -178,83 +178,70 @@ func TestMatchRecordingLength(t *testing.T) {
 	}
 }
 
-func TestSameRecordingTitle(t *testing.T) {
+func TestSameRecording(t *testing.T) {
 	t.Parallel()
 
+	type song struct{ title, artist string }
 	for _, tt := range []struct {
-		a, b string
+		a, b song
 		want bool
 	}{
-		{"Song", "SONG!", true},
-		{"Song (feat. Guest) [Remastered 2019]", "Song", true},
-		{"Song - 2011 Remaster", "Song feat. Guest", true},
-		{"Song featuring Guest", "Song", true},
-		{"Song (prod. Producer)", "Song ft. Guest", true},
-		{"Song (feat. Jay-Z)", "Song", true},
-		{"Song [Explicit]", "Song", true},
-		{"Song (Live)", "Song - Live", true},
-		{"Beyonc\u00e9", "Beyonce\u0301", true},
-		{"\u6b4c\uff08Live\uff09", "\u6b4c (Live)", true},
-		{"Song", "Another Song", false},
-		{"Song", "Song (Instrumental)", false},
-		{"Song (Live)", "Song", false},
-		{"Song (Mixed)", "Song", false},
-		{"Song - Remix", "Song", false},
-		{"Song (Taylor's Version)", "Song", false},
-		{"Song (feat. Guest) [Live]", "Song (feat. Guest)", false},
-		{"Song feat. Guest - Instrumental", "Song", false},
-		{"Song ft. Guest - Live", "Song", false},
-		{"Song - feat. Guest - Radio Edit", "Song", false},
-		{"Song (feat. Guest - Remix)", "Song", false},
-		{"Song (feat. Guest [Live])", "Song", false},
-		{"Song feat. Guest Live", "Song", false},
-		{"Song (feat. Guest, Acoustic)", "Song", false},
-		{"Song (Live / Remastered 2011)", "Song", false},
-		{"Song", "Song [V2]", false},
-		{"", "", false},
-		{"", "!!!", false},
+		{song{"Song", "Artist"}, song{"SONG!", "ARTIST"}, true},
+		{song{"Song - 2011 Remaster", "Artist"}, song{"Song [Explicit]", "Artist"}, true},
+		{song{"Song (prod. Producer)", "Artist"}, song{"Song", "Artist"}, true},
+		{song{"Song (Live)", "Artist"}, song{"Song - Live", "Artist"}, true},
+		{song{"Beyonc\u00e9", "Artist"}, song{"Beyonce\u0301", "Artist"}, true},
+		{song{"\u6b4c\uff08Live\uff09", "Artist"}, song{"\u6b4c (Live)", "Artist"}, true},
+
+		// Guests are credited in either place, and in any order.
+		{song{"Levitating (feat. DaBaby)", "Dua Lipa"}, song{"Levitating", "Dua Lipa & DaBaby"}, true},
+		{song{"Song feat. Guest [Remastered 2019]", "Artist"}, song{"Song", "Artist ft. Guest"}, true},
+		{song{"Song featuring Guest", "Artist"}, song{"Song (ft Guest)", "Artist, Guest"}, true},
+		{song{"Song (with Guest)", "Artist"}, song{"Song", "Guest x Artist"}, true},
+		{song{"Song", "Metro Boomin, The Weeknd & 21 Savage"}, song{"Song", "The Weeknd, 21 Savage, Metro Boomin"}, true},
+		{song{"Song", "Tyler, The Creator"}, song{"Song", "Tyler, The Creator"}, true},
+		{song{"Song", "Florence + The Machine"}, song{"Song", "Florence and the Machine"}, true},
+		{song{"Song", "Lil Nas X"}, song{"Song", "Lil Nas X"}, true},
+		{song{"Song", "The Beatles"}, song{"Song", "Beatles"}, true},
+
+		// Both last 3:23, with different lyrics.
+		{song{"Levitating", "Dua Lipa"}, song{"Levitating", "Dua Lipa & DaBaby"}, false},
+		{song{"Levitating", "Dua Lipa"}, song{"Levitating (feat. DaBaby)", "Dua Lipa"}, false},
+		{song{"Song", "Drake & Future"}, song{"Song", "Drake & Rihanna"}, false},
+		{song{"Song", "Simon & Garfunkel"}, song{"Song", "Simon"}, false},
+		{song{"Song", "AC/DC"}, song{"Song", "DC"}, false},
+		{song{"Song", "Queen"}, song{"Song", "Queens of the Stone Age"}, false},
+		{song{"Song", "Queen"}, song{"Song", "Queen Latifah"}, false},
+
+		{song{"Song", "Artist"}, song{"Another Song", "Artist"}, false},
+		{song{"Song", "Artist"}, song{"Song (Instrumental)", "Artist"}, false},
+		{song{"Song", "Artist"}, song{"Song (Live)", "Artist"}, false},
+		{song{"Song", "Artist"}, song{"Song (Mixed)", "Artist"}, false},
+		{song{"Song", "Artist"}, song{"Song - Remix", "Artist"}, false},
+		{song{"Song", "Artist"}, song{"Song (Taylor's Version)", "Artist"}, false},
+		{song{"Song", "Artist"}, song{"Song (Live / Remastered 2011)", "Artist"}, false},
+		{song{"Song", "Artist"}, song{"Song [V2]", "Artist"}, false},
+
+		// A credit doesn't hide what follows it.
+		{song{"Song", "Artist & Guest"}, song{"Song (feat. Guest) [Live]", "Artist"}, false},
+		{song{"Song", "Artist & Guest"}, song{"Song feat. Guest - Instrumental", "Artist"}, false},
+		{song{"Song", "Artist & Guest"}, song{"Song ft. Guest - Live", "Artist"}, false},
+		{song{"Song", "Artist & Guest"}, song{"Song - feat. Guest - Radio Edit", "Artist"}, false},
+		{song{"Song", "Artist & Guest"}, song{"Song (feat. Guest - Remix)", "Artist"}, false},
+		{song{"Song", "Artist & Guest"}, song{"Song (feat. Guest [Live])", "Artist"}, false},
+		{song{"Song", "Artist & Guest"}, song{"Song feat. Guest Live", "Artist"}, false},
+		{song{"Song", "Artist & Guest"}, song{"Song (feat. Guest, Acoustic)", "Artist"}, false},
+
+		{song{"", ""}, song{"", ""}, false},
+		{song{"", "Artist"}, song{"!!!", "Artist"}, false},
+		{song{"Song", ""}, song{"Song", "!!!"}, false},
+		{song{"Song (feat. Guest)", ""}, song{"Song", "Guest"}, false},
 	} {
-		if got := sameRecordingTitle(tt.a, tt.b); got != tt.want {
+		if got := sameRecording(tt.a.title, tt.a.artist, tt.b.title, tt.b.artist); got != tt.want {
 			t.Errorf("%q, %q: same = %v, want %v", tt.a, tt.b, got, tt.want)
 		}
-		if got := sameRecordingTitle(tt.b, tt.a); got != tt.want {
+		if got := sameRecording(tt.b.title, tt.b.artist, tt.a.title, tt.a.artist); got != tt.want {
 			t.Errorf("%q, %q: same = %v, want %v", tt.b, tt.a, got, tt.want)
-		}
-	}
-}
-
-func TestSameArtist(t *testing.T) {
-	t.Parallel()
-
-	const always, withLength, never = "always", "with a matching length", "never"
-	for _, tt := range []struct{ a, b, want string }{
-		{"Artist", "ARTIST", always},
-		{"Kendrick Lamar", "Kendrick Lamar feat. SZA", always},
-		{"Lil Nas X", "Lil Nas X ft Billy Ray Cyrus", always},
-		{"Tyler, The Creator", "Tyler, The Creator", always},
-		{"The Beatles", "Beatles", always},
-		{"Kendrick Lamar", "kendrick lamar & SZA", withLength},
-		{"Metro Boomin, The Weeknd & 21 Savage", "The Weeknd, Metro Boomin", withLength},
-		{"Zedd x Kehlani", "Kehlani", withLength},
-		{"Simon & Garfunkel", "Simon", withLength},
-		{"Drake & Future", "Drake & Rihanna", never},
-		{"AC/DC", "DC", never},
-		{"Queen", "Queens of the Stone Age", never},
-		{"Queen", "Queen Latifah", never},
-		{"Artist", "Somebody", never},
-		{"", "Artist", never},
-		{"", "!!!", never},
-	} {
-		for _, pair := range [][2]string{{tt.a, tt.b}, {tt.b, tt.a}} {
-			got := never
-			if sameArtist(pair[0], pair[1], false) {
-				got = always
-			} else if sameArtist(pair[0], pair[1], true) {
-				got = withLength
-			}
-			if got != tt.want {
-				t.Errorf("%q, %q: same %s, want %s", pair[0], pair[1], got, tt.want)
-			}
 		}
 	}
 }

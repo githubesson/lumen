@@ -268,12 +268,14 @@ func matchRecording(source lyricsPlusResponse, query url.Values) (float64, bool)
 	if !actualKnown {
 		length = wanted
 	}
-	bothKnown := wantedKnown && actualKnown
-	if (!wantedKnown && !actualKnown) || (bothKnown && math.Abs(actual-wanted) > lyricsPlusDurationTolerance) {
+	if (!wantedKnown && !actualKnown) ||
+		(wantedKnown && actualKnown && math.Abs(actual-wanted) > lyricsPlusDurationTolerance) {
 		return 0, false
 	}
-	return length, sameRecordingTitle(source.Metadata.Title, query.Get("track_name")) &&
-		sameArtist(source.Metadata.Artist, query.Get("artist_name"), bothKnown)
+	return length, sameRecording(
+		source.Metadata.Title, source.Metadata.Artist,
+		query.Get("track_name"), query.Get("artist_name"),
+	)
 }
 
 var (
@@ -282,65 +284,54 @@ var (
 	// "Live", "Instrumental" or "Remix", has to be in both titles.
 	sameRecordingPattern = regexp.MustCompile(`(?i)^\s*(?:explicit|album version|bonus track|` +
 		`(?:(?:\d{4}|digital(?:ly)?)\s+)*remaster(?:ed)?(?:\s+(?:\d{4}|version|edition))*)\s*$`)
-	titleCreditPattern = regexp.MustCompile(`(?i)^\s*(?:feat|ft|featuring|prod)\b.*$|\s(?:feat\.?|ft\.|featuring)\s.*$`)
+	producerPattern    = regexp.MustCompile(`(?i)^\s*prod\b.*$`)
+	titleCreditPattern = regexp.MustCompile(`(?i)^\s*(?:feat|ft|featuring|with)\b.*$|\s(?:feat\.?|ft\.|featuring)\s.*$`)
 	// A credit that runs on into one of these isn't only a credit.
 	recordingWordPattern = regexp.MustCompile(`(?i)\b(?:live|instrumental|karaoke|acoustic|demo|cover|(?:re)?mix(?:ed)?|edit|version|slowed|sped)\b`)
-
-	guestPattern           = regexp.MustCompile(`(?i)\s(?:feat|ft|featuring)\b\.?`)
-	artistSeparatorPattern = regexp.MustCompile(`(?i)[,&+;]|\s(?:/|and|with|(?-i:x))\s`)
+	performerPattern     = regexp.MustCompile(`(?i)[,&+;]|\s(?:/|and|(?-i:x))\s|(?:^|\s)(?:feat|ft|featuring|with)\b\.?`)
 )
 
-// sameRecordingTitle reports whether two titles name one recording. It is
-// stricter than the Genius matching, where any version of a song will do.
-func sameRecordingTitle(a, b string) bool {
-	comparable := func(title string) string {
-		var kept []string
-		for _, part := range titlePartPattern.Split(norm.NFKC.String(title), -1) {
-			part = titleCreditPattern.ReplaceAllStringFunc(part, func(credit string) string {
-				if recordingWordPattern.MatchString(credit) {
-					return credit
-				}
-				return ""
-			})
-			if !sameRecordingPattern.MatchString(part) {
-				kept = append(kept, part)
-			}
-		}
-		return comparableText(strings.Join(kept, " "))
-	}
-	title := comparable(a)
-	return title != "" && title == comparable(b)
+// sameRecording reports whether two songs have the same title and performers.
+// It is stricter than the Genius matching, where any version of a song will do:
+// "Levitating" by Dua Lipa and by Dua Lipa & DaBaby have the same length and
+// different lyrics.
+func sameRecording(titleA, artistA, titleB, artistB string) bool {
+	nameA, performersA := recordingIdentity(titleA, artistA)
+	nameB, performersB := recordingIdentity(titleB, artistB)
+	return nameA != "" && nameA == nameB && len(performersA) > 0 && slices.Equal(performersA, performersB)
 }
 
-// sameArtist reports whether two artist credits agree. Sources differ on which
-// artists they credit, so one may leave out names that the other lists. When
-// those aren't marked as guests, "Kendrick Lamar & SZA" can't be told from
-// "Simon & Garfunkel", so that needs partial, for a match backed by the length.
-func sameArtist(a, b string, partial bool) bool {
-	parse := func(credit string) (lead string, names []string) {
-		credit = norm.NFKC.String(credit)
-		comparable := func(name string) string { return strings.TrimPrefix(comparableText(name), "the ") }
-		for i, section := range guestPattern.Split(credit, -1) {
-			if i == 0 {
-				lead = comparable(section)
+// recordingIdentity gives a song's name and its performers in a comparable
+// form. Sources credit guests in either the title or the artist, so those named
+// in the title are moved to the performers.
+func recordingIdentity(title, artist string) (string, []string) {
+	if comparableText(artist) == "" {
+		return "", nil
+	}
+	credits := []string{norm.NFKC.String(artist)}
+	var name []string
+	for _, part := range titlePartPattern.Split(norm.NFKC.String(title), -1) {
+		if sameRecordingPattern.MatchString(part) || producerPattern.MatchString(part) {
+			continue
+		}
+		name = append(name, titleCreditPattern.ReplaceAllStringFunc(part, func(credit string) string {
+			if recordingWordPattern.MatchString(credit) {
+				return credit
 			}
-			for _, name := range artistSeparatorPattern.Split(section, -1) {
-				if name = comparable(name); name != "" {
-					names = append(names, name)
-				}
+			credits = append(credits, credit)
+			return ""
+		}))
+	}
+	var performers []string
+	for _, credit := range credits {
+		for _, performer := range performerPattern.Split(credit, -1) {
+			if performer = strings.TrimPrefix(comparableText(performer), "the "); performer != "" {
+				performers = append(performers, performer)
 			}
 		}
-		return lead, names
 	}
-	leadA, namesA := parse(a)
-	leadB, namesB := parse(b)
-	if leadA == "" || leadB == "" {
-		return false
-	}
-	within := func(names, others []string) bool {
-		return !slices.ContainsFunc(names, func(name string) bool { return !slices.Contains(others, name) })
-	}
-	return leadA == leadB || (partial && (within(namesA, namesB) || within(namesB, namesA)))
+	slices.Sort(performers)
+	return comparableText(strings.Join(name, " ")), slices.Compact(performers)
 }
 
 // maxSongLength is far past any song, and keeps every time in range.

@@ -142,9 +142,19 @@ describe("lyricsContent", () => {
         lyricsContent(result({ syncedLyrics: "[00:01]Hi", wordLyrics: wordLyrics as never })),
       ).toEqual({ kind: "synced", lines });
     }
-    // Bad word times only cost the line its word highlight.
-    const wordLyrics = [{ time: 1, text: "Hi", words: ["1"] }] as never;
-    expect(lyricsContent(result({ wordLyrics }))).toEqual({ kind: "synced", lines });
+    // Bad word times cost a line its word highlight, and are no reason to
+    // prefer the field when no other line has any.
+    const good = { time: 2, text: "Bye", words: [2] };
+    for (const words of [["1"], [], [null], [1, 2]]) {
+      const bad = { time: 1, text: "Hi", words };
+      expect(lyricsContent(result({ wordLyrics: [bad, good] as never }))).toEqual({
+        kind: "synced",
+        lines: [...lines, { time: 2, text: "Bye", section: false, wordTimes: [2] }],
+      });
+      expect(
+        lyricsContent(result({ plainLyrics: "Hi", wordLyrics: [bad] as never })).kind,
+      ).toBe("plain");
+    }
   });
 
   it("treats a missing result or blank text as no lyrics", () => {
