@@ -246,6 +246,9 @@ describe("usePlayerCore", () => {
       expect(result.current.time.currentTime).toBe(90);
       act(() => emit("seeked"));
       act(() => vi.advanceTimersByTime(300));
+      expect(result.current.time.position()).toBe(90);
+      act(() => emit("timeupdate"));
+      act(() => vi.advanceTimersByTime(300));
       expect(result.current.time.position()).toBeCloseTo(90.3, 5);
 
       state.time = 90.4;

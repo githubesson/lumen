@@ -55,10 +55,7 @@ function createPlayer() {
         ping();
       }, options.startDelay);
     },
-    pause: () => {
-      clearTimeout(timer);
-      move(heard(), false);
-    },
+    pause: () => stop(),
     seek: (seconds) => { target = seconds; },
     setVolume: () => {},
     setMuted: () => {},
@@ -71,10 +68,16 @@ function createPlayer() {
     target = null;
     move(at);
     emit("seeked");
+    if (audio.playing) emit("timeupdate");
+  };
+  const stop = () => {
+    clearTimeout(timer);
+    move(heard(), false);
   };
   return {
     adapter,
     emit,
+    stop,
     options,
     land: () => settle(target!),
     refuse: () => settle(heard()),
@@ -175,6 +178,19 @@ it("stays at a seek's target while the player gets there", async () => {
   expect(shown).toBe("1:1");
 });
 
+it("waits for a slow start after a seek has settled", async () => {
+  const { options, land } = await stoppedAt(10);
+  options.startDelay = 700;
+  await act(async () => controls.seek(90));
+  await act(async () => controls.toggle());
+  await act(async () => land());
+  await run(650);
+  expect(clock.position()).toBe(90);
+  expect(shown).toBe("1:0");
+  await run(460);
+  expect(shown).toBe("1:1");
+});
+
 it("returns to the music when a seek fails", async () => {
   const { refuse } = await stoppedAt(10);
   await act(async () => controls.toggle());
@@ -197,13 +213,21 @@ it("restarts with the song", async () => {
 });
 
 it("restarts with a repeated song", async () => {
-  const { emit } = await stoppedAt(90.5);
+  const { emit, land, options, stop } = await stoppedAt(90.5);
   await act(async () => controls.setRepeat("one"));
   await act(async () => controls.toggle());
   expect(shown).toBe("1:1");
+  options.startDelay = 700;
+  stop();
   await act(async () => emit("ended"));
-  expect(clock.position()).toBeCloseTo(0, 5);
+  expect(clock.position()).toBe(0);
   expect(shown).toBe("-1:null");
+  // The song that ended isn't heard again until it starts over.
+  await act(async () => land());
+  await run(650);
+  expect(clock.position()).toBe(0);
+  await run(100);
+  expect(clock.position()).toBeCloseTo(0.05, 2);
 });
 
 it("holds the word when playback pauses between native updates", async () => {

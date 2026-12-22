@@ -618,6 +618,8 @@ export function useExpoAudioAdapter(streamingDisabled?: () => boolean): ExpoAudi
           if (pendingSeekRef.current !== seek) return;
           pendingSeekRef.current = null;
           dispatch("seeked");
+          // Going on right away; otherwise a status follows once it does.
+          if (activePlayer().currentStatus.playing) dispatch("timeupdate");
         };
         const seek = { target: seconds, done: activePlayer().seekTo(seconds).then(settle, settle) };
         pendingSeekRef.current = seek;

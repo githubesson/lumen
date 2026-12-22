@@ -69,10 +69,21 @@ it("reports the position as the audio starts, but not while it seeks", () => {
 
   const seeking = vi.spyOn(active, "seeking", "get").mockReturnValue(true);
   active.dispatchEvent(new Event("timeupdate"));
+  active.dispatchEvent(new Event("playing"));
   expect(time).toHaveBeenCalledOnce();
   seeking.mockReturnValue(false);
   active.dispatchEvent(new Event("timeupdate"));
   expect(time).toHaveBeenCalledTimes(2);
+
+  // After a seek, only if the audio goes on right away.
+  active.dispatchEvent(new Event("seeked"));
+  vi.spyOn(active, "paused", "get").mockReturnValue(false);
+  const ready = vi.spyOn(active, "readyState", "get").mockReturnValue(active.HAVE_CURRENT_DATA);
+  active.dispatchEvent(new Event("seeked"));
+  expect(time).toHaveBeenCalledTimes(2);
+  ready.mockReturnValue(active.HAVE_FUTURE_DATA);
+  active.dispatchEvent(new Event("seeked"));
+  expect(time).toHaveBeenCalledTimes(3);
 });
 
 const manifestFailed = { fatal: true, type: "networkError", details: "manifestLoadError" };

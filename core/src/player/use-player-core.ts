@@ -275,7 +275,7 @@ export function usePlayerCore({
   // adapter's (infrequent) timeupdate pings. It only counts on once the
   // adapter says the audio is moving, not while a start or a seek is under way.
   const anchorRef = useRef({ audioTime: 0, wallTime: 0, moving: false });
-  const moveClock = useCallback((seconds: number, trackDuration = 0, moving = false) => {
+  const moveClock = useCallback((seconds: number, trackDuration: number, moving = false) => {
     anchorRef.current = { audioTime: seconds, wallTime: performance.now(), moving };
     setTick({ currentTime: quantizeTime(seconds, trackDuration) });
   }, []);
@@ -357,7 +357,7 @@ export function usePlayerCore({
   // to restore the duration.
   const resetClockForTrackChange = useCallback((trackId: string) => {
     if (loadedTrackIdRef.current === trackId) return;
-    moveClock(0);
+    moveClock(0, 0);
     setDuration(0);
   }, [moveClock]);
 
@@ -403,7 +403,7 @@ export function usePlayerCore({
       trackStartedAtRef.current = Math.floor(Date.now() / 1000);
       listenedSecondsRef.current = 0;
       listeningTickRef.current = performance.now();
-      moveClock(0);
+      moveClock(0, 0);
       setDuration(0);
       loadedTrackIdRef.current = track.id;
       loadedUriRef.current = resolvePlayableUri(track.id);
@@ -728,7 +728,7 @@ export function usePlayerCore({
       index: nextIndex,
     };
     setIsPlaying(true);
-    moveClock(0);
+    moveClock(0, 0);
     setDuration(activated || sameTrack ? adapter.duration() || 0 : 0);
     playbackReportedRef.current = null;
     return true;
@@ -1129,7 +1129,7 @@ export function usePlayerCore({
       eventStateRef.current.next();
     });
     const offSeeked = adapter.on("seeked", () => {
-      moveClock(adapter.currentTime(), adapter.duration(), eventStateRef.current.isPlaying);
+      moveClock(adapter.currentTime(), adapter.duration());
     });
     const offPlay = adapter.on("play", () => {
       listeningTickRef.current = performance.now();

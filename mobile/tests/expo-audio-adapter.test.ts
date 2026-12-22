@@ -296,9 +296,14 @@ describe("useExpoAudioAdapter status → event translation", () => {
     expect(times).toEqual([10]);
     h.failSeek();
     await flushMicrotasks();
-    at(12);
+    expect(times).toEqual([10, 11]);
     at(12, status({}));
-    expect(times).toEqual([10, 12, 12]);
+    expect(times).toEqual([10, 11, 12]);
+    // Paused, a seek starts nothing.
+    adapter.seek(20);
+    h.finishSeek();
+    await flushMicrotasks();
+    expect(times).toEqual([10, 11, 12]);
   });
 
   it("does not dispatch pause for a rebuffering stall", () => {
