@@ -78,25 +78,16 @@ export function activeLineIndex(
 }
 
 /**
- * The word being sung in the active line: from its real word times when it has
+ * When each word of a line starts, in seconds: its real word times when it has
  * them, else a guess that spreads the words over the time to the next line.
  */
-export function activeWordIndexForLine(
+function wordStarts(
   line: SyncedLine,
   next: SyncedLine | undefined,
-  currentTime: number,
   duration: number,
-): number | null {
+): (number | null)[] {
   const words = lyricWords(line.text);
-  if (!words.length) return null;
-  if (line.wordTimes?.length === words.length) {
-    // Until the first word is due, it is the one to follow.
-    let active = Math.max(0, line.wordTimes.findIndex((time) => time !== null));
-    line.wordTimes.forEach((time, index) => {
-      if (time !== null && time <= currentTime) active = index;
-    });
-    return active;
-  }
+  if (line.wordTimes?.length === words.length) return line.wordTimes;
   const estimatedTail = Math.min(
     8,
     Math.max(1.2, line.text.replace(/\s+/g, "").length * 0.085),
@@ -105,7 +96,6 @@ export function activeWordIndexForLine(
     ? Math.max(next.time, line.time + 0.2)
     : Math.max(Math.min(duration, line.time + estimatedTail), line.time + 0.2);
   const lineDuration = Math.max(0.2, end - line.time);
-  const elapsed = Math.min(lineDuration, Math.max(0, currentTime - line.time));
   const weights = words.map((word) =>
     Math.max(1, word.replace(/[^\p{L}\p{N}]/gu, "").length || word.length),
   );
@@ -118,13 +108,48 @@ export function activeWordIndexForLine(
     0,
     lineDuration - minSlice * words.length,
   );
-  let cumulative = 0;
-  for (let index = 0; index < words.length; index += 1) {
-    cumulative +=
-      minSlice + (weights[index]! / totalWeight) * distributableDuration;
-    if (elapsed <= cumulative || index === words.length - 1) return index;
+  let start = line.time;
+  return weights.map((weight) => {
+    const current = start;
+    start += minSlice + (weight / totalWeight) * distributableDuration;
+    return current;
+  });
+}
+
+/** The last word to have started. Until the first is due, it is the one to follow. */
+function activeWord(starts: (number | null)[], currentTime: number): number | null {
+  if (!starts.length) return null;
+  let active = Math.max(0, starts.findIndex((time) => time !== null));
+  starts.forEach((time, index) => {
+    if (time !== null && time <= currentTime) active = index;
+  });
+  return active;
+}
+
+/** Where playback is in synced lyrics. */
+export interface ActiveLyric {
+  /** Index of the current line, or -1 before the first one. */
+  line: number;
+  /** Index of the word being sung in it, or null in a section label. */
+  word: number | null;
+  /** When the line or word changes next, in seconds; Infinity if it doesn't. */
+  until: number;
+}
+
+export function activeLyric(
+  lines: SyncedLine[],
+  currentTime: number,
+  duration: number,
+): ActiveLyric {
+  const index = activeLineIndex(lines, currentTime);
+  const line = lines[index];
+  const next = lines[index + 1];
+  const starts = line && !line.section ? wordStarts(line, next, duration) : [];
+  let until = next?.time ?? Infinity;
+  for (const time of starts) {
+    if (time !== null && time > currentTime) until = Math.min(until, time);
   }
-  return words.length - 1;
+  return { line: index, word: activeWord(starts, currentTime), until };
 }
 
 /** Query for `api.getLyrics`. The duration lets the server pick the matching recording. */

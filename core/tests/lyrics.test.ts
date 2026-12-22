@@ -3,14 +3,20 @@ import { ApiError } from "../src/api-transport";
 import type { LyricsResult } from "../src/api";
 import {
   activeLineIndex,
-  activeWordIndexForLine,
+  activeLyric,
   lyricsContent,
   lyricsErrorMessage,
   lyricsRequest,
   lyricsTimingDuration,
   parsePlainLyrics,
   parseSyncedLyrics,
+  type SyncedLine,
 } from "../src/lyrics";
+
+/** The word highlighted at `at`, with `line` followed by `next`. */
+function wordAt(line: SyncedLine, next: SyncedLine | undefined, at: number, duration: number) {
+  return activeLyric(next ? [line, next] : [line], at, duration).word;
+}
 
 describe("lyrics", () => {
   it("parses repeated timestamps, fractions, and section labels in time order", () => {
@@ -39,41 +45,58 @@ describe("lyrics", () => {
     expect(activeLineIndex([], 10)).toBe(-1);
   });
 
-  it("weights word timing by length and constrains time before/after the line", () => {
+  it("weights word timing by length and has no word before the line", () => {
     const line = { time: 10, text: "a longer", section: false };
     const next = { ...line, time: 14 };
-    expect(activeWordIndexForLine(line, next, 0, 30)).toBe(0);
-    expect(activeWordIndexForLine(line, next, 10.5, 30)).toBe(0);
-    expect(activeWordIndexForLine(line, next, 11, 30)).toBe(1);
-    expect(activeWordIndexForLine(line, next, 100, 30)).toBe(1);
-    expect(
-      activeWordIndexForLine({ ...line, text: " " }, next, 11, 30),
-    ).toBeNull();
+    expect(wordAt(line, next, 0, 30)).toBeNull();
+    expect(wordAt(line, next, 10, 30)).toBe(0);
+    expect(wordAt(line, next, 10.5, 30)).toBe(0);
+    expect(wordAt(line, next, 11, 30)).toBe(1);
+    expect(wordAt(line, undefined, 100, 30)).toBe(1);
+    expect(wordAt({ ...line, text: " " }, next, 11, 30)).toBeNull();
+    expect(wordAt({ ...line, section: true }, next, 11, 30)).toBeNull();
+  });
+
+  it("says when the line or word changes next", () => {
+    const lines = [
+      { time: 10, text: "all sung early", section: false, wordTimes: [10, null, 10.6] },
+      { time: 12, text: "[Chorus]", section: true },
+      { time: 14, text: "a longer", section: false },
+    ];
+    const until = (at: number) => activeLyric(lines, at, 30).until;
+    expect([0, 10, 10.6, 12].map(until)).toEqual([10, 10.6, 12, 14]);
+    // Estimated words change too, and nothing does after the last.
+    const estimated = until(14);
+    expect(estimated).toBeGreaterThan(14);
+    expect(activeLyric(lines, estimated, 30)).toEqual({ line: 2, word: 1, until: Infinity });
+    expect(activeLyric([], 5, 30)).toEqual({ line: -1, word: null, until: Infinity });
   });
 
   it("handles final lines, punctuation, Unicode, and overlapping timestamps", () => {
     const line = { time: 10, text: "你好 !!!", section: false };
-    expect(activeWordIndexForLine(line, undefined, 100, 11)).toBe(1);
-    expect(activeWordIndexForLine(line, { ...line }, 10.2, 10)).toBe(1);
+    expect(wordAt(line, undefined, 100, 11)).toBe(1);
+    expect(wordAt(line, { ...line, time: 10.3 }, 10.2, 10)).toBe(1);
+    // The later of two lines at the same time.
+    expect(activeLyric([line, { ...line }], 10.2, 10)).toMatchObject({ line: 1 });
   });
 
   it("follows real word times instead of the gap to the next line", () => {
     // Sung in the first second, then a long break before the next line.
     const line = { time: 10, text: "all sung early", section: false, wordTimes: [10, 10.3, 10.6] };
     const next = { ...line, time: 30 };
-    expect([9, 10, 10.29, 10.3, 10.6, 25].map((at) => activeWordIndexForLine(line, next, at, 60))).toEqual([
-      0, 0, 0, 1, 2, 2,
+    expect([10, 10.29, 10.3, 10.6, 25].map((at) => wordAt(line, next, at, 60))).toEqual([
+      0, 0, 1, 2, 2,
     ]);
     // A backing vocal under the lead is passed over.
     const backed = { ...line, wordTimes: [10, null, 10.6] };
-    expect([10, 10.5, 10.6].map((at) => activeWordIndexForLine(backed, next, at, 60))).toEqual([0, 0, 2]);
-    expect(activeWordIndexForLine({ ...line, wordTimes: [10, 10.3, null] }, next, 25, 60)).toBe(1);
+    expect([10, 10.5, 10.6].map((at) => wordAt(backed, next, at, 60))).toEqual([0, 0, 2]);
+    expect(wordAt({ ...line, wordTimes: [10, 10.3, null] }, next, 25, 60)).toBe(1);
     const opening = { ...line, wordTimes: [null, 10.3, 10.6] };
-    expect([10, 10.3, 10.6].map((at) => activeWordIndexForLine(opening, next, at, 60))).toEqual([1, 1, 2]);
+    expect([10, 10.3, 10.6].map((at) => wordAt(opening, next, at, 60))).toEqual([1, 1, 2]);
     // Times that don't fit the words are no better than none.
     const { wordTimes: _, ...untimed } = line;
-    expect(activeWordIndexForLine({ ...line, wordTimes: [10, 10.3] }, next, 11, 60)).toBe(
-      activeWordIndexForLine(untimed, next, 11, 60),
+    expect(wordAt({ ...line, wordTimes: [10, 10.3] }, next, 11, 60)).toBe(
+      wordAt(untimed, next, 11, 60),
     );
   });
 });

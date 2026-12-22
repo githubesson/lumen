@@ -48,7 +48,7 @@ vi.mock("@shopify/flash-list", () => ({
     renderItem: (row: { item: unknown; index: number }) => ReactNode;
   }) => <ol>{data.map((item, index) => <li key={index}>{renderItem({ item, index })}</li>)}</ol>,
 }));
-vi.mock("../context/player", () => ({ usePlayerTime: () => ({ currentTime: 0, duration: 200 }) }));
+vi.mock("../context/player", () => ({ usePlayerTime: () => ({ currentTime: 0, duration: 200, position: () => 0 }) }));
 vi.mock("../theme/theme", () => ({ useTheme: () => ({ color: {} }), withAlpha: () => "" }));
 
 const track = { id: "t1", title: "Song", artist: "Artist", duration_ms: 200_000 } as TrackListItem;

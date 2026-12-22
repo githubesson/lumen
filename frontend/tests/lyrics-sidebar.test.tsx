@@ -25,7 +25,7 @@ vi.mock("../src/lib/useTrackLyrics", () => ({
   lyricsDurationSeconds: () => 180,
 }));
 vi.mock("../src/components/PlayerLyricsLine", () => ({
-  default: ({ currentTime }: { currentTime: number }) => <p>Lyrics at {currentTime}</p>,
+  default: ({ clock }: { clock: { currentTime: number } }) => <p>Lyrics at {clock.currentTime}</p>,
 }));
 
 function Toggle() {

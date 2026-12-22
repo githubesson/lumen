@@ -47,8 +47,6 @@ export {
 export * from "./player";
 
 export {
-  activeLineIndex,
-  activeWordIndexForLine,
   LYRICS_NOT_FOUND_MESSAGE,
   lyricsContent,
   lyricsErrorMessage,

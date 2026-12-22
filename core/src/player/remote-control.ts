@@ -12,13 +12,14 @@
  * handle how commands are triggered (keyboard shortcuts vs. lock-screen controls).
  */
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { PlaybackQueueSnapshot } from "./queue-sync";
 import type { PlaybackActivity, TrackListItem } from "../api";
 import { displayText } from "../format";
 import {
   clampVolume,
   extrapolatePosition,
+  type PlayerClock,
   type PlayerState,
   type RepeatMode,
   type TimeState,
@@ -218,11 +219,17 @@ const REMOTE_CLOCK_TICK_MS = 250;
 export function useRemoteActivityClock(
   activity: PlaybackActivity | null | undefined,
   enabled = true,
-): TimeState {
+): PlayerClock {
   // Seeded from an effect rather than the initializer: `remoteActivityTime`
   // reads the wall clock, which render-phase code must not.
   const [time, setTime] = useState<TimeState>({ currentTime: 0, duration: 0 });
   const playing = !!activity?.is_playing;
+  // Read through a ref, since `activity` can be a fresh object every render.
+  const latest = useRef(activity);
+  useEffect(() => {
+    latest.current = activity;
+  });
+  const position = useCallback(() => remoteActivityTime(latest.current).currentTime, []);
   useEffect(() => {
     // Keep the previous state object when the values are unchanged. This is
     // what stops re-render feedback for callers whose `activity` is a fresh
@@ -248,7 +255,7 @@ export function useRemoteActivityClock(
     const interval = setInterval(sync, REMOTE_CLOCK_TICK_MS);
     return () => clearInterval(interval);
   }, [activity, enabled, playing]);
-  return time;
+  return useMemo(() => ({ ...time, position }), [time, position]);
 }
 
 /**

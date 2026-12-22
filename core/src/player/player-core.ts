@@ -98,6 +98,15 @@ export interface TimeState {
 }
 
 /**
+ * A `TimeState` whose playhead can also be read between its updates, which
+ * come every 250 ms and are rounded to match.
+ */
+export interface PlayerClock extends TimeState {
+  /** The playhead right now, in seconds. For effects and timers, not renders. */
+  position: () => number;
+}
+
+/**
  * Fisher-Yates shuffle of `items`, with the track whose id is `anchorId`
  * pinned to index 0 so it stays playing when shuffle toggles on mid-track.
  * Returns a new array; never mutates the input.

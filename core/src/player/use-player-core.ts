@@ -15,6 +15,7 @@ import {
   canStartTrack,
   clampVolume,
   continuesAlbum,
+  extrapolatePosition,
   fisherYatesWithAnchor,
   nextRepeatMode,
   shouldReportPlay,
@@ -22,10 +23,10 @@ import {
   type PlaybackError,
   type PlaybackErrorDetails,
   type PlayOptions,
+  type PlayerClock,
   type PlayerControls,
   type PlayerState,
   type RepeatMode,
-  type TimeState,
 } from "./player-core";
 
 export interface UsePlayerCoreOptions {
@@ -59,7 +60,7 @@ export interface UsePlayerCoreOptions {
 export interface UsePlayerCoreReturn {
   state: PlayerState;
   controls: PlayerControls;
-  time: TimeState;
+  time: PlayerClock;
 }
 
 const TIME_STATE_GRANULARITY_SEC = 0.25;
@@ -795,6 +796,9 @@ export function usePlayerCore({
   const seek = useCallback<PlayerControls["seek"]>(
     (seconds) => {
       adapter.seek(seconds);
+      // Count on from the target rather than the old position until the
+      // adapter reports that the seek has landed.
+      anchorRef.current = { audioTime: seconds, wallTime: performance.now() };
       setCurrentTime(quantizeTime(seconds, adapter.duration()));
     },
     [adapter],
@@ -1206,21 +1210,25 @@ export function usePlayerCore({
   useEffect(() => () => adapter.clearPrepared?.(), [adapter]);
   useEffect(() => () => probeRef.current?.abort(), []);
 
+  // The playhead between native updates, counted on from the last one.
+  const position = useCallback(() => {
+    const { audioTime, wallTime } = anchorRef.current;
+    const elapsed = eventStateRef.current.isPlaying ? (performance.now() - wallTime) / 1000 : 0;
+    return extrapolatePosition(Math.max(0, audioTime), elapsed, duration);
+  }, [duration]);
+
   // The exposed clock is quantized to 250 ms. Sample at that cadence while
   // retaining the audio/wall-clock anchor between native updates.
   useEffect(() => {
     if (!isPlaying || !interpolateProgress) return;
     const tick = () => {
-      const { audioTime, wallTime } = anchorRef.current;
-      const elapsed = (performance.now() - wallTime) / 1000;
-      const estimated = audioTime + elapsed;
-      const next = quantizeTime(estimated, duration);
+      const next = quantizeTime(position(), duration);
       setCurrentTime((prev) => (prev === next ? prev : next));
     };
     tick();
     const timer = setInterval(tick, 250);
     return () => clearInterval(timer);
-  }, [duration, interpolateProgress, isPlaying]);
+  }, [duration, interpolateProgress, isPlaying, position]);
 
   const state = useMemo<PlayerState>(
     () => ({
@@ -1278,9 +1286,9 @@ export function usePlayerCore({
     ],
   );
 
-  const time = useMemo<TimeState>(
-    () => ({ currentTime, duration }),
-    [currentTime, duration],
+  const time = useMemo<PlayerClock>(
+    () => ({ currentTime, duration, position }),
+    [currentTime, duration, position],
   );
 
   return { state, controls, time };

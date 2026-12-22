@@ -5,7 +5,7 @@ import {
   type PlaybackDevice,
   type RemotePlaybackCommandResult,
 } from "./activity-sync";
-import type { PlayerControls, PlayerState, TimeState } from "./player-core";
+import type { PlayerClock, PlayerControls, PlayerState } from "./player-core";
 import {
   controlledStateForDevice,
   remotePlayerState,
@@ -35,7 +35,7 @@ export interface UseRemotePlaybackControllerOptions {
   /** The local player (`usePlayerCore`). */
   state: PlayerState;
   controls: PlayerControls;
-  time: TimeState;
+  time: PlayerClock;
   /**
    * Whether anything can see the clock (app in the foreground, page visible).
    * While false the remote target's position stops ticking, like the local
@@ -52,7 +52,7 @@ export interface UseRemotePlaybackControllerReturn {
   /** What the UI shows: the local player, or the selected device. */
   displayedState: PlayerState;
   /** The local clock, or the selected device's extrapolated position. */
-  displayedTime: TimeState;
+  displayedTime: PlayerClock;
   /** Controls routed to the local player or the selected device. */
   controls: PlayerControls;
   remote: RemotePlaybackContextValue;

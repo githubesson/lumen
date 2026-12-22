@@ -1,12 +1,15 @@
+import type { PlayerClock } from "@music-library/core";
 import {
   LYRICS_NOT_FOUND_MESSAGE,
-  activeLineIndex,
-  activeWordIndexForLine,
   lyricsContent,
+  type SyncedLine,
 } from "@music-library/core/lyrics";
+import { useActiveLyric } from "@music-library/core/player/use-active-lyric";
 import { memo, useLayoutEffect, useMemo, useRef, type Ref } from "react";
 import type { LyricsResult } from "../api";
 import IosSpinner from "./IosSpinner";
+
+const NO_LINES: SyncedLine[] = [];
 
 function renderLyricWords(text: string, activeWordIndex: number | null) {
   const tokens = text.split(/(\s+)/);
@@ -73,11 +76,11 @@ const SyncedLyricLine = memo(function SyncedLyricLine({
 
 function SidebarLyricsView({
   lyrics,
-  currentTime,
+  clock,
   durationSeconds,
 }: {
   lyrics: LyricsResult;
-  currentTime: number;
+  clock: PlayerClock;
   durationSeconds: number;
 }) {
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -85,25 +88,14 @@ function SidebarLyricsView({
   const lastScrolledLineRef = useRef(-1);
 
   const content = useMemo(() => lyricsContent(lyrics), [lyrics]);
-  const syncedLyrics = content.kind === "synced" ? content.lines : null;
+  const syncedLyrics = content.kind === "synced" ? content.lines : NO_LINES;
   const plainLines = content.kind === "plain" ? content.lines : null;
 
-  const currentIndex = useMemo(() => {
-    if (!syncedLyrics?.length) return -1;
-    return activeLineIndex(syncedLyrics, currentTime);
-  }, [syncedLyrics, currentTime]);
-
-  const activeWordIndex = useMemo(() => {
-    if (!syncedLyrics?.length || currentIndex < 0) return null;
-    const currentLine = syncedLyrics[currentIndex];
-    if (!currentLine || currentLine.section) return null;
-    return activeWordIndexForLine(
-      currentLine,
-      syncedLyrics[currentIndex + 1],
-      currentTime,
-      Math.max(1, durationSeconds),
-    );
-  }, [syncedLyrics, currentIndex, currentTime, durationSeconds]);
+  const { line: currentIndex, word: activeWordIndex } = useActiveLyric(
+    syncedLyrics,
+    clock,
+    Math.max(1, durationSeconds),
+  );
 
   useLayoutEffect(() => {
     if (!scrollRef.current || !activeLineRef.current || currentIndex < 0) return;
@@ -130,7 +122,7 @@ function SidebarLyricsView({
     return <p className="player-lyric-status player-lyric-sidebar">Instrumental</p>;
   }
 
-  if (syncedLyrics?.length) {
+  if (syncedLyrics.length) {
     return (
       <div ref={scrollRef} className="player-lyrics-scroll">
         {syncedLyrics.map((line, index) => {
@@ -177,13 +169,13 @@ export default function PlayerLyricsLine({
   lyrics,
   loading,
   error,
-  currentTime,
+  clock,
   durationSeconds,
 }: {
   lyrics: LyricsResult | null;
   loading: boolean;
   error: string | null;
-  currentTime: number;
+  clock: PlayerClock;
   durationSeconds: number;
 }) {
   if (loading) {
@@ -213,7 +205,7 @@ export default function PlayerLyricsLine({
   return (
     <SidebarLyricsView
       lyrics={lyrics}
-      currentTime={currentTime}
+      clock={clock}
       durationSeconds={durationSeconds}
     />
   );
