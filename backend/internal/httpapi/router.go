@@ -197,9 +197,10 @@ func NewRouter(d Deps) http.Handler {
 	}
 
 	lyricsH := &handlers.Lyrics{
-		BaseURL:        os.Getenv("LRCLIB_BASE"),
-		GeniusBaseURL:  os.Getenv("GENIUS_BASE"),
-		GeniusProxyURL: os.Getenv("GENIUS_PROXY_URL"),
+		BaseURL:           os.Getenv("LRCLIB_BASE"),
+		GeniusBaseURL:     os.Getenv("GENIUS_BASE"),
+		GeniusProxyURL:    os.Getenv("GENIUS_PROXY_URL"),
+		LyricsPlusBaseURL: os.Getenv("LYRICSPLUS_BASE"),
 	}
 
 	// Public share landing page — what Discord / chat apps scrape to build

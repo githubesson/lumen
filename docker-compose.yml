@@ -113,6 +113,7 @@ services:
       TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
       PUBLIC_HOSTS: ${PUBLIC_HOSTS:?PUBLIC_HOSTS must be set to the hostname users reach Lumen at}
       GENIUS_PROXY_URL: ${GENIUS_PROXY_URL:-}
+      LYRICSPLUS_BASE: ${LYRICSPLUS_BASE:-}
       # Per-user cap on personal uploads, in MiB (0 disables).
       PERSONAL_UPLOAD_QUOTA_MB: ${PERSONAL_UPLOAD_QUOTA_MB:-20480}
       # Overrides the tracker-API instance for all scans (including per-pin

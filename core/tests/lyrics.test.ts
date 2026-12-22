@@ -56,6 +56,20 @@ describe("lyrics", () => {
     expect(activeWordIndexForLine(line, undefined, 100, 11)).toBe(1);
     expect(activeWordIndexForLine(line, { ...line }, 10.2, 10)).toBe(1);
   });
+
+  it("follows real word times instead of the gap to the next line", () => {
+    // Sung in the first second, then a long break before the next line.
+    const line = { time: 10, text: "all sung early", section: false, wordTimes: [10, 10.3, 10.6] };
+    const next = { ...line, time: 30 };
+    expect([9, 10, 10.29, 10.3, 10.6, 25].map((at) => activeWordIndexForLine(line, next, at, 60))).toEqual([
+      0, 0, 0, 1, 2, 2,
+    ]);
+    // Times that don't fit the words are no better than none.
+    const { wordTimes: _, ...untimed } = line;
+    expect(activeWordIndexForLine({ ...line, wordTimes: [10, 10.3] }, next, 11, 60)).toBe(
+      activeWordIndexForLine(untimed, next, 11, 60),
+    );
+  });
 });
 
 describe("lyricsRequest", () => {
@@ -93,6 +107,26 @@ describe("lyricsContent", () => {
     // Synced text without a usable timestamp is not synced lyrics.
     const plain = lyricsContent(result({ syncedLyrics: "no stamps", plainLyrics: "Hi" }));
     expect(plain).toEqual({ kind: "plain", lines: [{ text: "Hi", section: false }] });
+  });
+
+  it("prefers word-timed lines", () => {
+    const content = lyricsContent(
+      result({
+        syncedLyrics: "[00:01]Hi there",
+        wordLyrics: [
+          { time: 1, text: "Hi there", words: [1, 1.4] },
+          { time: 2, text: "[Chorus]" },
+        ],
+      }),
+    );
+    expect(content).toEqual({
+      kind: "synced",
+      lines: [
+        { time: 1, text: "Hi there", section: false, wordTimes: [1, 1.4] },
+        { time: 2, text: "[Chorus]", section: true },
+      ],
+    });
+    expect(lyricsContent(result({ syncedLyrics: "[00:01]Hi", wordLyrics: [] })).kind).toBe("synced");
   });
 
   it("treats a missing result or blank text as no lyrics", () => {

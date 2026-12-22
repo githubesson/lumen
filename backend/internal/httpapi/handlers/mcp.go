@@ -238,7 +238,8 @@ func (h *MCP) lyrics(ctx context.Context, c *mcpCaller, in mcpLyrics) (any, erro
 	if in.DurationMS > 0 {
 		q.Set("duration", strconv.FormatFloat(float64(in.DurationMS)/1000, 'f', -1, 64))
 	}
-	result, ok := h.Lyrics.lookup(ctx, q)
+	// Word times are for highlighting along with playback; here they'd only be bulk.
+	result, ok := h.Lyrics.lookup(ctx, q, false)
 	if !ok {
 		return nil, errors.New("lyrics not found")
 	}

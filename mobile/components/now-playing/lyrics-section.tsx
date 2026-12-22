@@ -45,6 +45,8 @@ import { useTheme, withAlpha } from "../../theme/theme";
 
 interface LyricsTranslation extends LyricsTranslationState {
   trackId: TrackListItem["id"];
+  /** The lyrics it was made from. `lines` is keyed by their line numbers. */
+  source: string;
   lines: Record<number, string>;
 }
 
@@ -80,6 +82,8 @@ interface LyricsSectionProps {
   ) => void;
 }
 
+/** How long lyrics without word timings are kept before asking for better ones. */
+const LINE_TIMED_STALE_MS = 24 * 60 * 60_000;
 const MAX_CACHED_TRANSLATIONS = 24;
 const translationCache = new Map<string, LyricsTranslation>();
 const latestTranslationKeyByTrack = new Map<TrackListItem["id"], string>();
@@ -174,7 +178,9 @@ export const LyricsSection = forwardRef<
       request.duration,
     ),
     queryFn: () => api.getLyrics(request),
-    staleTime: Number.POSITIVE_INFINITY,
+    // Saved lyrics stay on screen while newer ones load, and offline.
+    staleTime: (query) =>
+      query.state.data?.wordLyrics?.length ? Number.POSITIVE_INFINITY : LINE_TIMED_STALE_MS,
   });
 
   const content = useMemo(
@@ -190,9 +196,17 @@ export const LyricsSection = forwardRef<
       content.kind === "synced" || content.kind === "plain" ? content.lines : [],
     [content],
   );
-  const lyricsAvailable = lyricsQuery.isSuccess && displayedLines.length > 0;
+  const lyricsAvailable = displayedLines.length > 0;
+  const lyricsSource = useMemo(
+    () => displayedLines.map((line) => line.text).join("\n"),
+    [displayedLines],
+  );
+  // Newer lyrics can replace saved ones and break their lines differently, so
+  // a translation only fits the text it was made from.
   const activeTranslation =
-    translation?.trackId === track.id ? translation : null;
+    translation?.trackId === track.id && translation.source === lyricsSource
+      ? translation
+      : null;
   const translationBusy = translatingTrackId !== null;
 
   useEffect(() => {
@@ -236,7 +250,7 @@ export const LyricsSection = forwardRef<
         sourceLanguage,
         targetLanguage,
       );
-      if (cached) {
+      if (cached?.source === lyricsSource) {
         const restored = cached.visible ? cached : { ...cached, visible: true };
         cacheTranslation(restored);
         setTranslation(restored);
@@ -280,6 +294,7 @@ export const LyricsSection = forwardRef<
 
         const completedTranslation: LyricsTranslation = {
           trackId: requestedTrackId,
+          source: lyricsSource,
           lines: translatedLines,
           sourceLanguage,
           targetLanguage,
@@ -302,7 +317,7 @@ export const LyricsSection = forwardRef<
         setTranslatingTrackId(null);
       }
     },
-    [displayedLines, lyricsAvailable, track.id, translationBusy],
+    [displayedLines, lyricsAvailable, lyricsSource, track.id, translationBusy],
   );
 
   const setTranslationVisible = useCallback(
@@ -328,7 +343,7 @@ export const LyricsSection = forwardRef<
     );
   }
 
-  if (lyricsQuery.isError) {
+  if (lyricsQuery.isLoadingError) {
     return (
       <View
         style={{
