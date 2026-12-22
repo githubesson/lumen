@@ -92,13 +92,26 @@ describe("useRemoteActivityClock", () => {
     );
     act(() => vi.advanceTimersByTime(130));
     expect(result.current.position()).toBeCloseTo(10.13, 5);
-    const { position } = result.current;
     rerender({ a: activity({ position_sec: 4 }) });
     act(() => vi.advanceTimersByTime(70));
-    expect(position()).toBeCloseTo(4.07, 5);
+    expect(result.current.position()).toBeCloseTo(4.07, 5);
     rerender({ a: activity({ position_sec: 4, is_playing: false }) });
     act(() => vi.advanceTimersByTime(1000));
-    expect(position()).toBe(4);
+    expect(result.current.position()).toBe(4);
+  });
+
+  it("replaces the clock for a new heartbeat, not for a copy of the last one", () => {
+    const { result, rerender } = renderHook(
+      ({ a }: { a: PlaybackActivity }) => useRemoteActivityClock(a),
+      { initialProps: { a: activity({ is_playing: false }) } },
+    );
+    const paused = result.current;
+    rerender({ a: activity({ is_playing: false }) });
+    expect(result.current).toBe(paused);
+    // Resumed at the same spot: readers have to look again.
+    rerender({ a: activity() });
+    expect(result.current).not.toBe(paused);
+    expect(result.current.currentTime).toBe(paused.currentTime);
   });
 
   it("clamps extrapolation to the track duration", () => {

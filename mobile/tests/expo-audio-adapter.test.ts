@@ -220,19 +220,23 @@ describe("useExpoAudioAdapter seek/play ordering", () => {
     expect(seeked).not.toHaveBeenCalled();
   });
 
-  it("ignores superseded and failed seeks", async () => {
+  it("reports a seek's target until it lands, and only the latest seek's end", async () => {
     const adapter = createTestAdapter();
     const seeked = vi.fn();
     adapter.on("seeked", seeked);
+    h.fakePlayer.currentTime = 5;
     adapter.seek(10);
     const finishFirst = h.captureSeekCompletion();
     adapter.seek(90);
     finishFirst?.();
     await flushMicrotasks();
     expect(seeked).not.toHaveBeenCalled();
+    expect(adapter.currentTime()).toBe(90);
+    // The player couldn't seek: it is still where the first one took it.
     h.failSeek();
     await flushMicrotasks();
-    expect(seeked).not.toHaveBeenCalled();
+    expect(seeked).toHaveBeenCalledOnce();
+    expect(adapter.currentTime()).toBe(10);
     await adapter.play();
     expect(h.calls.at(-1)).toBe("play");
   });

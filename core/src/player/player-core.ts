@@ -99,7 +99,8 @@ export interface TimeState {
 
 /**
  * A `TimeState` whose playhead can also be read between its updates, which
- * come every 250 ms and are rounded to match.
+ * come every 250 ms and are rounded to match. It is replaced whenever the
+ * playhead moves on, jumps or starts, even if the rounded time stays the same.
  */
 export interface PlayerClock extends TimeState {
   /** The playhead right now, in seconds. For effects and timers, not renders. */

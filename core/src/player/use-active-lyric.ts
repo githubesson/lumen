@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useLayoutEffect, useState } from "react";
 import { activeLyric, type ActiveLyric, type SyncedLine } from "../lyrics";
 import type { PlayerClock } from "./player-core";
 
@@ -9,6 +9,7 @@ import type { PlayerClock } from "./player-core";
 const LOOKAHEAD_MS = 1000;
 /** Shortest wait before looking again, for audio that is behind the clock. */
 const MIN_WAIT_MS = 16;
+const NOT_STARTED = { line: -1, word: null };
 
 /**
  * Where playback is in `lines`. The player's clock is too coarse for words sung
@@ -23,7 +24,8 @@ export function useActiveLyric(
   const [active, setActive] = useState<
     (Pick<ActiveLyric, "line" | "word"> & { lines: SyncedLine[] }) | null
   >(null);
-  useEffect(() => {
+  // Before paint, so new lyrics never show without their place in them.
+  useLayoutEffect(() => {
     const deadline = performance.now() + LOOKAHEAD_MS;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const sync = () => {
@@ -41,6 +43,5 @@ export function useActiveLyric(
     sync();
     return () => clearTimeout(timer);
   }, [lines, clock, duration]);
-  // Until the effect has seen new lines, the clock's last update will do.
-  return active?.lines === lines ? active : activeLyric(lines, clock.currentTime, duration);
+  return active?.lines === lines ? active : NOT_STARTED;
 }
