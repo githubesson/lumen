@@ -299,7 +299,14 @@ describe("useExpoAudioAdapter status → event translation", () => {
     expect(times).toEqual([10, 11]);
     at(12, status({}));
     expect(times).toEqual([10, 11, 12]);
+    // Landed where nothing is buffered yet.
+    adapter.seek(50);
+    h.fakePlayer.currentStatus = { ...playingStatus(), isLoaded: false };
+    h.finishSeek();
+    await flushMicrotasks();
+    expect(times).toEqual([10, 11, 12]);
     // Paused, a seek starts nothing.
+    h.fakePlayer.currentStatus = status({});
     adapter.seek(20);
     h.finishSeek();
     await flushMicrotasks();
