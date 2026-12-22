@@ -12,10 +12,10 @@ import {
   usePlayerCore,
   useRemotePlaybackController,
   type AudioAdapter,
+  type PlayerClock,
   type PlayerControls,
   type PlayerState,
   type RemotePlaybackContextValue,
-  type TimeState,
 } from "@music-library/core";
 import { useListeningRoom } from "@music-library/core/player/listening-room";
 import { ListeningRoomContext } from "./ListeningRoom";
@@ -32,7 +32,7 @@ type Ctx = PlayerState & PlayerControls;
 
 const PlayerCtx = createContext<Ctx | null>(null);
 const PlayerControlsCtx = createContext<PlayerControls | null>(null);
-const PlayerTimeCtx = createContext<TimeState | null>(null);
+const PlayerTimeCtx = createContext<PlayerClock | null>(null);
 const RemotePlaybackCtx = createContext<RemotePlaybackContextValue | null>(null);
 // Exposed so platform-integration hooks (Discord RPC, etc.) can subscribe to
 // raw audio events without waiting for React state to round-trip through

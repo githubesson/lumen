@@ -101,7 +101,8 @@ export function useExpoAudioAdapter(streamingDisabled?: () => boolean): ExpoAudi
   // player in reverse order. At a natural track end (repeat-one restart) the
   // reversed play() is consumed by the still-ended item and iOS re-pauses,
   // leaving the track stopped at 0:00. play() awaits this to restore ordering.
-  const pendingSeekRef = useRef<Promise<void> | null>(null);
+  // Until it settles, the player still reports the position it is leaving.
+  const pendingSeekRef = useRef<{ target: number; done: Promise<void> } | null>(null);
   // Invalidate play() calls waiting on a seek when a newer command takes over.
   const playbackGenerationRef = useRef(0);
   const prevStatusRef = useRef<{
@@ -284,7 +285,9 @@ export function useExpoAudioAdapter(streamingDisabled?: () => boolean): ExpoAudi
       // flip the core's isPlaying off while its own `ended` handler is
       // advancing to the next track.
       if (prev.playing && !playing && !didJustFinish && !atEnd) dispatch("pause");
-      if (isLoaded) dispatch("timeupdate");
+      // `playing` also covers waiting for data; the playhead isn't moving then.
+      const waiting = playing && !status.playing;
+      if (isLoaded && !waiting && !pendingSeekRef.current) dispatch("timeupdate");
       if (!prev.didJustFinish && didJustFinish) dispatch("ended");
       if (!prev.failed && failed) dispatch("error");
     }));
@@ -385,7 +388,7 @@ export function useExpoAudioAdapter(streamingDisabled?: () => boolean): ExpoAudi
         const url = sourceRef.current;
         if (!url || url.startsWith("file:") || suspendedRef.current) return;
         const player = activePlayer();
-        suspendedRef.current = { url, position: player.currentTime || 0, duration: player.duration || 0 };
+        suspendedRef.current = { url, position: implementation.currentTime() || 0, duration: player.duration || 0 };
         playbackGenerationRef.current += 1;
         pendingSeekRef.current = null;
         pendingPreparedPlaybackRef.current = null;
@@ -580,7 +583,7 @@ export function useExpoAudioAdapter(streamingDisabled?: () => boolean): ExpoAudi
         }
         const pendingSeek = pendingSeekRef.current;
         if (pendingSeek) {
-          await pendingSeek;
+          await pendingSeek.done;
           // A newer source, pause or disposal owns playback now; the old
           // seek completion must not restart it.
           if (
@@ -609,21 +612,18 @@ export function useExpoAudioAdapter(streamingDisabled?: () => boolean): ExpoAudi
         }
         diagnostics.record("audio-seek-request", { seconds });
         finishFade();
-        const seekPromise = activePlayer().seekTo(seconds).then(
-          () => {
-            if (pendingSeekRef.current !== seekPromise) return;
-            pendingSeekRef.current = null;
-            // The core and remote activity publisher read currentTime on
-            // this event, so it must wait until the native seek completes.
-            dispatch("seeked");
-          },
-          () => {
-            if (pendingSeekRef.current === seekPromise) {
-              pendingSeekRef.current = null;
-            }
-          },
-        );
-        pendingSeekRef.current = seekPromise;
+        // The core and remote activity publisher read currentTime on this
+        // event, so it must wait until the native seek completes or fails.
+        const settle = () => {
+          if (pendingSeekRef.current !== seek) return;
+          pendingSeekRef.current = null;
+          dispatch("seeked");
+          // Going on right away; otherwise a status follows once it does.
+          const { isLoaded, playing } = activePlayer().currentStatus;
+          if (isLoaded && playing) dispatch("timeupdate");
+        };
+        const seek = { target: seconds, done: activePlayer().seekTo(seconds).then(settle, settle) };
+        pendingSeekRef.current = seek;
       },
       setVolume(v) {
         volumeRef.current = v;
@@ -633,7 +633,12 @@ export function useExpoAudioAdapter(streamingDisabled?: () => boolean): ExpoAudi
         for (const player of players) player.muted = m;
       },
       currentTime() {
-        return suspendedRef.current?.position ?? activePlayer().currentTime ?? 0;
+        return (
+          suspendedRef.current?.position ??
+          pendingSeekRef.current?.target ??
+          activePlayer().currentTime ??
+          0
+        );
       },
       duration() {
         return suspendedRef.current?.duration ?? activePlayer().duration ?? 0;

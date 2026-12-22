@@ -62,7 +62,7 @@ it("shows an instrumental result as Instrumental, not as missing lyrics", async 
       lyrics={lyrics}
       loading={false}
       error={error}
-      currentTime={0}
+      clock={{ currentTime: 0, duration: 180, position: () => 0 }}
       durationSeconds={180}
     />,
   );

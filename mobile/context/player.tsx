@@ -22,12 +22,12 @@ import {
   usePlaybackActivityPublisher,
   usePlayerCore,
   useRemotePlaybackController,
+  type PlayerClock,
   type PlayerControls,
   type PlayerState,
   type QueueProgress,
   type RemotePlaybackContextValue,
   type TrackListItem,
-  type TimeState,
 } from "@music-library/core";
 import { useListeningRoom, type ListeningRoom } from "@music-library/core/player/listening-room";
 import { useExpoAudioAdapter } from "../adapters/expo-audio-adapter";
@@ -82,7 +82,7 @@ const [PlayerPlayCtx, usePlayTrackCtx] =
 const [PlayerPlayNextCtx, usePlayNextCtx] =
   createRequiredContext<PlayerControls["playNext"]>("usePlayNext");
 const [PlayerTimeCtx, usePlayerTimeCtx] =
-  createRequiredContext<TimeState>("usePlayerTime");
+  createRequiredContext<PlayerClock>("usePlayerTime");
 const [PlayerCurrentCtx, useCurrentTrackCtx] =
   createRequiredContext<PlayerState["current"]>("useCurrentTrack");
 // Layout that only cares whether anything is loaded (the dock inset on every
@@ -111,7 +111,7 @@ const [ClockReadersCtx, useClockReaders] = createRequiredContext<
 >("usePlayerTime");
 
 /** Native status and reporting stay live with no visible progress views. */
-export function usePlayerTime(): TimeState {
+export function usePlayerTime(): PlayerClock {
   const updateReaders = useClockReaders();
   useEffect(() => {
     updateReaders((count) => count + 1);

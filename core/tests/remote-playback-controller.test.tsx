@@ -6,7 +6,7 @@ import type {
   PlaybackDevice,
   PlaybackRemoteSessionSnapshot,
 } from "../src/player/activity-sync";
-import type { PlayerControls, PlayerState, TimeState } from "../src/player/player-core";
+import type { PlayerClock, PlayerControls, PlayerState } from "../src/player/player-core";
 import {
   useRemotePlaybackController,
   type UseRemotePlaybackControllerOptions,
@@ -57,7 +57,7 @@ const localState: PlayerState = {
   repeat: "off",
   playbackError: null,
 };
-const localTime: TimeState = { currentTime: 42, duration: 200 };
+const localTime: PlayerClock = { currentTime: 42, duration: 200, position: () => 42 };
 
 function controls(): PlayerControls {
   return {

@@ -19,6 +19,7 @@ import { displayText } from "../format";
 import {
   clampVolume,
   extrapolatePosition,
+  type PlayerClock,
   type PlayerState,
   type RepeatMode,
   type TimeState,
@@ -185,7 +186,10 @@ export { compactRemoteTrack } from "./queue-sync";
  * end of the track.
  */
 export function remoteActivityTime(
-  activity: PlaybackActivity | null | undefined,
+  activity:
+    | Pick<PlaybackActivity, "is_playing" | "position_sec" | "duration_sec" | "updated_at">
+    | null
+    | undefined,
 ): TimeState {
   if (!activity) return { currentTime: 0, duration: 0 };
   const duration = activity.duration_sec ?? 0;
@@ -218,18 +222,29 @@ const REMOTE_CLOCK_TICK_MS = 250;
 export function useRemoteActivityClock(
   activity: PlaybackActivity | null | undefined,
   enabled = true,
-): TimeState {
+): PlayerClock {
   // Seeded from an effect rather than the initializer: `remoteActivityTime`
   // reads the wall clock, which render-phase code must not.
   const [time, setTime] = useState<TimeState>({ currentTime: 0, duration: 0 });
+  // By value, since `activity` can be a fresh object every render: only a new
+  // heartbeat replaces `read`, and with it the clock.
   const playing = !!activity?.is_playing;
+  const positionSec = activity?.position_sec ?? 0;
+  const durationSec = activity?.duration_sec ?? 0;
+  const updatedAt = activity?.updated_at ?? "";
+  const read = useCallback(
+    () =>
+      remoteActivityTime({
+        is_playing: playing,
+        position_sec: positionSec,
+        duration_sec: durationSec,
+        updated_at: updatedAt,
+      }),
+    [playing, positionSec, durationSec, updatedAt],
+  );
   useEffect(() => {
-    // Keep the previous state object when the values are unchanged. This is
-    // what stops re-render feedback for callers whose `activity` is a fresh
-    // object every render: without the bailout, effect → set → render → new
-    // activity → effect never reaches a fixed point.
     const sync = () => {
-      const raw = remoteActivityTime(activity);
+      const raw = read();
       // Same 250ms quantization local playback applies to its time state:
       // consumers re-render on the tick grid, not on every wall-clock read.
       const step = REMOTE_CLOCK_TICK_MS / 1000;
@@ -247,8 +262,8 @@ export function useRemoteActivityClock(
     if (!enabled || !playing) return;
     const interval = setInterval(sync, REMOTE_CLOCK_TICK_MS);
     return () => clearInterval(interval);
-  }, [activity, enabled, playing]);
-  return time;
+  }, [enabled, playing, read]);
+  return useMemo(() => ({ ...time, position: () => read().currentTime }), [time, read]);
 }
 
 /**

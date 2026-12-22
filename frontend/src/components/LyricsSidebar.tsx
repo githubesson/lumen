@@ -100,15 +100,15 @@ export default function LyricsSidebar() {
 }
 
 function LyricsContent({ track }: { track: TrackListItem }) {
-  const { currentTime, duration } = usePlayerTime();
+  const clock = usePlayerTime();
   const { lyrics, loading, error } = useTrackLyrics(track, true);
   return (
     <PlayerLyricsLine
       lyrics={lyrics}
       loading={loading}
       error={error}
-      currentTime={currentTime}
-      durationSeconds={lyricsDurationSeconds(track, duration)}
+      clock={clock}
+      durationSeconds={lyricsDurationSeconds(track, clock.duration)}
     />
   );
 }

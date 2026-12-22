@@ -1,13 +1,12 @@
 import {
   LYRICS_NOT_FOUND_MESSAGE,
-  activeLineIndex,
-  activeWordIndexForLine,
   lyricsContent,
   lyricsErrorMessage,
   lyricsRequest,
   lyricsTimingDuration,
   type SyncedLine,
 } from "@music-library/core/lyrics";
+import { useActiveLyric } from "@music-library/core/player/use-active-lyric";
 import {
   createContext,
   forwardRef,
@@ -502,14 +501,10 @@ function SyncedLyricLines({
   lines,
   translatedLines,
 }: SyncedLyricsProps & { track: TrackListItem }) {
-  const time = usePlayerTime();
-  const activeIndex = activeLineIndex(lines, time.currentTime);
-  const line = lines[activeIndex];
-  const word = line && !line.section
-    ? activeWordIndexForLine(
-        line, lines[activeIndex + 1], time.currentTime, lyricsTimingDuration(track, time.duration),
-      )
-    : null;
+  const clock = usePlayerTime();
+  const { line: activeIndex, word } = useActiveLyric(
+    lines, clock, lyricsTimingDuration(track, clock.duration),
+  );
   return (
     <ActiveWord.Provider value={word}>
       <SyncedLyricsList lines={lines} translatedLines={translatedLines} activeIndex={activeIndex} />

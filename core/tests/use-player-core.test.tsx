@@ -220,9 +220,41 @@ describe("usePlayerCore", () => {
       }
       expect(readTime).toHaveBeenCalledTimes(60);
       expect(readDuration).toHaveBeenCalledTimes(60);
-      expect(result.current.time).toEqual({ duration: 180, currentTime: 60 });
+      expect(result.current.time).toMatchObject({ duration: 180, currentTime: 60 });
       act(() => result.current.controls.play(t("b")));
       expect(result.current.time.duration).toBe(0);
+      unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reads the exact position between clock updates, and from a seek's target at once", async () => {
+    vi.useFakeTimers();
+    try {
+      const { result, state, emit, unmount } = await setup({ interpolateProgress: true });
+      act(() => result.current.controls.play(t("a")));
+      state.dur = 180;
+      state.time = 20;
+      act(() => emit("timeupdate"));
+      act(() => vi.advanceTimersByTime(130));
+      expect(result.current.time.position()).toBeCloseTo(20.13, 5);
+
+      act(() => result.current.controls.seek(90));
+      act(() => vi.advanceTimersByTime(300));
+      expect(result.current.time.position()).toBe(90);
+      expect(result.current.time.currentTime).toBe(90);
+      act(() => emit("seeked"));
+      act(() => vi.advanceTimersByTime(300));
+      expect(result.current.time.position()).toBe(90);
+      act(() => emit("timeupdate"));
+      act(() => vi.advanceTimersByTime(300));
+      expect(result.current.time.position()).toBeCloseTo(90.3, 5);
+
+      state.time = 90.4;
+      act(() => emit("pause"));
+      act(() => vi.advanceTimersByTime(5000));
+      expect(result.current.time.position()).toBe(90.4);
       unmount();
     } finally {
       vi.useRealTimers();

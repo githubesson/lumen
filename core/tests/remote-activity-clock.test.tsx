@@ -32,7 +32,7 @@ describe("useRemoteActivityClock", () => {
   it("extrapolates a playing target's position between heartbeats", () => {
     const heartbeat = activity();
     const { result } = renderHook(() => useRemoteActivityClock(heartbeat));
-    expect(result.current).toEqual({ currentTime: 10, duration: 200 });
+    expect(result.current).toMatchObject({ currentTime: 10, duration: 200 });
 
     act(() => vi.advanceTimersByTime(1000));
     expect(result.current.currentTime).toBeCloseTo(11, 1);
@@ -45,7 +45,7 @@ describe("useRemoteActivityClock", () => {
     const heartbeat = activity({ is_playing: false });
     const { result } = renderHook(() => useRemoteActivityClock(heartbeat));
     act(() => vi.advanceTimersByTime(5000));
-    expect(result.current).toEqual({ currentTime: 10, duration: 200 });
+    expect(result.current).toMatchObject({ currentTime: 10, duration: 200 });
   });
 
   it("re-reads the position when a new heartbeat arrives", () => {
@@ -68,21 +68,50 @@ describe("useRemoteActivityClock", () => {
   it("does not tick when disabled, but still adopts the heartbeat", () => {
     const heartbeat = activity();
     const { result } = renderHook(() => useRemoteActivityClock(heartbeat, false));
-    expect(result.current).toEqual({ currentTime: 10, duration: 200 });
+    expect(result.current).toMatchObject({ currentTime: 10, duration: 200 });
     act(() => vi.advanceTimersByTime(5000));
-    expect(result.current).toEqual({ currentTime: 10, duration: 200 });
+    expect(result.current).toMatchObject({ currentTime: 10, duration: 200 });
   });
 
   it("reports zeros for an absent target", () => {
     const { result } = renderHook(() => useRemoteActivityClock(undefined));
-    expect(result.current).toEqual({ currentTime: 0, duration: 0 });
+    expect(result.current).toMatchObject({ currentTime: 0, duration: 0 });
   });
 
   it("reaches a fixed point when the caller passes a fresh object every render", () => {
     // A caller that builds the activity inline re-runs the sync effect on
     // every render; the bailout in setTime must terminate the feedback loop.
     const { result } = renderHook(() => useRemoteActivityClock(activity()));
-    expect(result.current).toEqual({ currentTime: 10, duration: 200 });
+    expect(result.current).toMatchObject({ currentTime: 10, duration: 200 });
+  });
+
+  it("reads the exact position between ticks, from the latest heartbeat", () => {
+    const { result, rerender } = renderHook(
+      ({ a }: { a: PlaybackActivity }) => useRemoteActivityClock(a),
+      { initialProps: { a: activity() } },
+    );
+    act(() => vi.advanceTimersByTime(130));
+    expect(result.current.position()).toBeCloseTo(10.13, 5);
+    rerender({ a: activity({ position_sec: 4 }) });
+    act(() => vi.advanceTimersByTime(70));
+    expect(result.current.position()).toBeCloseTo(4.07, 5);
+    rerender({ a: activity({ position_sec: 4, is_playing: false }) });
+    act(() => vi.advanceTimersByTime(1000));
+    expect(result.current.position()).toBe(4);
+  });
+
+  it("replaces the clock for a new heartbeat, not for a copy of the last one", () => {
+    const { result, rerender } = renderHook(
+      ({ a }: { a: PlaybackActivity }) => useRemoteActivityClock(a),
+      { initialProps: { a: activity({ is_playing: false }) } },
+    );
+    const paused = result.current;
+    rerender({ a: activity({ is_playing: false }) });
+    expect(result.current).toBe(paused);
+    // Resumed at the same spot: readers have to look again.
+    rerender({ a: activity() });
+    expect(result.current).not.toBe(paused);
+    expect(result.current.currentTime).toBe(paused.currentTime);
   });
 
   it("clamps extrapolation to the track duration", () => {

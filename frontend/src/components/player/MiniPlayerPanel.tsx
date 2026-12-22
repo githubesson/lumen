@@ -98,7 +98,7 @@ function MiniQueue() {
 
 function MiniLyrics() {
   const { current } = usePlayer();
-  const { currentTime, duration } = usePlayerTime();
+  const clock = usePlayerTime();
   const { lyrics, loading, error } = useTrackLyrics(current, true);
 
   if (!current) {
@@ -113,8 +113,8 @@ function MiniLyrics() {
       lyrics={lyrics}
       loading={loading}
       error={error}
-      currentTime={currentTime}
-      durationSeconds={lyricsDurationSeconds(current, duration)}
+      clock={clock}
+      durationSeconds={lyricsDurationSeconds(current, clock.duration)}
     />
   );
 }

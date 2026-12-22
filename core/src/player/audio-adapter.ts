@@ -6,11 +6,15 @@
  *
  * Event semantics (normalized across platforms):
  *   - `loadedmetadata`: duration is now available.
- *   - `timeupdate`:     periodic (platform-defined cadence) position ping.
+ *   - `timeupdate`:     periodic (platform-defined cadence) position ping, and
+ *                       one as the audio starts moving, also after `seeked`.
+ *                       None while a seek is under way or playback waits for
+ *                       data.
  *   - `play`:           started (or resumed after a stall).
  *   - `pause`:          genuine pause (programmatic, user or system); excludes
  *                       buffering, source changes and natural track end.
- *   - `seeked`:         seek completed and position settled.
+ *   - `seeked`:         seek over and position settled: at its target, or
+ *                       where it was if the platform couldn't seek.
  *   - `ended`:          reached end of source.
  *   - `error`:          the current source failed to load or play and won't
  *                       recover on its own; only `load` brings it back. Never
@@ -62,7 +66,7 @@ export interface AudioAdapter {
   setVolume(v: number): void;
   /** Set muted flag independently of volume. */
   setMuted(m: boolean): void;
-  /** Current playhead position in seconds. */
+  /** Current playhead position in seconds; a seek's target while it is under way. */
   currentTime(): number;
   /** Total duration in seconds, or NaN/0 if unknown. */
   duration(): number;

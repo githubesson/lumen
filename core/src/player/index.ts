@@ -10,6 +10,7 @@ export {
   SMOOTH_MIX_SECONDS,
   type PlaybackError,
   type PlaybackErrorDetails,
+  type PlayerClock,
   type PlayerControls,
   type PlayerState,
   type PlayOptions,

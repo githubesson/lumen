@@ -220,19 +220,23 @@ describe("useExpoAudioAdapter seek/play ordering", () => {
     expect(seeked).not.toHaveBeenCalled();
   });
 
-  it("ignores superseded and failed seeks", async () => {
+  it("reports a seek's target until it lands, and only the latest seek's end", async () => {
     const adapter = createTestAdapter();
     const seeked = vi.fn();
     adapter.on("seeked", seeked);
+    h.fakePlayer.currentTime = 5;
     adapter.seek(10);
     const finishFirst = h.captureSeekCompletion();
     adapter.seek(90);
     finishFirst?.();
     await flushMicrotasks();
     expect(seeked).not.toHaveBeenCalled();
+    expect(adapter.currentTime()).toBe(90);
+    // The player couldn't seek: it is still where the first one took it.
     h.failSeek();
     await flushMicrotasks();
-    expect(seeked).not.toHaveBeenCalled();
+    expect(seeked).toHaveBeenCalledOnce();
+    expect(adapter.currentTime()).toBe(10);
     await adapter.play();
     expect(h.calls.at(-1)).toBe("play");
   });
@@ -272,6 +276,41 @@ describe("useExpoAudioAdapter status → event translation", () => {
     h.emitStatus(playingStatus());
     h.emitStatus(status({ playing: false, timeControlStatus: "paused" }));
     expect(events).toEqual(["play", "pause"]);
+  });
+
+  it("reports the position only while the audio is moving or paused", async () => {
+    const { adapter } = setup();
+    const times: number[] = [];
+    adapter.on("timeupdate", () => times.push(adapter.currentTime()));
+    const at = (currentTime: number, over = playingStatus()) => {
+      h.fakePlayer.currentTime = currentTime;
+      h.emitStatus({ ...over, currentTime });
+    };
+    at(10, status({ timeControlStatus: "waitingToPlayAtSpecifiedRate" }));
+    expect(times).toEqual([]);
+    at(10);
+    // Core would act on a place the player may never reach: start the smooth
+    // mix near the end, or count the song as played.
+    adapter.seek(97);
+    at(11);
+    expect(times).toEqual([10]);
+    h.failSeek();
+    await flushMicrotasks();
+    expect(times).toEqual([10, 11]);
+    at(12, status({}));
+    expect(times).toEqual([10, 11, 12]);
+    // Landed where nothing is buffered yet.
+    adapter.seek(50);
+    h.fakePlayer.currentStatus = { ...playingStatus(), isLoaded: false };
+    h.finishSeek();
+    await flushMicrotasks();
+    expect(times).toEqual([10, 11, 12]);
+    // Paused, a seek starts nothing.
+    h.fakePlayer.currentStatus = status({});
+    adapter.seek(20);
+    h.finishSeek();
+    await flushMicrotasks();
+    expect(times).toEqual([10, 11, 12]);
   });
 
   it("does not dispatch pause for a rebuffering stall", () => {
