@@ -278,6 +278,29 @@ describe("useExpoAudioAdapter status → event translation", () => {
     expect(events).toEqual(["play", "pause"]);
   });
 
+  it("reports the position only while the audio is moving or paused", async () => {
+    const { adapter } = setup();
+    const times: number[] = [];
+    adapter.on("timeupdate", () => times.push(adapter.currentTime()));
+    const at = (currentTime: number, over = playingStatus()) => {
+      h.fakePlayer.currentTime = currentTime;
+      h.emitStatus({ ...over, currentTime });
+    };
+    at(10, status({ timeControlStatus: "waitingToPlayAtSpecifiedRate" }));
+    expect(times).toEqual([]);
+    at(10);
+    // Core would act on a place the player may never reach: start the smooth
+    // mix near the end, or count the song as played.
+    adapter.seek(97);
+    at(11);
+    expect(times).toEqual([10]);
+    h.failSeek();
+    await flushMicrotasks();
+    at(12);
+    at(12, status({}));
+    expect(times).toEqual([10, 12, 12]);
+  });
+
   it("does not dispatch pause for a rebuffering stall", () => {
     const { events } = setup();
 

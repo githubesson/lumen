@@ -26,20 +26,39 @@ const lines: SyncedLine[] = [
 
 const storage = { getItem: async () => null, setItem: async () => {}, removeItem: async () => {} };
 
-/** A player whose audio runs on the wall clock and whose seeks take time to land. */
+/**
+ * A player whose audio runs on the wall clock, `startDelay` after it is asked
+ * for, and whose seeks take time to land. As on a phone, it reports its
+ * position once a second.
+ */
 function createPlayer() {
   const { on, emit } = createAudioAdapterEmitter();
   let audio = { at: 0, since: 0, playing: false };
   let target: number | null = null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const options = { startDelay: 0 };
   const heard = () =>
     audio.at + (audio.playing ? (performance.now() - audio.since) / 1000 : 0);
   const move = (at: number, playing = audio.playing) => {
     audio = { at, since: performance.now(), playing };
   };
+  const ping = () => {
+    if (target === null) emit("timeupdate");
+    timer = setTimeout(ping, 1000);
+  };
   const adapter: AudioAdapter = {
     load: () => move(0, false),
-    play: async () => move(heard(), true),
-    pause: () => move(heard(), false),
+    play: async () => {
+      emit("play");
+      timer = setTimeout(() => {
+        move(heard(), true);
+        ping();
+      }, options.startDelay);
+    },
+    pause: () => {
+      clearTimeout(timer);
+      move(heard(), false);
+    },
     seek: (seconds) => { target = seconds; },
     setVolume: () => {},
     setMuted: () => {},
@@ -56,6 +75,7 @@ function createPlayer() {
   return {
     adapter,
     emit,
+    options,
     land: () => settle(target!),
     refuse: () => settle(heard()),
   };
@@ -113,12 +133,23 @@ it("follows words from the moment playback resumes", async () => {
   expect(shown).toBe("0:0");
   expect(vi.getTimerCount()).toBe(0);
   await act(async () => controls.toggle());
-  await run(51);
+  await run(52);
   expect(shown).toBe("0:1");
   await run(50);
   expect(shown).toBe("0:2");
   await run(100);
   expect(committed).toEqual(["0:0", "0:1", "0:2", "0:3"]);
+});
+
+it("waits for the audio when it is slow to start", async () => {
+  const { options } = await stoppedAt(10);
+  options.startDelay = 700;
+  await act(async () => controls.toggle());
+  await run(699);
+  expect(clock.position()).toBe(10);
+  expect(committed).toEqual(["0:0"]);
+  await run(53);
+  expect(committed).toEqual(["0:0", "0:1"]);
 });
 
 it("follows a seek too short to change the rounded time", async () => {
@@ -131,13 +162,12 @@ it("follows a seek too short to change the rounded time", async () => {
 });
 
 it("stays at a seek's target while the player gets there", async () => {
-  const { emit, land } = await stoppedAt(10);
+  const { land } = await stoppedAt(10);
   await act(async () => controls.toggle());
   await act(async () => controls.seek(90));
-  for (let i = 0; i < 3; i++) {
-    await run(100);
-    await act(async () => emit("timeupdate"));
-  }
+  // Longer than it takes to reach the next word.
+  await run(1500);
+  expect(clock.position()).toBe(90);
   expect(clock.currentTime).toBe(90);
   await act(async () => land());
   expect(committed).toEqual(["0:0", "1:0"]);
@@ -179,14 +209,14 @@ it("restarts with a repeated song", async () => {
 it("holds the word when playback pauses between native updates", async () => {
   const { adapter } = await stoppedAt(10);
   await act(async () => controls.toggle());
-  await run(110);
+  await run(111);
   expect(shown).toBe("0:2");
   await act(async () => controls.pause());
   // The player hasn't said where it stopped, only that it was at 10 before.
-  expect(clock.position()).toBeCloseTo(10.11, 5);
+  expect(clock.position()).toBeCloseTo(10.11, 2);
   await run(500);
   expect(shown).toBe("0:2");
-  expect(adapter.currentTime()).toBeCloseTo(10.11, 5);
+  expect(clock.position()).toBeCloseTo(adapter.currentTime(), 5);
 });
 
 it("opens at the exact word, without first guessing from the rounded time", async () => {

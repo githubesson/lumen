@@ -58,6 +58,23 @@ function setup() {
   return { adapter: player.adapter, active, prepared, error };
 }
 
+it("reports the position as the audio starts, but not while it seeks", () => {
+  const { adapter, active } = setup();
+  const time = vi.fn();
+  adapter.on("timeupdate", time);
+  active.dispatchEvent(new Event("play"));
+  expect(time).not.toHaveBeenCalled();
+  active.dispatchEvent(new Event("playing"));
+  expect(time).toHaveBeenCalledOnce();
+
+  const seeking = vi.spyOn(active, "seeking", "get").mockReturnValue(true);
+  active.dispatchEvent(new Event("timeupdate"));
+  expect(time).toHaveBeenCalledOnce();
+  seeking.mockReturnValue(false);
+  active.dispatchEvent(new Event("timeupdate"));
+  expect(time).toHaveBeenCalledTimes(2);
+});
+
 const manifestFailed = { fatal: true, type: "networkError", details: "manifestLoadError" };
 
 it("reports a playlist hls.js gave up on, for the playing source only", async () => {

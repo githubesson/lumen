@@ -272,15 +272,24 @@ export function usePlayerCore({
   // coming round again, or played anew, starts a fresh one.
   const playNextRunRef = useRef<{ currentId: string; ids: Set<string> } | null>(null);
   // Anchor used to interpolate currentTime against the wall clock between the
-  // adapter's (infrequent) timeupdate pings.
-  const anchorRef = useRef<{ audioTime: number; wallTime: number }>({
-    audioTime: 0,
-    wallTime: 0,
-  });
-  const moveClock = useCallback((seconds: number, trackDuration = 0) => {
-    anchorRef.current = { audioTime: seconds, wallTime: performance.now() };
+  // adapter's (infrequent) timeupdate pings. It only counts on once the
+  // adapter says the audio is moving, not while a start or a seek is under way.
+  const anchorRef = useRef({ audioTime: 0, wallTime: 0, moving: false });
+  const moveClock = useCallback((seconds: number, trackDuration = 0, moving = false) => {
+    anchorRef.current = { audioTime: seconds, wallTime: performance.now(), moving };
     setTick({ currentTime: quantizeTime(seconds, trackDuration) });
   }, []);
+  // The playhead between native updates, counted on from the last one.
+  const position = useCallback(() => {
+    const { audioTime, wallTime, moving } = anchorRef.current;
+    const elapsed = moving ? (performance.now() - wallTime) / 1000 : 0;
+    return extrapolatePosition(Math.max(0, audioTime), elapsed, duration);
+  }, [duration]);
+  useEffect(() => {
+    // Paused by our controls: stop here, without waiting for the adapter.
+    if (isPlaying) return;
+    anchorRef.current = { audioTime: position(), wallTime: performance.now(), moving: false };
+  }, [isPlaying, position]);
 
   // Restore persisted volume once on mount. Async so both localStorage-backed
   // and AsyncStorage-backed adapters work. Fail-silent: volume is cosmetic.
@@ -364,8 +373,6 @@ export function usePlayerCore({
 
   const startPlayback = useCallback(() => {
     const attempt = ++playbackAttemptRef.current;
-    // Do not count the time spent paused before the first resume event.
-    anchorRef.current.wallTime = performance.now();
     void adapter.play().catch(() => {
       // Replacing a source can reject its pending play promise. Only the
       // latest attempt is allowed to change the current playback state.
@@ -961,11 +968,6 @@ export function usePlayerCore({
     crossfadeSeconds,
   });
   useEffect(() => {
-    // The playhead stops counting on here. Without this it would fall back to
-    // the last native update until the adapter reports the pause.
-    if (eventStateRef.current.isPlaying && !isPlaying) {
-      anchorRef.current = { audioTime: adapter.currentTime(), wallTime: performance.now() };
-    }
     eventStateRef.current = {
       isPlaying,
       current,
@@ -979,7 +981,7 @@ export function usePlayerCore({
       isOffline,
       crossfadeSeconds,
     };
-  }, [adapter, isPlaying, current, next, advance, nextTrackToPrepare, repeat, resolvePlayableUri, resolveTrackUri, isTrackPlayable, isOffline, crossfadeSeconds]);
+  }, [isPlaying, current, next, advance, nextTrackToPrepare, repeat, resolvePlayableUri, resolveTrackUri, isTrackPlayable, isOffline, crossfadeSeconds]);
 
   useEffect(() => {
     committedPicksRef.current = picks;
@@ -996,21 +998,20 @@ export function usePlayerCore({
       }
       listeningTickRef.current = playing ? now : null;
     };
-    const syncAnchor = () => {
-      const audioTime = adapter.currentTime();
-      anchorRef.current = { audioTime, wallTime: performance.now() };
-      return audioTime;
-    };
     const offTime = adapter.on("timeupdate", () => {
       // Native events refresh the anchor and can deliver late duration
-      // metadata. Only the visible 250 ms sampler advances currentTime.
-      const now = syncAnchor();
+      // metadata. Once the audio is moving, only the visible 250 ms sampler
+      // advances currentTime.
+      const now = adapter.currentTime();
+      const d = adapter.duration() || 0;
+      const moving = eventStateRef.current.isPlaying;
+      if (moving && !anchorRef.current.moving) moveClock(now, d, true);
+      else anchorRef.current = { audioTime: now, wallTime: performance.now(), moving };
       syncListenedTime();
       // Fire a single /play ping once past 30s OR >=50% of duration.
       const { current: currentTrack, nextTrackToPrepare: toPrepare } =
         eventStateRef.current;
       const trackId = currentTrack?.id;
-      const d = adapter.duration() || 0;
       // Some streams only report duration after loadedmetadata.
       if (d > 0) setDuration(d);
       const live = eventStateRef.current;
@@ -1128,11 +1129,10 @@ export function usePlayerCore({
       eventStateRef.current.next();
     });
     const offSeeked = adapter.on("seeked", () => {
-      moveClock(adapter.currentTime(), adapter.duration());
+      moveClock(adapter.currentTime(), adapter.duration(), eventStateRef.current.isPlaying);
     });
     const offPlay = adapter.on("play", () => {
       listeningTickRef.current = performance.now();
-      syncAnchor();
       // Playback can start outside our controls (lock-screen play command,
       // an interruption ending with auto-resume) — adopt the platform state.
       setIsPlaying(true);
@@ -1214,13 +1214,6 @@ export function usePlayerCore({
 
   useEffect(() => () => adapter.clearPrepared?.(), [adapter]);
   useEffect(() => () => probeRef.current?.abort(), []);
-
-  // The playhead between native updates, counted on from the last one.
-  const position = useCallback(() => {
-    const { audioTime, wallTime } = anchorRef.current;
-    const elapsed = eventStateRef.current.isPlaying ? (performance.now() - wallTime) / 1000 : 0;
-    return extrapolatePosition(Math.max(0, audioTime), elapsed, duration);
-  }, [duration]);
 
   // The exposed clock is quantized to 250 ms. Sample at that cadence while
   // retaining the audio/wall-clock anchor between native updates.

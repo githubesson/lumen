@@ -6,7 +6,9 @@
  *
  * Event semantics (normalized across platforms):
  *   - `loadedmetadata`: duration is now available.
- *   - `timeupdate`:     periodic (platform-defined cadence) position ping.
+ *   - `timeupdate`:     periodic (platform-defined cadence) position ping, and
+ *                       one as the audio starts moving. None while a seek is
+ *                       under way or playback waits for data.
  *   - `play`:           started (or resumed after a stall).
  *   - `pause`:          genuine pause (programmatic, user or system); excludes
  *                       buffering, source changes and natural track end.

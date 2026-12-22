@@ -285,7 +285,9 @@ export function useExpoAudioAdapter(streamingDisabled?: () => boolean): ExpoAudi
       // flip the core's isPlaying off while its own `ended` handler is
       // advancing to the next track.
       if (prev.playing && !playing && !didJustFinish && !atEnd) dispatch("pause");
-      if (isLoaded) dispatch("timeupdate");
+      // `playing` also covers waiting for data; the playhead isn't moving then.
+      const waiting = playing && !status.playing;
+      if (isLoaded && !waiting && !pendingSeekRef.current) dispatch("timeupdate");
       if (!prev.didJustFinish && didJustFinish) dispatch("ended");
       if (!prev.failed && failed) dispatch("error");
     }));

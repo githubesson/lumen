@@ -240,11 +240,13 @@ describe("usePlayerCore", () => {
       act(() => vi.advanceTimersByTime(130));
       expect(result.current.time.position()).toBeCloseTo(20.13, 5);
 
-      // On a phone the player reports the old position until the seek lands.
       act(() => result.current.controls.seek(90));
       act(() => vi.advanceTimersByTime(300));
-      expect(result.current.time.position()).toBeCloseTo(90.3, 5);
+      expect(result.current.time.position()).toBe(90);
       expect(result.current.time.currentTime).toBe(90);
+      act(() => emit("seeked"));
+      act(() => vi.advanceTimersByTime(300));
+      expect(result.current.time.position()).toBeCloseTo(90.3, 5);
 
       state.time = 90.4;
       act(() => emit("pause"));
