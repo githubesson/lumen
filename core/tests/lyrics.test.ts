@@ -64,6 +64,10 @@ describe("lyrics", () => {
     expect([9, 10, 10.29, 10.3, 10.6, 25].map((at) => activeWordIndexForLine(line, next, at, 60))).toEqual([
       0, 0, 0, 1, 2, 2,
     ]);
+    // A backing vocal under the lead is passed over.
+    const backed = { ...line, wordTimes: [10, null, 10.6] };
+    expect([10, 10.5, 10.6].map((at) => activeWordIndexForLine(backed, next, at, 60))).toEqual([0, 0, 2]);
+    expect(activeWordIndexForLine({ ...line, wordTimes: [10, 10.3, null] }, next, 25, 60)).toBe(1);
     // Times that don't fit the words are no better than none.
     const { wordTimes: _, ...untimed } = line;
     expect(activeWordIndexForLine({ ...line, wordTimes: [10, 10.3] }, next, 11, 60)).toBe(

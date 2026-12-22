@@ -29,7 +29,7 @@ import {
 } from "react-native";
 import { FlashList, type FlashListRef, type ListRenderItemInfo } from "@shopify/flash-list";
 import { useQuery } from "@tanstack/react-query";
-import { api, type TrackListItem } from "@music-library/core";
+import { ApiError, api, type LyricsResult, type TrackListItem } from "@music-library/core";
 import Animated, {
   Easing,
   FadeIn,
@@ -84,6 +84,31 @@ interface LyricsSectionProps {
 
 /** How long lyrics without word timings are kept before asking for better ones. */
 const LINE_TIMED_STALE_MS = 24 * 60 * 60_000;
+
+/** How much a result has to show: word timings beat line timings, which beat plain text. */
+function lyricsDetail(result: LyricsResult): number {
+  if (result.wordLyrics?.length) return 3;
+  return { synced: 2, plain: 1, instrumental: 0, none: 0 }[lyricsContent(result).kind];
+}
+
+/**
+ * Ask for lyrics, keeping the saved ones unless the answer is as good. While a
+ * provider is down the server answers with lesser lyrics, or 404 for none, and
+ * neither should cost a downloaded track the lyrics it already has.
+ */
+async function fetchLyrics(
+  request: ReturnType<typeof lyricsRequest>,
+  saved: LyricsResult | undefined,
+): Promise<LyricsResult> {
+  try {
+    const found = await api.getLyrics(request);
+    return saved && lyricsDetail(found) < lyricsDetail(saved) ? saved : found;
+  } catch (error) {
+    if (saved && error instanceof ApiError && error.status === 404) return saved;
+    throw error;
+  }
+}
+
 const MAX_CACHED_TRANSLATIONS = 24;
 const translationCache = new Map<string, LyricsTranslation>();
 const latestTranslationKeyByTrack = new Map<TrackListItem["id"], string>();
@@ -177,7 +202,8 @@ export const LyricsSection = forwardRef<
       request.album_name,
       request.duration,
     ),
-    queryFn: () => api.getLyrics(request),
+    queryFn: ({ client, queryKey }) =>
+      fetchLyrics(request, client.getQueryData<LyricsResult>(queryKey)),
     // Saved lyrics stay on screen while newer ones load, and offline.
     staleTime: (query) =>
       query.state.data?.wordLyrics?.length ? Number.POSITIVE_INFINITY : LINE_TIMED_STALE_MS,
@@ -208,6 +234,11 @@ export const LyricsSection = forwardRef<
       ? translation
       : null;
   const translationBusy = translatingTrackId !== null;
+  // What is on screen by the time a translation comes back.
+  const shown = useRef({ trackId: track.id, source: lyricsSource });
+  useEffect(() => {
+    shown.current = { trackId: track.id, source: lyricsSource };
+  }, [lyricsSource, track.id]);
 
   useEffect(() => {
     onAvailabilityChange?.(track.id, lyricsAvailable);
@@ -276,6 +307,15 @@ export const LyricsSection = forwardRef<
           sourceLangCode: sourceLanguage ?? undefined,
           targetLangCode: targetLanguage,
         });
+        if (
+          shown.current.trackId === requestedTrackId &&
+          shown.current.source !== lyricsSource
+        ) {
+          return {
+            success: false,
+            message: "The lyrics were updated. Translate them again.",
+          };
+        }
         const translatedTexts = result.translatedTexts;
         if (!Array.isArray(translatedTexts)) {
           throw new Error("Apple returned an unexpected translation response.");

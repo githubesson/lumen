@@ -1,16 +1,22 @@
 import type { ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, expect, it, vi } from "vitest";
-import { ApiError, type LyricsResult, type TrackListItem } from "@music-library/core";
+import { QueryClient, type QueryFunction } from "@tanstack/react-query";
+import { ApiError, api, type LyricsResult, type TrackListItem } from "@music-library/core";
 import { LyricsSection } from "../components/now-playing/lyrics-section";
 
-type Options = { staleTime: (query: { state: { data?: LyricsResult } }) => number };
+type Options = {
+  queryKey: readonly unknown[];
+  queryFn: QueryFunction<LyricsResult>;
+  staleTime: (query: { state: { data?: LyricsResult } }) => number;
+};
 const mock = vi.hoisted(() => ({
   options: undefined as unknown,
   query: {} as Record<string, unknown>,
 }));
 
-vi.mock("@tanstack/react-query", () => ({
+vi.mock("@tanstack/react-query", async (original) => ({
+  ...(await original<typeof import("@tanstack/react-query")>()),
   useQuery: (options: unknown) => {
     mock.options = options;
     return mock.query;
@@ -80,4 +86,36 @@ it("keeps showing saved lyrics when asking again fails", () => {
   expect(render()).toContain("Saved line");
   mock.query = { data: undefined, error, isPending: false, isError: true, isLoadingError: true };
   expect(render()).toContain("load lyrics");
+});
+
+it("never trades saved lyrics for lesser ones or none", async () => {
+  render();
+  const { queryKey, queryFn } = mock.options as Options;
+  const getLyrics = vi.spyOn(api, "getLyrics");
+  const refresh = async (saved: LyricsResult, answer: LyricsResult | Error) => {
+    if (answer instanceof Error) getLyrics.mockRejectedValueOnce(answer);
+    else getLyrics.mockResolvedValueOnce(answer);
+    const client = new QueryClient();
+    client.setQueryData(queryKey, saved);
+    await client.fetchQuery({ queryKey, queryFn, retry: false }).catch(() => undefined);
+    return client.getQueryState<LyricsResult>(queryKey)!;
+  };
+  const plain = lyrics({ plainLyrics: "Hi" });
+  const synced = lyrics({ syncedLyrics: "[00:01]Hi" });
+  const timed = lyrics({ wordLyrics: [{ time: 1, text: "Hi", words: [1] }] });
+
+  expect((await refresh(synced, timed)).data).toEqual(timed);
+  expect((await refresh(plain, synced)).data).toEqual(synced);
+  expect((await refresh(synced, plain)).data).toEqual(synced);
+  expect((await refresh(plain, lyrics({ instrumental: true }))).data).toEqual(plain);
+  // The server answers 404 when its providers are down, too. A query left in
+  // that state would be dropped from the saved cache.
+  expect(await refresh(synced, new ApiError(404, "lyrics_not_found"))).toMatchObject({
+    status: "success",
+    data: synced,
+  });
+  expect(await refresh(synced, new ApiError(502, "bad gateway"))).toMatchObject({
+    status: "error",
+    data: synced,
+  });
 });

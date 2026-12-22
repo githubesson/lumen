@@ -10,12 +10,15 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unicode"
+
+	"golang.org/x/text/unicode/norm"
 )
 
 const (
@@ -32,10 +35,11 @@ const (
 	wordLyricsCacheMax = 256
 )
 
+// Times are in milliseconds, and nil when the reply leaves them out.
 type lyricsPlusSyllable struct {
-	Time         float64 `json:"time"`
-	Text         string  `json:"text"`
-	IsBackground bool    `json:"isBackground"`
+	Time         *float64 `json:"time"`
+	Text         string   `json:"text"`
+	IsBackground bool     `json:"isBackground"`
 }
 
 type lyricsPlusResponse struct {
@@ -47,18 +51,19 @@ type lyricsPlusResponse struct {
 		TotalDuration string `json:"totalDuration"`
 	} `json:"metadata"`
 	Lyrics []struct {
-		Time     float64              `json:"time"`
+		Time     *float64             `json:"time"`
 		Text     string               `json:"text"`
 		Syllabus []lyricsPlusSyllable `json:"syllabus"`
 	} `json:"lyrics"`
 }
 
 // wordLyricsLine is a line with the start, in seconds, of each of its
-// space-separated words. Words is left out when the line has no usable times.
+// space-separated words. A word is nil when it is a backing vocal sung under
+// the lead, and Words is left out when the line has no usable times.
 type wordLyricsLine struct {
-	Time  float64   `json:"time"`
-	Text  string    `json:"text"`
-	Words []float64 `json:"words,omitempty"`
+	Time  float64    `json:"time"`
+	Text  string     `json:"text"`
+	Words []*float64 `json:"words,omitempty"`
 }
 
 // wordLyricsResult is the LRCLIB-shaped reply plus the word times, so clients
@@ -132,7 +137,7 @@ func (h *Lyrics) fetchLyricsPlus(ctx context.Context, query url.Values) lyricsRe
 		return result
 	}
 
-	key := strings.Join([]string{title, artist, query.Get("album_name"), query.Get("duration")}, "\x00")
+	key := strings.Join([]string{query.Get("track_name"), query.Get("artist_name"), query.Get("album_name"), query.Get("duration")}, "\x00")
 	body, cached := h.words.get(key)
 	if !cached {
 		var err error
@@ -198,7 +203,8 @@ func convertLyricsPlus(raw []byte, query url.Values) ([]byte, error) {
 	if err := json.Unmarshal(raw, &source); err != nil {
 		return nil, fmt.Errorf("decode: %w", err)
 	}
-	if source.Type != "Word" || !matchesRequestedRecording(source, query) {
+	length, ok := matchRecording(source, query)
+	if source.Type != "Word" || !ok {
 		return nil, errLyricsNotFound
 	}
 
@@ -212,12 +218,18 @@ func convertLyricsPlus(raw []byte, query url.Values) ([]byte, error) {
 	timed := false
 	for _, line := range source.Lyrics {
 		text := strings.Join(strings.Fields(line.Text), " ")
-		if text == "" || line.Time < 0 {
+		if text == "" {
 			continue
 		}
-		words := wordStartTimes(text, line.Syllabus)
+		// A line that can't be placed in the song would be lost, and puts the
+		// rest in doubt.
+		if line.Time == nil || *line.Time < 0 || *line.Time/1000 > length {
+			return nil, errLyricsNotFound
+		}
+		start := *line.Time / 1000
+		words := wordStartTimes(text, line.Syllabus, start, length)
 		timed = timed || words != nil
-		result.WordLyrics = append(result.WordLyrics, wordLyricsLine{Time: line.Time / 1000, Text: text, Words: words})
+		result.WordLyrics = append(result.WordLyrics, wordLyricsLine{Time: start, Text: text, Words: words})
 	}
 	if !timed {
 		return nil, errLyricsNotFound
@@ -244,32 +256,67 @@ func convertLyricsPlus(raw []byte, query url.Values) ([]byte, error) {
 	return json.Marshal(result)
 }
 
-// matchesRequestedRecording checks a reply against the track asked for.
-// LyricsPlus returns its closest hit whatever the length, which can be a live
-// take or a DJ mix, and some of its sources name neither song nor artist (and
-// list the credits as lyrics), so nothing is taken on trust.
-func matchesRequestedRecording(source lyricsPlusResponse, query url.Values) bool {
-	score := geniusMetadataMatchScore(
-		geniusSong{Title: source.Metadata.Title, ArtistNames: source.Metadata.Artist},
-		query.Get("track_name"), query.Get("artist_name"),
-	)
-	if score == 0 {
-		return false
+// matchRecording checks a reply against the track asked for and returns the
+// song's length in seconds. LyricsPlus returns its closest hit whatever the
+// length, which can be a live take or a DJ mix, and some of its sources name
+// neither song nor artist (and list the credits as lyrics), so nothing is taken
+// on trust. A reply is only used when a length is known on at least one side.
+func matchRecording(source lyricsPlusResponse, query url.Values) (float64, bool) {
+	if !sameRecordingTitle(source.Metadata.Title, query.Get("track_name")) ||
+		!sharesArtist(source.Metadata.Artist, query.Get("artist_name")) {
+		return 0, false
 	}
-	wanted, _ := strconv.ParseFloat(query.Get("duration"), 64)
-	if wanted <= 0 {
-		return score == 200
+	wanted, wantedKnown := parseClock(query.Get("duration"))
+	actual, actualKnown := parseClock(source.Metadata.TotalDuration)
+	if !actualKnown {
+		return wanted, wantedKnown
 	}
-	if actual, ok := parseClock(source.Metadata.TotalDuration); ok {
-		return math.Abs(actual-wanted) <= lyricsPlusDurationTolerance
+	return actual, !wantedKnown || math.Abs(actual-wanted) <= lyricsPlusDurationTolerance
+}
+
+var (
+	titleQualifierPattern = regexp.MustCompile(`[\[(][^\[\]()]*[\])]|\s-\s[^\[\]()]*$`)
+	// Qualifiers that name the same recording. Any other, such as "Live",
+	// "Instrumental" or "Remix", has to be on both titles.
+	sameRecordingPattern = regexp.MustCompile(`(?i)^[\s\[(-]*(?:` +
+		`(?:feat(?:uring)?|ft|prod)\b.*|explicit|album version|bonus track|` +
+		`(?:(?:\d{4}|digital(?:ly)?)\s+)*remaster(?:ed)?(?:\s+(?:\d{4}|version|edition))*` +
+		`)[\s\])]*$`)
+	bareFeaturePattern     = regexp.MustCompile(`(?i)\s(?:feat|ft)\.?\s[^\[(]*`)
+	artistSeparatorPattern = regexp.MustCompile(`(?i)[,&+/;]|\b(?:feat|ft)\b\.?|\s(?:and|with|featuring|(?-i:x))\s`)
+)
+
+// sameRecordingTitle reports whether two titles name one recording. It is
+// stricter than the Genius matching, where any version of a song will do.
+func sameRecordingTitle(a, b string) bool {
+	comparable := func(title string) string {
+		title = titleQualifierPattern.ReplaceAllStringFunc(norm.NFKC.String(title), func(qualifier string) string {
+			if sameRecordingPattern.MatchString(qualifier) {
+				return " "
+			}
+			return qualifier
+		})
+		return comparableText(bareFeaturePattern.ReplaceAllString(title, " "))
 	}
-	// Without a length to compare, ask for the exact title and lyrics that fit.
-	for _, line := range source.Lyrics {
-		if line.Time/1000 > wanted {
-			return false
+	title := comparable(a)
+	return title != "" && title == comparable(b)
+}
+
+// sharesArtist reports whether two artist credits have a name in common, since
+// sources differ on which guests they credit.
+func sharesArtist(a, b string) bool {
+	names := func(credit string) []string {
+		credit = norm.NFKC.String(credit)
+		var names []string
+		for _, name := range append(artistSeparatorPattern.Split(credit, -1), credit) {
+			if name = strings.TrimPrefix(comparableText(name), "the "); name != "" {
+				names = append(names, name)
+			}
 		}
+		return names
 	}
-	return score == 200
+	wanted := names(b)
+	return slices.ContainsFunc(names(a), func(name string) bool { return slices.Contains(wanted, name) })
 }
 
 // parseClock reads "3:49.760" or "1:02:03" as seconds.
@@ -290,16 +337,18 @@ func parseClock(value string) (float64, bool) {
 
 // wordStartTimes gives the start, in seconds, of each space-separated word of
 // text. Syllables can split a word or run two together, so they are matched to
-// the text letter by letter. It returns nil when they don't spell the text out
-// or cover several words at once.
+// the text letter by letter. It returns nil when they don't spell the text out,
+// cover several words at once, or have times that don't fit a line that starts
+// at start in a song that ends at end.
 //
-// Backing vocals follow the lead in the text but can be sung over it. Their
-// words never start before the ones they follow, so a highlight moving through
-// the line keeps to the lead.
-func wordStartTimes(text string, syllables []lyricsPlusSyllable) []float64 {
+// Backing vocals can be sung over the lead. The highlight moves forward through
+// the line and belongs to the lead, so a backing word that would take it back,
+// or past a lead word sung before it, has no time.
+func wordStartTimes(text string, syllables []lyricsPlusSyllable, start, end float64) []*float64 {
 	type letter struct {
 		r    rune
 		time float64
+		lead bool
 	}
 	var letters []letter
 	for _, syllable := range syllables {
@@ -307,28 +356,59 @@ func wordStartTimes(text string, syllables []lyricsPlusSyllable) []float64 {
 			return nil
 		}
 		for _, r := range syllable.Text {
-			if !unicode.IsSpace(r) {
-				letters = append(letters, letter{r, syllable.Time / 1000})
+			if unicode.IsSpace(r) {
+				continue
 			}
+			if syllable.Time == nil || *syllable.Time/1000 < start || *syllable.Time/1000 > end {
+				return nil
+			}
+			letters = append(letters, letter{r, *syllable.Time / 1000, !syllable.IsBackground})
 		}
 	}
 
-	var times []float64
-	next, latest := 0, 0.0
+	var times []*float64
+	var lead []bool
+	next := 0
 	for _, word := range strings.Fields(text) {
-		for i, r := range []rune(word) {
+		first, sungByLead := next, false
+		for _, r := range word {
 			if next >= len(letters) || letters[next].r != r {
 				return nil
 			}
-			if i == 0 {
-				latest = max(latest, letters[next].time)
-				times = append(times, latest)
-			}
+			sungByLead = sungByLead || letters[next].lead
 			next++
 		}
+		times = append(times, &letters[first].time)
+		lead = append(lead, sungByLead)
 	}
 	if next != len(letters) {
 		return nil
+	}
+
+	// Going back from the end finds the lead word that each backing word has to
+	// come before; going forward, the word it has to come after.
+	upcoming := math.Inf(1)
+	for i := len(times) - 1; i >= 0; i-- {
+		switch {
+		case !lead[i]:
+			if *times[i] >= upcoming {
+				times[i] = nil
+			}
+		case *times[i] > upcoming:
+			return nil
+		default:
+			upcoming = *times[i]
+		}
+	}
+	latest := math.Inf(-1)
+	for i, time := range times {
+		switch {
+		case time == nil:
+		case !lead[i] && *time <= latest:
+			times[i] = nil
+		default:
+			latest = *time
+		}
 	}
 	return times
 }

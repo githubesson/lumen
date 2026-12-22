@@ -5,8 +5,11 @@ export interface SyncedLine {
   time: number;
   text: string;
   section: boolean;
-  /** Start of each word, in seconds. Missing when only the line is timed. */
-  wordTimes?: number[];
+  /**
+   * Start of each word, in seconds, or null for a backing vocal that never
+   * takes the highlight from the lead. Missing when only the line is timed.
+   */
+  wordTimes?: (number | null)[];
 }
 
 export interface PlainLine {
@@ -83,8 +86,11 @@ export function activeWordIndexForLine(
   const words = line.text.trim().split(/\s+/).filter(Boolean);
   if (!words.length) return null;
   if (line.wordTimes?.length === words.length) {
-    const upcoming = line.wordTimes.findIndex((time) => time > currentTime);
-    return upcoming < 0 ? words.length - 1 : Math.max(0, upcoming - 1);
+    let active = 0;
+    line.wordTimes.forEach((time, index) => {
+      if (time !== null && time <= currentTime) active = index;
+    });
+    return active;
   }
   const estimatedTail = Math.min(
     8,

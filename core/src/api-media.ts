@@ -397,10 +397,11 @@ export interface LyricsResult {
   plainLyrics?: string | null;
   /**
    * The synced lines with real word timings, when the server found them. Times
-   * are in seconds; `words` starts each space-separated word of `text`, and is
-   * left out for a line without usable times.
+   * are in seconds; `words` starts each space-separated word of `text`, with
+   * null for a backing vocal sung under the lead, and is left out for a line
+   * without usable times.
    */
-  wordLyrics?: { time: number; text: string; words?: number[] }[] | null;
+  wordLyrics?: { time: number; text: string; words?: (number | null)[] }[] | null;
   lang?: string | null;
   isrc?: string | null;
   spotifyId?: string | null;

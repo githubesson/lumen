@@ -558,7 +558,12 @@ func comparableLyricsTitle(value string) string {
 }
 
 func comparableLyricsMetadata(value string) string {
-	value = cleanLyricsSearchTerm(value)
+	return comparableText(cleanLyricsSearchTerm(value))
+}
+
+// comparableText reduces a value to its lowercase letters and digits, without
+// accents, so that spellings and punctuation don't matter.
+func comparableText(value string) string {
 	var comparable strings.Builder
 	space := false
 	for _, r := range norm.NFKD.String(strings.ToLower(value)) {

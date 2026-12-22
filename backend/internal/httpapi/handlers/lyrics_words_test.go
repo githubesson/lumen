@@ -3,12 +3,13 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
-	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -52,54 +53,189 @@ func TestConvertLyricsPlusTimesWholeWords(t *testing.T) {
 	if len(got.WordLyrics) != 2 {
 		t.Fatalf("lines = %#v", got.WordLyrics)
 	}
-	// The backing word is held until the lead's last word has started.
-	if want := []float64{1, 1.2, 2.4, 2.4}; !slices.Equal(got.WordLyrics[0].Words, want) {
-		t.Errorf("word times = %v, want %v", got.WordLyrics[0].Words, want)
+	// The backing word starts under the lead's last word.
+	if got, want := showWords(got.WordLyrics[0].Words), "1 1.2 2.4 -"; got != want {
+		t.Errorf("word times = %s, want %s", got, want)
+	}
+}
+
+// showWords writes word times out, with a dash for a word without one.
+func showWords(times []*float64) string {
+	shown := make([]string, len(times))
+	for i, time := range times {
+		shown[i] = "-"
+		if time != nil {
+			shown[i] = strconv.FormatFloat(*time, 'f', -1, 64)
+		}
+	}
+	return strings.Join(shown, " ")
+}
+
+// syllables reads "1000 Two |1500* (ooh)": the time, a star for a backing vocal, the text.
+func syllables(spec string) []lyricsPlusSyllable {
+	var parsed []lyricsPlusSyllable
+	for _, part := range strings.Split(spec, "|") {
+		stamp, text, _ := strings.Cut(part, " ")
+		stamp, background := strings.CutSuffix(stamp, "*")
+		syllable := lyricsPlusSyllable{Text: text, IsBackground: background}
+		if ms, err := strconv.ParseFloat(stamp, 64); err == nil {
+			syllable.Time = &ms
+		}
+		parsed = append(parsed, syllable)
+	}
+	return parsed
+}
+
+func TestWordStartTimesKeepToTheLead(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct{ name, text, syllables, want string }{
+		{"echo after the lead", "Hold on (hold on)", "1000 Hold |1500 on |2000* (hold |2500* on)", "1 1.5 2 2.5"},
+		{"backing under the lead", "Hold on (ooh yeah)", "1000 Hold |2000 on |1200* (ooh |2500* yeah)", "1 2 - 2.5"},
+		{"backing with the lead's last word", "Hold on (on)", "1000 Hold |2000 on |2000* (on)", "1 2 -"},
+		// From "SICKO MODE", where the lead comes in under the backing that opens the line.
+		{"lead over an opening backing line", "(up, now!) Aye, aye", "1000* (up, |2400* now!) |1700* A|1700 ye, |2800 aye", "1 - 1.7 2.8"},
+		{"only backing", "(ooh ooh)", "1000* (ooh |1500* ooh)", "1 1.5"},
+	} {
+		if got := showWords(wordStartTimes(tt.text, syllables(tt.syllables), 1, 200)); got != tt.want {
+			t.Errorf("%s: times = %s, want %s", tt.name, got, tt.want)
+		}
 	}
 }
 
 func TestWordStartTimesRejectsUnusableSyllables(t *testing.T) {
 	t.Parallel()
 
-	for name, syllables := range map[string][]lyricsPlusSyllable{
-		"none":              nil,
-		"one for the line":  {{Time: 1000, Text: "Two words"}},
-		"different text":    {{Time: 1000, Text: "Two "}, {Time: 1500, Text: "birds"}},
-		"text missing":      {{Time: 1000, Text: "Two "}},
-		"more than is sung": {{Time: 1000, Text: "Two "}, {Time: 1500, Text: "words "}, {Time: 1900, Text: "more"}},
+	for name, spec := range map[string]string{
+		"none":                "",
+		"one for the line":    "1000 Two words",
+		"different text":      "1000 Two |1500 birds",
+		"text missing":        "1000 Two ",
+		"more than is sung":   "1000 Two |1500 words |1900 more",
+		"no times":            "? Two |? words",
+		"one time missing":    "1000 Two |? words",
+		"before the line":     "-5 Two |1500 words",
+		"past the song's end": "1000 Two |999999 words",
+		"lead goes backwards": "1500 Two |1000 words",
 	} {
-		if got := wordStartTimes("Two words", syllables); got != nil {
-			t.Errorf("%s: times = %v, want none", name, got)
+		if got := wordStartTimes("Two words", syllables(spec), 1, 200); got != nil {
+			t.Errorf("%s: times = %s, want none", name, showWords(got))
 		}
 	}
 }
 
-func TestMatchesRequestedRecording(t *testing.T) {
+func TestConvertLyricsPlusChecksTimes(t *testing.T) {
+	t.Parallel()
+
+	song := func(lines string) []byte {
+		return []byte(`{"type":"Word","metadata":{"title":"Song","artist":"Artist","totalDuration":"3:20"},"lyrics":[` + lines + `]}`)
+	}
+	const good = `{"time":1000,"text":"Good","syllabus":[{"time":1000,"text":"Good"}]}`
+	for name, lines := range map[string]string{
+		"no line time":        good + `,{"text":"Bad","syllabus":[{"time":2000,"text":"Bad"}]}`,
+		"negative line time":  good + `,{"time":-1,"text":"Bad"}`,
+		"line past the end":   good + `,{"time":200001,"text":"Bad"}`,
+		"no usable word time": `{"time":5000,"text":"Two words","syllabus":[{"text":"Two "},{"text":"words"}]}`,
+		"no lines":            ``,
+	} {
+		if body, err := convertLyricsPlus(song(lines), songQuery("200")); !errors.Is(err, errLyricsNotFound) {
+			t.Errorf("%s: body = %s, err = %v, want not found", name, body, err)
+		}
+	}
+
+	// One line with bad word times is only line-timed; the rest keep theirs.
+	body, err := convertLyricsPlus(song(good+`,{"time":2000,"text":"Bad","syllabus":[{"time":-5,"text":"Bad"}]}`), songQuery("200"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `"wordLyrics":[{"time":1,"text":"Good","words":[1]},{"time":2,"text":"Bad"}]`; !strings.Contains(string(body), want) {
+		t.Errorf("body = %s, want %s", body, want)
+	}
+}
+
+func TestMatchRecordingLength(t *testing.T) {
 	t.Parallel()
 
 	for _, tt := range []struct {
-		name, title, artist, length, wanted string
-		want                                bool
+		name, length, wanted string
+		end                  float64
+		want                 bool
 	}{
-		{"same length", "Song", "Artist", "3:21.500", "200", true},
-		{"qualifier, same length", "Song (feat. Guest) [Remastered 2019]", "Artist", "3:20", "200", true},
-		{"other recording", "Song", "Artist", "5:00", "200", false},
-		{"DJ mix, no length asked", "Song (Mixed)", "Artist", "3:20", "", false},
-		{"no length asked", "Song", "Artist", "3:20", "", true},
-		{"no length given, lyrics fit", "Song", "Artist", "", "200", true},
-		{"no length given, lyrics run past the end", "Song", "Artist", "", "3", false},
-		{"no length given, qualifier", "Song (Live)", "Artist", "", "200", false},
-		{"other song", "Another", "Artist", "3:20", "200", false},
-		{"other artist", "Song", "Somebody", "3:20", "200", false},
-		{"unnamed source", "", "", "", "200", false},
+		{"same length", "3:21.500", "200", 201.5, true},
+		{"other recording", "5:00", "200", 0, false},
+		{"no length asked", "3:20", "", 200, true},
+		{"no length given", "", "200", 200, true},
+		{"no length at all", "", "", 0, false},
+		{"unreadable lengths", "soon", "+Inf", 0, false},
 	} {
 		var source lyricsPlusResponse
-		if err := json.Unmarshal([]byte(lyricsPlusSong), &source); err != nil {
-			t.Fatal(err)
+		source.Metadata.Title, source.Metadata.Artist, source.Metadata.TotalDuration = "Song", "Artist", tt.length
+		if end, ok := matchRecording(source, songQuery(tt.wanted)); ok != tt.want || (ok && end != tt.end) {
+			t.Errorf("%s: match = %v, %v, want %v, %v", tt.name, end, ok, tt.end, tt.want)
 		}
-		source.Metadata.Title, source.Metadata.Artist, source.Metadata.TotalDuration = tt.title, tt.artist, tt.length
-		if got := matchesRequestedRecording(source, songQuery(tt.wanted)); got != tt.want {
-			t.Errorf("%s: match = %v, want %v", tt.name, got, tt.want)
+	}
+}
+
+func TestSameRecordingTitle(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		a, b string
+		want bool
+	}{
+		{"Song", "SONG!", true},
+		{"Song (feat. Guest) [Remastered 2019]", "Song", true},
+		{"Song - 2011 Remaster", "Song feat. Guest", true},
+		{"Song [Explicit]", "Song", true},
+		{"Song (Live)", "Song - Live", true},
+		{"Beyonc\u00e9", "Beyonce\u0301", true},
+		{"\u6b4c\uff08Live\uff09", "\u6b4c (Live)", true},
+		{"Song", "Another Song", false},
+		{"Song", "Song (Instrumental)", false},
+		{"Song (Live)", "Song", false},
+		{"Song (Mixed)", "Song", false},
+		{"Song - Remix", "Song", false},
+		{"Song (Taylor's Version)", "Song", false},
+		{"Song (feat. Guest) [Live]", "Song (feat. Guest)", false},
+		{"Song (Live / Remastered 2011)", "Song", false},
+		{"Song", "Song [V2]", false},
+		{"", "", false},
+		{"", "!!!", false},
+	} {
+		if got := sameRecordingTitle(tt.a, tt.b); got != tt.want {
+			t.Errorf("%q, %q: same = %v, want %v", tt.a, tt.b, got, tt.want)
+		}
+		if got := sameRecordingTitle(tt.b, tt.a); got != tt.want {
+			t.Errorf("%q, %q: same = %v, want %v", tt.b, tt.a, got, tt.want)
+		}
+	}
+}
+
+func TestSharesArtist(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		a, b string
+		want bool
+	}{
+		{"Kendrick Lamar", "kendrick lamar & SZA", true},
+		{"Metro Boomin, The Weeknd, 21 Savage", "Metro Boomin feat. The Weeknd", true},
+		{"Tyler, The Creator", "Tyler, The Creator", true},
+		{"Lil Nas X", "Lil Nas X with Billy Ray Cyrus", true},
+		{"Zedd x Kehlani", "Kehlani", true},
+		{"The Beatles", "Beatles", true},
+		{"AC/DC", "AC/DC", true},
+		{"Queen", "Queens of the Stone Age", false},
+		{"Queen", "Queen Latifah", false},
+		{"Artist", "Somebody", false},
+		{"", "Artist", false},
+		{"", "!!!", false},
+	} {
+		if got := sharesArtist(tt.a, tt.b); got != tt.want {
+			t.Errorf("%q, %q: shared = %v, want %v", tt.a, tt.b, got, tt.want)
+		}
+		if got := sharesArtist(tt.b, tt.a); got != tt.want {
+			t.Errorf("%q, %q: shared = %v, want %v", tt.b, tt.a, got, tt.want)
 		}
 	}
 }
