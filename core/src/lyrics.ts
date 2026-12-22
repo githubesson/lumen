@@ -5,11 +5,25 @@ export interface SyncedLine {
   time: number;
   text: string;
   section: boolean;
+  /**
+   * Start of each word, in seconds, or null for a backing vocal that never
+   * takes the highlight from the lead. Missing when only the line is timed.
+   */
+  wordTimes?: (number | null)[];
 }
 
 export interface PlainLine {
   text: string;
   section: boolean;
+}
+
+/** A line such as "[Chorus]", which names a part of the song. */
+function isSectionLabel(text: string): boolean {
+  return /^\[[^\]]+\]$/.test(text);
+}
+
+function lyricWords(text: string): string[] {
+  return text.trim().split(/\s+/).filter(Boolean);
 }
 
 export function parseSyncedLyrics(text?: string | null): SyncedLine[] {
@@ -30,7 +44,7 @@ export function parseSyncedLyrics(text?: string | null): SyncedLine[] {
         lines.push({
           time,
           text: lyricText,
-          section: /^\[[^\]]+\]$/.test(lyricText),
+          section: isSectionLabel(lyricText),
         });
       }
     }
@@ -44,7 +58,7 @@ export function parsePlainLyrics(text?: string | null): PlainLine[] {
     .split("\n")
     .map((line) => line.trim())
     .filter(Boolean)
-    .map((line) => ({ text: line, section: /^\[[^\]]+\]$/.test(line) }));
+    .map((line) => ({ text: line, section: isSectionLabel(line) }));
 }
 
 export function activeLineIndex(
@@ -63,14 +77,26 @@ export function activeLineIndex(
   return low - 1;
 }
 
+/**
+ * The word being sung in the active line: from its real word times when it has
+ * them, else a guess that spreads the words over the time to the next line.
+ */
 export function activeWordIndexForLine(
   line: SyncedLine,
   next: SyncedLine | undefined,
   currentTime: number,
   duration: number,
 ): number | null {
-  const words = line.text.trim().split(/\s+/).filter(Boolean);
+  const words = lyricWords(line.text);
   if (!words.length) return null;
+  if (line.wordTimes?.length === words.length) {
+    // Until the first word is due, it is the one to follow.
+    let active = Math.max(0, line.wordTimes.findIndex((time) => time !== null));
+    line.wordTimes.forEach((time, index) => {
+      if (time !== null && time <= currentTime) active = index;
+    });
+    return active;
+  }
   const estimatedTail = Math.min(
     8,
     Math.max(1.2, line.text.replace(/\s+/g, "").length * 0.085),
@@ -116,6 +142,27 @@ export function lyricsRequest(
   };
 }
 
+/**
+ * The lines of `wordLyrics`, if any has usable word times. The server passes
+ * some providers' replies on as they are, so a field of that name that isn't
+ * ours counts as missing.
+ */
+function wordTimedLines(value: unknown): SyncedLine[] {
+  if (!Array.isArray(value)) return [];
+  const lines: SyncedLine[] = [];
+  for (const line of value) {
+    if (typeof line?.time !== "number" || typeof line.text !== "string") return [];
+    const { time, text, words } = line;
+    const usable =
+      Array.isArray(words) &&
+      words.length === lyricWords(text).length &&
+      words.every((word) => word === null || typeof word === "number") &&
+      words.some((word) => word !== null);
+    lines.push({ time, text, section: isSectionLabel(text), ...(usable ? { wordTimes: words } : {}) });
+  }
+  return lines.some((line) => line.wordTimes) ? lines : [];
+}
+
 /** What a lyrics result has to show, with its parsed lines. */
 export type LyricsContent =
   | { kind: "synced"; lines: SyncedLine[] }
@@ -125,12 +172,15 @@ export type LyricsContent =
 
 /**
  * Classify a lyrics result. An instrumental flag wins over any text (it
- * usually arrives without any); synced lines are preferred over plain ones,
- * and text that parses to no lines counts as missing.
+ * usually arrives without any); word-timed lines are preferred over synced
+ * ones, and those over plain ones. Text that parses to no lines counts as
+ * missing.
  */
 export function lyricsContent(result: LyricsResult | null | undefined): LyricsContent {
   if (!result) return { kind: "none" };
   if (result.instrumental) return { kind: "instrumental" };
+  const timed = wordTimedLines(result.wordLyrics);
+  if (timed.length) return { kind: "synced", lines: timed };
   const synced = parseSyncedLyrics(result.syncedLyrics);
   if (synced.length) return { kind: "synced", lines: synced };
   const plain = parsePlainLyrics(result.plainLyrics);

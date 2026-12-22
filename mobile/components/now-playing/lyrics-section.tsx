@@ -29,7 +29,7 @@ import {
 } from "react-native";
 import { FlashList, type FlashListRef, type ListRenderItemInfo } from "@shopify/flash-list";
 import { useQuery } from "@tanstack/react-query";
-import { api, type TrackListItem } from "@music-library/core";
+import { ApiError, api, type LyricsResult, type TrackListItem } from "@music-library/core";
 import Animated, {
   Easing,
   FadeIn,
@@ -45,6 +45,8 @@ import { useTheme, withAlpha } from "../../theme/theme";
 
 interface LyricsTranslation extends LyricsTranslationState {
   trackId: TrackListItem["id"];
+  /** The lyrics it was made from. `lines` is keyed by their line numbers. */
+  source: string;
   lines: Record<number, string>;
 }
 
@@ -78,6 +80,34 @@ interface LyricsSectionProps {
     trackId: TrackListItem["id"],
     translation: LyricsTranslationState | null,
   ) => void;
+}
+
+/** How long lyrics without word timings are kept before asking for better ones. */
+const LINE_TIMED_STALE_MS = 24 * 60 * 60_000;
+
+/** How much a result has to show: word timings beat line timings, which beat plain text. */
+function lyricsDetail(result: LyricsResult): number {
+  const content = lyricsContent(result);
+  if (content.kind === "synced") return content.lines.some((line) => line.wordTimes) ? 3 : 2;
+  return content.kind === "plain" ? 1 : 0;
+}
+
+/**
+ * Ask for lyrics, keeping the saved ones unless the answer is as good. While a
+ * provider is down the server answers with lesser lyrics, or 404 for none, and
+ * neither should cost a downloaded track the lyrics it already has.
+ */
+async function fetchLyrics(
+  request: ReturnType<typeof lyricsRequest>,
+  saved: LyricsResult | undefined,
+): Promise<LyricsResult> {
+  try {
+    const found = await api.getLyrics(request);
+    return saved && lyricsDetail(found) < lyricsDetail(saved) ? saved : found;
+  } catch (error) {
+    if (saved && error instanceof ApiError && error.status === 404) return saved;
+    throw error;
+  }
 }
 
 const MAX_CACHED_TRANSLATIONS = 24;
@@ -173,8 +203,11 @@ export const LyricsSection = forwardRef<
       request.album_name,
       request.duration,
     ),
-    queryFn: () => api.getLyrics(request),
-    staleTime: Number.POSITIVE_INFINITY,
+    queryFn: ({ client, queryKey }) =>
+      fetchLyrics(request, client.getQueryData<LyricsResult>(queryKey)),
+    // Saved lyrics stay on screen while newer ones load, and offline.
+    staleTime: ({ state: { data } }) =>
+      data && lyricsDetail(data) === 3 ? Number.POSITIVE_INFINITY : LINE_TIMED_STALE_MS,
   });
 
   const content = useMemo(
@@ -190,10 +223,23 @@ export const LyricsSection = forwardRef<
       content.kind === "synced" || content.kind === "plain" ? content.lines : [],
     [content],
   );
-  const lyricsAvailable = lyricsQuery.isSuccess && displayedLines.length > 0;
+  const lyricsAvailable = displayedLines.length > 0;
+  const lyricsSource = useMemo(
+    () => displayedLines.map((line) => line.text).join("\n"),
+    [displayedLines],
+  );
+  // Newer lyrics can replace saved ones and break their lines differently, so
+  // a translation only fits the text it was made from.
   const activeTranslation =
-    translation?.trackId === track.id ? translation : null;
+    translation?.trackId === track.id && translation.source === lyricsSource
+      ? translation
+      : null;
   const translationBusy = translatingTrackId !== null;
+  // What is on screen by the time a translation comes back.
+  const shown = useRef({ trackId: track.id, source: lyricsSource });
+  useEffect(() => {
+    shown.current = { trackId: track.id, source: lyricsSource };
+  }, [lyricsSource, track.id]);
 
   useEffect(() => {
     onAvailabilityChange?.(track.id, lyricsAvailable);
@@ -236,7 +282,7 @@ export const LyricsSection = forwardRef<
         sourceLanguage,
         targetLanguage,
       );
-      if (cached) {
+      if (cached?.source === lyricsSource) {
         const restored = cached.visible ? cached : { ...cached, visible: true };
         cacheTranslation(restored);
         setTranslation(restored);
@@ -262,6 +308,15 @@ export const LyricsSection = forwardRef<
           sourceLangCode: sourceLanguage ?? undefined,
           targetLangCode: targetLanguage,
         });
+        if (
+          shown.current.trackId === requestedTrackId &&
+          shown.current.source !== lyricsSource
+        ) {
+          return {
+            success: false,
+            message: "The lyrics were updated. Translate them again.",
+          };
+        }
         const translatedTexts = result.translatedTexts;
         if (!Array.isArray(translatedTexts)) {
           throw new Error("Apple returned an unexpected translation response.");
@@ -280,6 +335,7 @@ export const LyricsSection = forwardRef<
 
         const completedTranslation: LyricsTranslation = {
           trackId: requestedTrackId,
+          source: lyricsSource,
           lines: translatedLines,
           sourceLanguage,
           targetLanguage,
@@ -302,7 +358,7 @@ export const LyricsSection = forwardRef<
         setTranslatingTrackId(null);
       }
     },
-    [displayedLines, lyricsAvailable, track.id, translationBusy],
+    [displayedLines, lyricsAvailable, lyricsSource, track.id, translationBusy],
   );
 
   const setTranslationVisible = useCallback(
@@ -328,7 +384,7 @@ export const LyricsSection = forwardRef<
     );
   }
 
-  if (lyricsQuery.isError) {
+  if (lyricsQuery.isLoadingError) {
     return (
       <View
         style={{

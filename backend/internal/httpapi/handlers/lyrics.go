@@ -39,14 +39,19 @@ var lrcTimestampPattern = regexp.MustCompile(`\[\d{1,3}:\d{2}(?:\.\d{1,3})?\]`)
 var featuredTitleSuffixPattern = regexp.MustCompile(`(?i)\s*[\[(]\s*(?:feat(?:uring)?\.?|ft\.?)\s+.*(?:[\])])?\s*$`)
 var trailingTitleQualifierPattern = regexp.MustCompile(`\s*[\[(][^\])]+[\])]\s*$`)
 
-// Lyrics races LRCLIB against Genius and returns the first usable result.
+// Lyrics looks a song up with LyricsPlus, LRCLIB and Genius at once and returns
+// the best result. LyricsPlus replies are converted in lyrics_words.go.
 // Genius is searched through its public web API, then its first matching song
 // page is scraped and normalized to the LRCLIB-shaped response used by clients.
 type Lyrics struct {
 	BaseURL        string
 	GeniusBaseURL  string
 	GeniusProxyURL string
-	Client         *http.Client
+	// LyricsPlusBaseURL overrides the word-timed lyrics service; "off" disables it.
+	LyricsPlusBaseURL string
+	Client            *http.Client
+
+	words wordLyricsCache
 }
 
 type lyricsResponse struct {
@@ -147,11 +152,10 @@ func (h *Lyrics) isSearch(q url.Values) bool {
 	return q.Has("q") && !q.Has("track_name") && !q.Has("duration")
 }
 
-// Handle starts both providers together, but gives LRCLIB priority because it
-// can provide synced lyrics. A completed Genius result is held until LRCLIB
-// either returns usable lyrics or definitively fails.
+// Handle answers with word-timed lyrics when LyricsPlus has them, else with
+// what LRCLIB or Genius has.
 func (h *Lyrics) Handle(w http.ResponseWriter, r *http.Request) {
-	result, ok := h.lookup(r.Context(), r.URL.Query())
+	result, ok := h.lookup(r.Context(), r.URL.Query(), true)
 	if !ok {
 		http.Error(w, "lyrics_not_found", http.StatusNotFound)
 		return
@@ -159,49 +163,55 @@ func (h *Lyrics) Handle(w http.ResponseWriter, r *http.Request) {
 	writeLyricsResponse(w, result)
 }
 
-func (h *Lyrics) lookup(ctx context.Context, q url.Values) (lyricsResponse, bool) {
+// lookup asks every provider at once and returns the best answer: word-timed
+// lyrics (when words is set), then LRCLIB, which can provide synced lyrics,
+// then Genius. A completed result is held until every better provider has
+// definitively failed.
+func (h *Lyrics) lookup(ctx context.Context, q url.Values, words bool) (lyricsResponse, bool) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	results := make(chan lyricsResponse, 2)
-	// Provider fetches run outside chi's Recoverer; a panic has to arrive as a
-	// result or the loop below waits for a value that never comes.
-	fetch := func(provider string, run func() lyricsResponse) {
+	type provider struct {
+		name  string
+		fetch func(context.Context, url.Values) lyricsResponse
+	}
+	providers := []provider{{"lrclib", h.fetchLRCLib}, {"genius", h.fetchGenius}}
+	if words && !h.isSearch(q) {
+		providers = append([]provider{{"lyricsplus", h.fetchLyricsPlus}}, providers...)
+	}
+
+	results := make(chan lyricsResponse, len(providers))
+	for _, p := range providers {
+		// Provider fetches run outside chi's Recoverer; a panic has to arrive as a
+		// result or the loop below waits for a value that never comes.
 		go func() {
 			defer func() {
-				if p := recover(); p != nil {
-					slog.Error("lyrics provider panicked", "provider", provider, "panic", p)
-					results <- lyricsResponse{provider: provider, err: fmt.Errorf("%s provider panicked", provider)}
+				if v := recover(); v != nil {
+					slog.Error("lyrics provider panicked", "provider", p.name, "panic", v)
+					results <- lyricsResponse{provider: p.name, err: fmt.Errorf("%s provider panicked", p.name)}
 				}
 			}()
-			results <- run()
+			results <- p.fetch(ctx, q)
 		}()
 	}
-	fetch("lrclib", func() lyricsResponse { return h.fetchLRCLib(ctx, q) })
-	fetch("genius", func() lyricsResponse { return h.fetchGenius(ctx, q) })
 
 	var failures []error
-	var geniusFallback *lyricsResponse
-	lrclibDone := false
-	for range 2 {
+	done := make(map[string]lyricsResponse, len(providers))
+	for range providers {
 		result := <-results
-		if result.err != nil {
-			if !errors.Is(result.err, context.Canceled) {
-				failures = append(failures, fmt.Errorf("%s: %w", result.provider, result.err))
-			}
-			if result.provider == "lrclib" {
-				lrclibDone = true
-				if geniusFallback != nil {
-					return *geniusFallback, true
-				}
-			}
-			continue
+		done[result.provider] = result
+		if result.err != nil && !errors.Is(result.err, context.Canceled) {
+			failures = append(failures, fmt.Errorf("%s: %w", result.provider, result.err))
 		}
-
-		if result.provider == "lrclib" || lrclibDone {
-			return result, true
+		for _, p := range providers {
+			best, finished := done[p.name]
+			if !finished {
+				break
+			}
+			if best.err == nil {
+				return best, true
+			}
 		}
-		geniusFallback = &result
 	}
 
 	if len(failures) > 0 {
@@ -548,7 +558,12 @@ func comparableLyricsTitle(value string) string {
 }
 
 func comparableLyricsMetadata(value string) string {
-	value = cleanLyricsSearchTerm(value)
+	return comparableText(cleanLyricsSearchTerm(value))
+}
+
+// comparableText reduces a value to its lowercase letters and digits, without
+// accents, so that spellings and punctuation don't matter.
+func comparableText(value string) string {
 	var comparable strings.Builder
 	space := false
 	for _, r := range norm.NFKD.String(strings.ToLower(value)) {

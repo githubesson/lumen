@@ -284,7 +284,7 @@ func TestLyricsSkipsWrongGeniusSongAndUsesNormalizedQuery(t *testing.T) {
 	}))
 	defer server.Close()
 
-	handler := &Lyrics{BaseURL: server.URL, GeniusBaseURL: server.URL, Client: server.Client()}
+	handler := &Lyrics{BaseURL: server.URL, GeniusBaseURL: server.URL, LyricsPlusBaseURL: server.URL, Client: server.Client()}
 	recorder := httptest.NewRecorder()
 	request := httptest.NewRequest(http.MethodGet, "/api/lyrics?track_name=Right+Song+%28v1%29+%F0%9F%9A%80&artist_name=Artist", nil)
 	handler.Handle(recorder, request)
@@ -323,7 +323,7 @@ func TestLyricsWaitsForLRCLibBeforeUsingGenius(t *testing.T) {
 	}))
 	defer server.Close()
 
-	handler := &Lyrics{BaseURL: server.URL, GeniusBaseURL: server.URL, Client: server.Client()}
+	handler := &Lyrics{BaseURL: server.URL, GeniusBaseURL: server.URL, LyricsPlusBaseURL: server.URL, Client: server.Client()}
 	recorder := httptest.NewRecorder()
 	request := httptest.NewRequest(http.MethodGet, "/api/lyrics?track_name=Fast&artist_name=Artist", nil)
 	handler.Handle(recorder, request)
@@ -357,7 +357,7 @@ func TestLyricsWaitsForOtherProviderAfterFastMiss(t *testing.T) {
 	}))
 	defer server.Close()
 
-	handler := &Lyrics{BaseURL: server.URL, GeniusBaseURL: server.URL, Client: server.Client()}
+	handler := &Lyrics{BaseURL: server.URL, GeniusBaseURL: server.URL, LyricsPlusBaseURL: server.URL, Client: server.Client()}
 	recorder := httptest.NewRecorder()
 	request := httptest.NewRequest(http.MethodGet, "/api/lyrics?track_name=Fallback&artist_name=Artist", nil)
 	handler.Handle(recorder, request)
@@ -387,7 +387,7 @@ func TestLyricsGeniusSearchReturnsArray(t *testing.T) {
 	}))
 	defer server.Close()
 
-	handler := &Lyrics{BaseURL: server.URL, GeniusBaseURL: server.URL, Client: server.Client()}
+	handler := &Lyrics{BaseURL: server.URL, GeniusBaseURL: server.URL, LyricsPlusBaseURL: server.URL, Client: server.Client()}
 	recorder := httptest.NewRecorder()
 	request := httptest.NewRequest(http.MethodGet, "/api/lyrics?q=Song+Artist", nil)
 	handler.Handle(recorder, request)
@@ -413,7 +413,7 @@ func TestLyricsReturnsNotFoundWhenBothProvidersMiss(t *testing.T) {
 	}))
 	defer server.Close()
 
-	handler := &Lyrics{BaseURL: server.URL, GeniusBaseURL: server.URL, Client: server.Client()}
+	handler := &Lyrics{BaseURL: server.URL, GeniusBaseURL: server.URL, LyricsPlusBaseURL: server.URL, Client: server.Client()}
 	recorder := httptest.NewRecorder()
 	request := httptest.NewRequest(http.MethodGet, "/api/lyrics?track_name=Missing", nil)
 	handler.Handle(recorder, request)
