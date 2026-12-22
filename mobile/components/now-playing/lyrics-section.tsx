@@ -87,8 +87,9 @@ const LINE_TIMED_STALE_MS = 24 * 60 * 60_000;
 
 /** How much a result has to show: word timings beat line timings, which beat plain text. */
 function lyricsDetail(result: LyricsResult): number {
-  if (result.wordLyrics?.length) return 3;
-  return { synced: 2, plain: 1, instrumental: 0, none: 0 }[lyricsContent(result).kind];
+  const content = lyricsContent(result);
+  if (content.kind === "synced") return content.lines.some((line) => line.wordTimes) ? 3 : 2;
+  return content.kind === "plain" ? 1 : 0;
 }
 
 /**
@@ -205,8 +206,8 @@ export const LyricsSection = forwardRef<
     queryFn: ({ client, queryKey }) =>
       fetchLyrics(request, client.getQueryData<LyricsResult>(queryKey)),
     // Saved lyrics stay on screen while newer ones load, and offline.
-    staleTime: (query) =>
-      query.state.data?.wordLyrics?.length ? Number.POSITIVE_INFINITY : LINE_TIMED_STALE_MS,
+    staleTime: ({ state: { data } }) =>
+      data && lyricsDetail(data) === 3 ? Number.POSITIVE_INFINITY : LINE_TIMED_STALE_MS,
   });
 
   const content = useMemo(

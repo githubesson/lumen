@@ -68,6 +68,8 @@ describe("lyrics", () => {
     const backed = { ...line, wordTimes: [10, null, 10.6] };
     expect([10, 10.5, 10.6].map((at) => activeWordIndexForLine(backed, next, at, 60))).toEqual([0, 0, 2]);
     expect(activeWordIndexForLine({ ...line, wordTimes: [10, 10.3, null] }, next, 25, 60)).toBe(1);
+    const opening = { ...line, wordTimes: [null, 10.3, 10.6] };
+    expect([10, 10.3, 10.6].map((at) => activeWordIndexForLine(opening, next, at, 60))).toEqual([1, 1, 2]);
     // Times that don't fit the words are no better than none.
     const { wordTimes: _, ...untimed } = line;
     expect(activeWordIndexForLine({ ...line, wordTimes: [10, 10.3] }, next, 11, 60)).toBe(
@@ -131,6 +133,18 @@ describe("lyricsContent", () => {
       ],
     });
     expect(lyricsContent(result({ syncedLyrics: "[00:01]Hi", wordLyrics: [] })).kind).toBe("synced");
+  });
+
+  it("ignores a wordLyrics field that isn't ours", () => {
+    const lines = [{ time: 1, text: "Hi", section: false }];
+    for (const wordLyrics of ["unavailable", {}, [null], [{ time: "1", text: "Hi" }], [{ time: 1 }]]) {
+      expect(
+        lyricsContent(result({ syncedLyrics: "[00:01]Hi", wordLyrics: wordLyrics as never })),
+      ).toEqual({ kind: "synced", lines });
+    }
+    // Bad word times only cost the line its word highlight.
+    const wordLyrics = [{ time: 1, text: "Hi", words: ["1"] }] as never;
+    expect(lyricsContent(result({ wordLyrics }))).toEqual({ kind: "synced", lines });
   });
 
   it("treats a missing result or blank text as no lyrics", () => {

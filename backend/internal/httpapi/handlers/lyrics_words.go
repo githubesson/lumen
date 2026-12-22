@@ -262,62 +262,89 @@ func convertLyricsPlus(raw []byte, query url.Values) ([]byte, error) {
 // neither song nor artist (and list the credits as lyrics), so nothing is taken
 // on trust. A reply is only used when a length is known on at least one side.
 func matchRecording(source lyricsPlusResponse, query url.Values) (float64, bool) {
-	if !sameRecordingTitle(source.Metadata.Title, query.Get("track_name")) ||
-		!sharesArtist(source.Metadata.Artist, query.Get("artist_name")) {
-		return 0, false
-	}
 	wanted, wantedKnown := parseClock(query.Get("duration"))
 	actual, actualKnown := parseClock(source.Metadata.TotalDuration)
+	length := actual
 	if !actualKnown {
-		return wanted, wantedKnown
+		length = wanted
 	}
-	return actual, !wantedKnown || math.Abs(actual-wanted) <= lyricsPlusDurationTolerance
+	bothKnown := wantedKnown && actualKnown
+	if (!wantedKnown && !actualKnown) || (bothKnown && math.Abs(actual-wanted) > lyricsPlusDurationTolerance) {
+		return 0, false
+	}
+	return length, sameRecordingTitle(source.Metadata.Title, query.Get("track_name")) &&
+		sameArtist(source.Metadata.Artist, query.Get("artist_name"), bothKnown)
 }
 
 var (
-	titleQualifierPattern = regexp.MustCompile(`[\[(][^\[\]()]*[\])]|\s-\s[^\[\]()]*$`)
-	// Qualifiers that name the same recording. Any other, such as "Live",
-	// "Instrumental" or "Remix", has to be on both titles.
-	sameRecordingPattern = regexp.MustCompile(`(?i)^[\s\[(-]*(?:` +
-		`(?:feat(?:uring)?|ft|prod)\b.*|explicit|album version|bonus track|` +
-		`(?:(?:\d{4}|digital(?:ly)?)\s+)*remaster(?:ed)?(?:\s+(?:\d{4}|version|edition))*` +
-		`)[\s\])]*$`)
-	bareFeaturePattern     = regexp.MustCompile(`(?i)\s(?:feat|ft)\.?\s[^\[(]*`)
-	artistSeparatorPattern = regexp.MustCompile(`(?i)[,&+/;]|\b(?:feat|ft)\b\.?|\s(?:and|with|featuring|(?-i:x))\s`)
+	titlePartPattern = regexp.MustCompile(`[\[\]()]|\s[-\x{2013}\x{2014}]\s`)
+	// Parts of a title that don't tell recordings apart. Any other, such as
+	// "Live", "Instrumental" or "Remix", has to be in both titles.
+	sameRecordingPattern = regexp.MustCompile(`(?i)^\s*(?:explicit|album version|bonus track|` +
+		`(?:(?:\d{4}|digital(?:ly)?)\s+)*remaster(?:ed)?(?:\s+(?:\d{4}|version|edition))*)\s*$`)
+	titleCreditPattern = regexp.MustCompile(`(?i)^\s*(?:feat|ft|featuring|prod)\b.*$|\s(?:feat\.?|ft\.|featuring)\s.*$`)
+	// A credit that runs on into one of these isn't only a credit.
+	recordingWordPattern = regexp.MustCompile(`(?i)\b(?:live|instrumental|karaoke|acoustic|demo|cover|(?:re)?mix(?:ed)?|edit|version|slowed|sped)\b`)
+
+	guestPattern           = regexp.MustCompile(`(?i)\s(?:feat|ft|featuring)\b\.?`)
+	artistSeparatorPattern = regexp.MustCompile(`(?i)[,&+;]|\s(?:/|and|with|(?-i:x))\s`)
 )
 
 // sameRecordingTitle reports whether two titles name one recording. It is
 // stricter than the Genius matching, where any version of a song will do.
 func sameRecordingTitle(a, b string) bool {
 	comparable := func(title string) string {
-		title = titleQualifierPattern.ReplaceAllStringFunc(norm.NFKC.String(title), func(qualifier string) string {
-			if sameRecordingPattern.MatchString(qualifier) {
-				return " "
+		var kept []string
+		for _, part := range titlePartPattern.Split(norm.NFKC.String(title), -1) {
+			part = titleCreditPattern.ReplaceAllStringFunc(part, func(credit string) string {
+				if recordingWordPattern.MatchString(credit) {
+					return credit
+				}
+				return ""
+			})
+			if !sameRecordingPattern.MatchString(part) {
+				kept = append(kept, part)
 			}
-			return qualifier
-		})
-		return comparableText(bareFeaturePattern.ReplaceAllString(title, " "))
+		}
+		return comparableText(strings.Join(kept, " "))
 	}
 	title := comparable(a)
 	return title != "" && title == comparable(b)
 }
 
-// sharesArtist reports whether two artist credits have a name in common, since
-// sources differ on which guests they credit.
-func sharesArtist(a, b string) bool {
-	names := func(credit string) []string {
+// sameArtist reports whether two artist credits agree. Sources differ on which
+// artists they credit, so one may leave out names that the other lists. When
+// those aren't marked as guests, "Kendrick Lamar & SZA" can't be told from
+// "Simon & Garfunkel", so that needs partial, for a match backed by the length.
+func sameArtist(a, b string, partial bool) bool {
+	parse := func(credit string) (lead string, names []string) {
 		credit = norm.NFKC.String(credit)
-		var names []string
-		for _, name := range append(artistSeparatorPattern.Split(credit, -1), credit) {
-			if name = strings.TrimPrefix(comparableText(name), "the "); name != "" {
-				names = append(names, name)
+		comparable := func(name string) string { return strings.TrimPrefix(comparableText(name), "the ") }
+		for i, section := range guestPattern.Split(credit, -1) {
+			if i == 0 {
+				lead = comparable(section)
+			}
+			for _, name := range artistSeparatorPattern.Split(section, -1) {
+				if name = comparable(name); name != "" {
+					names = append(names, name)
+				}
 			}
 		}
-		return names
+		return lead, names
 	}
-	wanted := names(b)
-	return slices.ContainsFunc(names(a), func(name string) bool { return slices.Contains(wanted, name) })
+	leadA, namesA := parse(a)
+	leadB, namesB := parse(b)
+	if leadA == "" || leadB == "" {
+		return false
+	}
+	within := func(names, others []string) bool {
+		return !slices.ContainsFunc(names, func(name string) bool { return !slices.Contains(others, name) })
+	}
+	return leadA == leadB || (partial && (within(namesA, namesB) || within(namesB, namesA)))
 }
+
+// maxSongLength is far past any song, and keeps every time in range.
+const maxSongLength = 24 * 60 * 60
 
 // parseClock reads "3:49.760" or "1:02:03" as seconds.
 func parseClock(value string) (float64, bool) {
@@ -327,12 +354,12 @@ func parseClock(value string) (float64, bool) {
 	total := 0.0
 	for _, part := range strings.Split(value, ":") {
 		n, err := strconv.ParseFloat(part, 64)
-		if err != nil || n < 0 || math.IsInf(n, 0) || math.IsNaN(n) {
+		if err != nil || !(n >= 0) {
 			return 0, false
 		}
 		total = total*60 + n
 	}
-	return total, total > 0
+	return total, total > 0 && total <= maxSongLength
 }
 
 // wordStartTimes gives the start, in seconds, of each space-separated word of

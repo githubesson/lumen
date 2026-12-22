@@ -167,6 +167,8 @@ func TestMatchRecordingLength(t *testing.T) {
 		{"no length given", "", "200", 200, true},
 		{"no length at all", "", "", 0, false},
 		{"unreadable lengths", "soon", "+Inf", 0, false},
+		{"unreadable numbers", "NaN", "-200", 0, false},
+		{"endless length", "1e25", "", 0, false},
 	} {
 		var source lyricsPlusResponse
 		source.Metadata.Title, source.Metadata.Artist, source.Metadata.TotalDuration = "Song", "Artist", tt.length
@@ -186,6 +188,9 @@ func TestSameRecordingTitle(t *testing.T) {
 		{"Song", "SONG!", true},
 		{"Song (feat. Guest) [Remastered 2019]", "Song", true},
 		{"Song - 2011 Remaster", "Song feat. Guest", true},
+		{"Song featuring Guest", "Song", true},
+		{"Song (prod. Producer)", "Song ft. Guest", true},
+		{"Song (feat. Jay-Z)", "Song", true},
 		{"Song [Explicit]", "Song", true},
 		{"Song (Live)", "Song - Live", true},
 		{"Beyonc\u00e9", "Beyonce\u0301", true},
@@ -197,6 +202,13 @@ func TestSameRecordingTitle(t *testing.T) {
 		{"Song - Remix", "Song", false},
 		{"Song (Taylor's Version)", "Song", false},
 		{"Song (feat. Guest) [Live]", "Song (feat. Guest)", false},
+		{"Song feat. Guest - Instrumental", "Song", false},
+		{"Song ft. Guest - Live", "Song", false},
+		{"Song - feat. Guest - Radio Edit", "Song", false},
+		{"Song (feat. Guest - Remix)", "Song", false},
+		{"Song (feat. Guest [Live])", "Song", false},
+		{"Song feat. Guest Live", "Song", false},
+		{"Song (feat. Guest, Acoustic)", "Song", false},
 		{"Song (Live / Remastered 2011)", "Song", false},
 		{"Song", "Song [V2]", false},
 		{"", "", false},
@@ -211,31 +223,38 @@ func TestSameRecordingTitle(t *testing.T) {
 	}
 }
 
-func TestSharesArtist(t *testing.T) {
+func TestSameArtist(t *testing.T) {
 	t.Parallel()
 
-	for _, tt := range []struct {
-		a, b string
-		want bool
-	}{
-		{"Kendrick Lamar", "kendrick lamar & SZA", true},
-		{"Metro Boomin, The Weeknd, 21 Savage", "Metro Boomin feat. The Weeknd", true},
-		{"Tyler, The Creator", "Tyler, The Creator", true},
-		{"Lil Nas X", "Lil Nas X with Billy Ray Cyrus", true},
-		{"Zedd x Kehlani", "Kehlani", true},
-		{"The Beatles", "Beatles", true},
-		{"AC/DC", "AC/DC", true},
-		{"Queen", "Queens of the Stone Age", false},
-		{"Queen", "Queen Latifah", false},
-		{"Artist", "Somebody", false},
-		{"", "Artist", false},
-		{"", "!!!", false},
+	const always, withLength, never = "always", "with a matching length", "never"
+	for _, tt := range []struct{ a, b, want string }{
+		{"Artist", "ARTIST", always},
+		{"Kendrick Lamar", "Kendrick Lamar feat. SZA", always},
+		{"Lil Nas X", "Lil Nas X ft Billy Ray Cyrus", always},
+		{"Tyler, The Creator", "Tyler, The Creator", always},
+		{"The Beatles", "Beatles", always},
+		{"Kendrick Lamar", "kendrick lamar & SZA", withLength},
+		{"Metro Boomin, The Weeknd & 21 Savage", "The Weeknd, Metro Boomin", withLength},
+		{"Zedd x Kehlani", "Kehlani", withLength},
+		{"Simon & Garfunkel", "Simon", withLength},
+		{"Drake & Future", "Drake & Rihanna", never},
+		{"AC/DC", "DC", never},
+		{"Queen", "Queens of the Stone Age", never},
+		{"Queen", "Queen Latifah", never},
+		{"Artist", "Somebody", never},
+		{"", "Artist", never},
+		{"", "!!!", never},
 	} {
-		if got := sharesArtist(tt.a, tt.b); got != tt.want {
-			t.Errorf("%q, %q: shared = %v, want %v", tt.a, tt.b, got, tt.want)
-		}
-		if got := sharesArtist(tt.b, tt.a); got != tt.want {
-			t.Errorf("%q, %q: shared = %v, want %v", tt.b, tt.a, got, tt.want)
+		for _, pair := range [][2]string{{tt.a, tt.b}, {tt.b, tt.a}} {
+			got := never
+			if sameArtist(pair[0], pair[1], false) {
+				got = always
+			} else if sameArtist(pair[0], pair[1], true) {
+				got = withLength
+			}
+			if got != tt.want {
+				t.Errorf("%q, %q: same %s, want %s", pair[0], pair[1], got, tt.want)
+			}
 		}
 	}
 }

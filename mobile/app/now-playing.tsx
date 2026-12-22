@@ -367,12 +367,9 @@ export default function NowPlayingScreen() {
       targetLanguage,
     });
     if (result.success) {
-      setCompletedTranslation({
-        trackId,
-        sourceLanguage,
-        targetLanguage,
-        visible: true,
-      });
+      // The section reports the translation itself once it shows it. If it was
+      // closed in the meantime there is nothing to show yet, and asking again
+      // brings the finished translation up.
       setTranslationSelectorOpen(false);
     } else {
       setTranslationError(result.message);

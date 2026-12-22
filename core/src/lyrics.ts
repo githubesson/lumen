@@ -86,7 +86,8 @@ export function activeWordIndexForLine(
   const words = line.text.trim().split(/\s+/).filter(Boolean);
   if (!words.length) return null;
   if (line.wordTimes?.length === words.length) {
-    let active = 0;
+    // Until the first word is due, it is the one to follow.
+    let active = Math.max(0, line.wordTimes.findIndex((time) => time !== null));
     line.wordTimes.forEach((time, index) => {
       if (time !== null && time <= currentTime) active = index;
     });
@@ -137,6 +138,23 @@ export function lyricsRequest(
   };
 }
 
+/**
+ * The lines of `wordLyrics`. The server passes some providers' replies on as
+ * they are, so a field of that name that isn't ours counts as missing.
+ */
+function wordTimedLines(value: unknown): SyncedLine[] {
+  if (!Array.isArray(value)) return [];
+  const lines: SyncedLine[] = [];
+  for (const line of value) {
+    if (typeof line?.time !== "number" || typeof line.text !== "string") return [];
+    const { time, text, words } = line;
+    const usable =
+      Array.isArray(words) && words.every((word) => word === null || typeof word === "number");
+    lines.push({ time, text, section: isSectionLabel(text), ...(usable ? { wordTimes: words } : {}) });
+  }
+  return lines;
+}
+
 /** What a lyrics result has to show, with its parsed lines. */
 export type LyricsContent =
   | { kind: "synced"; lines: SyncedLine[] }
@@ -153,17 +171,8 @@ export type LyricsContent =
 export function lyricsContent(result: LyricsResult | null | undefined): LyricsContent {
   if (!result) return { kind: "none" };
   if (result.instrumental) return { kind: "instrumental" };
-  if (result.wordLyrics?.length) {
-    return {
-      kind: "synced",
-      lines: result.wordLyrics.map(({ time, text, words }) => ({
-        time,
-        text,
-        section: isSectionLabel(text),
-        ...(words ? { wordTimes: words } : {}),
-      })),
-    };
-  }
+  const timed = wordTimedLines(result.wordLyrics);
+  if (timed.length) return { kind: "synced", lines: timed };
   const synced = parseSyncedLyrics(result.syncedLyrics);
   if (synced.length) return { kind: "synced", lines: synced };
   const plain = parsePlainLyrics(result.plainLyrics);
