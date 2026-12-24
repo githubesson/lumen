@@ -10,8 +10,8 @@ import {
 } from "@kesha-antonov/react-native-background-downloader";
 import CookieManager from "@preeternal/react-native-cookie-manager";
 import {
-  downloadStreamUrl,
   getBaseUrl,
+  offlineStreamUrl,
   trackCoverUrl,
   isApiOrigin,
   type TrackListItem,
@@ -576,7 +576,7 @@ export class DownloadStore {
       // can render the track, and reads cover fields from it.
       track,
     };
-    const url = downloadStreamUrl(track.id);
+    const url = offlineStreamUrl(track.id);
     const taskId = `${this.accountKey}:${track.id}`;
     const task = createDownloadTask({
       // The track id makes the task re-attachable after a restart.

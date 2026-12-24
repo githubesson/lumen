@@ -49,6 +49,7 @@ export function isRejectedStreamContentType(contentType?: string) {
   return (
     !!type &&
     (type.startsWith("text/") ||
+      type.includes("mpegurl") || // an HLS playlist, not the song
       type === "application/json" ||
       type === "application/problem+json" ||
       type === "application/xml")

@@ -10,10 +10,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/githubesson/lumen/internal/downloadfile"
 	"github.com/githubesson/lumen/internal/mediaembed"
+	"github.com/githubesson/lumen/internal/tidal"
 )
 
 // spoolFile writes data where streamTIDALDownload would have spooled the
@@ -57,6 +59,27 @@ func TestServeTaggedTIDAL(t *testing.T) {
 		}
 		if rec.Header().Get("Accept-Ranges") != "bytes" || rec.Header().Get("Cache-Control") != "private, max-age=0" {
 			t.Fatalf("headers = %v", rec.Header())
+		}
+	})
+
+	// A phone's download has no metadata, only the plain container. It is
+	// built anew each time, so it can resume only because it comes out the same.
+	t.Run("resumes", func(t *testing.T) {
+		serve := func(header http.Header) *httptest.ResponseRecorder {
+			rec, req := httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil)
+			req.Header = header
+			h.serveTaggedTIDAL(rec, req, "1", spoolFile(t, audio), "audio/flac", mediaembed.Metadata{}, nil)
+			return rec
+		}
+		whole := serve(http.Header{})
+		etag := whole.Header().Get("ETag")
+		rest := serve(http.Header{"Range": {"bytes=100-"}, "If-Range": {etag}})
+		if etag == "" || rest.Code != http.StatusPartialContent || !bytes.Equal(rest.Body.Bytes(), whole.Body.Bytes()[100:]) {
+			t.Fatalf("status=%d etag=%q", rest.Code, etag)
+		}
+		changed := serve(http.Header{"Range": {"bytes=100-"}, "If-Range": {`"another file"`}})
+		if changed.Code != http.StatusOK || !bytes.Equal(changed.Body.Bytes(), whole.Body.Bytes()) {
+			t.Fatalf("status=%d, want the whole file", changed.Code)
 		}
 	})
 
@@ -108,5 +131,32 @@ func TestTIDALDownloadPastTheSizeLimitIsRefused(t *testing.T) {
 	h.spoolTaggedTIDAL(rec, httptest.NewRequest(http.MethodGet, "/", nil), "1", resp, mediaembed.Metadata{Title: "T"}, nil)
 	if rec.Code != http.StatusBadGateway || rec.Body.String() != "track too large\n" {
 		t.Fatalf("status=%d body=%q", rec.Code, rec.Body.String())
+	}
+}
+
+// A raw TIDAL download asks TIDAL for nothing but the audio: the metadata and
+// cover it leaves out are a lookup each.
+func TestRawTIDALDownloadLooksUpNoTags(t *testing.T) {
+	if !mediaembed.Available() {
+		t.Skip("ffmpeg not available")
+	}
+	var lookups, streams atomic.Int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/info") {
+			lookups.Add(1)
+		} else {
+			streams.Add(1)
+		}
+		http.Error(w, `{"detail":"no"}`, http.StatusForbidden)
+	}))
+	t.Cleanup(proxy.Close)
+	for query, want := range map[string]int32{"raw": 0, "1": 1} {
+		lookups.Store(0)
+		streams.Store(0)
+		h := &Tracks{TIDAL: tidal.NewClient(tidal.Config{HifiAPIURL: proxy.URL})}
+		serveAuthenticated(t, "/api/tracks/{id}/stream", h.Stream, "/api/tracks/tidal:123/stream?download="+query)
+		if lookups.Load() != want || streams.Load() == 0 {
+			t.Errorf("download=%s: %d metadata lookups (want %d), %d for the audio", query, lookups.Load(), want, streams.Load())
+		}
 	}
 }

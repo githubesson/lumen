@@ -58,8 +58,7 @@ func (h *MCP) getFile(ctx context.Context, c *mcpCaller, in mcpFile) (any, error
 	if err != nil || !info.Mode().IsRegular() {
 		return nil, errors.New("audio file unavailable")
 	}
-	// A linked song can switch playback files between chunk requests.
-	version := fmt.Sprintf("%x", sha256.Sum256(fmt.Appendf(nil, "%s:%d:%d", t.FilePath, info.Size(), info.ModTime().UnixNano())))
+	version := audioFileVersion(t.FilePath, info)
 	if in.Version != "" && in.Version != version {
 		return nil, errors.New("audio file changed, restart from offset zero")
 	}

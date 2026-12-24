@@ -2,8 +2,12 @@ package handlers
 
 import (
 	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -75,9 +79,44 @@ func (h *Tracks) serveTaggedLocal(w http.ResponseWriter, r *http.Request, trackI
 	return true
 }
 
+// audioFileVersion names the file a track plays from as it is now, by path
+// too: a linked song can switch playback files between requests.
+func audioFileVersion(path string, info os.FileInfo) string {
+	return fmt.Sprintf("%x", sha256.Sum256(fmt.Appendf(nil, "%s:%d:%d", path, info.Size(), info.ModTime().UnixNano())))
+}
+
+// unchangedFile fails reads once the file is no longer as info has it. Tag
+// editors rewrite files in place, and a client saving one meanwhile would
+// keep a mix of both versions. Cut off, it asks again and starts over.
+//
+// The file isn't embedded: net would find it and use sendfile, past Read.
+type unchangedFile struct {
+	f    *os.File
+	info os.FileInfo
+}
+
+func (f *unchangedFile) Seek(offset int64, whence int) (int64, error) {
+	return f.f.Seek(offset, whence)
+}
+
+func (f *unchangedFile) Read(p []byte) (int, error) {
+	n, err := f.f.Read(p)
+	now, statErr := f.f.Stat()
+	if statErr != nil || now.Size() != f.info.Size() || !now.ModTime().Equal(f.info.ModTime()) {
+		return 0, errors.New("audio file changed while it was served")
+	}
+	return n, err
+}
+
 // serveDownloadFile serves a download's file with Range support. It has no
 // modification time: its tags follow the library or TIDAL, not the file's.
+// It is built anew for every request, so its ETag is a hash of its bytes: an
+// interrupted download resumes only when the rebuilt file is the same.
 func serveDownloadFile(w http.ResponseWriter, r *http.Request, f io.ReadSeeker, contentType, name string) {
+	sum := sha256.New()
+	if _, err := io.Copy(sum, f); err == nil {
+		w.Header().Set("ETag", fmt.Sprintf(`"%x"`, sum.Sum(nil)))
+	}
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Accept-Ranges", "bytes")
 	w.Header().Set("Cache-Control", "private, max-age=0")

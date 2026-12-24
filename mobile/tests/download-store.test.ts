@@ -192,7 +192,7 @@ vi.mock("@music-library/core", () => ({
   playlistEntryToTrack: (entry: { track_id: string; title: string; duration_ms: number }) => ({
     ...entry, id: entry.track_id,
   }),
-  downloadStreamUrl: (id: string) => `https://api.test/stream/${id}`,
+  offlineStreamUrl: (id: string) => `https://api.test/stream/${id}?download=raw`,
   getBaseUrl: () => h.baseUrl,
   trackCoverUrl: () => "https://api.test/cover",
   isApiOrigin: (u: string) => u.startsWith("https://api.test"),
@@ -408,6 +408,23 @@ describe("downloadStore", () => {
     expect(store.isDownloaded("a")).toBe(false);
     expect(store.isActive("a")).toBe(false);
     expect(h.files.has(partUri("a"))).toBe(false);
+  });
+
+  it("rejects an HLS playlist, whatever type it comes with", async () => {
+    const playlist = new TextEncoder().encode("#EXTM3U\n#EXT-X-VERSION:7\n");
+    const store = await freshStore();
+    for (const type of ["application/vnd.apple.mpegurl", "audio/mpegurl", "application/octet-stream"]) {
+      await store.downloadTrack(t("a"), "track");
+      await finishTask(store, "a", playlist, type);
+      expect(store.isDownloaded("a"), type).toBe(false);
+    }
+  });
+
+  // Saving to Files keeps its tagged copy; see track-actions-menu.
+  it("downloads the file as stored, without a tagged copy", async () => {
+    const store = await freshStore();
+    await store.downloadTrack(t("a"), "track");
+    expect(vi.mocked(createDownloadTask).mock.lastCall?.[0].url).toBe("https://api.test/stream/a?download=raw");
   });
 
   it("noteTracks backfills missing offline snapshots", async () => {

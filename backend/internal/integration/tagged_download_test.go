@@ -31,7 +31,7 @@ import (
 )
 
 // A downloaded local track carries the library's metadata and album cover,
-// while playback and HEAD probes get the file as stored.
+// while playback, raw downloads and HEAD probes get the file as stored.
 func TestLocalDownloadCarriesLibraryMetadata(t *testing.T) {
 	if !mediaembed.Available() {
 		t.Skip("ffmpeg not available")
@@ -188,9 +188,11 @@ func TestLocalDownloadCarriesLibraryMetadata(t *testing.T) {
 		t.Fatalf("download audio hash %s (%v), want the original's %s", gotSHA, err, wantSHA)
 	}
 
-	// Playback and HEAD probes: the file as stored.
-	if body := fetch(http.MethodGet, "").Body.Bytes(); !bytes.Equal(body, original) {
-		t.Fatal("playback didn't serve the file as stored")
+	// Playback, raw downloads and HEAD probes: the file as stored.
+	for _, query := range []string{"", "?download=raw"} {
+		if body := fetch(http.MethodGet, query).Body.Bytes(); !bytes.Equal(body, original) {
+			t.Fatalf("%q didn't serve the file as stored", query)
+		}
 	}
 	if n := fetch(http.MethodHead, "?download=1").Header().Get("Content-Length"); n != strings.TrimSpace(itoa(len(original))) {
 		t.Fatalf("HEAD Content-Length %s; want the stored file's %d (no remux)", n, len(original))

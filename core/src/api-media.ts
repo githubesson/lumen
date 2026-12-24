@@ -22,6 +22,15 @@ export function downloadStreamUrl(id: string): string {
 }
 
 /**
+ * A track's file to keep for offline playback: as stored, without the tags,
+ * which the app never reads and the server would build a copy for. A server
+ * from before `raw` sends the tagged copy.
+ */
+export function offlineStreamUrl(id: string): string {
+  return apiUrl(`/api/tracks/${pathID(id)}/stream?download=raw`);
+}
+
+/**
  * The URL that tells what a track's file is (its Content-Type) without the
  * server building a download: a local track's stored file, or for a TIDAL
  * track its assembled download, since playback serves an HLS playlist.
