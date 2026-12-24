@@ -84,6 +84,24 @@ export function setOfflineCheck(check: (() => boolean) | null): void {
   isOffline = check;
 }
 
+let held: Promise<void> | null = null;
+
+/**
+ * Hold every request but auth's own until the returned release is called: the
+ * user on screen was saved by an earlier launch, and the server hasn't
+ * confirmed them yet. A request still held when the user changes is dropped
+ * rather than sent as the next one.
+ */
+export function holdRequests(): () => void {
+  let release = () => {};
+  const hold = new Promise<void>((resolve) => { release = resolve; });
+  held = hold;
+  return () => {
+    if (held === hold) held = null;
+    release();
+  };
+}
+
 let formFetch: typeof fetch | null = null;
 
 /**
@@ -150,10 +168,14 @@ export async function fetchAndRead<T>(
   behavior: RequestBehavior,
   read: (response: Response) => T | Promise<T>,
 ): Promise<T> {
-  if (isOffline?.() && !path.startsWith("/api/auth/")) {
-    throw new ApiError(0, "Offline mode is on.");
-  }
   const generation = authGeneration;
+  if (!path.startsWith("/api/auth/")) {
+    if (held && !isOffline?.()) {
+      await (init.signal ? untilAborted(init.signal, held) : held);
+      if (generation !== authGeneration) throw abortError();
+    }
+    if (isOffline?.()) throw new ApiError(0, "Offline mode is on.");
+  }
   const isForm =
     typeof FormData !== "undefined" && init.body instanceof FormData;
   const controller = new AbortController();

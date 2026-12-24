@@ -48,6 +48,26 @@ describe("offline playback policy", () => {
     expect(harness.set).toHaveBeenCalledWith("offline-mode.forced.v1", "0");
   });
 
+  it("holds sync, but not queries, until the user shown at launch is confirmed", async () => {
+    const { offlineStore } = await import("../lib/offline-mode");
+    await offlineStore.isOfflineAfterHydration();
+    harness.network({ isConnected: true, type: "wifi" });
+    const changed = vi.fn();
+    offlineStore.subscribe(changed);
+    offlineStore.setSessionConfirmed(true);
+    expect(changed).not.toHaveBeenCalled();
+
+    offlineStore.setSessionConfirmed(false);
+    expect(offlineStore.playbackSyncSuspended()).toBe(true);
+    expect(offlineStore.canPrefetch()).toBe(false);
+    expect(offlineStore.queriesPaused()).toBe(false);
+    expect(offlineStore.isOffline()).toBe(false);
+
+    offlineStore.setSessionConfirmed(true);
+    expect(offlineStore.playbackSyncSuspended()).toBe(false);
+    expect(changed).toHaveBeenCalledTimes(2);
+  });
+
   it("permits speculative art on inexpensive Wi-Fi only after a single reconnect check", async () => {
     const { offlineStore } = await import("../lib/offline-mode");
     await offlineStore.isOfflineAfterHydration();

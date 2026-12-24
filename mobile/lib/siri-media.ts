@@ -32,12 +32,17 @@ type SiriCatalogApi = Pick<
   | "searchTracks"
 >;
 
+/** How long a read waits for the server before the cached copy stands in. A
+ *  request can take two reads, and SiriKit gives up on the app after 25 s. */
+const CACHED_AFTER_MS = 1_000;
+
 /**
  * Siri's catalog reads for a signed-in user, the way CarPlay reads its lists:
  * from the server when online, falling back to the query cache the screens
  * fill (and persist to disk) under the same keys when the server can't be
- * reached, and from that cache alone when offline. Successful reads go into
- * that cache; a refusal (see `isRefusal`) drops the cached copy instead.
+ * reached or is slow to answer, and from that cache alone when offline.
+ * Successful reads go into that cache, late ones included; a refusal (see
+ * `isRefusal`) drops the cached copy instead.
  * That's what lets "play <playlist>" reach its downloaded tracks with no
  * network. Name searches have nothing cached to read and still fail.
  */
@@ -48,24 +53,35 @@ export function cachedSiriCatalog(
   client: SiriCatalogApi = api,
 ): SiriCatalogApi {
   const read = async <T>(queryKey: QueryKey, fetch: () => Promise<T>): Promise<T> => {
-    if (!isOffline()) {
-      try {
-        const data = await fetch();
-        queryClient.setQueryData(queryKey, data);
+    const cached = queryClient.getQueryData<T>(queryKey);
+    if (isOffline()) {
+      if (cached === undefined) throw new Error("Not available offline");
+      return cached;
+    }
+    // By the time a late answer lands, an account switch may have emptied the
+    // cache, or a screen may have loaded something newer.
+    const unchanged = () => queryClient.getQueryData<T>(queryKey) === cached;
+    const answer = fetch().then(
+      (data) => {
+        if (unchanged()) queryClient.setQueryData(queryKey, data);
         return data;
-      } catch (error) {
+      },
+      (error: unknown) => {
         if (isRefusal(error)) {
-          queryClient.removeQueries({ queryKey, exact: true });
+          if (unchanged()) queryClient.removeQueries({ queryKey, exact: true });
           throw error;
         }
-        const cached = queryClient.getQueryData<T>(queryKey);
-        if (cached === undefined) throw error;
-        return cached;
-      }
-    }
-    const cached = queryClient.getQueryData<T>(queryKey);
-    if (cached === undefined) throw new Error("Not available offline");
-    return cached;
+        const fallback = queryClient.getQueryData<T>(queryKey);
+        if (fallback === undefined) throw error;
+        return fallback;
+      },
+    );
+    if (cached === undefined) return answer;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const standIn = new Promise<T>((resolve) => {
+      timer = setTimeout(() => resolve(cached), CACHED_AFTER_MS);
+    });
+    return Promise.race([answer, standIn]).finally(() => clearTimeout(timer));
   };
   return {
     ...client,

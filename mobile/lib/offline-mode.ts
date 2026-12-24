@@ -26,6 +26,7 @@ class OfflineStore {
   private wasOffline = false;
   private revalidate?: () => Promise<void>;
   private sessionCheck?: Promise<void>;
+  private unconfirmed = false;
   private listeners = new Set<Listener>();
 
   subscribe = (listener: Listener): (() => void) => {
@@ -39,8 +40,23 @@ class OfflineStore {
 
   isForced = (): boolean => this.forced;
 
-  /** Hold playback writes until the app has checked the cached account's cookie. */
-  playbackSyncSuspended = (): boolean => this.isOffline() || !!this.sessionCheck;
+  /** Offline, or back online with the cached account's cookie still unchecked. */
+  queriesPaused = (): boolean => this.isOffline() || !!this.sessionCheck;
+
+  /**
+   * Hold playback writes, sockets and downloads until the app has checked the
+   * cached account's cookie. Queries don't pause for the check at launch: core
+   * holds their requests, so a list with nothing cached reads as loading, not
+   * as empty.
+   */
+  playbackSyncSuspended = (): boolean => this.queriesPaused() || this.unconfirmed;
+
+  /** Whether the server has answered for the user shown at launch. */
+  setSessionConfirmed(confirmed: boolean): void {
+    if (this.unconfirmed === !confirmed) return;
+    this.unconfirmed = !confirmed;
+    this.emit();
+  }
 
   onReconnect(refresh: () => Promise<void>): () => void {
     this.revalidate = refresh;
@@ -136,8 +152,16 @@ export function startableTracks<T extends TrackListItem>(tracks: readonly T[] = 
 // for two-argument calls. `useIsOffline` backs the offline banner, so without
 // it `expo export --platform web` fails outright.
 export function useIsOffline(options?: { waitForSession: boolean }): boolean {
-  const snapshot = options?.waitForSession ? offlineStore.playbackSyncSuspended : offlineStore.isOffline;
+  const snapshot = options?.waitForSession ? offlineStore.queriesPaused : offlineStore.isOffline;
   return useSyncExternalStore(offlineStore.subscribe, snapshot, snapshot);
+}
+
+export function usePlaybackSyncSuspended(): boolean {
+  return useSyncExternalStore(
+    offlineStore.subscribe,
+    offlineStore.playbackSyncSuspended,
+    offlineStore.playbackSyncSuspended,
+  );
 }
 
 export function useCanPrefetch(): boolean {
