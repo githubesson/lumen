@@ -782,7 +782,7 @@ function HeroAlbum({
     <div className="hero board-resume">
       <div className="board-resume-head">
         <PageLink className="hero-art-link" named label={`Go to ${displayText(track.album_title ?? track.title)}`} href={() => trackAlbumHref(track)}>
-          <CoverArt className="hero-art" src={trackCoverUrl(track)} label={track.album_title ?? track.title} />
+          <CoverArt className="hero-art" src={trackCoverUrl(track, 400)} label={track.album_title ?? track.title} />
         </PageLink>
         <div className="hero-body">
           <div className="hero-eyebrow">{title ?? (fromRecent ? "Jump back in" : "From your library")}</div>
