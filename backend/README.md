@@ -162,6 +162,12 @@ the response and adds a warning; retry the search to retry failed sources.
 Unconfigured TIDAL is skipped by default; an explicit TIDAL source request
 returns a configuration warning.
 
+One response waits for every source, so a slow TIDAL holds back the library's
+results. The apps send `sources=local` and `sources=tidal` as two requests and
+show the first at once (`api.searchLocalFirst`). `tidal` in every response says
+whether the server has TIDAL configured, so they skip the second when it's
+`false`.
+
 `next_offsets` contains only streams that may have more results. Track streams
 retain the `local` / `tidal` keys; album and artist streams use `local_album`,
 `tidal_album`, `local_artist`, and `tidal_artist`. Continue with `streams` set to

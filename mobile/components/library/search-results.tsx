@@ -1,7 +1,7 @@
 import { useCallback, useMemo, useState } from "react";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import { FlashList } from "@shopify/flash-list";
-import { useInfiniteQuery } from "@tanstack/react-query";
+import { useInfiniteQuery, type InfiniteData } from "@tanstack/react-query";
 import { useRouter } from "expo-router";
 import { useHeaderHeight } from "expo-router/react-navigation";
 import {
@@ -9,11 +9,14 @@ import {
   mergeSearchWarnings,
   nextPageParam,
   searchEntityTarget,
+  SEARCH_DEBOUNCE_MS,
   SEARCH_TYPE_OPTIONS,
+  TIDAL_SEARCH_DEBOUNCE_MS,
   useAuth,
   type SearchAlbum,
   type SearchArtist,
   type SearchOffsets,
+  type SearchPage,
   type SearchResult,
   type SearchType,
 } from "@music-library/core";
@@ -47,11 +50,34 @@ export function SearchResults({ search }: { search: string }) {
       offset: number;
       searchOffsets?: SearchOffsets;
     },
-    queryFn: ({ pageParam, signal }) =>
-      api.searchPage({ q: search, type, limit: 25, ...pageParam, signal }),
+    queryFn: ({ pageParam, signal, client, queryKey }) =>
+      api.searchPage({
+        q: search,
+        type,
+        limit: 25,
+        ...pageParam,
+        signal,
+        tidalDelayMs: TIDAL_SEARCH_DEBOUNCE_MS - SEARCH_DEBOUNCE_MS,
+        // Shown while the query keeps fetching. Stale from the start: a search
+        // left before it's done keeps this page, and must finish next time.
+        onLocal: client.getQueryData(queryKey)
+          ? undefined
+          : (page) =>
+              client.setQueryData<InfiniteData<SearchPage, typeof pageParam>>(
+                queryKey,
+                { pages: [page], pageParams: [pageParam] },
+                { updatedAt: 0 },
+              ),
+      }),
     getNextPageParam: (last, pages) =>
       nextPageParam(last, pages.reduce((sum, page) => sum + page.items.length, 0)),
   });
+  // TIDAL's results are still on their way in among the library's. Once the
+  // list has been scrolled its rows stay put as they land; until then it
+  // shows from the top.
+  const partial = query.isFetching && !!query.data?.pages[0]?.partial;
+  const listKey = `${type}:${search}`;
+  const [scrolledList, setScrolledList] = useState("");
   const results = useMemo(
     () => query.data?.pages.flatMap((page) => page.items) ?? [],
     [query.data],
@@ -106,7 +132,9 @@ export function SearchResults({ search }: { search: string }) {
   return (
     <FlashList
       {...dockScroll}
-      key={`${type}:${search}`}
+      key={listKey}
+      onScrollBeginDrag={() => setScrolledList(listKey)}
+      maintainVisibleContentPosition={{ disabled: scrolledList !== listKey }}
       data={results}
       renderItem={renderItem}
       keyExtractor={searchResultKey}
@@ -171,7 +199,7 @@ export function SearchResults({ search }: { search: string }) {
         ) : null
       }
       ListFooterComponent={
-        query.isFetchingNextPage ? (
+        query.isFetchingNextPage || partial ? (
           <ActivityIndicator color={theme.color.fgMuted} />
         ) : null
       }

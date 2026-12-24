@@ -1,7 +1,9 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
   mergeSearchWarnings,
+  SEARCH_DEBOUNCE_MS,
+  TIDAL_SEARCH_DEBOUNCE_MS,
   type Page,
   type SearchResult,
   type SearchType,
@@ -9,6 +11,7 @@ import {
 import type { EntityTarget } from "@music-library/core/entity-target";
 import { usePaginatedList, type PageRequest } from "../../lib/usePaginatedList";
 import TrackList from "../../components/TrackList";
+import HoldRow from "../../components/HoldRow";
 import ErrorBanner from "../../components/ErrorBanner";
 import EmptyState from "../../components/EmptyState";
 import LoadingState from "../../components/LoadingState";
@@ -34,9 +37,14 @@ export default function SearchResults({
     warnings: [],
   });
   const fetcher = useCallback(
-    async (params: PageRequest): Promise<Page<SearchResult>> => {
+    async ({ onPartial, ...params }: PageRequest<SearchResult>): Promise<Page<SearchResult>> => {
       if (!params.q) return { items: [], total: 0, nextOffsets: {} };
-      const result = await api.searchPage({ ...params, type });
+      const result = await api.searchPage({
+        ...params,
+        type,
+        onLocal: onPartial,
+        tidalDelayMs: TIDAL_SEARCH_DEBOUNCE_MS - SEARCH_DEBOUNCE_MS,
+      });
       const search = `${type}\u0000${params.q}`;
       if (!params.signal.aborted)
         setWarnings((previous) => ({
@@ -54,7 +62,7 @@ export default function SearchResults({
     taggedWarnings.search === `${type}\u0000${query.trim()}`
       ? taggedWarnings.warnings.join(" ") || null
       : null;
-  const { items, total, hasMore, loadingMore, error, stale, sentinelRef, reload } =
+  const { items, total, hasMore, loadingMore, partial, error, stale, sentinelRef, reload } =
     usePaginatedList(fetcher, query, { pageSize: 25, resourceKey: type, keepPrevious: true });
   const tracks = useMemo(() =>
     items?.flatMap((result) =>
@@ -73,63 +81,78 @@ export default function SearchResults({
   // query, so both show as loading rather than "No matching results".
   const searching =
     items === null || !query.trim() || (stale && items.length === 0);
+  // TIDAL's results land among the library's. What the pointer has moved to,
+  // or has keyboard focus, stays put meanwhile.
+  const rootRef = useRef<HTMLDivElement>(null);
+  const aimed = useRef(false);
+  useEffect(() => { aimed.current = false; }, [type, query]);
+  const heldRow = () => {
+    const root = rootRef.current;
+    const hovered = aimed.current ? [...(root?.querySelectorAll<HTMLElement>(":hover") ?? [])].pop() : undefined;
+    const focused = document.activeElement;
+    return hovered ?? (focused instanceof HTMLElement && root?.contains(focused) ? focused : null);
+  };
   return (
-    <div
-      className="refreshable"
-      aria-busy={(stale && !searching) || undefined}
-      style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 18, marginTop: 18 }}
-    >
-      {error && <ErrorBanner message={error} />}
-      {warning && <ErrorBanner message={warning} />}
-      {(error || warning) && (
-        <div>
-          <Button onClick={() => void reload()}>Retry search</Button>
-        </div>
-      )}
-      {searching && <LoadingState label="Searching…" />}
-      {!searching && items.length === 0 && !error && !warning && (
-        <EmptyState
-          title="No matching results."
-          hint="Try another search or type."
+    <HoldRow search={`${type} ${query}`} settling={partial} row={heldRow} scroller=".content">
+      <div
+        ref={rootRef}
+        onPointerMove={() => { aimed.current = true; }}
+        className="refreshable"
+        aria-busy={(stale && !searching) || undefined}
+        style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 18, marginTop: 18 }}
+      >
+        {error && <ErrorBanner message={error} />}
+        {warning && <ErrorBanner message={warning} />}
+        {(error || warning) && (
+          <div>
+            <Button onClick={() => void reload()}>Retry search</Button>
+          </div>
+        )}
+        {searching && <LoadingState label="Searching…" />}
+        {!searching && items.length === 0 && !error && !warning && (
+          <EmptyState
+            title="No matching results."
+            hint="Try another search or type."
+          />
+        )}
+        {artists.length > 0 && (
+          <section aria-label="Artists">
+            <h2>Artists</h2>
+            <div className="grid-cards">
+              {artists.map((artist) => (
+                <ArtistCard
+                  key={artist.id}
+                  artist={artist}
+                  onOpen={onOpenArtist}
+                />
+              ))}
+            </div>
+          </section>
+        )}
+        {albums.length > 0 && (
+          <section aria-label="Albums">
+            <h2>Albums</h2>
+            <div className="grid-cards">
+              {albums.map((album) => (
+                <AlbumCard key={album.id} album={album} onOpen={onOpenAlbum} />
+              ))}
+            </div>
+          </section>
+        )}
+        {tracks.length > 0 && (
+          <section aria-label="Songs">
+            <h2>Songs</h2>
+            <TrackList tracks={tracks} queueSource={tracks} />
+          </section>
+        )}
+        <LoadMoreSentinel
+          innerRef={sentinelRef}
+          hasMore={hasMore}
+          items={items}
+          total={total}
+          loadingMore={loadingMore || partial}
         />
-      )}
-      {artists.length > 0 && (
-        <section aria-label="Artists">
-          <h2>Artists</h2>
-          <div className="grid-cards">
-            {artists.map((artist) => (
-              <ArtistCard
-                key={artist.id}
-                artist={artist}
-                onOpen={onOpenArtist}
-              />
-            ))}
-          </div>
-        </section>
-      )}
-      {albums.length > 0 && (
-        <section aria-label="Albums">
-          <h2>Albums</h2>
-          <div className="grid-cards">
-            {albums.map((album) => (
-              <AlbumCard key={album.id} album={album} onOpen={onOpenAlbum} />
-            ))}
-          </div>
-        </section>
-      )}
-      {tracks.length > 0 && (
-        <section aria-label="Songs">
-          <h2>Songs</h2>
-          <TrackList tracks={tracks} queueSource={tracks} />
-        </section>
-      )}
-      <LoadMoreSentinel
-        innerRef={sentinelRef}
-        hasMore={hasMore}
-        items={items}
-        total={total}
-        loadingMore={loadingMore}
-      />
-    </div>
+      </div>
+    </HoldRow>
   );
 }

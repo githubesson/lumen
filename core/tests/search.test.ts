@@ -1,7 +1,11 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { api, searchEntityID } from "../src/api";
+import { api, searchEntityID, setOfflineCheck, type SearchPage, type SearchResponse } from "../src/api";
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+  setOfflineCheck(null);
+});
 
 it("preserves artist partial failure warnings and rejects a total upstream failure", async () => {
   const partial = {
@@ -135,4 +139,156 @@ it("keeps legacy song-only consumers on track search and forwards cancellation",
   controller.abort();
   expect(fetch.mock.calls[0][1].signal.aborted).toBe(true);
   await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+});
+
+/** A server whose library and TIDAL answers each wait to be sent. */
+function fakeServer(local: Partial<SearchResponse> = {}, tidal: Partial<SearchResponse> = {}) {
+  const urls: URL[] = [];
+  const waiting = new Map<string, { resolve: (response: Response) => void; reject: (error: Error) => void }>();
+  const fetch = vi.fn((input: string, init: RequestInit) => {
+    const url = new URL(input, "https://example.test");
+    urls.push(url);
+    return new Promise<Response>((resolve, reject) => {
+      waiting.set(url.searchParams.get("sources") ?? "both", { resolve, reject });
+      init.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")));
+    });
+  });
+  vi.stubGlobal("fetch", fetch);
+  return {
+    urls,
+    sources: () => urls.map((url) => url.searchParams.get("sources")),
+    answer: async (source: "local" | "tidal", body = source === "local" ? local : tidal) => {
+      await vi.waitFor(() => expect(waiting.has(source)).toBe(true));
+      waiting.get(source)!.resolve(Response.json(body));
+    },
+    fail: async (source: "local" | "tidal", response?: Response) => {
+      await vi.waitFor(() => expect(waiting.has(source)).toBe(true));
+      if (response) waiting.get(source)!.resolve(response);
+      else waiting.get(source)!.reject(new TypeError("Network request failed"));
+    },
+  };
+}
+
+const row = (id: string) => ({ id, source: id.startsWith("tidal:") ? "tidal" : "local" }) as never;
+const LOCAL: Partial<SearchResponse> = {
+  tracks: [row("t1"), row("t2")], albums: [row("al1")], artists: [row("ar1")],
+  sources: ["local"], next_offsets: { local: 2 }, tidal: true,
+};
+const TIDAL: Partial<SearchResponse> = {
+  tracks: [row("tidal:1")], albums: [row("tidal:2")], artists: [row("tidal:3")],
+  sources: ["tidal"], next_offsets: { tidal: 1, tidal_album: 1 }, tidal: true,
+};
+const ids = (page: SearchPage) => page.items.map((result) => `${result.type} ${result.item.id}`);
+
+it("shows library results while TIDAL is out, then the list one combined search returns", async () => {
+  const server = fakeServer(LOCAL, TIDAL);
+  const onLocal = vi.fn();
+  const search = api.searchPage({ q: "hello", type: "all", limit: 25, onLocal });
+  await server.answer("local");
+  await vi.waitFor(() => expect(onLocal).toHaveBeenCalledOnce());
+  const first = onLocal.mock.calls[0][0] as SearchPage;
+  expect(ids(first)).toEqual(["artist ar1", "album al1", "track t1", "track t2"]);
+  // Nothing may page on from half a first page.
+  expect(first).toMatchObject({ partial: true, nextOffsets: {} });
+  await server.answer("tidal");
+  const both = await search;
+
+  // What the server puts in one response: per type, the library's, then TIDAL's.
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json({
+    tracks: [...LOCAL.tracks!, ...TIDAL.tracks!], albums: [...LOCAL.albums!, ...TIDAL.albums!],
+    artists: [...LOCAL.artists!, ...TIDAL.artists!], next_offsets: { ...LOCAL.next_offsets, ...TIDAL.next_offsets },
+  })));
+  const combined = await api.searchPage({ q: "hello", type: "all", limit: 25 });
+  expect(ids(both)).toEqual(ids(combined));
+  expect(both.nextOffsets).toEqual(combined.nextOffsets);
+  expect(both.total).toBe(combined.total);
+  expect(both.partial).toBeUndefined();
+  expect(both.warnings).toEqual([]);
+  expect(server.sources()).toEqual(["local", "tidal"]);
+  expect(server.urls.map((url) => [url.searchParams.get("type"), url.searchParams.get("limit")])).toEqual([["all", "25"], ["all", "25"]]);
+});
+
+it("asks a server without TIDAL once, and answers as soon as it does", async () => {
+  vi.useFakeTimers();
+  const server = fakeServer({ tracks: [], albums: [], artists: [], tidal: false });
+  for (let i = 1; i <= 2; i++) {
+    const onLocal = vi.fn();
+    // Would never settle if it waited the delay out: nothing runs the timers.
+    const search = api.searchLocalFirst({ q: "hello", tidalDelayMs: 60_000 }, onLocal);
+    await server.answer("local");
+    expect((await search).tracks).toEqual([]);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(onLocal).not.toHaveBeenCalled();
+    expect(server.sources()).toEqual(Array(i).fill("local"));
+  }
+});
+
+it("keeps quiet about TIDAL on an older server that has none", async () => {
+  const { tidal: _, ...older } = LOCAL;
+  const server = fakeServer(older, { tracks: [], albums: [], artists: [], warnings: ["TIDAL is not configured."] });
+  const search = api.searchPage({ q: "hello", onLocal: vi.fn() });
+  await server.answer("local");
+  await server.answer("tidal");
+  expect(await search).toMatchObject({ warnings: [], items: { length: 4 } });
+});
+
+it("doesn't report an empty library while TIDAL is out", async () => {
+  const server = fakeServer({ ...LOCAL, tracks: [], albums: [], artists: [], next_offsets: {} }, TIDAL);
+  const onLocal = vi.fn();
+  const search = api.searchPage({ q: "hello", onLocal });
+  await server.answer("local");
+  await server.answer("tidal");
+  expect(ids(await search)).toEqual(["artist tidal:3", "album tidal:2", "track tidal:1"]);
+  expect(onLocal).not.toHaveBeenCalled();
+});
+
+it("keeps library results when TIDAL fails, and fails when the library does", async () => {
+  const refused = fakeServer(LOCAL, { tracks: [], albums: [], artists: [], warnings: ["TIDAL track search is unavailable. Try again later."] });
+  let search = api.searchPage({ q: "hello", onLocal: vi.fn() });
+  await refused.answer("local");
+  await refused.answer("tidal");
+  expect(await search).toMatchObject({ items: { length: 4 }, nextOffsets: { local: 2 }, warnings: ["TIDAL track search is unavailable. Try again later."] });
+
+  const dropped = fakeServer(LOCAL);
+  search = api.searchPage({ q: "hello", onLocal: vi.fn() });
+  await dropped.fail("tidal");
+  await dropped.answer("local");
+  expect(await search).toMatchObject({ items: { length: 4 }, warnings: ["TIDAL search is unavailable. Try again later."] });
+
+  const broken = fakeServer(LOCAL, TIDAL);
+  search = api.searchPage({ q: "hello", onLocal: vi.fn() });
+  await broken.answer("tidal");
+  await broken.fail("local", new Response("server error", { status: 500 }));
+  await expect(search).rejects.toMatchObject({ status: 500 });
+});
+
+it("never asks TIDAL for a search dropped while typing goes on, or while offline", async () => {
+  vi.useFakeTimers();
+  const server = fakeServer(LOCAL, TIDAL);
+  for (const q of ["go", "gol", "gold"]) {
+    const controller = new AbortController();
+    const search = api.searchLocalFirst({ q, signal: controller.signal, tidalDelayMs: 2000 }, vi.fn());
+    await server.answer("local");
+    await vi.advanceTimersByTimeAsync(1000);
+    controller.abort();
+    await expect(search).rejects.toMatchObject({ name: "AbortError" });
+  }
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(server.sources()).toEqual(["local", "local", "local"]);
+
+  setOfflineCheck(() => true);
+  const offline = api.searchLocalFirst({ q: "gold" }, vi.fn());
+  await expect(offline).rejects.toMatchObject({ message: "Offline mode is on." });
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(server.urls).toHaveLength(3);
+});
+
+it("loads later pages from both sources in one request", async () => {
+  const fetch = vi.fn().mockResolvedValue(Response.json({ tracks: [], albums: [], artists: [], next_offsets: {} }));
+  vi.stubGlobal("fetch", fetch);
+  const onLocal = vi.fn();
+  await api.searchPage({ q: "hello", offset: 50, searchOffsets: { local: 25, tidal: 25 }, onLocal });
+  expect(fetch).toHaveBeenCalledOnce();
+  expect(new URL(fetch.mock.calls[0][0], "https://example.test").searchParams.get("streams")).toBe("local,tidal");
+  expect(onLocal).not.toHaveBeenCalled();
 });

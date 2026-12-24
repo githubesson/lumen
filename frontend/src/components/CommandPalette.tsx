@@ -34,6 +34,8 @@ import {
   errorMessage,
   trackCoverUrl,
   SEARCH_TYPE_OPTIONS,
+  TIDAL_SEARCH_DEBOUNCE_MS,
+  type SearchResponse,
   type SearchType,
   type SearchAlbum,
   type SearchArtist,
@@ -41,6 +43,7 @@ import {
   type TrackListItem,
 } from "../api";
 import CoverArt from "./CoverArt";
+import HoldRow from "./HoldRow";
 import SegmentedControl from "./SegmentedControl";
 import { displayText } from "../lib/format";
 import { albumSubtitle, artistSubtitle } from "@music-library/core/entity-labels";
@@ -57,6 +60,8 @@ const SEARCH_PLACEHOLDER_NOUN: Record<SearchType, string> = {
   album: "albums",
   artist: "artists",
 };
+
+const DEBOUNCE_MS = 160;
 
 interface Props {
   open: boolean;
@@ -98,8 +103,13 @@ export default function CommandPalette({
   const [albums, setAlbums] = useState<SearchAlbum[]>([]);
   const [artists, setArtists] = useState<SearchArtist[]>([]);
   const [loading, setLoading] = useState(false);
+  // Library results are up and usable, TIDAL's are still out.
+  const [tidalPending, setTidalPending] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
   const reqId = useRef(0);
+  const listRef = useRef<HTMLDivElement>(null);
+  // Whether the highlight is where the pointer or the arrow keys put it.
+  const aimed = useRef(false);
 
   // Reset query whenever the dialog opens so the user starts fresh.
   useEffect(() => {
@@ -119,6 +129,7 @@ export default function CommandPalette({
   // preview with full source/type pagination.
   useEffect(() => {
     const q = query.trim();
+    aimed.current = false;
     if (!open || q.length < 2) {
       // A non-searchable query intentionally clears the previous result set.
       // eslint-disable-next-line react-hooks/set-state-in-effect
@@ -127,21 +138,36 @@ export default function CommandPalette({
       setArtists([]);
       setSearchError(null);
       setLoading(false);
+      setTidalPending(false);
       return;
     }
     setSearchError(null);
     setLoading(true);
+    setTidalPending(false);
     const id = ++reqId.current;
     const controller = new AbortController();
+    const show = (result: SearchResponse, partial: boolean) => {
+      if (controller.signal.aborted || id !== reqId.current) return;
+      setAlbums(result.albums ?? []);
+      setArtists(result.artists ?? []);
+      setTracks(result.tracks ?? []);
+      setSearchError(result.warnings?.join(" ") || null);
+      setLoading(false);
+      setTidalPending(partial);
+    };
     const t = window.setTimeout(async () => {
       try {
-        const result = await api.search({ q, type: searchType, limit: searchType === "all" ? 8 : 20, signal: controller.signal });
-        if (controller.signal.aborted || id !== reqId.current) return;
-        setAlbums(result.albums ?? []);
-        setArtists(result.artists ?? []);
-        setTracks(result.tracks ?? []);
-        setSearchError(result.warnings?.join(" ") || null);
-        setLoading(false);
+        const result = await api.searchLocalFirst(
+          {
+            q,
+            type: searchType,
+            limit: searchType === "all" ? 8 : 20,
+            signal: controller.signal,
+            tidalDelayMs: TIDAL_SEARCH_DEBOUNCE_MS - DEBOUNCE_MS,
+          },
+          (local) => show(local, true),
+        );
+        show(result, false);
       } catch (err) {
         if (controller.signal.aborted) return;
         if (id === reqId.current) {
@@ -153,7 +179,7 @@ export default function CommandPalette({
           setLoading(false);
         }
       }
-    }, 160);
+    }, DEBOUNCE_MS);
     return () => {
       controller.abort();
       window.clearTimeout(t);
@@ -161,9 +187,17 @@ export default function CommandPalette({
   }, [query, open, searchType]);
 
   const searching = query.trim().length >= 2;
+  const hasResults = albums.length + artists.length + tracks.length > 0;
   // The palette mounts on open, so a one-time read is enough. Next to the
   // type switcher a phone-width input only fits the short placeholder.
   const [compact] = useState(() => window.matchMedia("(max-width: 480px)").matches);
+
+  // TIDAL's rows land among the library's. A row someone has picked out stays
+  // put meanwhile, so the click or Enter on its way hits what it was meant for.
+  const heldRow = () =>
+    aimed.current
+      ? listRef.current?.querySelector<HTMLElement>('[cmdk-item][aria-selected="true"]') ?? null
+      : null;
 
   const close = () => onOpenChange(false);
 
@@ -322,6 +356,7 @@ export default function CommandPalette({
             }
           }}
           onKeyDownCapture={(e) => {
+            if (/^(ArrowUp|ArrowDown|Home|End)$/.test(e.key) || e.ctrlKey) aimed.current = true;
             if (e.key === "Enter" && loading) {
               e.preventDefault();
               e.stopPropagation();
@@ -339,12 +374,15 @@ export default function CommandPalette({
         </div>
       </div>
 
-      <Command.List className="cmdk-list">
+      <Command.List ref={listRef} className="cmdk-list" onPointerMove={() => { aimed.current = true; }}>
+        <HoldRow search={`${searchType} ${query}`} settling={tidalPending} row={heldRow} scroller=".cmdk-list">
           {loading && <Command.Loading>Searching…</Command.Loading>}
           {searchError ? (
-            <div className="cmdk-empty" role="alert">
-              {searchError}
-            </div>
+            !hasResults && (
+              <div className="cmdk-empty" role="alert">
+                {searchError}
+              </div>
+            )
           ) : (
             <Command.Empty className="cmdk-empty">No results.</Command.Empty>
           )}
@@ -535,7 +573,10 @@ export default function CommandPalette({
             ))}
           </Command.Group>
           </>}
-        </Command.List>
+        </HoldRow>
+      </Command.List>
+      {/* Outside the list, so it shows without moving the rows. */}
+      {searchError && hasResults && <div className="cmdk-notice" role="alert">{searchError}</div>}
 
       <div className="cmdk-footer">
         <span className="mono">
@@ -549,7 +590,7 @@ export default function CommandPalette({
           <kbd className="cmdk-kbd">esc</kbd> to close
         </span>
         <span style={{ flex: 1 }} />
-        <span className="mono cmdk-footer-brand">Lumen</span>
+        <span className="mono cmdk-footer-brand">{tidalPending ? "Searching TIDAL…" : "Lumen"}</span>
       </div>
       {trackCtxMenu}
     </Command.Dialog>

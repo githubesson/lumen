@@ -13,7 +13,7 @@ import CommandPalette from "../src/components/CommandPalette";
 const mock = vi.hoisted(() => ({ search: vi.fn(), close: vi.fn() }));
 vi.mock("../../core/src/api", async (original) => ({
   ...(await original<typeof import("../../core/src/api")>()),
-  api: { search: mock.search },
+  api: { searchLocalFirst: mock.search },
 }));
 vi.mock("../src/context/Auth", () => ({
   useAuth: () => ({ me: { role: "user" }, logout: vi.fn() }),

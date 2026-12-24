@@ -238,6 +238,17 @@ test("command palette", async ({ page }, testInfo) => {
   await checkUI(page, testInfo);
 });
 
+test("command palette results with TIDAL down", async ({ page }, testInfo) => {
+  const warnings = ["track", "album", "artist"].map((kind) => `TIDAL ${kind} search is unavailable. Try again later.`);
+  await page.route(/\/api\/search\?.*sources=tidal/, (route) =>
+    route.fulfill({ json: { tracks: [], albums: [], artists: [], sources: ["tidal"], next_offsets: {}, tidal: true, warnings } }));
+  await page.keyboard.press("ControlOrMeta+k");
+  await page.getByRole("dialog").getByRole("combobox").fill("night");
+  await ready(page, page.locator(".cmdk-notice"));
+  await expect(page.locator('.cmdk-list [cmdk-item][data-value^="track "]').first()).toBeVisible();
+  await checkUI(page, testInfo);
+});
+
 // The app is inert while the palette is open; closing it must still return
 // focus to whatever opened it.
 test("command palette returns focus", async ({ page }) => {
