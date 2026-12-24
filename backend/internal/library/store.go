@@ -1222,7 +1222,7 @@ func (s *Store) DeleteGlobalTrack(ctx context.Context, trackID uuid.UUID) ([]str
 			UNION ALL
 			SELECT al.file_path FROM track_aliases al
 			WHERE al.track_id = $1
-			   OR al.track_id IN (SELECT id FROM tracks WHERE linked_to = $1 AND deleted_at IS NULL)`, trackID)
+			   OR al.track_id = ANY(ARRAY(SELECT id FROM tracks WHERE linked_to = $1 AND deleted_at IS NULL))`, trackID)
 		if err != nil {
 			return err
 		}

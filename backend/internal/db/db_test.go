@@ -70,7 +70,9 @@ func TestConcurrentMigrateBuildsIndexesWithoutDeadlocks(t *testing.T) {
 		WHERE i.indisvalid AND c.relname = ANY($1::text[])`, []string{
 		"track_artists_artist_track_idx", "tracks_visible_recent_idx",
 		"tracks_visible_title_idx", "tracks_visible_duration_idx", "user_track_stats_recent_idx",
-	}).Scan(&valid); err != nil || valid != 5 {
-		t.Fatalf("valid concurrent indexes = %d, want 5: %v", valid, err)
+		"tracks_file_path_idx", "track_aliases_file_path_idx", "ingest_errors_file_path_idx",
+		"filen_downloads_track_idx", "artistgrid_downloads_track_idx",
+	}).Scan(&valid); err != nil || valid != 10 {
+		t.Fatalf("valid concurrent indexes = %d, want 10: %v", valid, err)
 	}
 }
