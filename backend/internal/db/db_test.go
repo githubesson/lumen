@@ -74,3 +74,38 @@ func TestConcurrentMigrateBuildsIndexesWithoutDeadlocks(t *testing.T) {
 		t.Fatalf("valid concurrent indexes = %d, want 5: %v", valid, err)
 	}
 }
+
+// pool_max_conns belongs to the pool: the migration connections used to pass
+// it on to Postgres, which refused them, so the server never started.
+func TestPoolSettingsInURL(t *testing.T) {
+	const plain = "postgres://u:p%40ss@h:5432/d?sslmode=disable"
+	if got := withoutPoolParams(plain); got != plain {
+		t.Errorf("a URL without pool settings became %q", got)
+	}
+	if got := withoutPoolParams("postgres://u:p%40ss@h:5432/d?pool_max_conns=9&sslmode=disable&pool_min_conns=1"); got != plain {
+		t.Errorf("without pool settings = %q, want %q", got, plain)
+	}
+
+	base := os.Getenv("LUMEN_REVIEW_TEST_DATABASE_URL")
+	if base == "" {
+		t.Skip("set LUMEN_REVIEW_TEST_DATABASE_URL to an isolated PostgreSQL database")
+	}
+	target, err := url.Parse(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := target.Query()
+	q.Set("pool_max_conns", "7")
+	target.RawQuery = q.Encode()
+	if err := Migrate(target.String()); err != nil {
+		t.Fatal(err)
+	}
+	pool, err := Open(context.Background(), target.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	if n := pool.Config().MaxConns; n != 7 {
+		t.Errorf("pool size = %d, want 7", n)
+	}
+}

@@ -73,6 +73,12 @@ Migrations run automatically on boot. `COOKIE_SECURE=false` is needed over
 plain HTTP so the session cookie isn't dropped. All knobs are listed in
 [.env.example](./.env.example).
 
+The backend opens at most as many database connections as it has CPU cores,
+with a minimum of 4. On a small server with several listeners, raise this by
+adding `pool_max_conns` to `DATABASE_URL`, for example
+`?sslmode=disable&pool_max_conns=20`. Keep it below the `max_connections`
+setting in Postgres (100 by default).
+
 Configuration is validated strictly at startup: booleans must be accepted by
 Go's `strconv.ParseBool`, durations must parse and be greater than zero, and
 `TRUSTED_PROXIES` entries must be IP literals or CIDR ranges. Invalid values

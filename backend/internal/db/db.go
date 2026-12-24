@@ -5,6 +5,8 @@ import (
 	"embed"
 	"errors"
 	"fmt"
+	"maps"
+	neturl "net/url"
 	"strings"
 	"time"
 
@@ -34,7 +36,26 @@ func Open(ctx context.Context, url string) (*pgxpool.Pool, error) {
 	return pool, nil
 }
 
+// withoutPoolParams drops pgxpool's own settings (pool_max_conns and the like)
+// from a database URL. Only a pool reads them; a plain connection passes them
+// on to Postgres, which refuses to start the session.
+func withoutPoolParams(url string) string {
+	u, err := neturl.Parse(url)
+	if err != nil {
+		return url
+	}
+	q := u.Query()
+	all := len(q)
+	maps.DeleteFunc(q, func(k string, _ []string) bool { return strings.HasPrefix(k, "pool_") })
+	if len(q) == all {
+		return url
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
 func Migrate(url string) error {
+	url = withoutPoolParams(url)
 	// A blocking advisory-lock query can hold a transaction snapshot that
 	// CREATE INDEX CONCURRENTLY waits for, deadlocking simultaneous starters.
 	// Poll a separate session lock before opening migrate's driver so waiting
