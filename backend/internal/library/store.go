@@ -448,10 +448,11 @@ func InsertTrack(ctx context.Context, q pgx.Tx, t TrackInsert) (id uuid.UUID, in
 		// planner happened to return. The partial indexes in
 		// 0013_track_sha_ignore_deleted permit several live personal rows for the
 		// same audio, and the ones left behind stay personal — so those users see
-		// the track twice, forever.
+		// the track twice, forever. A global row was ruled out above; saying so
+		// lets tracks_personal_sha_uniq answer this instead of a full scan.
 		err = q.QueryRow(ctx, `
 			SELECT id, file_path FROM tracks
-			WHERE audio_sha256 = $1 AND deleted_at IS NULL
+			WHERE audio_sha256 = $1 AND owner_id IS NOT NULL AND deleted_at IS NULL
 			ORDER BY created_at ASC, id ASC
 			LIMIT 1`, t.AudioSHA256).Scan(&personalID, &personalPath)
 		switch {

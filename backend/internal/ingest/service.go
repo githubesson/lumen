@@ -3,6 +3,7 @@ package ingest
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -53,6 +54,7 @@ type Service struct {
 	// writes under the read lock, and the sweep re-checks an object's age and
 	// deletes it under the write lock, so a rewrite can't land between them.
 	coverMu sync.RWMutex
+	covers  coverCache
 }
 
 // log returns the service logger, falling back to the slog default so call
@@ -567,21 +569,31 @@ func (s *Service) StoreCoverImage(ctx context.Context, data []byte, _ string) (s
 	if len(data) == 0 {
 		return "", nil
 	}
+	source := sha256.Sum256(data)
+	release, err := s.covers.claim(ctx, source)
+	if err != nil {
+		return "", fmt.Errorf("cover image: %w", err)
+	}
+	defer release()
+	if cover, ok := s.covers.get(source); ok && s.refreshCover(ctx, cover) {
+		return cover.key, nil
+	}
 	coverBytes, err := normalizeCoverBytes(ctx, data)
 	if err != nil {
 		return "", fmt.Errorf("cover image: %w", err)
 	}
 	// Key by SHA of the cover bytes so identical art across an album is shared.
 	key := "covers/" + coverKey(coverBytes) + ".jpg"
-	// Always rewrite, even when the key exists: the write refreshes the
-	// object's mtime, which is what keeps SweepOrphanCovers from deleting a
-	// cover an in-flight ingest is about to reference.
+	// Rewrite even when the key exists: the write refreshes the object's
+	// mtime, which is what keeps SweepOrphanCovers from deleting a cover an
+	// in-flight ingest is about to reference.
 	s.coverMu.RLock()
 	_, err = s.Storage.Put(ctx, key, byteReader(coverBytes), int64(len(coverBytes)), "image/jpeg")
 	s.coverMu.RUnlock()
 	if err != nil {
 		return "", err
 	}
+	s.covers.add(source, storedCover{key: key, size: int64(len(coverBytes))})
 	return key, nil
 }
 

@@ -137,6 +137,18 @@ func (l *Local) Stat(ctx context.Context, key string) (ObjectInfo, error) {
 	return ObjectInfo{Key: key, Size: stat.Size(), ModTime: stat.ModTime()}, nil
 }
 
+func (l *Local) Touch(ctx context.Context, key string) (ObjectInfo, error) {
+	p, err := l.resolve(key)
+	if err != nil {
+		return ObjectInfo{}, err
+	}
+	now := time.Now()
+	if err := os.Chtimes(p, now, now); err != nil {
+		return ObjectInfo{}, err
+	}
+	return l.Stat(ctx, key)
+}
+
 func (l *Local) Delete(ctx context.Context, key string) error {
 	p, err := l.resolve(key)
 	if err != nil {
