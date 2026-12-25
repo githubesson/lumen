@@ -102,11 +102,29 @@ func sortScores(list []ranked) {
 
 // A second pass spaces out repeat artists and albums. A catalog of a single
 // artist can still fill the queue, and tracks never disappear at page breaks.
-func diversify(list []ranked) {
+// With a limit, the result may end early, but still starts with the limit best
+// familiar and the limit best unfamiliar songs in the order of a full ranking.
+func diversify(list []ranked, limit int) []ranked {
+	unseen := map[bool]int{}
+	if limit > 0 {
+		for _, r := range list {
+			unseen[r.s.familiar()]++
+		}
+	}
 	sortScores(list)
 	artists := make(map[string]int)
 	albums := make(map[albumKey]int)
+	best := map[bool][]float64{} // ascending, at most limit
+	// The second pass only lowers scores. A song whose own score is below the
+	// limit best already seen can't join them, nor can the songs after it.
+	settled := func(familiar bool, score float64) bool {
+		return unseen[familiar] == 0 || len(best[familiar]) == limit && score < best[familiar][0]
+	}
 	for i, r := range list {
+		if limit > 0 && settled(true, r.score) && settled(false, r.score) {
+			list = list[:i]
+			break
+		}
 		if name := r.s.artist; name != "" {
 			list[i].score -= float64(artists[name]) * .85
 			artists[name]++
@@ -115,8 +133,18 @@ func diversify(list []ranked) {
 			list[i].score -= float64(albums[album]) * 1.35
 			albums[album]++
 		}
+		if limit > 0 {
+			group := r.s.familiar()
+			unseen[group]--
+			at, _ := slices.BinarySearch(best[group], list[i].score)
+			best[group] = slices.Insert(best[group], at, list[i].score)
+			if len(best[group]) > limit {
+				best[group] = best[group][1:]
+			}
+		}
 	}
 	sortScores(list)
+	return list
 }
 
 type selection struct {
@@ -135,7 +163,7 @@ func radioOrder(songs []*song, seed *song, salt uint64) []uuid.UUID {
 		// should never move tracks into or out of the next page.
 		list = append(list, ranked{s, similarity(seed, s) + random(s.id, salt)*1.5})
 	}
-	diversify(list)
+	list = diversify(list, 0)
 	order := make([]uuid.UUID, 1, len(list)+1)
 	order[0] = seed.id
 	for _, r := range list {
@@ -205,8 +233,8 @@ func dailyPicks(songs []*song, viewer uuid.UUID, today time.Time, artists, genre
 			}
 			list = append(list, ranked{s, score})
 		}
-		diversify(list)
-		selected := interleave(seed, list, min(pageSize, len(songs)/len(seeds)))
+		size := min(pageSize, len(songs)/len(seeds))
+		selected := interleave(seed, diversify(list, size), size)
 		for _, s := range selected {
 			mixes[i] = append(mixes[i], s.id)
 			used[s.id] = true

@@ -2,10 +2,12 @@ package discovery
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/githubesson/lumen/internal/library"
@@ -30,8 +32,9 @@ type Mix struct {
 // has personally played or favorited. A TIDAL playlist belonging to a different
 // listener must never influence recommendations. The seed can be a TIDAL track
 // the viewer hasn't played yet. Stale and failed analysis stays out of scoring.
-func catalog(ctx context.Context, db *pgxpool.Pool, viewer, seed uuid.UUID) ([]*song, error) {
-	rows, err := db.Query(ctx, `
+// primaryArtist joins the first primary credit of each song.
+func catalogQuery(primaryArtist, filter string) string {
+	return `
 		SELECT t.id, COALESCE(t.album_id,'00000000-0000-0000-0000-000000000000'),
 		       COALESCE(ar.name,''), LOWER(TRIM(COALESCE(t.genre,''))),
 		       CASE WHEN t.source='tidal' AND t.id=$2 THEN COALESCE(t.year,0)
@@ -47,18 +50,40 @@ func catalog(ctx context.Context, db *pgxpool.Pool, viewer, seed uuid.UUID) ([]*
 		  LEFT JOIN user_track_stats s ON s.track_id=t.id AND s.user_id=$1
 		  LEFT JOIN albums a ON a.id=t.album_id
 		  LEFT JOIN tidal_albums rel ON rel.tidal_id=COALESCE(NULLIF(t.external_meta->>'album_id',''), a.tidal_album_id)
-		  LEFT JOIN (
-		    SELECT DISTINCT ON (track_id) track_id, artist_id
-		      FROM track_artists WHERE role='primary'
-		      ORDER BY track_id, position, artist_id
-		  ) primary_artist ON primary_artist.track_id=t.id
+		  LEFT JOIN ` + primaryArtist + `
 		  LEFT JOIN artists ar ON ar.id=COALESCE(primary_artist.artist_id,a.album_artist_id)
 		  LEFT JOIN audio_analysis aa ON aa.track_id=t.id AND aa.audio_sha256=t.audio_sha256 AND aa.error IS NULL
 		 WHERE t.deleted_at IS NULL AND (t.owner_id IS NULL OR t.owner_id=$1)
-		   AND (t.library_visible OR (t.source='tidal' AND (s.favorited OR s.play_count>0 OR t.id=$2)))`, viewer, seed)
+		   AND (t.library_visible OR (t.source='tidal' AND (s.favorited OR s.play_count>0 OR t.id=$2)))` + filter
+}
+
+func catalog(ctx context.Context, db *pgxpool.Pool, viewer, seed uuid.UUID) ([]*song, error) {
+	rows, err := db.Query(ctx, catalogQuery(`(
+		    SELECT DISTINCT ON (track_id) track_id, artist_id
+		      FROM track_artists WHERE role='primary'
+		      ORDER BY track_id, position, artist_id
+		  ) primary_artist ON primary_artist.track_id=t.id`, ""), viewer, seed)
 	if err != nil {
 		return nil, err
 	}
+	return scanSongs(rows)
+}
+
+// catalogSongs reads only the given songs, by the same rules as catalog. The
+// ids sit in a scalar subquery, which hides their number from the planner: it
+// always looks songs up by index, at a price that never starts JIT compilation.
+func catalogSongs(ctx context.Context, db *pgxpool.Pool, viewer uuid.UUID, ids []uuid.UUID) ([]*song, error) {
+	rows, err := db.Query(ctx, catalogQuery(`LATERAL (
+		    SELECT artist_id FROM track_artists WHERE track_id=t.id AND role='primary'
+		     ORDER BY position, artist_id LIMIT 1
+		  ) primary_artist ON TRUE`, " AND t.id=ANY((SELECT $3::uuid[])::uuid[])"), viewer, uuid.Nil, ids)
+	if err != nil {
+		return nil, err
+	}
+	return scanSongs(rows)
+}
+
+func scanSongs(rows pgx.Rows) ([]*song, error) {
 	defer rows.Close()
 	var songs []*song
 	// Read UUIDs directly in their binary form. Reuse the scan destinations
@@ -123,18 +148,68 @@ func (s selection) mix(byID map[uuid.UUID]Track) Mix {
 	return m
 }
 
+// Ranking holds the listener's whole catalog, tens of megabytes in a large
+// library, and midnight UTC makes everyone's mixes due at once. Rank for a few
+// listeners at a time. The others wait without holding a database connection,
+// and give up their turn when the client goes away.
+var ranking = make(chan struct{}, 4)
+
+func startRanking(ctx context.Context) (done func(), err error) {
+	select {
+	case ranking <- struct{}{}:
+		return func() { <-ranking }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 func Home(ctx context.Context, db *pgxpool.Pool, viewer uuid.UUID, now time.Time) ([]Mix, Mix, error) {
+	today := now.UTC().Truncate(24 * time.Hour)
+	if daily, radar, err := savedHome(ctx, db, viewer, today); err != nil || len(daily) > 0 {
+		return daily, radar, err
+	}
+	done, err := startRanking(ctx)
+	if err != nil {
+		return nil, Mix{}, err
+	}
+	defer done()
+	// The listener's other device may have ranked while this one waited.
+	if daily, radar, err := savedHome(ctx, db, viewer, today); err != nil || len(daily) > 0 {
+		return daily, radar, err
+	}
 	songs, err := catalog(ctx, db, viewer, uuid.Nil)
 	if err != nil {
 		return nil, Mix{}, err
 	}
-	today := now.UTC().Truncate(24 * time.Hour)
 	artists, genres := affinities(songs, today)
 	radar := releaseRadar(songs, artists, today)
 	picks, err := dailySnapshot(ctx, db, viewer, today, songs, artists, genres)
 	if err != nil {
 		return nil, Mix{}, err
 	}
+	return homeMixes(ctx, db, viewer, picks, radar)
+}
+
+// savedHome serves today's saved mixes, if any of their songs are left. Only
+// Release Radar follows the library during the day, and it needs no more than
+// the recent songs.
+func savedHome(ctx context.Context, db *pgxpool.Pool, viewer uuid.UUID, today time.Time) ([]Mix, Mix, error) {
+	picks, err := savedPicks(ctx, db, viewer, today)
+	if err != nil || len(picks) == 0 {
+		return nil, Mix{}, err
+	}
+	songs, err := recentSongs(ctx, db, viewer, today)
+	if err != nil {
+		return nil, Mix{}, err
+	}
+	artists, err := familiarArtists(ctx, db, viewer, songs)
+	if err != nil {
+		return nil, Mix{}, err
+	}
+	return homeMixes(ctx, db, viewer, picks, releaseRadar(songs, artists, today))
+}
+
+func homeMixes(ctx context.Context, db *pgxpool.Pool, viewer uuid.UUID, picks [][]uuid.UUID, radar selection) ([]Mix, Mix, error) {
 	daily := dailySelections(picks)
 	byID, err := tracks(ctx, db, viewer, uuid.Nil, append(daily, radar)...)
 	if err != nil {
@@ -148,6 +223,84 @@ func Home(ctx context.Context, db *pgxpool.Pool, viewer uuid.UUID, now time.Time
 		}
 	}
 	return out, radar.mix(byID), nil
+}
+
+// recentSongs reads every catalog song that releaseRadar could pick, and some
+// that it won't: this year's songs added in its window, and songs of TIDAL
+// releases dated in it. Only TIDAL rows name a release in external_meta.
+func recentSongs(ctx context.Context, db *pgxpool.Pool, viewer uuid.UUID, today time.Time) ([]*song, error) {
+	start := today.AddDate(0, 0, -27)
+	rows, err := db.Query(ctx, `
+		SELECT t.id
+		  FROM tracks t LEFT JOIN albums a ON a.id=t.album_id
+		 WHERE t.deleted_at IS NULL AND t.library_visible = TRUE AND t.source='local'
+		   AND t.created_at>=$1 AND t.created_at<$2 AND COALESCE(NULLIF(t.year,0), a.release_year, 0)=$3
+		UNION
+		SELECT t.id
+		  FROM tidal_albums rel JOIN albums a ON a.tidal_album_id=rel.tidal_id JOIN tracks t ON t.album_id=a.id
+		 WHERE rel.release_date BETWEEN $4 AND $5
+		UNION
+		SELECT t.id
+		  FROM tidal_albums rel JOIN tracks t ON t.source='tidal' AND t.external_meta->>'album_id'=rel.tidal_id
+		 WHERE rel.release_date BETWEEN $4 AND $5`,
+		start, today.AddDate(0, 0, 1), today.Year(), start.Format(time.DateOnly), today.Format(time.DateOnly))
+	if err != nil {
+		return nil, err
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
+	if err != nil || len(ids) == 0 {
+		return nil, err
+	}
+	return catalogSongs(ctx, db, viewer, ids)
+}
+
+// familiarArtists says which artists of the songs also have a catalog song the
+// listener has played or favorited, crediting songs as catalog does.
+func familiarArtists(ctx context.Context, db *pgxpool.Pool, viewer uuid.UUID, songs []*song) (map[string]float64, error) {
+	familiar := make(map[string]float64)
+	for _, s := range songs {
+		if s.familiar() && s.artist != "" {
+			familiar[s.artist] = 1
+		}
+	}
+	var unknown []string
+	for _, s := range songs {
+		if familiar[s.artist] == 0 && s.artist != "" {
+			unknown = append(unknown, s.artist)
+		}
+	}
+	if len(unknown) == 0 {
+		return familiar, nil
+	}
+	slices.Sort(unknown)
+	rows, err := db.Query(ctx, `
+		SELECT ar.name
+		  FROM unnest((SELECT $2::text[])) AS n(name)
+		  JOIN artists ar ON LOWER(ar.name)=LOWER(n.name) AND ar.name=n.name
+		 WHERE EXISTS (
+		    SELECT 1
+		      FROM (
+		        SELECT track_id FROM track_artists WHERE artist_id=ar.id AND role='primary'
+		        UNION ALL
+		        SELECT t.id FROM albums a JOIN tracks t ON t.album_id=a.id WHERE a.album_artist_id=ar.id
+		      ) credited
+		      JOIN user_track_stats s ON s.track_id=credited.track_id AND s.user_id=$1 AND (s.favorited OR s.play_count>0)
+		      JOIN tracks t ON t.id=s.track_id
+		      LEFT JOIN albums a ON a.id=t.album_id
+		     WHERE t.deleted_at IS NULL AND (t.owner_id IS NULL OR t.owner_id=$1)
+		       AND (t.library_visible OR t.source='tidal')
+		       AND ar.id=COALESCE((
+		         SELECT artist_id FROM track_artists WHERE track_id=t.id AND role='primary'
+		          ORDER BY position, artist_id LIMIT 1), a.album_artist_id))`,
+		viewer, slices.Compact(unknown))
+	if err != nil {
+		return nil, err
+	}
+	names, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	for _, name := range names {
+		familiar[name] = 1
+	}
+	return familiar, err
 }
 
 // Seed carries the original reference as well as today's resolved row.
@@ -171,6 +324,11 @@ func (s Seed) origin() string {
 
 func Radio(ctx context.Context, db *pgxpool.Pool, viewer uuid.UUID, input Seed, page int) (Mix, error) {
 	id, remote := input.ID, input.Remote
+	done, err := startRanking(ctx)
+	if err != nil {
+		return Mix{}, err
+	}
+	defer done()
 	songs, err := catalog(ctx, db, viewer, id)
 	if err != nil {
 		return Mix{}, err
