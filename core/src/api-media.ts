@@ -402,7 +402,7 @@ export interface LyricsResult {
    * without usable times.
    */
   wordLyrics?: { time: number; text: string; words?: (number | null)[] }[] | null;
-  /** A provider with timed lyrics was slow: show these, but ask again instead of keeping them. */
+  /** A provider with timed lyrics was slow: show these, but don't keep them. See fetchLyrics. */
   provisional?: boolean;
   lang?: string | null;
   isrc?: string | null;

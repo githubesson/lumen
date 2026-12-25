@@ -21,6 +21,7 @@ import (
 	tlsclient "github.com/bogdanfinn/tls-client"
 	"github.com/bogdanfinn/tls-client/profiles"
 	"golang.org/x/net/html"
+	"golang.org/x/sync/singleflight"
 	"golang.org/x/text/unicode/norm"
 
 	"github.com/githubesson/lumen/internal/safego"
@@ -32,13 +33,12 @@ const (
 	maxLyricsBody     = 4 << 20
 	lrclibMaxAttempts = 3
 	// Plain lyrics from Genius wait this long for LRCLIB, whose lyrics are
-	// usually timed, if the client takes provisional ones. LRCLIB can take 45
-	// seconds to give up.
+	// usually timed, if the client takes provisional ones.
 	lrclibGrace = 2 * time.Second
-	// How much longer a reply that missed the grace period is waited for, to
-	// answer the next request for the song.
-	lrclibLateTimeout = 15 * time.Second
-	geniusUserAgent   = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36"
+	// A lookup outlives the requests that wait for it, but not by more than
+	// one of them may take.
+	lrclibTimeout   = 30 * time.Second
+	geniusUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36"
 )
 
 var errLyricsNotFound = errors.New("lyrics not found")
@@ -60,7 +60,8 @@ type Lyrics struct {
 	LyricsPlusBaseURL string
 	Client            *http.Client
 
-	cache lyricsCache
+	cache  lyricsCache
+	lrclib singleflight.Group
 }
 
 type lyricsResponse struct {
@@ -101,7 +102,7 @@ type geniusLyricsResult struct {
 	TrackName    string  `json:"trackName"`
 	ArtistName   string  `json:"artistName"`
 	// Provisional tells clients that LRCLIB hadn't answered yet, so that they
-	// ask again rather than keep these.
+	// ask again, without provisional=1, rather than keep these.
 	Provisional bool `json:"provisional,omitempty"`
 }
 
@@ -180,17 +181,9 @@ func (h *Lyrics) Handle(w http.ResponseWriter, r *http.Request) {
 // then Genius. A completed result is held until every better provider has
 // definitively failed, or LRCLIB has used up its grace period. Only clients that
 // ask with provisional=1 are answered that early: others would keep the result.
-func (h *Lyrics) lookup(request context.Context, q url.Values, words bool) (lyricsResponse, bool) {
-	// Not a child of the request's context: a late LRCLIB reply outlives it.
-	ctx, cancel := context.WithCancel(context.WithoutCancel(request))
-	detach := context.AfterFunc(request, cancel)
-	late := false
-	defer func() {
-		if !late {
-			detach()
-			cancel()
-		}
-	}()
+func (h *Lyrics) lookup(ctx context.Context, q url.Values, words bool) (lyricsResponse, bool) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
 	type provider struct {
 		name  string
@@ -225,16 +218,12 @@ func (h *Lyrics) lookup(request context.Context, q url.Values, words bool) (lyri
 		select {
 		case result = <-results:
 		case <-grace:
-			late = true
-			detach()
-			safego.Go("late lyrics", func() {
-				defer cancel()
-				h.keepLateLRCLib(q, results)
-			})
 			return provisionalLyrics(done["genius"]), true
 		}
 		done[result.provider] = result
-		if early && result.provider == "genius" && result.err == nil {
+		if _, answered := done["lrclib"]; answered {
+			grace = nil
+		} else if early && result.provider == "genius" && result.err == nil {
 			grace = time.After(lrclibGrace)
 		}
 		if result.err != nil && !errors.Is(result.err, context.Canceled) {
@@ -255,25 +244,6 @@ func (h *Lyrics) lookup(request context.Context, q url.Values, words bool) (lyri
 		slog.Warn("lyrics proxy: all providers failed", "errors", errors.Join(failures...))
 	}
 	return lyricsResponse{}, false
-}
-
-// keepLateLRCLib saves LRCLIB's reply for the next request for the song.
-func (h *Lyrics) keepLateLRCLib(q url.Values, results <-chan lyricsResponse) {
-	timeout := time.After(lrclibLateTimeout)
-	for {
-		select {
-		case result := <-results:
-			if result.provider != "lrclib" {
-				continue
-			}
-			if result.err == nil {
-				h.cache.put(lyricsCacheKey("lrclib", q), result.body)
-			}
-			return
-		case <-timeout:
-			return
-		}
-	}
 }
 
 // provisionalLyrics marks a Genius result as one to ask about again.
@@ -299,11 +269,44 @@ func writeLyricsResponse(w http.ResponseWriter, result lyricsResponse) {
 	slog.Debug("lyrics proxy: request completed", "provider", result.provider, "status", result.status, "bytes", len(result.body))
 }
 
+// fetchLRCLib shares one lookup between requests for the same song. It goes on
+// without them, so that a client that got provisional lyrics can wait for it.
 func (h *Lyrics) fetchLRCLib(ctx context.Context, query url.Values) lyricsResponse {
-	result := lyricsResponse{provider: "lrclib"}
-	if body, ok := h.cache.get(lyricsCacheKey("lrclib", query)); ok && !h.isSearch(query) {
-		return cachedLyrics(result, body)
+	if h.isSearch(query) {
+		return h.requestLRCLib(ctx, query)
 	}
+	result := lyricsResponse{provider: "lrclib"}
+	key := lyricsCacheKey(result.provider, query)
+	lookup := h.lrclib.DoChan(key, func() (any, error) {
+		return safego.Call("lrclib lookup", func() (lyricsResponse, error) {
+			if body, ok := h.cache.get(key); ok {
+				return cachedLyrics(result, body), nil
+			}
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), lrclibTimeout)
+			defer cancel()
+			start := time.Now()
+			found := h.requestLRCLib(ctx, query)
+			// Someone may have been answered without it, and be about to ask again.
+			if found.err == nil && time.Since(start) >= lrclibGrace {
+				h.cache.put(key, found.body)
+			}
+			return found, found.err
+		})
+	})
+	select {
+	case found := <-lookup:
+		if found.Err == nil {
+			return found.Val.(lyricsResponse)
+		}
+		result.err = found.Err
+	case <-ctx.Done():
+		result.err = ctx.Err()
+	}
+	return result
+}
+
+func (h *Lyrics) requestLRCLib(ctx context.Context, query url.Values) lyricsResponse {
+	result := lyricsResponse{provider: "lrclib"}
 
 	values := url.Values{}
 	// Album is deliberately omitted from the upstream search because deluxe,

@@ -1,7 +1,9 @@
 import {
   LYRICS_NOT_FOUND_MESSAGE,
-  PROVISIONAL_LYRICS_RETRY_MS,
+  betterLyrics,
+  fetchLyrics,
   lyricsContent,
+  lyricsDetail,
   lyricsErrorMessage,
   lyricsRequest,
   lyricsTimingDuration,
@@ -28,8 +30,8 @@ import {
   type TextStyle,
 } from "react-native";
 import { FlashList, type FlashListRef, type ListRenderItemInfo } from "@shopify/flash-list";
-import { useQuery } from "@tanstack/react-query";
-import { ApiError, api, type LyricsResult, type TrackListItem } from "@music-library/core";
+import { useQuery, type QueryClient, type QueryKey } from "@tanstack/react-query";
+import { ApiError, type LyricsResult, type TrackListItem } from "@music-library/core";
 import Animated, {
   Easing,
   FadeIn,
@@ -85,25 +87,23 @@ interface LyricsSectionProps {
 /** How long lyrics without word timings are kept before asking for better ones. */
 const LINE_TIMED_STALE_MS = 24 * 60 * 60_000;
 
-/** How much a result has to show: word timings beat line timings, which beat plain text. */
-function lyricsDetail(result: LyricsResult): number {
-  const content = lyricsContent(result);
-  if (content.kind === "synced") return content.lines.some((line) => line.wordTimes) ? 3 : 2;
-  return content.kind === "plain" ? 1 : 0;
-}
-
 /**
  * Ask for lyrics, keeping the saved ones unless the answer is as good. While a
  * provider is down the server answers with lesser lyrics, or 404 for none, and
  * neither should cost a downloaded track the lyrics it already has.
  */
-async function fetchLyrics(
+async function refreshLyrics(
   request: ReturnType<typeof lyricsRequest>,
-  saved: LyricsResult | undefined,
+  client: QueryClient,
+  queryKey: QueryKey,
 ): Promise<LyricsResult> {
+  const saved = client.getQueryData<LyricsResult>(queryKey);
   try {
-    const found = await api.getLyrics(request);
-    return saved && lyricsDetail(found) < lyricsDetail(saved) ? saved : found;
+    const { lyrics, later } = await fetchLyrics(request);
+    const shown = betterLyrics(saved, lyrics);
+    if (!later) return shown;
+    client.setQueryData(queryKey, shown);
+    return betterLyrics(shown, await later);
   } catch (error) {
     if (saved && error instanceof ApiError && error.status === 404) return saved;
     throw error;
@@ -204,23 +204,13 @@ export const LyricsSection = forwardRef<
       request.duration,
     ),
     queryFn: ({ client, queryKey }) =>
-      fetchLyrics(request, client.getQueryData<LyricsResult>(queryKey)),
+      refreshLyrics(request, client, queryKey),
     // Saved lyrics stay on screen while newer ones load, and offline.
     staleTime: ({ state: { data } }) => {
       if (data?.provisional) return 0;
       return data && lyricsDetail(data) === 3 ? Number.POSITIVE_INFINITY : LINE_TIMED_STALE_MS;
     },
   });
-
-  const provisional = lyricsQuery.data?.provisional === true;
-  const { refetch } = lyricsQuery;
-  // Once each time they are opened: if they are still provisional after that,
-  // or asking failed, nothing here changes and there is no third try.
-  useEffect(() => {
-    if (!provisional) return;
-    const retry = setTimeout(() => void refetch({ cancelRefetch: false }), PROVISIONAL_LYRICS_RETRY_MS);
-    return () => clearTimeout(retry);
-  }, [provisional, refetch, track.id]);
 
   const content = useMemo(
     () => lyricsContent(lyricsQuery.data),

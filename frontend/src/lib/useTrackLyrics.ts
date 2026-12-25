@@ -2,7 +2,6 @@ import { useEffect, useRef, useState } from "react";
 import type { TrackListItem } from "@music-library/core";
 import {
   LYRICS_NOT_FOUND_MESSAGE,
-  PROVISIONAL_LYRICS_RETRY_MS,
   lyricsErrorMessage,
 } from "@music-library/core/lyrics";
 import type { LyricsResult } from "../api";
@@ -10,6 +9,7 @@ import {
   fetchLyricsCached,
   lyricsCacheKey,
   peekLyricsCache,
+  type LyricsCacheEntry,
 } from "./lyricsCache";
 
 /**
@@ -40,21 +40,28 @@ export function useTrackLyrics(track: TrackListItem | null, enabled: boolean) {
     }
 
     let cancelled = false;
-    let retry: ReturnType<typeof setTimeout> | undefined;
-    const cached = peekLyricsCache(key);
-
-    if (cached) {
-      // A cached answer for the new track replaces the previous track's.
-      if (cached.status === "hit") {
-        // eslint-disable-next-line react-hooks/set-state-in-effect
-        setLyrics(cached.lyrics);
+    const cancel = () => {
+      cancelled = true;
+    };
+    const show = (entry: LyricsCacheEntry) => {
+      if (cancelled) return;
+      if (entry.status === "hit") {
+        setLyrics(entry.lyrics);
         setError(null);
+        void entry.later?.then(show);
       } else {
         setLyrics(null);
         setError(LYRICS_NOT_FOUND_MESSAGE);
       }
+    };
+
+    const cached = peekLyricsCache(key);
+    if (cached) {
+      // A cached answer for the new track replaces the previous track's.
+      show(cached);
+      // eslint-disable-next-line react-hooks/set-state-in-effect
       setLoading(false);
-      return;
+      return cancel;
     }
 
     setLoading(true);
@@ -62,26 +69,7 @@ export function useTrackLyrics(track: TrackListItem | null, enabled: boolean) {
     setLyrics(null);
 
     void fetchLyricsCached(track)
-      .then((entry) => {
-        if (cancelled) return;
-        if (entry.status === "hit") {
-          setLyrics(entry.lyrics);
-          setError(null);
-          if (!entry.lyrics.provisional) return;
-          retry = setTimeout(() => {
-            fetchLyricsCached(track).then(
-              (later) => {
-                if (cancelled || later.status !== "hit" || later.lyrics.provisional) return;
-                setLyrics(later.lyrics);
-              },
-              () => {}, // The lyrics on screen will do.
-            );
-          }, PROVISIONAL_LYRICS_RETRY_MS);
-        } else {
-          setLyrics(null);
-          setError(LYRICS_NOT_FOUND_MESSAGE);
-        }
-      })
+      .then(show)
       .catch((err) => {
         if (cancelled) return;
         console.error("Failed to fetch lyrics:", err);
@@ -92,10 +80,7 @@ export function useTrackLyrics(track: TrackListItem | null, enabled: boolean) {
         if (!cancelled) setLoading(false);
       });
 
-    return () => {
-      cancelled = true;
-      clearTimeout(retry);
-    };
+    return cancel;
   }, [enabled, key]);
 
   return { lyrics, loading, error };

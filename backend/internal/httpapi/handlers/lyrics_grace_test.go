@@ -36,6 +36,7 @@ var broken = upstream{100 * time.Millisecond, http.StatusInternalServerError, "o
 // LRCLIB is asked and how many of its requests are still open.
 type lyricsUpstreams struct {
 	lyricsPlus, lrclib, genius upstream
+	lrclibOnce                 bool // only the first lookup finds anything
 	asked, open                atomic.Int32
 }
 
@@ -46,7 +47,9 @@ func (u *lyricsUpstreams) RoundTrip(r *http.Request) (*http.Response, error) {
 		p = u.lyricsPlus
 	case "/api/search":
 		p = u.lrclib
-		u.asked.Add(1)
+		if u.asked.Add(1) > 1 && u.lrclibOnce {
+			p = upstream{}
+		}
 		u.open.Add(1)
 		defer u.open.Add(-1)
 	case "/api/search/multi":
@@ -87,10 +90,10 @@ func askLyrics(ctx context.Context, h *Lyrics, query string) lyricsAnswer {
 // earlyQuery is what a client that takes provisional lyrics sends.
 func earlyQuery(duration string) string { return songQuery(duration).Encode() + "&provisional=1" }
 
-// lyricsBubble runs test on fake time, and lets a late reply be given up on.
+// lyricsBubble runs test on fake time, and lets a hung LRCLIB be given up on.
 func lyricsBubble(t *testing.T, test func(t *testing.T)) {
 	synctest.Test(t, func(t *testing.T) {
-		defer time.Sleep(lrclibLateTimeout)
+		defer time.Sleep(lrclibTimeout)
 		test(t)
 	})
 }
@@ -110,6 +113,8 @@ func TestLyricsWithSlowOrBrokenProviders(t *testing.T) {
 		{"LRCLIB too late", upstream{}, has(lrclibSong, 5*time.Second), has("", fast), lyricsAnswer{200, "genius", true, 2200 * time.Millisecond}},
 		{"LRCLIB hangs", upstream{}, upstream{delay: hung}, has("", fast), lyricsAnswer{200, "genius", true, 2200 * time.Millisecond}},
 		{"LRCLIB and LyricsPlus hang", upstream{delay: hung}, upstream{delay: hung}, has("", fast), lyricsAnswer{200, "genius", true, 2200 * time.Millisecond}},
+		{"LyricsPlus hangs after LRCLIB answered", upstream{delay: hung}, has(lrclibSong, time.Second), has("", 0), lyricsAnswer{200, "lrclib", false, 2 * time.Second}},
+		{"LyricsPlus hangs after LRCLIB had nothing", upstream{delay: hung}, upstream{delay: time.Second}, has("", 0), lyricsAnswer{200, "genius", false, 2 * time.Second}},
 		{"LRCLIB breaks", upstream{}, broken, has("", fast), lyricsAnswer{200, "genius", false, 600 * time.Millisecond}},
 		{"Genius hangs", upstream{}, has(lrclibSong, fast), upstream{delay: hung}, lyricsAnswer{200, "lrclib", false, fast}},
 		{"Genius breaks", upstream{}, has(lrclibSong, 5*time.Second), broken, lyricsAnswer{200, "lrclib", false, 5 * time.Second}},
@@ -133,49 +138,54 @@ func TestLyricsWithSlowOrBrokenProviders(t *testing.T) {
 	}
 }
 
-// A reply that missed the grace period is the answer to the next request,
-// without asking LRCLIB again and however slow it is by then.
-func TestLateLRCLibReplyServesTheNextRequest(t *testing.T) {
-	lyricsBubble(t, func(t *testing.T) {
-		providers := &lyricsUpstreams{lrclib: has(lrclibSong, 10*time.Second), genius: has("", 0)}
-		h := &Lyrics{Client: &http.Client{Transport: providers}}
-		query := earlyQuery("200")
-		request, answered := context.WithCancel(t.Context())
-		if got := askLyrics(request, h, query); got.provider != "genius" || !got.provisional {
-			t.Fatalf("first answer = %+v, want provisional lyrics from Genius", got)
-		}
-		answered() // as net/http does once the handler returns
-		time.Sleep(10 * time.Second)
-		if got, want := askLyrics(t.Context(), h, query), (lyricsAnswer{200, "lrclib", false, 0}); got != want {
-			t.Errorf("next answer = %+v, want %+v", got, want)
-		}
-		if n := providers.asked.Load(); n != 1 {
-			t.Errorf("LRCLIB was asked %d times, want once", n)
-		}
-		// It answers for this recording only.
-		if got := askLyrics(t.Context(), h, earlyQuery("100")); !got.provisional {
-			t.Errorf("another recording got %+v", got)
-		}
-	})
+// After provisional lyrics, clients ask again and wait. That has to give them
+// what LRCLIB says to the first lookup, whenever it does.
+func TestAskingAgainGetsTheLateLRCLibReply(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		lrclib, gap time.Duration
+	}{
+		{"still waiting", 13 * time.Second, 0},
+		{"answered in between", 5 * time.Second, 10 * time.Second},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			lyricsBubble(t, func(t *testing.T) {
+				providers := &lyricsUpstreams{lrclib: has(lrclibSong, tt.lrclib), lrclibOnce: true, genius: has("", 0)}
+				h := &Lyrics{Client: &http.Client{Transport: providers}}
+				request, answered := context.WithCancel(t.Context())
+				if got, want := askLyrics(request, h, earlyQuery("200")), (lyricsAnswer{200, "genius", true, 2 * time.Second}); got != want {
+					t.Fatalf("first answer = %+v, want %+v", got, want)
+				}
+				answered() // as net/http does once the handler returns
+				time.Sleep(tt.gap)
+				wait := max(0, tt.lrclib-2*time.Second-tt.gap)
+				if got, want := askLyrics(t.Context(), h, songQuery("200").Encode()), (lyricsAnswer{200, "lrclib", false, wait}); got != want {
+					t.Errorf("next answer = %+v, want %+v", got, want)
+				}
+				if n := providers.asked.Load(); n != 1 {
+					t.Errorf("LRCLIB was asked %d times, want once", n)
+				}
+				// It answers for this recording only.
+				if got := askLyrics(t.Context(), h, songQuery("100").Encode()); got.provider != "genius" {
+					t.Errorf("another recording got %+v", got)
+				}
+			})
+		})
+	}
 }
 
 func TestLyricsLetGoOfAHungLRCLib(t *testing.T) {
 	lyricsBubble(t, func(t *testing.T) {
 		providers := &lyricsUpstreams{lrclib: upstream{delay: hung}, genius: has("", 0)}
 		h := &Lyrics{Client: &http.Client{Transport: providers}}
-		query := earlyQuery("200")
-		askLyrics(t.Context(), h, query)
-		time.Sleep(lrclibLateTimeout + time.Second)
-		if n := providers.open.Load(); n != 0 {
-			t.Errorf("%d LRCLIB requests still open long after the answer", n)
-		}
-		// Nobody is served by a reply to a listener who left before an answer.
 		ctx, leave := context.WithTimeout(t.Context(), time.Second)
 		defer leave()
-		askLyrics(ctx, h, query)
-		synctest.Wait()
+		if got := askLyrics(ctx, h, earlyQuery("200")); got.took != time.Second {
+			t.Errorf("a listener who left was kept for %v", got.took)
+		}
+		time.Sleep(lrclibTimeout)
 		if n := providers.open.Load(); n != 0 {
-			t.Errorf("%d LRCLIB requests still open after the listener left", n)
+			t.Errorf("%d LRCLIB requests still open", n)
 		}
 	})
 }

@@ -1,14 +1,11 @@
 import { act, cleanup, render, renderHook, screen } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ApiError, type LyricsResult, type TrackListItem } from "@music-library/core";
+import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest";
+import { ApiError, api, type LyricsResult, type TrackListItem } from "@music-library/core";
 import PlayerLyricsLine from "../src/components/PlayerLyricsLine";
+import { lyricsCacheKey, peekLyricsCache } from "../src/lib/lyricsCache";
 import { useTrackLyrics } from "../src/lib/useTrackLyrics";
 
-const mock = vi.hoisted(() => ({ getLyrics: vi.fn() }));
-vi.mock("../src/api", async (original) => ({
-  ...(await original<typeof import("../src/api")>()),
-  api: { getLyrics: mock.getLyrics },
-}));
+let getLyrics: MockInstance<typeof api.getLyrics>;
 
 // The lyrics cache is module state: every test uses its own track.
 const track = (id: string): TrackListItem => ({
@@ -28,7 +25,7 @@ const instrumental: LyricsResult = {
 };
 
 beforeEach(() => {
-  mock.getLyrics.mockReset();
+  getLyrics = vi.spyOn(api, "getLyrics");
   vi.spyOn(console, "error").mockImplementation(() => {});
 });
 afterEach(() => {
@@ -43,18 +40,19 @@ async function load(id: string) {
 }
 
 it("asks for the track's metadata with its duration in seconds", async () => {
-  mock.getLyrics.mockResolvedValueOnce(instrumental);
+  getLyrics.mockResolvedValueOnce(instrumental);
   await load("request");
-  expect(mock.getLyrics).toHaveBeenCalledWith({
+  expect(getLyrics).toHaveBeenCalledWith({
     track_name: "Song",
     artist_name: "Artist",
     album_name: "Album",
     duration: 182,
+    provisional: true,
   });
 });
 
 it("shows an instrumental result as Instrumental, not as missing lyrics", async () => {
-  mock.getLyrics.mockResolvedValueOnce(instrumental);
+  getLyrics.mockResolvedValueOnce(instrumental);
   const { lyrics, error } = await load("instrumental");
   expect(error).toBeNull();
   render(
@@ -71,14 +69,14 @@ it("shows an instrumental result as Instrumental, not as missing lyrics", async 
 });
 
 it("reports the server's 404 as no lyrics and other failures as a load error", async () => {
-  mock.getLyrics.mockRejectedValueOnce(new ApiError(404, "lyrics_not_found"));
+  getLyrics.mockRejectedValueOnce(new ApiError(404, "lyrics_not_found"));
   expect((await load("missing")).error).toBe("No lyrics found");
-  mock.getLyrics.mockRejectedValueOnce(new ApiError(502, "bad gateway"));
+  getLyrics.mockRejectedValueOnce(new ApiError(502, "bad gateway"));
   expect((await load("broken")).error).toBe("Couldn't load lyrics");
 });
 
 it("still treats a result without any text as no lyrics", async () => {
-  mock.getLyrics.mockResolvedValueOnce({ ...instrumental, instrumental: false, plainLyrics: " " });
+  getLyrics.mockResolvedValueOnce({ ...instrumental, instrumental: false, plainLyrics: " " });
   expect(await load("blank")).toMatchObject({ lyrics: null, error: "No lyrics found" });
 });
 
@@ -87,40 +85,50 @@ describe("provisional lyrics", () => {
   const timed: LyricsResult = { ...instrumental, instrumental: false, syncedLyrics: "[00:01]Hi" };
   const open = async (id: string) => {
     const hook = renderHook(() => useTrackLyrics(track(id), true));
-    await act(() => vi.advanceTimersByTimeAsync(0));
+    await act(async () => {});
     return hook;
   };
-  beforeEach(() => void vi.useFakeTimers());
-  afterEach(() => void vi.useRealTimers());
-
-  it("are replaced once the slow provider has answered", async () => {
-    mock.getLyrics.mockResolvedValueOnce(provisional).mockResolvedValueOnce(timed);
-    const { result, unmount } = await open("late");
-    expect(result.current).toEqual({ lyrics: provisional, loading: false, error: null });
-    await act(() => vi.advanceTimersByTimeAsync(10_000));
-    expect(result.current).toEqual({ lyrics: timed, loading: false, error: null });
-    unmount();
-    expect((await open("late")).result.current.lyrics).toEqual(timed);
-    expect(mock.getLyrics).toHaveBeenCalledTimes(2);
-  });
-
-  it("stay up when asking again fails, and aren't kept for the next time", async () => {
-    mock.getLyrics
+  /** Answers with provisional lyrics and then, when told to, with something else. */
+  const slowProvider = () => {
+    let answer!: (result: LyricsResult | Promise<never>) => void;
+    getLyrics
       .mockResolvedValueOnce(provisional)
-      .mockRejectedValueOnce(new ApiError(502, "bad gateway"))
-      .mockResolvedValueOnce(timed);
-    const { result, unmount } = await open("still-slow");
-    await act(() => vi.advanceTimersByTimeAsync(60_000));
-    expect(result.current).toEqual({ lyrics: provisional, loading: false, error: null });
-    expect(mock.getLyrics).toHaveBeenCalledTimes(2);
-    unmount();
-    expect((await open("still-slow")).result.current.lyrics).toEqual(timed);
+      .mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+    return (result: LyricsResult | Promise<never>) => act(async () => answer(result));
+  };
+
+  it("are replaced in every open view once the slow provider has answered", async () => {
+    const answer = slowProvider();
+    const first = await open("late");
+    expect(first.result.current).toEqual({ lyrics: provisional, loading: false, error: null });
+    const second = await open("late");
+    expect(second.result.current).toEqual({ lyrics: provisional, loading: false, error: null });
+    await answer(timed);
+    expect(first.result.current).toEqual({ lyrics: timed, loading: false, error: null });
+    expect(second.result.current).toEqual(first.result.current);
+    expect(peekLyricsCache(lyricsCacheKey(track("late")))).toEqual({ status: "hit", lyrics: timed });
+    expect(getLyrics).toHaveBeenCalledTimes(2);
   });
 
-  it("aren't asked for again after the lyrics are closed", async () => {
-    mock.getLyrics.mockResolvedValueOnce(provisional);
-    (await open("closed")).unmount();
-    await act(() => vi.advanceTimersByTimeAsync(60_000));
-    expect(mock.getLyrics).toHaveBeenCalledTimes(1);
+  it.each([
+    ["fails", () => Promise.reject(new ApiError(502, "bad gateway"))],
+    ["has nothing to read", () => instrumental],
+  ])("stay up when the slow provider %s, and aren't kept for the next time", async (name, result) => {
+    const answer = slowProvider();
+    const { result: view } = await open(name);
+    await answer(result());
+    expect(view.current).toEqual({ lyrics: provisional, loading: false, error: null });
+    getLyrics.mockResolvedValueOnce(timed);
+    expect((await open(name)).result.current.lyrics).toEqual(timed);
+  });
+
+  it("don't replace another song's lyrics", async () => {
+    const answer = slowProvider();
+    const view = renderHook(({ id }) => useTrackLyrics(track(id), true), { initialProps: { id: "left" } });
+    await act(async () => {});
+    getLyrics.mockResolvedValueOnce(instrumental);
+    await act(async () => view.rerender({ id: "current" }));
+    await answer(timed);
+    expect(view.result.current.lyrics).toEqual(instrumental);
   });
 });
