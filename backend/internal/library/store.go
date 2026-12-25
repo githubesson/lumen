@@ -171,6 +171,14 @@ type TrackInsert struct {
 	Channels    int
 	AudioSHA256 []byte
 	Deleted     *DeletedTracks // the soft-deleted tracks, when already loaded
+
+	// What a track needs to take over this file with its tags (MoveTrack).
+	Fingerprint *IngestFingerprint // nil keeps the track's tags
+	Full        Fullness
+	ArtistIDs   []uuid.UUID
+	ArtistRoles []string
+
+	retagged bool // the track's own file, rewritten: see AdoptDuplicate
 }
 
 type RemoteTrackInput struct {

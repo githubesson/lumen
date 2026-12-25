@@ -98,9 +98,13 @@ func trackMetadata(ctx context.Context, q pgx.Tx, trackID uuid.UUID) (trackState
 // its file (the caller won't trade a managed copy for one in a read-only
 // root): the copy stays an alias, holding the old tags and marked
 // tags_swapped. adopted is false when nothing changed.
+//
+// MoveTrack also corrects a track by its own file this way, once that is
+// rewritten (t.retagged). Such tags need only be as full as the track's, and
+// what they lack is gone from the track too.
 func AdoptDuplicate(ctx context.Context, q pgx.Tx, trackID uuid.UUID, full Fullness, t TrackInsert,
 	artistIDs []uuid.UUID, roles []string, keepFile bool) (oldPath string, adopted bool, err error) {
-	if !full.Fuller(Fullness{}) {
+	if !full.Fuller(Fullness{}) && !t.retagged {
 		return "", false, nil // nothing is less full
 	}
 	st, err := trackMetadata(ctx, q, trackID)
@@ -110,7 +114,7 @@ func AdoptDuplicate(ctx context.Context, q pgx.Tx, trackID uuid.UUID, full Fulln
 	if err != nil {
 		return "", false, err
 	}
-	if st.edited || !full.Fuller(st.full) {
+	if st.edited || !full.Fuller(st.full) && (!t.retagged || st.full.Fuller(full)) {
 		return "", false, nil
 	}
 	cur := st.cur
@@ -127,27 +131,30 @@ func AdoptDuplicate(ctx context.Context, q pgx.Tx, trackID uuid.UUID, full Fulln
 		return "", false, err
 	}
 	// Same audio, so the probed duration/bitrate/etc. stay as they are. Tags
-	// the copy lacks keep the track's values, since the alias can't hold
+	// a duplicate lacks keep the track's values, since the alias can't hold
 	// them; track and disc numbers only while the album stays the same.
 	if _, err := q.Exec(ctx, `
 		UPDATE tracks SET
 			album_id = $2, title = $3,
-			track_no = CASE WHEN album_id IS NOT DISTINCT FROM $2
+			track_no = CASE WHEN album_id IS NOT DISTINCT FROM $2 AND NOT $14
 				THEN COALESCE(NULLIF($4,0), track_no) ELSE NULLIF($4,0) END,
-			disc_no = CASE WHEN album_id IS NOT DISTINCT FROM $2
+			disc_no = CASE WHEN album_id IS NOT DISTINCT FROM $2 AND NOT $14
 				THEN COALESCE(NULLIF($5,0), disc_no) ELSE NULLIF($5,0) END,
-			genre = COALESCE(NULLIF($6,''), genre), year = COALESCE(NULLIF($7,0), year),
-			composer = COALESCE(NULLIF($8,''), composer), comments = COALESCE(NULLIF($9,''), comments),
+			genre = COALESCE(NULLIF($6,''), CASE WHEN NOT $14 THEN genre END),
+			year = COALESCE(NULLIF($7,0), CASE WHEN NOT $14 THEN year END),
+			composer = COALESCE(NULLIF($8,''), CASE WHEN NOT $14 THEN composer END),
+			comments = COALESCE(NULLIF($9,''), CASE WHEN NOT $14 THEN comments END),
+			isrc = COALESCE(CASE WHEN $14 THEN NULLIF($15,'') END, isrc),
 			file_path = CASE WHEN $13 THEN file_path ELSE $10 END,
 			file_size = CASE WHEN $13 THEN file_size ELSE $11 END,
 			format = CASE WHEN $13 THEN format ELSE $12 END,
 			updated_at = NOW()
 		WHERE id = $1`,
 		trackID, t.AlbumID, t.Title, t.TrackNo, t.DiscNo, t.Genre, t.Year, t.Composer,
-		t.Comments, t.FilePath, t.FileSize, t.Format, keepFile); err != nil {
+		t.Comments, t.FilePath, t.FileSize, t.Format, keepFile, t.retagged, dbtext.Clean(t.ISRC)); err != nil {
 		return "", false, err
 	}
-	if err := relinkArtists(ctx, q, trackID, artistIDs, roles, t.Composer != ""); err != nil {
+	if err := relinkArtists(ctx, q, trackID, artistIDs, roles, t.Composer != "" || t.retagged); err != nil {
 		return "", false, err
 	}
 	if keepFile {

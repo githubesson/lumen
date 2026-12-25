@@ -284,6 +284,86 @@ func TestWatcherFollowsMovedFiles(t *testing.T) {
 	}
 }
 
+// Tags corrected while the file is renamed or replaced show at once, with the
+// track still the same.
+func TestWatcherShowsTheTagsOfARewrittenFile(t *testing.T) {
+	// retag writes the song with a corrected title at rel.
+	retag := func(l *watchedLibrary, rel string) string {
+		l.t.Helper()
+		data, err := os.ReadFile(writeVorbisFLAC(l.t, "TITLE=The right title", "ARTIST=Watched", "ALBUM=Watched"))
+		if err != nil {
+			l.t.Fatal(err)
+		}
+		path := filepath.Join(l.primary, rel)
+		if err := os.WriteFile(path, append(data, "Song"+l.user.String()...), 0o600); err != nil {
+			l.t.Fatal(err)
+		}
+		return path
+	}
+	remove := func(l *watchedLibrary, path string) {
+		l.t.Helper()
+		if err := os.Remove(path); err != nil {
+			l.t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name    string
+		replace func(l *watchedLibrary, old string) string
+	}{
+		{"saved, then renamed", func(l *watchedLibrary, old string) string {
+			retag(l, "album/song.flac")
+			to := filepath.Join(l.primary, "album", "right.flac")
+			l.rename(old, to)
+			return to
+		}},
+		{"renamed, then saved", func(l *watchedLibrary, old string) string {
+			l.rename(old, filepath.Join(l.primary, "album", "right.flac"))
+			return retag(l, "album/right.flac")
+		}},
+		{"replaced under the same name", func(l *watchedLibrary, old string) string {
+			remove(l, old)
+			return retag(l, "album/song.flac")
+		}},
+		{"replaced by a temporary file", func(l *watchedLibrary, old string) string {
+			tmp := retag(l, "album/.song.flac.tmp")
+			remove(l, old)
+			l.rename(tmp, old)
+			return old
+		}},
+		{"added again later", func(l *watchedLibrary, old string) string {
+			remove(l, old)
+			l.settle()
+			if len(l.live()) != 1 {
+				l.t.Errorf("the deleted song is still there: %v", l.live())
+			}
+			return retag(l, "album/right.flac")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l := watchLibrary(t)
+			l.write(l.primary, "album/other.flac", "Other")
+			old, id := l.add(l.primary, "album/song.flac", "Song")
+			l.settle()
+			path := tc.replace(l, old)
+			l.settle()
+			l.wantAt(id, path)
+			var title string
+			var aliases int
+			if err := l.pool.QueryRow(l.ctx, `
+				SELECT title, (SELECT COUNT(*) FROM track_aliases WHERE track_id = tracks.id)
+				FROM tracks WHERE id = $1`, id).Scan(&title, &aliases); err != nil {
+				t.Fatal(err)
+			}
+			if title != "The right title" || aliases != 0 {
+				t.Errorf("track shows %q and lists %d other files, want the new title and none", title, aliases)
+			}
+			if n := len(l.live()); n != 2 {
+				t.Errorf("%d tracks in the library, want 2: %v", n, l.live())
+			}
+		})
+	}
+}
+
 // A file moved out of a read-only root on another drive is copied into the
 // primary root first. That copy is a duplicate until the original goes, and
 // must be there when it does.

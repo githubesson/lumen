@@ -13,10 +13,16 @@ import (
 
 // MoveTrack makes t's file, which holds the track's audio, the track's own in
 // place of one that is gone, and brings the track back if it was
-// soft-deleted. The track keeps its tags, whoever wrote them; the caller
-// decides whether t's are better (AdoptDuplicate).
+// soft-deleted. A file that was rewritten since the track last had it read
+// brings its tags along: someone corrected them. They give way only to ones
+// set on purpose and to fuller ones. A file that was just moved leaves the
+// track's tags alone, which may be from elsewhere, like an attached album.
 func MoveTrack(ctx context.Context, q pgx.Tx, trackID uuid.UUID, t TrackInsert) error {
 	if err := cleanTrackFilePath(&t); err != nil {
+		return err
+	}
+	last, err := TrackFingerprint(ctx, q, trackID)
+	if err != nil {
 		return err
 	}
 	if _, err := q.Exec(ctx, `
@@ -32,8 +38,22 @@ func MoveTrack(ctx context.Context, q pgx.Tx, trackID uuid.UUID, t TrackInsert) 
 		t.SampleRate, t.Channels, t.BitDepth); err != nil {
 		return err
 	}
-	_, err := q.Exec(ctx, `DELETE FROM track_aliases WHERE track_id = $1 AND file_path = $2`, trackID, t.FilePath)
+	if _, err := q.Exec(ctx, `DELETE FROM track_aliases WHERE track_id = $1 AND file_path = $2`, trackID, t.FilePath); err != nil {
+		return err
+	}
+	if last == nil || t.Fingerprint == nil || !last.rewritten(*t.Fingerprint) {
+		return nil
+	}
+	t.retagged = true
+	_, _, err = AdoptDuplicate(ctx, q, trackID, t.Full, t, t.ArtistIDs, t.ArtistRoles, false)
 	return err
+}
+
+// rewritten reports whether a file moved from where it was f was written to
+// since. Its new drive may store times less precisely, to 2 seconds at worst.
+func (f IngestFingerprint) rewritten(now IngestFingerprint) bool {
+	apart := time.Duration(now.MTimeNS - f.MTimeNS).Abs()
+	return now.Size != f.Size || apart >= 2*time.Second
 }
 
 // DeletedTracks lists the shared tracks that were soft-deleted when it was

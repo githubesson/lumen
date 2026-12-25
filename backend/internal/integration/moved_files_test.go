@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -544,6 +545,274 @@ func TestAMovedFileKeepsEditsAndTakesFullerTags(t *testing.T) {
 	want := trackSnapshot{Title: "Bare", FilePath: tagged, Album: "Album " + m.sfx, Artists: []string{"Artist " + m.sfx + ":primary"}, Aliases: []string{}}
 	if s := snapshotTrack(t, m.ctx, m.pool, bareID); !reflect.DeepEqual(s, want) {
 		t.Errorf("tagged track = %+v, want %+v", s, want)
+	}
+}
+
+// fileTags are the tags a track can show, "" and 0 where it shows none.
+type fileTags struct {
+	Title, Artists, Album, Genre, Composer, Comments, ISRC string
+	TrackNo, DiscNo, Year                                  int
+}
+
+func (m *movedLibrary) shown(id uuid.UUID) fileTags {
+	m.t.Helper()
+	var f fileTags
+	if err := m.pool.QueryRow(m.ctx, `
+		SELECT t.title, COALESCE((SELECT STRING_AGG(ar.name || ':' || ta.role, ', ' ORDER BY ta.position)
+		                          FROM track_artists ta JOIN artists ar ON ar.id = ta.artist_id WHERE ta.track_id = t.id), ''),
+		       COALESCE(a.title, ''), COALESCE(t.genre, ''), COALESCE(t.composer, ''), COALESCE(t.comments, ''),
+		       COALESCE(t.isrc, ''), COALESCE(t.track_no, 0), COALESCE(t.disc_no, 0), COALESCE(t.year, 0)
+		FROM tracks t LEFT JOIN albums a ON a.id = t.album_id WHERE t.id = $1`, id).
+		Scan(&f.Title, &f.Artists, &f.Album, &f.Genre, &f.Composer, &f.Comments, &f.ISRC, &f.TrackNo, &f.DiscNo, &f.Year); err != nil {
+		m.t.Fatal(err)
+	}
+	return f
+}
+
+// retag writes the song with that audio at path, as a tag editor leaves it:
+// with new tags and a later time than the file it was.
+func (m *movedLibrary) retag(path, audio string, tags ...string) {
+	m.t.Helper()
+	writeFLAC(m.t, path, audio+" "+m.sfx, tags...)
+	later := time.Now().Add(time.Hour)
+	if err := os.Chtimes(path, later, later); err != nil {
+		m.t.Fatal(err)
+	}
+}
+
+// own makes tags this test's, for the cleanup to find.
+func (m *movedLibrary) own(tags ...string) []string {
+	out := make([]string, len(tags))
+	for i, tag := range tags {
+		out[i] = tag + " " + m.sfx
+	}
+	return out
+}
+
+// Tag editors correct a file and rename it in one go, and people replace a
+// badly tagged file by a better one. Either way the corrections show.
+func TestARewrittenFileBringsItsTags(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// replace takes old away and puts the song back with other tags.
+		replace func(m *movedLibrary, old string, retag func(path string)) string
+	}{
+		{"renamed", func(m *movedLibrary, old string, retag func(string)) string {
+			path := filepath.Join(m.primary, "Right", "song.flac")
+			m.move(old, path)
+			retag(path)
+			m.rescan()
+			return path
+		}},
+		{"deleted, then added again", func(m *movedLibrary, old string, retag func(string)) string {
+			if err := os.Remove(old); err != nil {
+				m.t.Fatal(err)
+			}
+			m.rescan() // hides the track
+			path := filepath.Join(m.primary, "better.flac")
+			retag(path)
+			m.rescan()
+			return path
+		}},
+		{"deleted, then added again under its name", func(m *movedLibrary, old string, retag func(string)) string {
+			if err := os.Remove(old); err != nil {
+				m.t.Fatal(err)
+			}
+			m.rescan()
+			retag(old)
+			m.ingest(old)
+			return old
+		}},
+		{"copied, then deleted", func(m *movedLibrary, old string, retag func(string)) string {
+			path := filepath.Join(m.extra, "song.flac")
+			retag(path)
+			m.ingest(path)
+			if err := os.Remove(old); err != nil {
+				m.t.Fatal(err)
+			}
+			m.rescan()
+			return path
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newMovedLibrary(t)
+			m.write(m.primary, "unrelated.flac", "Unrelated")
+			m.rescan()
+			artist, right := "Artist "+m.sfx, "Right artist "+m.sfx
+
+			old := filepath.Join(m.primary, "wrong.flac")
+			writeFLAC(t, old, "Song "+m.sfx, "TITLE=Wrong", "ARTIST="+artist, "ALBUM=Album "+m.sfx, "TRACKNUMBER=9", "DISCNUMBER=2",
+				"GENRE=Noise", "DATE=1900", "COMPOSER=Composer "+m.sfx, "COMMENT=ripped", "ISRC=QQAAA0000001")
+			id := m.ingest(old)
+			m.love(id)
+			path := tc.replace(m, old, func(path string) {
+				m.retag(path, "Song", "TITLE=Right", "ARTIST="+right, "ALBUM=Right album "+m.sfx, "TRACKNUMBER=3", "DATE=1999")
+			})
+			want := fileTags{Title: "Right", Artists: right + ":primary", Album: "Right album " + m.sfx, TrackNo: 3, Year: 1999, ISRC: "QQAAA0000001"}
+			if got := m.shown(id); got != want {
+				t.Errorf("track shows %+v, want %+v", got, want)
+			}
+			if got := m.live(); got[id] != path || len(got) != 2 {
+				t.Errorf("library = %v, want %s at %s", got, id, path)
+			}
+			if got := m.refs(id); got != loved {
+				t.Errorf("track has %s; want %s", got, loved)
+			}
+			if s := snapshotTrack(t, m.ctx, m.pool, id); len(s.Aliases) != 0 {
+				t.Errorf("track lists other files: %v", s.Aliases)
+			}
+			m.rescan()
+			if got := m.shown(id); got != want {
+				t.Errorf("after another rescan the track shows %+v, want %+v", got, want)
+			}
+		})
+	}
+}
+
+// Tag editors leave room for changes, so the size often stays the same. And
+// where neither says who or what album, the file still knows its title.
+func TestARewrittenFileOfTheSameSizeBringsItsTitle(t *testing.T) {
+	m := newMovedLibrary(t)
+	old, path := filepath.Join(m.primary, "wrong.flac"), filepath.Join(m.primary, "right.flac")
+	writeFLAC(t, old, "Song "+m.sfx, "TITLE=Wrong")
+	id := m.ingest(old)
+	m.love(id)
+	m.move(old, path)
+	m.retag(path, "Song", "TITLE=Right")
+	m.rescan()
+	if got, want := m.shown(id), (fileTags{Title: "Right", Album: library.CatchAllAlbum}); got != want {
+		t.Errorf("track shows %+v, want %+v", got, want)
+	}
+	m.wantOnly(id, path)
+}
+
+// What a track shows stays when its file only moves, and when a rewritten
+// file has nothing better to offer.
+func TestAMovedFileKeepsWhatItsTrackShows(t *testing.T) {
+	better := []string{"TITLE=Better", "ARTIST=Better", "ALBUM=Better", "GENRE=Better"}
+	for _, tc := range []struct {
+		name string
+		// tags of the file first ingested; prepare changes what is shown.
+		tags    []string
+		prepare func(m *movedLibrary, id uuid.UUID)
+		after   func(m *movedLibrary, path string) // the move
+	}{
+		{"just moved, with an attached TIDAL album", []string{"TITLE=Song", "ARTIST=Artist", "ALBUM=Album"}, func(m *movedLibrary, id uuid.UUID) {
+			if err := m.lib.ApplyTIDALAlbum(m.ctx, id, library.TIDALAlbumFields{Title: "TIDAL " + m.sfx, Artist: "Artist " + m.sfx, Year: 2001, TrackNo: 7, DiscNo: 1}); err != nil {
+				m.t.Fatal(err)
+			}
+		}, nil},
+		{"just moved, to a drive with coarse times", []string{"TITLE=Song", "ARTIST=Artist", "ALBUM=Album"}, func(m *movedLibrary, id uuid.UUID) {
+			if err := m.lib.ApplyTIDALAlbum(m.ctx, id, library.TIDALAlbumFields{Title: "TIDAL " + m.sfx, Artist: "Artist " + m.sfx}); err != nil {
+				m.t.Fatal(err)
+			}
+		}, func(m *movedLibrary, path string) {
+			info, err := os.Stat(path)
+			if err != nil {
+				m.t.Fatal(err)
+			}
+			if at := info.ModTime().Truncate(2 * time.Second); os.Chtimes(path, at, at) != nil {
+				m.t.Fatal("setting the time failed")
+			}
+		}},
+		{"just moved, with an importer's tags", []string{"TITLE=Song"}, func(m *movedLibrary, id uuid.UUID) {
+			title, genre, artists := "Imported", "Leak", []string{"Importer " + m.sfx}
+			if err := m.lib.UpdateTrack(m.ctx, id, library.TrackPatch{Title: &title, Genre: &genre, Artists: &artists}); err != nil {
+				m.t.Fatal(err)
+			}
+		}, nil},
+		{"rewritten, but edited in the app", []string{"TITLE=Song", "ARTIST=Artist", "ALBUM=Album"}, func(m *movedLibrary, id uuid.UUID) {
+			title := "Edited"
+			if err := m.lib.UpdateTrack(m.ctx, id, library.TrackPatch{Title: &title}); err != nil {
+				m.t.Fatal(err)
+			}
+		}, func(m *movedLibrary, path string) { m.retag(path, "Song", m.own(better...)...) }},
+		{"rewritten, without an album", []string{"TITLE=Song", "ARTIST=Artist", "ALBUM=Album"}, nil,
+			func(m *movedLibrary, path string) { m.retag(path, "Song", m.own(better[:2]...)...) }},
+		{"rewritten, without artists", []string{"TITLE=Song", "ARTIST=Artist", "ALBUM=Album"}, nil,
+			func(m *movedLibrary, path string) { m.retag(path, "Song", m.own(better[0], better[2])...) }},
+		{"rewritten, without tags", []string{"TITLE=Song", "ARTIST=Artist"}, nil,
+			func(m *movedLibrary, path string) { m.retag(path, "Song") }},
+		{"rewritten, but it isn't known what the file was", []string{"TITLE=Song", "ARTIST=Artist", "ALBUM=Album"}, func(m *movedLibrary, id uuid.UUID) {
+			m.exec(`UPDATE tracks SET ingested_file_path = NULL, ingested_file_size = NULL, ingested_mtime_ns = NULL WHERE id = $1`, id)
+		}, func(m *movedLibrary, path string) { m.retag(path, "Song", m.own(better...)...) }},
+	} {
+		for _, revived := range []bool{false, true} {
+			name := tc.name
+			if revived {
+				name += ", after its track was hidden"
+			}
+			t.Run(name, func(t *testing.T) {
+				m := newMovedLibrary(t)
+				old := filepath.Join(m.primary, "song.flac")
+				writeFLAC(t, old, "Song "+m.sfx, m.own(tc.tags...)...)
+				id := m.ingest(old)
+				if tc.prepare != nil {
+					tc.prepare(m, id)
+				}
+				m.love(id)
+				want := m.shown(id)
+				path := filepath.Join(m.primary, "moved", "song.flac")
+				m.move(old, path)
+				if tc.after != nil {
+					tc.after(m, path)
+				}
+				if revived {
+					if err := m.lib.SoftDeleteByPath(m.ctx, old); err != nil {
+						t.Fatal(err)
+					}
+				}
+				m.rescan()
+				if got := m.shown(id); got != want {
+					t.Errorf("track shows %+v, want %+v still", got, want)
+				}
+				m.wantOnly(id, path)
+			})
+		}
+	}
+}
+
+// A track can show the tags of a duplicate in a read-only root, which then
+// lists the tags of the track's own file. When that one is corrected, each
+// has its own again.
+func TestARewrittenFileEndsATagSwap(t *testing.T) {
+	m := newMovedLibrary(t)
+	old := filepath.Join(m.primary, "bare.flac")
+	writeFLAC(t, old, "Song "+m.sfx, "TITLE=Bare")
+	id := m.ingest(old)
+	m.love(id)
+	twin := m.write(m.extra, "twin.flac", "Song")
+	m.ingest(twin)
+	artist, album := "Artist "+m.sfx, "Album "+m.sfx
+	swapped := trackSnapshot{Title: "Song", FilePath: old, Album: album, Artists: []string{artist + ":primary"}, Aliases: []string{twin + "|Bare||Others"}}
+	if s := snapshotTrack(t, m.ctx, m.pool, id); !reflect.DeepEqual(s, swapped) {
+		t.Fatalf("before the move: %+v, want %+v", s, swapped)
+	}
+
+	// A plain move keeps the swap.
+	path := filepath.Join(m.primary, "moved.flac")
+	m.move(old, path)
+	m.rescan()
+	swapped.FilePath = path
+	if s := snapshotTrack(t, m.ctx, m.pool, id); !reflect.DeepEqual(s, swapped) {
+		t.Errorf("after a plain move: %+v, want %+v", s, swapped)
+	}
+
+	right := filepath.Join(m.primary, "right.flac")
+	m.move(path, right)
+	m.retag(right, "Song", "TITLE=Right", "ARTIST=Right "+artist, "ALBUM=Right "+album)
+	m.rescan()
+	want := trackSnapshot{Title: "Right", FilePath: right, Album: "Right " + album, Artists: []string{"Right " + artist + ":primary"},
+		Aliases: []string{twin + "|Song|" + artist + "|" + album}}
+	if s := snapshotTrack(t, m.ctx, m.pool, id); !reflect.DeepEqual(s, want) {
+		t.Errorf("after the correction: %+v, want %+v", s, want)
+	}
+	var left int
+	if err := m.pool.QueryRow(m.ctx, `SELECT COUNT(*) FROM track_aliases WHERE track_id = $1 AND tags_swapped`, id).Scan(&left); err != nil || left != 0 {
+		t.Errorf("%d aliases still count as swapped (%v)", left, err)
+	}
+	if got := m.refs(id); got != loved {
+		t.Errorf("track has %s; want %s", got, loved)
 	}
 }
 

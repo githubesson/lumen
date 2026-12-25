@@ -257,6 +257,13 @@ func (s *Service) IngestFileAs(ctx context.Context, path string, ownerID *uuid.U
 		albumID = &aid
 	}
 
+	// Performers only, as the stored ranking counts them.
+	performers := 0
+	for _, role := range artistRoles {
+		if role != "composer" {
+			performers++
+		}
+	}
 	trackInsert := library.TrackInsert{
 		OwnerID:     ownerID,
 		AlbumID:     albumID,
@@ -277,6 +284,13 @@ func (s *Service) IngestFileAs(ctx context.Context, path string, ownerID *uuid.U
 		SampleRate:  info.SampleRate,
 		Channels:    info.Channels,
 		AudioSHA256: shaBytes,
+		Fingerprint: &library.IngestFingerprint{Size: stat.Size(), MTimeNS: stat.ModTime().UnixNano()},
+		Full: library.Fullness{
+			HasArtists: performers > 0,
+			HasAlbum:   albumID != nil && !library.IsCatchAll(md.Album, albumArtistID, performers),
+		},
+		ArtistIDs:   artistIDs,
+		ArtistRoles: artistRoles,
 	}
 	if ownerID == nil {
 		trackInsert.Deleted = s.deleted.Load()
@@ -317,8 +331,8 @@ func (s *Service) IngestFileAs(ctx context.Context, path string, ownerID *uuid.U
 		// everyone who can see the track, so a personal upload only touches
 		// its owner's own track — never a global one.
 		own := ownerID == nil || (canonicalOwner != nil && *canonicalOwner == *ownerID)
+		var ferr error
 		if !sameCleanPath(canonicalPath, path) {
-			var ferr error
 			ownFile, ferr = s.findOwnFile(ctx, tx, roots, trackID, canonicalPath, shaHex)
 			if ferr == nil && own && ownFile == ownFileMoved && unchangedSince(path, stat) {
 				// This is the track's file under its new name. From here on
@@ -326,12 +340,15 @@ func (s *Service) IngestFileAs(ctx context.Context, path string, ownerID *uuid.U
 				ferr = library.MoveTrack(ctx, tx, trackID, trackInsert)
 				movedFrom, canonicalPath = canonicalPath, path
 			}
-			if ferr != nil {
-				_ = tx.Rollback(ctx) // recordErr needs a connection of its own
-				out.Err = fmt.Errorf("follow moved file: %w", ferr)
-				s.recordErr(ctx, path, out.Err)
-				return out
-			}
+		} else if own && s.gone.has(path) && unchangedSince(path, stat) {
+			// Deleted a moment ago, and there again under the same name.
+			ferr = library.MoveTrack(ctx, tx, trackID, trackInsert)
+		}
+		if ferr != nil {
+			_ = tx.Rollback(ctx) // recordErr needs a connection of its own
+			out.Err = fmt.Errorf("follow moved file: %w", ferr)
+			s.recordErr(ctx, path, out.Err)
+			return out
 		}
 		if own {
 			// Only a file still as it was read may replace the canonical
@@ -341,20 +358,9 @@ func (s *Service) IngestFileAs(ctx context.Context, path string, ownerID *uuid.U
 			oldPath := ""
 			if unchangedSince(path, stat) {
 				keepFile := s.inPrimaryRoot(canonicalPath) && !s.inPrimaryRoot(path)
-				// Performers only, as the stored ranking counts them.
-				performers := 0
-				for _, role := range artistRoles {
-					if role != "composer" {
-						performers++
-					}
-				}
 				var aerr error
 				oldPath, adopted, aerr = library.AdoptDuplicate(ctx, tx, trackID,
-					library.Fullness{
-						HasArtists: performers > 0,
-						HasAlbum:   albumID != nil && !library.IsCatchAll(md.Album, albumArtistID, performers),
-					},
-					trackInsert, artistIDs, artistRoles, keepFile)
+					trackInsert.Full, trackInsert, artistIDs, artistRoles, keepFile)
 				if aerr != nil {
 					out.Err = fmt.Errorf("adopt duplicate: %w", aerr)
 					s.recordErr(ctx, path, out.Err)
@@ -399,7 +405,7 @@ func (s *Service) IngestFileAs(ctx context.Context, path string, ownerID *uuid.U
 		// Do not remember an incomplete probe/cover or a file replaced while
 		// reading it. A later rescan must retry these even without a new mtime.
 		if perr == nil && coverErr == nil && info.DurationMS > 0 && unchangedSince(path, stat) {
-			fingerprint = &library.IngestFingerprint{Size: stat.Size(), MTimeNS: stat.ModTime().UnixNano()}
+			fingerprint = trackInsert.Fingerprint
 		}
 		if err := library.SetIngestFingerprint(ctx, tx, trackID, path, fingerprint); err != nil {
 			out.Err = fmt.Errorf("record ingest fingerprint: %w", err)

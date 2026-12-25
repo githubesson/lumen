@@ -106,9 +106,11 @@ progress counters; unchanged files also count toward `dedup` and `processed`.
 
 A moved or renamed file is recognized by its audio and keeps its track, with
 playlists, favorites, plays and history: while the server runs, or at the next
-rescan if it was off. A track whose file is gone leaves the library about four
-seconds after the file did. It is only hidden at first and comes back if the
-file turns up; the next rescan that doesn't find it deletes it for good.
+rescan if it was off. If its tags were rewritten as well, the new ones show,
+unless the track was edited in the app or already shows fuller ones. A track
+whose file is gone leaves the library about four seconds after the file did. It
+is only hidden at first and comes back if the file turns up; the next rescan
+that doesn't find it deletes it for good.
 
 Migration 0023 repairs listening timestamps from play history and temporarily
 locks play-write tables. Migration 0024 adds the nullable ingestion fingerprint
