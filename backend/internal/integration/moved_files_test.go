@@ -1,0 +1,785 @@
+package integration
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"log/slog"
+	"maps"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/githubesson/lumen/internal/ingest"
+	"github.com/githubesson/lumen/internal/library"
+	"github.com/githubesson/lumen/internal/storage"
+)
+
+// movedLibrary is a library with a primary and a read-only root, whose files
+// the tests move around, and a listener with a playlist.
+type movedLibrary struct {
+	t              *testing.T
+	ctx            context.Context
+	pool           *pgxpool.Pool
+	lib            *library.Store
+	svc            *ingest.Service
+	primary, extra string
+	roots          []string
+	sfx            string
+	user, playlist uuid.UUID
+	entries        int
+}
+
+func newMovedLibrary(t *testing.T) *movedLibrary {
+	t.Helper()
+	ctx, pool := openRedteamDB(t)
+	m := &movedLibrary{
+		t: t, ctx: ctx, pool: pool, lib: library.NewStore(pool),
+		primary: t.TempDir(), extra: t.TempDir(), sfx: uuid.NewString()[:8],
+		user: redteamUser(t, ctx, pool),
+	}
+	m.roots = []string{m.primary, m.extra}
+	m.svc = &ingest.Service{
+		DB: pool, Library: m.lib, Storage: storage.NewLocal(m.primary), MusicRoot: m.primary,
+		Roots:  func(context.Context) []string { return m.roots },
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	if err := pool.QueryRow(ctx, `INSERT INTO playlists(owner_id, name) VALUES ($1, 'Moved') RETURNING id`, m.user).Scan(&m.playlist); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		bg := context.Background()
+		pool.Exec(bg, `DELETE FROM tracks WHERE starts_with(file_path,$1) OR starts_with(file_path,$2)`, m.primary, m.extra)
+		pool.Exec(bg, `DELETE FROM albums a WHERE title LIKE '%'||$1 AND NOT EXISTS(SELECT 1 FROM tracks t WHERE t.album_id=a.id)`, m.sfx)
+		pool.Exec(bg, `DELETE FROM artists WHERE name LIKE '%'||$1`, m.sfx)
+		pool.Exec(bg, `DELETE FROM playlists WHERE owner_id = $1`, m.user) // or the user can't go
+	})
+	return m
+}
+
+// write puts a tagged song at root/rel. Songs with the same name share audio.
+func (m *movedLibrary) write(root, rel, name string) string {
+	m.t.Helper()
+	path := filepath.Join(root, rel)
+	writeFLAC(m.t, path, name+" "+m.sfx, "TITLE="+name, "ARTIST=Artist "+m.sfx, "ALBUM=Album "+m.sfx)
+	return path
+}
+
+func (m *movedLibrary) ingest(path string) uuid.UUID {
+	m.t.Helper()
+	out := m.svc.IngestFile(m.ctx, path)
+	if out.Err != nil || out.TrackID == uuid.Nil {
+		m.t.Fatalf("ingest %s: %+v", path, out)
+	}
+	return out.TrackID
+}
+
+func (m *movedLibrary) exec(sql string, args ...any) {
+	m.t.Helper()
+	if _, err := m.pool.Exec(m.ctx, sql, args...); err != nil {
+		m.t.Fatal(err)
+	}
+}
+
+// love gives a track everything a listener can attach to it.
+func (m *movedLibrary) love(id uuid.UUID) {
+	m.t.Helper()
+	m.exec(`INSERT INTO playlist_tracks(playlist_id, position, track_id) VALUES ($1, $2, $3)`, m.playlist, m.entries, id)
+	m.entries++
+	m.exec(`INSERT INTO user_track_stats(user_id, track_id, play_count, rating, favorited, favorited_at, last_played_at)
+		VALUES ($1, $2, 3, 4, TRUE, NOW(), NOW())`, m.user, id)
+	m.exec(`INSERT INTO play_history(user_id, track_id) VALUES ($1, $2)`, m.user, id)
+}
+
+const loved = "1 playlist entries, 3 plays, rated 4, favorited, 1 in history"
+
+func (m *movedLibrary) refs(id uuid.UUID) string {
+	m.t.Helper()
+	var entries, plays, rating, history int
+	var favorited bool
+	if err := m.pool.QueryRow(m.ctx, `
+		SELECT (SELECT COUNT(*) FROM playlist_tracks WHERE track_id = $1),
+		       COALESCE((SELECT play_count FROM user_track_stats WHERE track_id = $1), 0),
+		       COALESCE((SELECT rating FROM user_track_stats WHERE track_id = $1), 0),
+		       COALESCE((SELECT favorited FROM user_track_stats WHERE track_id = $1), FALSE),
+		       (SELECT COUNT(*) FROM play_history WHERE track_id = $1)`, id).
+		Scan(&entries, &plays, &rating, &favorited, &history); err != nil {
+		m.t.Fatal(err)
+	}
+	out := fmt.Sprintf("%d playlist entries, %d plays, rated %d", entries, plays, rating)
+	if favorited {
+		out += ", favorited"
+	}
+	return fmt.Sprintf("%s, %d in history", out, history)
+}
+
+func (m *movedLibrary) move(from, to string) {
+	m.t.Helper()
+	if err := os.MkdirAll(filepath.Dir(to), 0o700); err != nil {
+		m.t.Fatal(err)
+	}
+	if err := os.Rename(from, to); err != nil {
+		m.t.Fatal(err)
+	}
+}
+
+func (m *movedLibrary) rescan() *ingest.RescanProgress {
+	m.t.Helper()
+	p := &ingest.RescanProgress{}
+	if err := m.svc.Rescan(m.ctx, p); err != nil {
+		m.t.Fatal(err)
+	}
+	return p
+}
+
+// live lists the library's tracks as "path" by id, for the files under the
+// two roots.
+func (m *movedLibrary) live() map[uuid.UUID]string {
+	m.t.Helper()
+	rows, err := m.pool.Query(m.ctx, `SELECT id, file_path FROM tracks
+		WHERE deleted_at IS NULL AND (starts_with(file_path,$1) OR starts_with(file_path,$2))`, m.primary, m.extra)
+	if err != nil {
+		m.t.Fatal(err)
+	}
+	defer rows.Close()
+	out := map[uuid.UUID]string{}
+	for rows.Next() {
+		var id uuid.UUID
+		var path string
+		if err := rows.Scan(&id, &path); err != nil {
+			m.t.Fatal(err)
+		}
+		out[id] = path
+	}
+	return out
+}
+
+// wantOnly checks that id is the only track left, plays from path, kept
+// everything attached to it and lists no other file.
+func (m *movedLibrary) wantOnly(id uuid.UUID, path string) {
+	m.t.Helper()
+	if live := m.live(); len(live) != 1 || live[id] != path {
+		m.t.Fatalf("library = %v, want only %s at %s", live, id, path)
+	}
+	if got := m.refs(id); got != loved {
+		m.t.Fatalf("track has %s; want %s", got, loved)
+	}
+	if s := snapshotTrack(m.t, m.ctx, m.pool, id); len(s.Aliases) != 0 {
+		m.t.Fatalf("track lists other files: %v", s.Aliases)
+	}
+	if _, err := os.Stat(path); err != nil {
+		m.t.Fatalf("the file is gone: %v", err)
+	}
+}
+
+// Files moved while the server was off are only seen by the next rescan.
+func TestRescanFollowsAMovedFile(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		from func(m *movedLibrary) string // the root the file is in
+		to   func(m *movedLibrary) string // where it goes
+	}{
+		{"within the primary root", func(m *movedLibrary) string { return m.primary },
+			func(m *movedLibrary) string { return filepath.Join(m.primary, "new", "renamed.flac") }},
+		{"into a read-only root", func(m *movedLibrary) string { return m.primary },
+			func(m *movedLibrary) string { return filepath.Join(m.extra, "song.flac") }},
+		{"out of a read-only root", func(m *movedLibrary) string { return m.extra },
+			func(m *movedLibrary) string { return filepath.Join(m.primary, "song.flac") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newMovedLibrary(t)
+			old := m.write(tc.from(m), "old/song.flac", "Song")
+			id := m.ingest(old)
+			m.love(id)
+			moved := tc.to(m)
+			m.move(old, moved)
+			// Nothing is left of the folder, and in a root of its own nothing
+			// of the root's contents.
+			if err := os.Remove(filepath.Dir(old)); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if p := m.rescan(); p.Inserted.Load() != 0 || p.Pruned.Load() != 0 {
+					t.Errorf("rescan inserted %d and pruned %d", p.Inserted.Load(), p.Pruned.Load())
+				}
+				m.wantOnly(id, moved)
+			}
+		})
+	}
+}
+
+func TestRescanFollowsARenamedFolder(t *testing.T) {
+	m := newMovedLibrary(t)
+	const songs = 300
+	want := map[uuid.UUID]string{}
+	for i := range songs {
+		rel := fmt.Sprintf("cd%d/%03d.flac", i%2+1, i)
+		id := m.ingest(m.write(m.primary, "album/"+rel, fmt.Sprintf("Song %d", i)))
+		m.love(id)
+		want[id] = filepath.Join(m.primary, "Album (Deluxe)", rel)
+	}
+	m.move(filepath.Join(m.primary, "album"), filepath.Join(m.primary, "Album (Deluxe)"))
+	m.rescan()
+	if got := m.live(); !maps.Equal(got, want) {
+		t.Fatalf("%d tracks after the rename, want the same %d at their new paths", len(got), len(want))
+	}
+	for id := range want {
+		if got := m.refs(id); got != loved {
+			t.Fatalf("track has %s; want %s", got, loved)
+		}
+	}
+}
+
+// Files renumbered while the server was off take over each other's names, so
+// a track's old name holds another song. Every one used to look like a
+// duplicate of the next and was removed.
+func TestRescanFollowsFilesThatSwappedNames(t *testing.T) {
+	m := newMovedLibrary(t)
+	names := []string{"One", "Two", "Three"}
+	path := func(i int) string { return filepath.Join(m.primary, fmt.Sprintf("%02d.flac", i)) }
+	ids := map[string]uuid.UUID{}
+	for i, name := range names {
+		ids[name] = m.ingest(m.write(m.primary, fmt.Sprintf("%02d.flac", i+1), name))
+		m.love(ids[name])
+	}
+	// One goes to the end, the others move up.
+	m.move(path(1), path(4))
+	m.move(path(2), path(1))
+	m.move(path(3), path(2))
+	m.move(path(4), path(3))
+	m.rescan()
+	want := map[uuid.UUID]string{ids["Two"]: path(1), ids["Three"]: path(2), ids["One"]: path(3)}
+	for _, p := range want {
+		if _, err := os.Stat(p); err != nil {
+			t.Errorf("a rename lost a file: %v", err)
+		}
+	}
+	if got := m.live(); !maps.Equal(got, want) {
+		t.Fatalf("library = %v, want %v", got, want)
+	}
+	for _, id := range ids {
+		if got := m.refs(id); got != loved {
+			t.Errorf("track has %s; want %s", got, loved)
+		}
+	}
+}
+
+// A root that is only out of reach has not lost its files.
+func TestRescanLeavesTracksOfAnUnavailableRoot(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		away      func(root string) error
+		back      func(root string) error
+		skipsRoot bool
+	}{
+		{"not mounted", func(root string) error { return os.Rename(root, root+" away") },
+			func(root string) error { return os.Rename(root+" away", root) }, false},
+		{"unreadable", func(root string) error { return os.Chmod(root, 0) },
+			func(root string) error { return os.Chmod(root, 0o700) }, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.skipsRoot && os.Getuid() == 0 {
+				t.Skip("root reads everything")
+			}
+			m := newMovedLibrary(t)
+			drive := filepath.Join(t.TempDir(), "drive")
+			m.roots = append(m.roots, drive)
+			t.Cleanup(func() {
+				tc.back(drive)
+				m.pool.Exec(context.Background(), `DELETE FROM tracks WHERE starts_with(file_path,$1)`, drive)
+			})
+			old := m.write(drive, "song.flac", "Song")
+			id := m.ingest(old)
+			m.love(id)
+			if err := tc.away(drive); err != nil {
+				t.Fatal(err)
+			}
+			twin := m.write(m.primary, "copy.flac", "Song")
+			m.rescan()
+			var path string
+			if err := m.pool.QueryRow(m.ctx, `SELECT file_path FROM tracks WHERE id = $1 AND deleted_at IS NULL`, id).Scan(&path); err != nil || path != old {
+				t.Fatalf("track plays %q (%v), want %q still", path, err, old)
+			}
+			if err := tc.back(drive); err != nil {
+				t.Fatal(err)
+			}
+			m.rescan()
+			if err := m.pool.QueryRow(m.ctx, `SELECT file_path FROM tracks WHERE id = $1 AND deleted_at IS NULL`, id).Scan(&path); err != nil || path != old {
+				t.Fatalf("track plays %q (%v), want %q still", path, err, old)
+			}
+			if got := m.refs(id); got != loved {
+				t.Errorf("track has %s; want %s", got, loved)
+			}
+			for _, p := range []string{old, twin} {
+				if _, err := os.Stat(p); err != nil {
+					t.Errorf("a file was removed: %v", err)
+				}
+			}
+		})
+	}
+}
+
+// Files moved out of a folder that then stops being, or already stopped
+// being, a music root.
+func TestAFileMovedOutOfARemovedRoot(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		purged bool
+	}{{"its tracks purged", true}, {"its tracks kept", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newMovedLibrary(t)
+			old := m.write(m.extra, "song.flac", "Song")
+			id := m.ingest(old)
+			m.love(id)
+			m.roots = []string{m.primary}
+			if tc.purged {
+				tx, err := m.pool.Begin(m.ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer tx.Rollback(m.ctx)
+				sep := string(filepath.Separator)
+				if n, err := library.SoftDeleteRootTracks(m.ctx, tx, m.extra+sep, nil, []string{m.primary + sep}); err != nil || n != 1 {
+					t.Fatalf("purged %d tracks, %v", n, err)
+				}
+				if err := tx.Commit(m.ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			moved := filepath.Join(m.primary, "song.flac")
+			m.move(old, moved)
+			m.rescan()
+			m.wantOnly(id, moved)
+		})
+	}
+}
+
+// A soft-deleted track comes back with its file rather than as a new one,
+// however long ago the old file went.
+func TestAMovedFileRevivesItsDeletedTrack(t *testing.T) {
+	for name, find := range map[string]func(m *movedLibrary, path string){
+		"found by an event": func(m *movedLibrary, path string) { m.ingest(path) },
+		"found by a rescan": func(m *movedLibrary, _ string) { m.rescan() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := newMovedLibrary(t)
+			old := m.write(m.primary, "old/song.flac", "Song")
+			id := m.ingest(old)
+			m.love(id)
+			moved := filepath.Join(m.primary, "new.flac")
+			m.move(old, moved)
+			if err := m.lib.SoftDeleteByPath(m.ctx, old); err != nil {
+				t.Fatal(err)
+			}
+			m.exec(`UPDATE tracks SET deleted_at = NOW() - INTERVAL '1 day' WHERE id = $1`, id)
+			find(m, moved)
+			m.wantOnly(id, moved)
+		})
+	}
+
+	t.Run("deleted while a rescan runs", func(t *testing.T) {
+		m := newMovedLibrary(t)
+		old := m.write(m.primary, "old/song.flac", "Song")
+		id := m.ingest(old)
+		m.love(id)
+		moved := filepath.Join(m.primary, "new.flac")
+		m.move(old, moved)
+		calls := 0
+		m.svc.Roots = func(context.Context) []string {
+			if calls++; calls == 2 { // the rescan's first file
+				if err := m.lib.SoftDeleteByPath(m.ctx, old); err != nil {
+					t.Error(err)
+				}
+			}
+			return m.roots
+		}
+		m.rescan()
+		m.wantOnly(id, moved)
+	})
+}
+
+// The folder a drive gets mounted on is there without the drive, but empty.
+func TestAnEmptyMountPointDoesNotCountAsMoved(t *testing.T) {
+	m := newMovedLibrary(t)
+	old := m.write(m.extra, "song.flac", "Song")
+	id := m.ingest(old)
+	away := m.extra + " away"
+	if err := os.Rename(m.extra, away); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(away) })
+	if err := os.Mkdir(m.extra, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	twin := m.write(m.primary, "copy.flac", "Song")
+	if got := m.ingest(twin); got != id {
+		t.Errorf("the copy is track %s, want %s", got, id)
+	}
+	if got := m.live()[id]; got != old {
+		t.Errorf("track plays %q, want %q still", got, old)
+	}
+	if _, err := os.Stat(twin); err != nil {
+		t.Errorf("the only copy within reach was removed: %v", err)
+	}
+}
+
+// An event for a file that has moved on by the time it's handled.
+func TestAStaleEventKeepsTheTrackOfAMovedFile(t *testing.T) {
+	m := newMovedLibrary(t)
+	old := m.write(m.primary, "old/song.flac", "Song")
+	id := m.ingest(old)
+	m.love(id)
+	moved := filepath.Join(m.primary, "new.flac")
+	m.move(old, moved)
+	if out := m.svc.IngestFile(m.ctx, old); !out.Skipped {
+		t.Fatalf("ingest of a missing file: %+v", out)
+	}
+	m.ingest(moved)
+	m.wantOnly(id, moved)
+}
+
+// A moved file the rescan couldn't see: its track leaves the library, and
+// comes back with everything once the file is found.
+func TestATrackIsKeptUntilItsMovedFileIsFound(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root reads everything")
+	}
+	m := newMovedLibrary(t)
+	old := m.write(m.primary, "song.flac", "Song")
+	m.ingest(m.write(m.primary, "other.flac", "Other"))
+	id := m.ingest(old)
+	m.love(id)
+	locked := filepath.Join(m.primary, "locked")
+	moved := filepath.Join(locked, "song.flac")
+	m.move(old, moved)
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(locked, 0o700) })
+	if p := m.rescan(); p.Pruned.Load() != 1 {
+		t.Errorf("pruned %d, want 1", p.Pruned.Load())
+	}
+	if path, ok := m.live()[id]; ok {
+		t.Fatalf("the track is still there at %s", path)
+	}
+	if err := os.Chmod(locked, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	m.rescan()
+	if got := m.live()[id]; got != moved {
+		t.Fatalf("track plays %q, want %q", got, moved)
+	}
+	if got := m.refs(id); got != loved {
+		t.Errorf("track has %s; want %s", got, loved)
+	}
+}
+
+func TestRescanDropsAFileThatIsReallyGone(t *testing.T) {
+	m := newMovedLibrary(t)
+	old := m.write(m.primary, "song.flac", "Song")
+	m.ingest(m.write(m.primary, "other.flac", "Other"))
+	id := m.ingest(old)
+	m.love(id)
+	if err := os.Remove(old); err != nil {
+		t.Fatal(err)
+	}
+	if p := m.rescan(); p.Pruned.Load() != 1 {
+		t.Errorf("pruned %d, want 1", p.Pruned.Load())
+	}
+	if len(m.live()) != 1 {
+		t.Fatalf("library = %v, want only the other song", m.live())
+	}
+	// Nothing turned up by the next one, so nothing is kept.
+	if p := m.rescan(); p.Pruned.Load() != 0 {
+		t.Errorf("pruned %d again", p.Pruned.Load())
+	}
+	var n int
+	if err := m.pool.QueryRow(m.ctx, `SELECT COUNT(*) FROM tracks WHERE id = $1`, id).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("%d rows left (%v)", n, err)
+	}
+}
+
+// Before moves were followed, a moved file became a new track and the old one
+// stayed behind, deleted but with its playlist entries.
+func TestRescanHandsOverWhatAnEarlierMoveLeftBehind(t *testing.T) {
+	m := newMovedLibrary(t)
+	path := m.write(m.primary, "song.flac", "Song")
+	id := m.ingest(path)
+	old := uuid.New()
+	m.exec(`INSERT INTO tracks(id, title, duration_ms, file_path, file_size, format, audio_sha256, deleted_at)
+		SELECT $1, title, duration_ms, $2, file_size, format, audio_sha256, NOW() FROM tracks WHERE id = $3`,
+		old, filepath.Join(m.primary, "before.flac"), id)
+	m.love(old)
+	m.rescan()
+	m.wantOnly(id, path)
+}
+
+func TestAMovedFileKeepsEditsAndTakesFullerTags(t *testing.T) {
+	m := newMovedLibrary(t)
+	title := "Edited " + m.sfx
+	edited := m.write(m.primary, "edited.flac", "Edited")
+	editedID := m.ingest(edited)
+	if err := m.lib.UpdateTrack(m.ctx, editedID, library.TrackPatch{Title: &title}); err != nil {
+		t.Fatal(err)
+	}
+	bare := filepath.Join(m.primary, "bare.flac")
+	writeFLAC(t, bare, "Bare "+m.sfx)
+	bareID := m.ingest(bare)
+	for _, from := range []string{edited, bare} {
+		if err := os.Remove(from); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m.write(m.primary, "new/edited.flac", "Edited")
+	tagged := m.write(m.primary, "new/tagged.flac", "Bare")
+	m.rescan()
+	if s := snapshotTrack(t, m.ctx, m.pool, editedID); s.Title != title || s.Album != "Album "+m.sfx || len(s.Aliases) != 0 {
+		t.Errorf("edited track = %+v", s)
+	}
+	want := trackSnapshot{Title: "Bare", FilePath: tagged, Album: "Album " + m.sfx, Artists: []string{"Artist " + m.sfx + ":primary"}, Aliases: []string{}}
+	if s := snapshotTrack(t, m.ctx, m.pool, bareID); !reflect.DeepEqual(s, want) {
+		t.Errorf("tagged track = %+v, want %+v", s, want)
+	}
+}
+
+// Two copies of a song: whichever one is moved or deleted, the track plays
+// what is left, and no copy is removed for the other.
+func TestRescanWithTwoCopiesOfASong(t *testing.T) {
+	setup := func(t *testing.T) (m *movedLibrary, id uuid.UUID, own, other string) {
+		m = newMovedLibrary(t)
+		own = m.write(m.primary, "song.flac", "Song")
+		id = m.ingest(own)
+		m.love(id)
+		m.ingest(m.write(m.primary, "unrelated.flac", "Unrelated"))
+		other = m.write(m.extra, "copy.flac", "Song")
+		m.ingest(other)
+		return m, id, own, other
+	}
+	check := func(m *movedLibrary, id uuid.UUID, path string, files ...string) {
+		m.t.Helper()
+		live := m.live()
+		if live[id] != path || len(live) != 2 {
+			m.t.Errorf("library = %v, want %s at %s", live, id, path)
+		}
+		if got := m.refs(id); got != loved {
+			m.t.Errorf("track has %s; want %s", got, loved)
+		}
+		for _, f := range files {
+			if _, err := os.Stat(f); err != nil {
+				m.t.Errorf("a copy is gone: %v", err)
+			}
+		}
+	}
+	t.Run("own file moved", func(t *testing.T) {
+		m, id, own, other := setup(t)
+		moved := filepath.Join(m.primary, "moved.flac")
+		m.move(own, moved)
+		m.rescan()
+		check(m, id, moved, moved, other)
+	})
+	t.Run("copy moved", func(t *testing.T) {
+		m, id, own, other := setup(t)
+		moved := filepath.Join(m.extra, "moved.flac")
+		m.move(other, moved)
+		m.rescan()
+		check(m, id, own, own, moved)
+	})
+	t.Run("own file deleted", func(t *testing.T) {
+		m, id, own, other := setup(t)
+		if err := os.Remove(own); err != nil {
+			t.Fatal(err)
+		}
+		m.rescan()
+		check(m, id, other, other)
+		// The managed copy returning isn't removed for the read-only one.
+		back := m.write(m.primary, "back.flac", "Song")
+		m.rescan()
+		check(m, id, other, other, back)
+	})
+}
+
+// Deleting a track hands its playlist entries on, so following a move must
+// not go through a deletion.
+func TestRescanKeepsReferencesOfSavedAndLinkedTracks(t *testing.T) {
+	t.Run("saved from TIDAL", func(t *testing.T) {
+		m := newMovedLibrary(t)
+		old := m.write(m.primary, "tidal/song.flac", "Song")
+		id := m.ingest(old)
+		m.love(id)
+		remote, err := m.lib.UpsertRemoteTrack(m.ctx, library.RemoteTrackInput{
+			Source: "tidal", ExternalID: m.sfx, Title: "Remote", ArtistNames: []string{"Artist " + m.sfx}, DurationMS: 1000,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			m.pool.Exec(context.Background(), `DELETE FROM tidal_downloads WHERE tidal_id = $1`, m.sfx)
+			m.pool.Exec(context.Background(), `DELETE FROM tracks WHERE id = $1`, remote)
+		})
+		m.exec(`INSERT INTO tidal_downloads(tidal_id, status, local_track_id, file_path) VALUES ($1, 'downloaded', $2, $3)`, m.sfx, id, old)
+		m.exec(`UPDATE playlist_tracks SET tidal_origin = $2 WHERE track_id = $1`, id, m.sfx)
+		moved := filepath.Join(m.primary, "mine.flac")
+		m.move(old, moved)
+		m.rescan()
+		m.wantOnly(id, moved)
+		// Once it's really gone, the TIDAL track has it all again.
+		if err := os.Remove(moved); err != nil {
+			t.Fatal(err)
+		}
+		m.rescan()
+		if got := m.refs(remote); got != loved {
+			t.Errorf("TIDAL track has %s; want %s", got, loved)
+		}
+	})
+	t.Run("linked", func(t *testing.T) {
+		m := newMovedLibrary(t)
+		wav := m.write(m.primary, "wav/song.flac", "Studio")
+		mp3 := m.write(m.primary, "mp3/song.flac", "Encoded")
+		shown, hidden := m.ingest(wav), m.ingest(mp3)
+		if id, err := m.lib.LinkTracks(m.ctx, shown, hidden); err != nil || id != shown {
+			t.Fatalf("shown = %s, %v; want %s", id, err, shown)
+		}
+		m.love(shown)
+		for _, move := range [][]*string{{&wav}, {&mp3}, {&wav, &mp3}} {
+			for _, p := range move {
+				to := strings.Replace(*p, "/song.flac", "/again/song.flac", 1)
+				m.move(*p, to)
+				*p = to
+			}
+			m.rescan()
+			if got, want := m.live(), map[uuid.UUID]string{shown: wav, hidden: mp3}; !maps.Equal(got, want) {
+				t.Fatalf("library = %v, want %v", got, want)
+			}
+			var linkedTo *uuid.UUID
+			if err := m.pool.QueryRow(m.ctx, `SELECT linked_to FROM tracks WHERE id = $1`, hidden).Scan(&linkedTo); err != nil || linkedTo == nil || *linkedTo != shown {
+				t.Fatalf("hidden track is linked to %v (%v), want %s", linkedTo, err, shown)
+			}
+			if got := m.refs(shown); got != loved {
+				t.Fatalf("track has %s; want %s", got, loved)
+			}
+		}
+	})
+}
+
+// A deleted personal upload comes back for its uploader only, and with it
+// neither its tags nor its references for anyone else.
+func TestDeletedPersonalUploadsStayPersonal(t *testing.T) {
+	m := newMovedLibrary(t)
+	upload := func(user uuid.UUID, title string) uuid.UUID {
+		t.Helper()
+		path := filepath.Join(m.primary, ".users", user.String(), uuid.NewString()+".flac")
+		writeFLAC(t, path, "Song "+m.sfx, "TITLE="+title, "ARTIST=Artist "+m.sfx)
+		out := m.svc.IngestFileAs(m.ctx, path, &user)
+		if out.Err != nil || out.TrackID == uuid.Nil {
+			t.Fatalf("upload = %+v", out)
+		}
+		return out.TrackID
+	}
+	drop := func(id uuid.UUID) {
+		t.Helper()
+		m.exec(`UPDATE tracks SET deleted_at = NOW() WHERE id = $1`, id)
+	}
+	mine := upload(m.user, "Private words")
+	m.love(mine)
+	drop(mine)
+	other := redteamUser(t, m.ctx, m.pool)
+	theirs := upload(other, "Theirs")
+	if theirs == mine {
+		t.Fatal("another user's upload revived a personal track")
+	}
+	drop(theirs)
+
+	shared := m.write(m.primary, "song.flac", "Song")
+	global := m.ingest(shared)
+	if global == mine || global == theirs {
+		t.Fatal("a shared file revived a personal track")
+	}
+	if s := snapshotTrack(t, m.ctx, m.pool, global); s.Title != "Song" {
+		t.Errorf("shared track is called %q", s.Title)
+	}
+	if err := m.lib.HardDeleteByPath(m.ctx, shared); err != nil {
+		t.Fatal(err)
+	}
+	if got := upload(m.user, "Again"); got != mine {
+		t.Errorf("the uploader's track came back as %s, want %s", got, mine)
+	}
+	if got := m.refs(mine); got != loved {
+		t.Errorf("track has %s; want %s", got, loved)
+	}
+}
+
+func TestATrackDeletedOnPurposeComesBackAsNew(t *testing.T) {
+	m := newMovedLibrary(t)
+	path := m.write(m.primary, "song.flac", "Song")
+	id := m.ingest(path)
+	m.love(id)
+	if _, err := m.lib.DeleteGlobalTrack(m.ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	if out := m.svc.IngestFile(m.ctx, path); !out.Inserted || out.TrackID == id {
+		t.Fatalf("ingest = %+v, want a new track", out)
+	}
+}
+
+// The same folder reachable under two names, as after MUSIC_PATH is pointed
+// at a link's target: a file isn't a duplicate of itself, and its track plays
+// from the name that is still in a root.
+func TestOneFileUnderTwoNamesIsKept(t *testing.T) {
+	m := newMovedLibrary(t)
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(m.primary, link); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { m.pool.Exec(context.Background(), `DELETE FROM tracks WHERE starts_with(file_path,$1)`, link) })
+	path := m.write(m.primary, "song.flac", "Song")
+	id := m.ingest(filepath.Join(link, "song.flac"))
+	m.love(id)
+	for _, roots := range [][]string{{m.primary, link}, {m.primary}} {
+		m.roots = roots
+		m.rescan()
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("the file was removed: %v", err)
+		}
+	}
+	m.wantOnly(id, path)
+
+	// A drive that ignores case still finds the old name after a rename that
+	// changes only that, so the new one looks like a second copy.
+	renamed := filepath.Join(m.primary, "Song.flac")
+	if err := os.Link(path, renamed); err != nil {
+		t.Skip(err)
+	}
+	m.ingest(renamed)
+	if _, err := os.Stat(renamed); err != nil {
+		t.Fatalf("the file was removed: %v", err)
+	}
+}
+
+// The other copy is read again before a duplicate is removed: that its size
+// and time are still the same isn't proof enough.
+func TestADuplicateIsKeptWhenTheOtherCopyIsNotOne(t *testing.T) {
+	m := newMovedLibrary(t)
+	own := m.write(m.primary, "own.flac", "Song")
+	m.ingest(own)
+	info, err := os.Stat(own)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.write(m.primary, "own.flac", "Else")
+	if err := os.Chtimes(own, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if now, err := os.Stat(own); err != nil || now.Size() != info.Size() {
+		t.Fatalf("the replacement must have the same size: %v", err)
+	}
+	last := m.write(m.primary, "last.flac", "Song")
+	m.ingest(last)
+	if _, err := os.Stat(last); err != nil {
+		t.Fatalf("the last copy of a song was removed: %v", err)
+	}
+}

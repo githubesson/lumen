@@ -104,6 +104,12 @@ time, or to retry artwork processing. Both routes require an admin session.
 `GET /api/admin/library/rescan` reports `unchanged` alongside the existing
 progress counters; unchanged files also count toward `dedup` and `processed`.
 
+A moved or renamed file is recognized by its audio and keeps its track, with
+playlists, favorites, plays and history: while the server runs, or at the next
+rescan if it was off. A track whose file is gone leaves the library about four
+seconds after the file did. It is only hidden at first and comes back if the
+file turns up; the next rescan that doesn't find it deletes it for good.
+
 Migration 0023 repairs listening timestamps from play history and temporarily
 locks play-write tables. Migration 0024 adds the nullable ingestion fingerprint
 columns. Migrations 0025–0029 build catalog and recent-track indexes

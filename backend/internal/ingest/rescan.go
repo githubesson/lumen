@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/githubesson/lumen/internal/library"
 	"github.com/githubesson/lumen/internal/musicroots"
@@ -71,6 +72,16 @@ func (s *Service) RescanWithOptions(ctx context.Context, p *RescanProgress, opti
 			return fmt.Errorf("load ingest fingerprints: %w", err)
 		}
 	}
+	var started time.Time
+	if s.Library != nil {
+		deleted, err := s.Library.DeletedTracks(ctx)
+		if err != nil {
+			return fmt.Errorf("load deleted tracks: %w", err)
+		}
+		started = deleted.LoadedAt
+		s.deleted.Store(deleted)
+		defer s.deleted.Store(nil)
+	}
 	for _, root := range uniqueScanRoots(liveRoots) {
 		before := p.Processed.Load()
 		beforeInserted := p.Inserted.Load()
@@ -93,7 +104,7 @@ func (s *Service) RescanWithOptions(ctx context.Context, p *RescanProgress, opti
 			s.log().Info("adopted fuller alias metadata", "tracks", n)
 		}
 	}
-	if err := s.pruneMissing(ctx, liveRoots, p); err != nil {
+	if err := s.pruneMissing(ctx, liveRoots, started, p); err != nil {
 		s.log().Warn("prune missing failed", "err", err)
 	}
 	s.log().Info("rescan complete",
@@ -198,10 +209,11 @@ func uniqueScanRoots(roots []string) []string {
 }
 
 // pruneMissing reconciles tracks + ingest_errors against disk: any row under a
-// live root whose file no longer exists is hard-deleted. Rows under roots
-// that are currently unavailable (e.g. an unmounted drive) are left alone so
-// a transient outage never nukes the catalog.
-func (s *Service) pruneMissing(ctx context.Context, liveRoots []string, p *RescanProgress) error {
+// live root whose file no longer exists leaves the library, unless its track
+// has another copy to play (PruneByPath). Rows under roots that are currently
+// unavailable (e.g. an unmounted drive) are left alone so a transient outage
+// never nukes the catalog. started is when the rescan did.
+func (s *Service) pruneMissing(ctx context.Context, liveRoots []string, started time.Time, p *RescanProgress) error {
 	if s.Library == nil || len(liveRoots) == 0 {
 		return nil
 	}
@@ -209,20 +221,37 @@ func (s *Service) pruneMissing(ctx context.Context, liveRoots []string, p *Resca
 	if err != nil {
 		return err
 	}
+	var missing []string
 	for _, fp := range paths {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		if _, err := os.Stat(fp); err != nil {
-			if !errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			if derr := s.Library.HardDeleteByPath(ctx, fp); derr != nil {
-				s.log().Warn("prune hard delete failed", "path", fp, "err", derr)
-				continue
-			}
+		// The watcher settles what it just saw go: the new file of a move may
+		// still be waiting to be ingested.
+		if _, err := os.Stat(fp); errors.Is(err, os.ErrNotExist) && !s.gone.has(fp) {
+			missing = append(missing, fp)
+			s.gone.add(fp)
+			defer s.gone.remove(fp)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	s.playOtherCopies(ctx, missing, nil)
+	for _, fp := range missing {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// A long rescan checked the first ones a while ago.
+		if _, err := os.Stat(fp); !errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		removed, err := s.Library.PruneByPath(ctx, fp, started)
+		if err != nil {
+			s.log().Warn("prune failed", "path", fp, "err", err)
+			continue
+		}
+		if removed {
 			p.Pruned.Add(1)
 		}
 	}

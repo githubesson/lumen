@@ -16,7 +16,8 @@ import (
 )
 
 // Watcher debounces fsnotify events and feeds stable paths to the ingest
-// service. Deletions are forwarded to the library store for soft-delete.
+// service. Deletions are held back for a moment, in case the file was moved,
+// and then forwarded to the library store for soft-delete.
 //
 // Call [Refresh] after the set of configured roots changes (e.g. an admin
 // added or removed a root via the API) to add/remove watches without
@@ -28,6 +29,9 @@ type Watcher struct {
 
 	mu      sync.Mutex
 	pending map[string]*time.Timer
+	ingests map[*time.Timer]chan struct{} // closed once the scheduled ingest is over
+
+	removals removals
 
 	// refreshMu serializes Refresh against itself. The heavy part of a refresh
 	// (a DB round-trip plus a recursive walk of every root) runs *outside*
@@ -90,6 +94,8 @@ func (w *Watcher) Run(ctx context.Context) error {
 				return nil
 			}
 			w.handle(ctx, ev)
+		case <-w.removals.due():
+			w.dropRemovals(ctx)
 		case err, ok := <-fw.Errors:
 			if !ok {
 				return nil
@@ -214,16 +220,8 @@ func (w *Watcher) handle(ctx context.Context, ev fsnotify.Event) {
 			w.schedule(ctx, ev.Name)
 		}
 	case ev.Has(fsnotify.Remove), ev.Has(fsnotify.Rename):
-		if w.svc.Library == nil {
-			return
-		}
-		if IsSupported(ev.Name) {
-			_ = w.svc.Library.SoftDeleteByPath(ctx, ev.Name)
-		}
-		if prefix := deletedTreePrefix(ev.Name); prefix != "" {
-			if _, err := w.svc.Library.SoftDeleteTracksUnderPath(ctx, prefix); err != nil {
-				w.svc.Logger.Warn("fsnotify subtree soft delete failed", "path", ev.Name, "err", err)
-			}
+		if w.svc.Library != nil {
+			w.holdRemoval(ev.Name)
 		}
 	}
 }
@@ -295,12 +293,18 @@ func (w *Watcher) schedule(ctx context.Context, path string) {
 	defer w.mu.Unlock()
 	if t, ok := w.pending[path]; ok {
 		t.Stop()
+		w.settled(t)
 	}
 	var timer *time.Timer
 	timer = time.AfterFunc(w.debounce, func() {
 		// The timer runs this on a goroutine of its own, outside any
 		// recover, so a panic while ingesting the file ended the process.
 		defer safego.Recover("watched file ingest")
+		defer func() {
+			w.mu.Lock()
+			w.settled(timer)
+			w.mu.Unlock()
+		}()
 		w.mu.Lock()
 		// Identity check, not a bare delete: when the previous timer had already
 		// fired and its callback was blocked on w.mu, Stop() returned false and
@@ -324,6 +328,10 @@ func (w *Watcher) schedule(ctx context.Context, path string) {
 		_ = w.svc.IngestFile(ctx, path)
 	})
 	w.pending[path] = timer
+	if w.ingests == nil {
+		w.ingests = map[*time.Timer]chan struct{}{}
+	}
+	w.ingests[timer] = make(chan struct{})
 }
 
 // stopPending cancels every debounced ingest still waiting to fire. Called on

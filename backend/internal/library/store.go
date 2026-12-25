@@ -170,6 +170,7 @@ type TrackInsert struct {
 	SampleRate  int
 	Channels    int
 	AudioSHA256 []byte
+	Deleted     *DeletedTracks // the soft-deleted tracks, when already loaded
 }
 
 type RemoteTrackInput struct {
@@ -411,6 +412,11 @@ func (s *Store) ResolveSavedTIDAL(ctx context.Context, id uuid.UUID) (uuid.UUID,
 //   - Ingest with OwnerID=user: if a global row exists for the SHA, return
 //     it (user already "sees" it through global). If the user already has a
 //     personal row for the SHA, return that. Otherwise insert new personal.
+//   - Either way, a row with the same SHA and owner that was soft-deleted when
+//     its file went missing comes back with the incoming file before a row is
+//     promoted or inserted: the file was moved, and its playlists, favorites
+//     and history are that row's. Tracks deleted on purpose are gone from the
+//     table and do come back as new.
 //
 // `inserted` is true when a brand-new row was written or a personal row was
 // promoted and rewritten; either way the caller must link artists.
@@ -440,6 +446,9 @@ func InsertTrack(ctx context.Context, q pgx.Tx, t TrackInsert) (id uuid.UUID, in
 
 	// 2a. Admin uploading: promote any personal row to global, else insert new global.
 	if t.OwnerID == nil {
+		if revived, err := reviveTrack(ctx, q, t); err != nil || revived != uuid.Nil {
+			return revived, false, "", err
+		}
 		var (
 			personalID   uuid.UUID
 			personalPath string
@@ -500,6 +509,9 @@ func InsertTrack(ctx context.Context, q pgx.Tx, t TrackInsert) (id uuid.UUID, in
 			// fall through to insert
 		default:
 			return uuid.Nil, false, "", err
+		}
+		if revived, err := reviveTrack(ctx, q, t); err != nil || revived != uuid.Nil {
+			return revived, false, "", err
 		}
 	}
 
@@ -1061,9 +1073,16 @@ func (s *Store) TrackHasFilePath(ctx context.Context, trackID uuid.UUID, path st
 // 0031), so the group is locked the way links lock it first, and a race
 // starts over (retryLink).
 func (s *Store) SoftDeleteByPath(ctx context.Context, path string) error {
+	return s.SoftDeleteReplaced(ctx, path, nil)
+}
+
+// SoftDeleteReplaced is SoftDeleteByPath for a file another took the place of:
+// tracks with audio, which the file there now holds, stay.
+func (s *Store) SoftDeleteReplaced(ctx context.Context, path string, audio []byte) error {
 	path = dbtext.Clean(path)
+	const at = `file_path = $1 AND deleted_at IS NULL AND ($2::bytea IS NULL OR audio_sha256 IS DISTINCT FROM $2)`
 	return s.retryLink(ctx, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `SELECT id FROM tracks WHERE file_path = $1 AND deleted_at IS NULL`, path)
+		rows, err := tx.Query(ctx, `SELECT id FROM tracks WHERE `+at, path, audio)
 		if err != nil {
 			return err
 		}
@@ -1074,7 +1093,7 @@ func (s *Store) SoftDeleteByPath(ctx context.Context, path string) error {
 		if err := lockTrackGroups(ctx, tx, ids); err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, `UPDATE tracks SET deleted_at = NOW() WHERE file_path = $1 AND deleted_at IS NULL`, path)
+		_, err = tx.Exec(ctx, `UPDATE tracks SET deleted_at = NOW() WHERE `+at, path, audio)
 		return err
 	})
 }
