@@ -163,8 +163,9 @@ func (*sqlRecorder) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndD
 // track, per bucket), as a range of the (user_id, played_at) index.
 func TestReplayReadsHistoryTwiceUnderEveryPlan(t *testing.T) {
 	ctx, pool := openRedteamDB(t)
-	viewer := redteamUser(t, ctx, pool)
-	mustExec(t, pool, `INSERT INTO play_history(user_id,track_id) VALUES($1,$2)`, viewer, redteamTrack(t, ctx, pool, nil, nil))
+	viewer, other := redteamUser(t, ctx, pool), redteamUser(t, ctx, pool)
+	track := redteamTrack(t, ctx, pool, nil, nil)
+	mustExec(t, pool, `INSERT INTO play_history(user_id,track_id) VALUES($1,$2)`, viewer, track)
 	recorder := &sqlRecorder{}
 	cfg := pool.Config().Copy()
 	cfg.ConnConfig.Tracer = recorder
@@ -184,7 +185,15 @@ func TestReplayReadsHistoryTwiceUnderEveryPlan(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer tx.Rollback(ctx)
-		// The test tables are too small for an index to pay off by itself.
+		// In a table with a few rows every plan costs the same. Give it enough
+		// plays, and up-to-date statistics, for the right index to matter.
+		if _, err := tx.Exec(ctx, `INSERT INTO play_history(user_id,track_id,played_at)
+			SELECT $1,$2,NOW()-n*INTERVAL '1 hour' FROM generate_series(1,5000) n`, other, track); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(ctx, `ANALYZE play_history`); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := tx.Exec(ctx, `SELECT set_config('plan_cache_mode',$1,TRUE), set_config('enable_seqscan','off',TRUE)`, mode); err != nil {
 			t.Fatal(err)
 		}
