@@ -40,9 +40,22 @@ type Watcher struct {
 	refreshMu sync.Mutex
 
 	fwMu     sync.Mutex
-	fw       *fsnotify.Watcher
-	watchSet map[string]struct{} // directories currently registered with fw
-	roots    []string            // roots currently covered
+	fw       *fsnotify.Watcher // nil while there is none, for the reason in fwErr
+	fwErr    error
+	watchSet map[string]fileID // directories currently registered with fw
+	roots    []string          // roots currently covered
+
+	// unwatched holds the directories fsnotify refused, usually because the
+	// system is out of inotify watches. See checkUnwatched.
+	unwatched     map[string]*folderLook
+	limitReported bool
+	needsChecks   chan struct{} // signaled when unwatched gets an entry
+	checkEvery    time.Duration
+	settle        time.Duration // how long a file there must stay the same to be read
+
+	opened chan *fsnotify.Watcher // hands a new fw to Run
+	open   func() (*fsnotify.Watcher, error)
+	add    func(*fsnotify.Watcher, string) error
 
 	// primed flips to true after the initial Refresh. Subsequent Refresh calls
 	// treat newly-added directories as "just appeared" and absorb their
@@ -69,48 +82,77 @@ func NewWatcher(svc *Service) *Watcher {
 		debounce:     2 * time.Second,
 		sem:          make(chan struct{}, ingestConcurrency),
 		pending:      map[string]*time.Timer{},
-		watchSet:     map[string]struct{}{},
+		watchSet:     map[string]fileID{},
+		unwatched:    map[string]*folderLook{},
+		needsChecks:  make(chan struct{}, 1),
+		checkEvery:   time.Minute,
+		settle:       30 * time.Second,
 		catchUpRetry: 30 * time.Second,
+		opened:       make(chan *fsnotify.Watcher, 1),
+		open:         fsnotify.NewWatcher,
+		add:          (*fsnotify.Watcher).Add,
 	}
 }
 
 // Run blocks until ctx is cancelled. It watches every configured root
 // recursively and re-evaluates the set when [Refresh] is called.
-func (w *Watcher) Run(ctx context.Context) error {
-	fw, err := fsnotify.NewWatcher()
-	if err != nil {
-		return err
-	}
-	defer fw.Close()
+func (w *Watcher) Run(ctx context.Context) {
+	w.openWatcher(ctx)
+	defer func() {
+		w.fwMu.Lock()
+		defer w.fwMu.Unlock()
+		if w.fw != nil {
+			w.fw.Close()
+		}
+	}()
 	defer w.stopPending()
-
-	w.fwMu.Lock()
-	w.fw = fw
-	w.fwMu.Unlock()
 
 	w.Refresh(ctx)
 	w.primed.Store(true)
+	go w.runChecks(ctx)
 
+	var events <-chan fsnotify.Event
 	for {
 		select {
 		case <-ctx.Done():
-			return nil
-		case ev, ok := <-fw.Events:
+			return
+		case fw := <-w.opened:
+			events = fw.Events
+			go w.watchErrors(ctx, fw.Errors)
+		case ev, ok := <-events:
 			if !ok {
-				return nil
+				return
 			}
 			w.handle(ctx, ev)
-		case err, ok := <-fw.Errors:
-			if !ok {
-				return nil
-			}
-			// inotify buffer overflows and the like surface here. We have no
-			// way to learn which specific events were dropped, so trigger a
-			// best-effort catch-up walk that re-registers watches and
-			// schedules the supported files that are new or have changed.
-			w.svc.Logger.Warn("fsnotify error — running catch-up walk", "err", err)
-			safego.Go("ingest catch-up walk", func() { w.catchUp(ctx) })
 		}
+	}
+}
+
+// openWatcher creates the fsnotify watcher if there is none yet, which fails
+// while the system is out of inotify instances.
+func (w *Watcher) openWatcher(ctx context.Context) {
+	w.fwMu.Lock()
+	defer w.fwMu.Unlock()
+	if w.fw != nil || ctx.Err() != nil {
+		return
+	}
+	if w.fw, w.fwErr = w.open(); w.fwErr != nil {
+		w.fw = nil
+		return
+	}
+	w.opened <- w.fw
+}
+
+// watchErrors runs next to the handling of events: fsnotify can hold its lock
+// until an error is received, while handling an event waits for that lock.
+func (w *Watcher) watchErrors(ctx context.Context, errs <-chan error) {
+	for err := range errs {
+		// inotify buffer overflows and the like surface here. We have no
+		// way to learn which specific events were dropped, so trigger a
+		// best-effort catch-up walk that re-registers watches and
+		// schedules the supported files that are new or have changed.
+		w.svc.Logger.Warn("fsnotify error — running catch-up walk", "err", err)
+		safego.Go("ingest catch-up walk", func() { w.catchUp(ctx) })
 	}
 }
 
@@ -134,11 +176,12 @@ func (w *Watcher) refresh(ctx context.Context, all bool) error {
 	defer w.refreshMu.Unlock()
 
 	w.fwMu.Lock()
-	ready := w.fw != nil
+	ready := w.fw != nil || w.fwErr != nil
 	w.fwMu.Unlock()
 	if !ready {
 		return nil
 	}
+	defer w.reportLimit()
 
 	// The DB query and the recursive walk of every root run without fwMu held.
 	// Holding it across both blocked all fsnotify-driven directory absorption
@@ -171,26 +214,15 @@ func (w *Watcher) refresh(ctx context.Context, all bool) error {
 	}
 
 	w.fwMu.Lock()
-	if w.fw == nil {
-		w.fwMu.Unlock()
-		return nil
-	}
-	for p := range w.watchSet {
-		if _, keep := want[p]; !keep {
-			_ = w.fw.Remove(p)
-			delete(w.watchSet, p)
-		}
-	}
-	var absorb []string
+	absorb := w.unwatch(func(p string) bool { _, keep := want[p]; return !keep })
+	failed := map[string]error{}
 	for p := range want {
-		if _, have := w.watchSet[p]; have {
+		if w.isTracked(p) {
 			continue
 		}
-		if err := w.fw.Add(p); err != nil {
-			w.svc.Logger.Warn("fsnotify add failed", "path", p, "err", err)
-			continue
+		if err := w.watch(p); err != nil {
+			failed[p] = err
 		}
-		w.watchSet[p] = struct{}{}
 		absorb = append(absorb, p)
 	}
 	w.roots = newRoots
@@ -201,6 +233,9 @@ func (w *Watcher) refresh(ctx context.Context, all bool) error {
 	// here; startup is not, because rescan/user action handles the initial
 	// population.
 	if !w.primed.Load() {
+		for p, err := range failed {
+			w.remember(p, err, func(string, fileLook) bool { return true })
+		}
 		return nil
 	}
 	if all {
@@ -251,6 +286,7 @@ func (w *Watcher) handle(ctx context.Context, ev fsnotify.Event) {
 			w.schedule(ctx, ev.Name)
 		}
 	case ev.Has(fsnotify.Remove), ev.Has(fsnotify.Rename):
+		w.forget(ctx, ev.Name)
 		if w.svc.Library == nil {
 			return
 		}
@@ -271,6 +307,97 @@ func deletedTreePrefix(p string) string {
 		return ""
 	}
 	return filepath.Clean(p) + string(os.PathSeparator)
+}
+
+// fileID tells a directory from another one that got its name. It is zero
+// where the system has none.
+type fileID struct{ dev, ino uint64 }
+
+func currentID(path string) fileID {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return fileID{}
+	}
+	return fileIDOf(info)
+}
+
+// watch registers dir with fsnotify. Call it with fwMu held.
+func (w *Watcher) watch(dir string) error {
+	if w.fw == nil {
+		return w.fwErr
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	id := fileIDOf(info)
+	drop := func() {
+		for _, p := range w.unwatch(func(p string) bool { return p == dir }) {
+			_ = w.add(w.fw, p)
+		}
+	}
+	if was, have := w.watchSet[dir]; have && was != id {
+		drop() // that watch went along with the one it was for
+	}
+	if err := w.add(w.fw, dir); err != nil {
+		if _, have := w.watchSet[dir]; have {
+			drop()
+		}
+		return err
+	}
+	w.watchSet[dir] = id
+	return nil
+}
+
+// unwatch drops the directories gone selects. It returns those that need their
+// watch added again: fsnotify keeps a directory that was renamed under its old
+// path, also when it is added under the new one, until the old path is removed.
+// Call it with fwMu held.
+func (w *Watcher) unwatch(gone func(dir string) bool) (again []string) {
+	dropped := map[fileID]bool{}
+	for p, id := range w.watchSet {
+		if gone(p) {
+			_ = w.fw.Remove(p)
+			delete(w.watchSet, p)
+			dropped[id] = id != fileID{}
+		}
+	}
+	for p, id := range w.watchSet {
+		if dropped[id] {
+			again = append(again, p)
+		}
+	}
+	for p := range w.unwatched {
+		if gone(p) {
+			delete(w.unwatched, p)
+		}
+	}
+	return again
+}
+
+// forget drops a directory that was removed or renamed, and all in it, so one
+// that gets its name later counts as new.
+func (w *Watcher) forget(ctx context.Context, path string) {
+	w.fwMu.Lock()
+	if IsSupported(path) && !w.isTracked(path) {
+		w.fwMu.Unlock()
+		return // a file
+	}
+	prefix := deletedTreePrefix(path)
+	again := w.unwatch(func(p string) bool { return p == path || strings.HasPrefix(p, prefix) })
+	w.fwMu.Unlock()
+	for _, dir := range again {
+		if isNonSymlinkDir(dir) {
+			w.absorbDir(ctx, dir, nil)
+		}
+	}
+}
+
+// isTracked reports whether dir is watched or checked. Call it with fwMu held.
+func (w *Watcher) isTracked(dir string) bool {
+	_, watched := w.watchSet[dir]
+	_, held := w.unwatched[dir]
+	return watched || held
 }
 
 // absorbDir walks `root`, registering watches for every subdirectory and
@@ -294,18 +421,21 @@ func (w *Watcher) absorbDir(ctx context.Context, root string, known map[string]l
 			if p != root && strings.HasPrefix(d.Name(), ".") {
 				return filepath.SkipDir
 			}
+			// Also when it is registered already: it may be another folder
+			// than the one that had this name, whose watch went with it.
 			w.fwMu.Lock()
-			if _, have := w.watchSet[p]; !have {
-				if w.fw != nil {
-					if err := w.fw.Add(p); err != nil {
-						w.svc.Logger.Warn("fsnotify add failed", "path", p, "err", err)
-					} else {
-						w.watchSet[p] = struct{}{}
-					}
-				}
+			var err error
+			if _, held := w.unwatched[p]; !held {
+				err = w.watch(p)
 			}
 			w.fwMu.Unlock()
+			if err != nil {
+				w.remember(p, err, isKnown(known))
+			}
 			return nil
+		}
+		if w.isUnwatched(filepath.Dir(p)) {
+			return nil // left to the folder's checks
 		}
 		if abs, err := filepath.Abs(p); err == nil {
 			if fingerprint, ok := known[abs]; ok && matchesFingerprint(d, fingerprint) {

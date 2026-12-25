@@ -137,11 +137,7 @@ func main() {
 	var watcher *ingest.Watcher
 	if _, err := os.Stat(cfg.MusicPath); err == nil {
 		watcher = ingest.NewWatcher(ingestSvc)
-		startWorker(func() {
-			if err := watcher.Run(ctx); err != nil {
-				logger.Warn("watcher stopped", "err", err)
-			}
-		})
+		startWorker(func() { watcher.Run(ctx) })
 	} else {
 		logger.Warn("music path not found; watcher disabled", "path", cfg.MusicPath)
 	}
