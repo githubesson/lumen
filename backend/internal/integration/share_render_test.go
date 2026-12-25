@@ -76,9 +76,10 @@ func TestShareRendersStoryOnlyWhenAsked(t *testing.T) {
 		t.Fatal(err)
 	}
 	lib := library.NewStore(pool)
+	store := storage.NewLocal(t.TempDir())
 	router := httpapi.NewRouter(httpapi.Deps{
-		DB: pool, Sessions: sessions, Library: lib, CoverSignKey: []byte("test"),
-		Ingest:   &ingest.Service{DB: pool, Library: lib, Storage: storage.NewLocal(t.TempDir()), MusicRoot: root},
+		DB: pool, Sessions: sessions, Library: lib, Storage: store, CoverSignKey: []byte("test"),
+		Ingest:   &ingest.Service{DB: pool, Library: lib, Storage: store, MusicRoot: root},
 		Preview:  &preview.Builder{CacheDir: t.TempDir(), FFmpegPath: wrapper},
 		StartJob: func(job func()) { jobs.Go(job) },
 	})
@@ -155,20 +156,39 @@ func TestShareRendersStoryOnlyWhenAsked(t *testing.T) {
 	do(ctx, "GET", info.StoryURL, http.StatusOK)
 	wantRuns("story", 1, 4)
 
-	// A preview that failed for a viewer is made again when the clip is shared
-	// again, and its story then doesn't hold the failure against it.
-	if err := os.WriteFile(broken, nil, 0o644); err != nil {
+	// A clip that failed for a viewer, whichever video they asked for first, is
+	// made again when it is shared again. The old failure then blocks neither.
+	for start, storyFirst := range map[string]bool{"2": false, "3": true} {
+		if err := os.WriteFile(broken, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		info = share(start)
+		jobs.Wait()
+		first, second := info.PreviewURL, info.StoryBackgroundURL
+		if storyFirst {
+			first, second = second, first
+		}
+		do(ctx, "GET", first, http.StatusInternalServerError)
+		if err := os.Remove(broken); err != nil {
+			t.Fatal(err)
+		}
+		do(ctx, "GET", second, http.StatusServiceUnavailable)
+		info = share(start)
+		jobs.Wait()
+		do(ctx, "GET", info.PreviewURL, http.StatusOK)
+		do(ctx, "GET", info.StoryBackgroundURL, http.StatusOK)
+	}
+
+	// A cover that can't be read costs the clip its picture, not its sound.
+	if _, err := store.Put(ctx, "covers/broken.jpg", strings.NewReader("not a picture"), 13, "image/jpeg"); err != nil {
 		t.Fatal(err)
 	}
-	info = share("2")
-	jobs.Wait()
-	do(ctx, "GET", info.PreviewURL, http.StatusInternalServerError)
-	if err := os.Remove(broken); err != nil {
+	album := redteamAlbum(t, ctx, pool, "covers/broken.jpg", nil)
+	if _, err := pool.Exec(ctx, `UPDATE tracks SET album_id=$2 WHERE id=$1`, track, album); err != nil {
 		t.Fatal(err)
 	}
-	do(ctx, "GET", info.StoryBackgroundURL, http.StatusServiceUnavailable)
-	info = share("2")
-	jobs.Wait()
-	do(ctx, "GET", info.PreviewURL, http.StatusOK)
+	info = share("0")
 	do(ctx, "GET", info.StoryBackgroundURL, http.StatusOK)
+	do(ctx, "GET", info.PreviewURL, http.StatusOK)
+	jobs.Wait()
 }

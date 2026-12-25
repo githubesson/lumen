@@ -45,6 +45,14 @@ type audioResolveError struct{ err error }
 func (e audioResolveError) Error() string { return e.err.Error() }
 func (e audioResolveError) Unwrap() error { return e.err }
 
+// nestedBuildError marks the failure of a build inside another one, under a key
+// of its own. It is remembered for that key only: once the inner build has
+// worked, nothing keeps the outer one from trying again.
+type nestedBuildError struct{ err error }
+
+func (e nestedBuildError) Error() string { return e.err.Error() }
+func (e nestedBuildError) Unwrap() error { return e.err }
+
 // buildPublicMedia runs build at most once concurrently per key and, after a
 // failure, short-circuits the key for publicBuildFailureTTL. The key must
 // cover everything the output depends on (kind, track, start, duration).
@@ -79,9 +87,7 @@ func runPublicBuild(ctx context.Context, key string, useFailures bool, build fun
 				return build(ctx)
 			})
 			if err != nil {
-				// A build that only met another key's remembered failure must not
-				// make that failure last longer.
-				if useFailures && !errors.Is(err, errRecentBuildFailure) {
+				if useFailures && !errors.As(err, new(nestedBuildError)) {
 					publicBuildFails.add(key)
 				}
 				return "", err
@@ -93,7 +99,7 @@ func runPublicBuild(ctx context.Context, key string, useFailures bool, build fun
 			if res.Err == nil {
 				return res.Val.(string), nil
 			}
-			if useFailures && !started && !publicBuildFails.recent(key) && !errors.Is(res.Err, errRecentBuildFailure) {
+			if useFailures && !started && !publicBuildFails.recent(key) && !errors.As(res.Err, new(nestedBuildError)) {
 				// This joined a build nobody was waiting for yet (useFailures
 				// false), so its failure doesn't count. Start one that does.
 				continue

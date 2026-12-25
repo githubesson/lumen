@@ -16,6 +16,7 @@ import (
 	_ "image/jpeg"
 	_ "image/png"
 	"io"
+	"log/slog"
 	"math"
 	"os"
 	"os/exec"
@@ -354,7 +355,19 @@ func durationCacheSuffix(durationSec int) string {
 // run invokes ffmpeg. Uses a temp file next to the output so readers never
 // see a truncated MP4 if ffmpeg is killed mid-write.
 func (b *Builder) run(parent context.Context, in Input, outPath string) error {
-	return b.runFFmpeg(parent, buildArgs(in, outPath), outPath)
+	err := b.runFFmpeg(parent, buildArgs(in, outPath), outPath)
+	// If ffmpeg gave up by itself (an exit code, not a signal), try without the
+	// cover, in case that is what it can't read.
+	var exit *exec.ExitError
+	if in.CoverPath == "" || !errors.As(err, &exit) || exit.ExitCode() < 0 {
+		return err
+	}
+	in.CoverPath = ""
+	if b.runFFmpeg(parent, buildArgs(in, outPath), outPath) != nil {
+		return err
+	}
+	slog.Warn("preview built without its unreadable cover", "track_id", in.TrackID, "err", err)
+	return nil
 }
 
 func (b *Builder) runAudio(parent context.Context, in Input, outPath string) error {
@@ -490,10 +503,7 @@ func buildArgs(in Input, outPath string) []string {
 	}
 	hasCover := in.CoverPath != ""
 	if hasCover {
-		args = append(args,
-			"-loop", "1",
-			"-framerate", "1",
-		)
+		args = append(args, "-framerate", "1")
 		args = append(args, ffsafe.ImageInputArgs()...)
 		args = append(args, "-i", in.CoverPath)
 	}
@@ -509,7 +519,10 @@ func buildArgs(in Input, outPath string) []string {
 			"-pix_fmt", "yuv420p",
 			"-tune", "stillimage",
 			"-preset", "veryfast",
-			"-vf", "scale=720:720:force_original_aspect_ratio=decrease,pad=720:720:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1",
+			"-vf", "scale=720:720:force_original_aspect_ratio=decrease,pad=720:720:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,"+
+				// Repeating the decoded picture, not the input: ffmpeg would
+				// read one it can't decode over and over until buildTimeout.
+				"loop=loop=-1:size=1:start=0",
 			"-r", "1",
 		)
 	} else {

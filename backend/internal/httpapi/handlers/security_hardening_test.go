@@ -122,8 +122,8 @@ func TestBuildPublicMediaSurvivesPanickingBuild(t *testing.T) {
 }
 
 // A prewarm is only a head start: whatever happens to it, the first request for
-// the clip still gets a build of its own. Nor may a build that fails because of
-// another key's remembered failure keep that failure alive under its own key.
+// the clip still gets a build of its own. Nor may a build that fails because one
+// inside it did, which has a key for that, be blocked once the inner one works.
 func TestRunPublicBuildFailuresNotRemembered(t *testing.T) {
 	boom := errors.New("ffmpeg exploded")
 	for _, tt := range []struct {
@@ -132,7 +132,7 @@ func TestRunPublicBuildFailuresNotRemembered(t *testing.T) {
 		err         error
 	}{
 		{"prewarm", false, boom},
-		{"nested", true, errRecentBuildFailure},
+		{"nested", true, nestedBuildError{boom}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			key := publicBuildKey("test", t.Name(), 0, 30)

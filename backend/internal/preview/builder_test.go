@@ -178,7 +178,7 @@ func TestBuildArgsRestrictCoverInput(t *testing.T) {
 		t.Fatalf("cover is not the first input: %#v", args)
 	}
 	opts := args[:cover-1]
-	for _, want := range []string{"-protocol_whitelist", "-format_whitelist", "-loop"} {
+	for _, want := range []string{"-protocol_whitelist", "-format_whitelist"} {
 		if !slices.Contains(opts, want) {
 			t.Fatalf("%s missing before the cover input: %#v", want, args)
 		}
@@ -426,5 +426,51 @@ func TestFailedRendersLeaveNoFiles(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+// A cover that can't be read costs a preview its picture, not its sound, and
+// doesn't keep ffmpeg busy until it is stopped.
+func TestPreviewWithUnreadableCover(t *testing.T) {
+	for _, bin := range []string{"ffmpeg", "ffprobe"} {
+		if _, err := exec.LookPath(bin); err != nil {
+			t.Skip(bin + " not available")
+		}
+	}
+	dir := t.TempDir()
+	audio := filepath.Join(dir, "tone.flac")
+	if out, err := exec.Command("ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "sine=duration=6",
+		"-c:a", "flac", audio).CombinedOutput(); err != nil {
+		t.Fatalf("%v (%s)", err, out)
+	}
+	var picture bytes.Buffer
+	if err := png.Encode(&picture, image.NewRGBA(image.Rect(0, 0, 90, 160))); err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range map[string][]byte{
+		"readable":  picture.Bytes(),
+		"empty":     nil,
+		"no image":  []byte("not a picture"),
+		"cut short": picture.Bytes()[:60],
+	} {
+		t.Run(name, func(t *testing.T) {
+			cover := filepath.Join(t.TempDir(), "cover.jpg")
+			if err := os.WriteFile(cover, data, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), buildTimeout/2)
+			defer cancel()
+			b := &Builder{CacheDir: t.TempDir()}
+			out, err := b.EnsureBuilt(ctx, Input{TrackID: "t", AudioPath: audio, CoverPath: cover, DurationSec: 5})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := probe(t, out, "v", "stream=width,height,avg_frame_rate,nb_read_packets"); got != "720,720,1/1,5" {
+				t.Errorf("video = %s, want 720,720,1/1,5", got)
+			}
+			if got := probe(t, out, "a", "stream=duration"); got != "5.000000" {
+				t.Errorf("audio lasts %s, want 5.000000", got)
+			}
+		})
 	}
 }

@@ -1,7 +1,6 @@
 package tidal
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -9,43 +8,51 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"os"
 	"time"
 )
 
-// windowMargin is the audio fetched on either side of a window. It covers
-// what the playlist's segment lengths lose to rounding, and the few frames a
-// decoder may need before the first one that counts.
+// windowMargin is the audio fetched ahead of a window. It covers what the
+// playlist's segment lengths lose to rounding, and the few frames a decoder may
+// need before the first one that counts.
 const windowMargin = time.Second
+
+// playlistDrift is how far a playlist's time may be off after so many segments.
+// Lengths are commonly rounded to the millisecond, and what that loses adds up.
+func playlistDrift(segments int) time.Duration {
+	return 10*time.Millisecond + time.Duration(segments)*time.Millisecond
+}
 
 // trackWindow is a part of a track. The zero value is all of it.
 type trackWindow struct {
 	start, length time.Duration
 }
 
-// windowCut says what cutting a playlist to a window left out at the front.
+// windowCut says what cutting a playlist to a window left out. The zero value
+// is nothing.
 type windowCut struct {
-	skipped int           // segments
+	skipped int           // segments at the front
 	begins  time.Duration // where in the track the rest begins, by the playlist
+	more    bool          // the track goes on after the last segment kept
 }
 
-// windowStallTimeouts is how long each try at reading a window may go without a
-// byte from upstream. One read serves everyone waiting for the clip, so a
+// windowStallTimeouts is how long each try at saving a window may go without a
+// byte from upstream. One download serves everyone waiting for the clip, so a
 // connection that hangs is given up early and, a window being small, the whole
-// read done again. The second try is patient, for an upstream that is merely
+// download done again. The second try is patient, for an upstream that is merely
 // slow: it allows more than resolving a stream can take.
 var windowStallTimeouts = []time.Duration{5 * time.Second, 45 * time.Second}
 
 var errWindowStalled = errors.New("tidal window download stalled")
 
-// ReadWindow is FileResponse for a caller that only needs length of audio from
-// start on. It fetches just the segments that cover those, which play as a file
-// of their own, and passes that file to read; begins is where in the track it
-// starts. When that can't be told exactly, the file is the whole track and
-// begins is zero. After a download that stalled, read is called again with the
-// file from its first byte.
-func (c *Client) ReadWindow(ctx context.Context, id string, start, length time.Duration, read func(io.Reader) error) (begins time.Duration, err error) {
+// SaveWindow writes a file with length of a track's audio from start on. It
+// fetches just the segments that cover those, which play as a file of their own;
+// begins is where in the track that file starts. When the segments don't turn
+// out to cover the window, the file is the whole track and begins is zero. More
+// than maxBytes is an error.
+func (c *Client) SaveWindow(ctx context.Context, id string, start, length time.Duration, file *os.File, maxBytes int64) (begins time.Duration, err error) {
 	for _, timeout := range windowStallTimeouts {
-		begins, err = c.readWindow(ctx, id, start, length, timeout, read)
+		begins, err = c.saveWindow(ctx, id, trackWindow{start, length}, timeout, file, maxBytes)
 		if !errors.Is(err, errWindowStalled) {
 			break
 		}
@@ -54,23 +61,48 @@ func (c *Client) ReadWindow(ctx context.Context, id string, start, length time.D
 	return begins, err
 }
 
-func (c *Client) readWindow(ctx context.Context, id string, start, length, stallTimeout time.Duration, read func(io.Reader) error) (time.Duration, error) {
+func (c *Client) saveWindow(ctx context.Context, id string, win trackWindow, stallTimeout time.Duration, file *os.File, maxBytes int64) (time.Duration, error) {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	watchdog := time.AfterFunc(stallTimeout, func() { cancel(errWindowStalled) })
 	defer watchdog.Stop()
 	ctx = context.WithValue(ctx, mediaProgressKey{}, func() { watchdog.Reset(stallTimeout) })
 
-	resp, begins, err := c.windowResponse(ctx, id, start, length)
-	if err == nil {
-		err = read(resp.Body)
-		resp.Body.Close()
+	begins := time.Duration(0)
+	cut, err := c.saveFile(ctx, id, win, file, maxBytes)
+	if err == nil && cut != (windowCut{}) {
+		var ok bool
+		if begins, ok = cut.place(file, win); !ok {
+			slog.Info("tidal window can't be placed; fetching the whole track",
+				"track", id, "start", win.start, "length", win.length)
+			_, err = c.saveFile(ctx, id, trackWindow{}, file, maxBytes)
+		}
 	}
 	if err != nil && errors.Is(context.Cause(ctx), errWindowStalled) {
 		// It shows up as some canceled request.
 		err = errWindowStalled
 	}
 	return begins, err
+}
+
+// saveFile replaces what is in file with the segments that cover win.
+func (c *Client) saveFile(ctx context.Context, id string, win trackWindow, file *os.File, maxBytes int64) (windowCut, error) {
+	if err := file.Truncate(0); err != nil {
+		return windowCut{}, err
+	}
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return windowCut{}, err
+	}
+	resp, cut, err := c.fileResponse(ctx, id, win)
+	if err != nil {
+		return windowCut{}, err
+	}
+	defer resp.Body.Close()
+	n, err := io.Copy(file, io.LimitReader(resp.Body, maxBytes+1))
+	if err == nil && n > maxBytes {
+		err = errors.New("tidal track is too large")
+	}
+	return cut, err
 }
 
 // mediaProgressKey is the context key of a func() that openStream calls
@@ -101,30 +133,6 @@ func (b *progressBody) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// windowResponse is one try at what ReadWindow reads.
-func (c *Client) windowResponse(ctx context.Context, id string, start, length time.Duration) (resp *http.Response, begins time.Duration, err error) {
-	resp, cut, err := c.fileResponse(ctx, id, trackWindow{start, length})
-	if err != nil || cut.skipped == 0 {
-		return resp, 0, err
-	}
-	begins, resp.Body, err = fragmentStart(resp.Body)
-	if err != nil && !errors.Is(err, errNoFragmentStart) {
-		resp.Body.Close()
-		return nil, 0, err
-	}
-	// A playlist rounds each segment's length, commonly to the millisecond.
-	// Further off than that adds up to, its clock and the segments' differ.
-	tolerance := 10*time.Millisecond + time.Duration(cut.skipped)*time.Millisecond
-	if err == nil && (begins-cut.begins).Abs() <= tolerance {
-		return resp, begins, nil
-	}
-	resp.Body.Close()
-	slog.Info("tidal window can't be placed; fetching the whole track",
-		"track", id, "playlist_start", cut.begins, "segment_start", begins, "err", err)
-	resp, err = c.FileResponse(ctx, id, nil)
-	return resp, 0, err
-}
-
 // cut drops the segments outside w. It leaves the playlist whole when it
 // can't tell which ones those are, or when the segments aren't fragmented MP4
 // (which has an init section): only those say where in the track they belong.
@@ -132,79 +140,96 @@ func (p *parsedPlaylist) cut(w trackWindow) windowCut {
 	if w.length <= 0 || p.initURI == "" {
 		return windowCut{}
 	}
-	from, to := w.start-windowMargin, w.start+w.length+windowMargin
+	from, to := w.start-windowMargin, w.start+w.length
 	var out windowCut
-	end := 0
+	end := len(p.segments)
 	var at time.Duration
 	for i, seg := range p.segments {
+		if at >= to+playlistDrift(i) {
+			// The first segment after the window comes along: where it starts
+			// proves that what is before it reaches the window's end.
+			end = i + 1
+			break
+		}
 		if seg.length <= 0 {
 			return windowCut{}
 		}
-		if at+seg.length <= from {
-			out = windowCut{skipped: i + 1, begins: at + seg.length}
-		} else if at < to {
-			end = i + 1
-		}
 		at += seg.length
+		if at <= from {
+			out.skipped, out.begins = i+1, at
+		}
 	}
-	if end <= out.skipped {
+	if out.skipped == end {
 		return windowCut{}
 	}
+	out.more = end < len(p.segments)
 	p.segments = p.segments[out.skipped:end]
 	// Segments without an IV of their own are decrypted by their number.
 	p.mediaSequence += uint64(out.skipped)
 	return out
 }
 
-var errNoFragmentStart = errors.New("no fragment start time")
-
-// maxFragmentHead bounds what fragmentStart holds in memory. An init section
-// plus one segment's header is a few KB.
-const maxFragmentHead = 1 << 20
-
-// fragmentStart reads a fragmented MP4 as far as its first fragment's header
-// and returns when that fragment starts, to the microsecond like ffmpeg. The
-// returned body replays what was read. The error is errNoFragmentStart when
-// the file doesn't say, or else what ended body.
-func fragmentStart(body io.ReadCloser) (time.Duration, io.ReadCloser, error) {
-	var head bytes.Buffer
-	start, err := readFragmentStart(io.TeeReader(io.LimitReader(body, maxFragmentHead), &head))
-	// Reading past the end is these two exactly. Wrapped, they are a segment
-	// download's own error.
-	if err == io.EOF || err == io.ErrUnexpectedEOF {
-		err = errNoFragmentStart
+// place says where in the track the cut file begins, and whether it holds all
+// of w. That takes the segments' own times: a playlist's can be off by more than
+// a window has to spare, as when it rounds every length to a second.
+func (cut windowCut) place(file io.ReaderAt, w trackWindow) (begins time.Duration, ok bool) {
+	first, last, ok := fragmentTimes(file)
+	if !ok {
+		return 0, false
 	}
-	return start, struct {
-		io.Reader
-		io.Closer
-	}{io.MultiReader(&head, body), body}, err
+	if cut.skipped > 0 {
+		begins = first
+		// Further off than rounding explains, the segments may not count from
+		// the start of the track.
+		if (first-cut.begins).Abs() > playlistDrift(cut.skipped) || first > w.start {
+			return 0, false
+		}
+	}
+	if cut.more && begins+last-first < w.start+w.length {
+		return 0, false
+	}
+	return begins, true
 }
 
-func readFragmentStart(r io.Reader) (time.Duration, error) {
+// maxFragmentHead bounds what fragmentTimes holds in memory. An init section or
+// a segment's header is a few KB.
+const maxFragmentHead = 1 << 20
+
+// fragmentTimes returns when the first and the last fragment of a fragmented MP4
+// start, to the microsecond like ffmpeg. It is not ok when the file doesn't say.
+func fragmentTimes(file io.ReaderAt) (first, last time.Duration, ok bool) {
 	var timescale uint64
-	for {
+	for at := int64(0); ; {
 		var header [8]byte
-		if _, err := io.ReadFull(r, header[:]); err != nil {
-			return 0, err
+		if n, err := file.ReadAt(header[:], at); err != nil {
+			return first, last, ok && n == 0 && err == io.EOF
 		}
-		size, kind := binary.BigEndian.Uint32(header[:]), string(header[4:])
-		if size < 8 || size > maxFragmentHead || kind == "mdat" {
-			return 0, errNoFragmentStart
+		size, kind := int64(binary.BigEndian.Uint32(header[:])), string(header[4:])
+		if size < 8 {
+			return 0, 0, false
 		}
-		box := make([]byte, size-8)
-		if _, err := io.ReadFull(r, box); err != nil {
-			return 0, err
-		}
-		switch kind {
-		case "moov":
-			timescale = mdhdTimescale(mp4Child(box, "trak", "mdia", "mdhd"))
-		case "moof":
-			ticks, ok := tfdtTicks(mp4Child(box, "traf", "tfdt"))
-			if !ok || timescale == 0 || ticks > math.MaxInt64/1_000_000 || ticks/timescale > math.MaxInt32 {
-				return 0, errNoFragmentStart
+		if kind == "moov" || kind == "moof" {
+			if size > maxFragmentHead {
+				return 0, 0, false
 			}
-			return time.Duration((ticks*1_000_000+timescale/2)/timescale) * time.Microsecond, nil
+			box := make([]byte, size-8)
+			if _, err := file.ReadAt(box, at+8); err != nil {
+				return 0, 0, false
+			}
+			if kind == "moov" {
+				timescale = mdhdTimescale(mp4Child(box, "trak", "mdia", "mdhd"))
+			} else {
+				ticks, has := tfdtTicks(mp4Child(box, "traf", "tfdt"))
+				if !has || timescale == 0 || ticks > math.MaxInt64/1_000_000 || ticks/timescale > math.MaxInt32 {
+					return 0, 0, false
+				}
+				last = time.Duration((ticks*1_000_000+timescale/2)/timescale) * time.Microsecond
+				if !ok {
+					first, ok = last, true
+				}
+			}
 		}
+		at += size
 	}
 }
 

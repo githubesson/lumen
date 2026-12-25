@@ -205,7 +205,7 @@ func (h *Share) servePublicStory(w http.ResponseWriter, r *http.Request, backgro
 		if !ok {
 			previewPath, err = h.buildPublicPreview(ctx, t, req, true, "story serve")
 			if err != nil {
-				return "", err
+				return "", nestedBuildError{err}
 			}
 		}
 		coverFSPath, cleanupCover := h.coverPathWithFallback(ctx, t, req.id,
