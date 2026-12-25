@@ -13,6 +13,7 @@ import (
 	"github.com/fsnotify/fsnotify"
 
 	"github.com/githubesson/lumen/internal/library"
+	"github.com/githubesson/lumen/internal/musicroots"
 	"github.com/githubesson/lumen/internal/safego"
 )
 
@@ -33,7 +34,9 @@ type Watcher struct {
 	// refreshMu serializes Refresh against itself. The heavy part of a refresh
 	// (a DB round-trip plus a recursive walk of every root) runs *outside*
 	// fwMu, so this is what keeps two concurrent refreshes from interleaving
-	// their reconciliations.
+	// their reconciliations. It is held until the walks are done: the refresh
+	// after a root is removed must come last, or a walk still under way would
+	// watch the root again.
 	refreshMu sync.Mutex
 
 	fwMu     sync.Mutex
@@ -117,6 +120,16 @@ func (w *Watcher) Run(ctx context.Context) error {
 // changed supported files are scheduled for ingest. Safe to call from any
 // goroutine.
 func (w *Watcher) Refresh(ctx context.Context) {
+	if err := w.refresh(ctx, false); err != nil {
+		safego.Go("ingest catch-up walk", func() { w.catchUp(ctx) })
+	}
+}
+
+// refresh does the work of Refresh. With all, it absorbs every root rather
+// than just the new directories. When it can't tell which files are known it
+// schedules none and returns the error: reading them all could mean the whole
+// library.
+func (w *Watcher) refresh(ctx context.Context, all bool) error {
 	w.refreshMu.Lock()
 	defer w.refreshMu.Unlock()
 
@@ -124,7 +137,7 @@ func (w *Watcher) Refresh(ctx context.Context) {
 	ready := w.fw != nil
 	w.fwMu.Unlock()
 	if !ready {
-		return
+		return nil
 	}
 
 	// The DB query and the recursive walk of every root run without fwMu held.
@@ -160,7 +173,7 @@ func (w *Watcher) Refresh(ctx context.Context) {
 	w.fwMu.Lock()
 	if w.fw == nil {
 		w.fwMu.Unlock()
-		return
+		return nil
 	}
 	for p := range w.watchSet {
 		if _, keep := want[p]; !keep {
@@ -168,7 +181,7 @@ func (w *Watcher) Refresh(ctx context.Context) {
 			delete(w.watchSet, p)
 		}
 	}
-	var addedRoots []string
+	var absorb []string
 	for p := range want {
 		if _, have := w.watchSet[p]; have {
 			continue
@@ -178,7 +191,7 @@ func (w *Watcher) Refresh(ctx context.Context) {
 			continue
 		}
 		w.watchSet[p] = struct{}{}
-		addedRoots = append(addedRoots, p)
+		absorb = append(absorb, p)
 	}
 	w.roots = newRoots
 	w.fwMu.Unlock()
@@ -187,15 +200,28 @@ func (w *Watcher) Refresh(ctx context.Context) {
 	// the admin UI (and therefore containing pre-existing files) is absorbed
 	// here; startup is not, because rescan/user action handles the initial
 	// population.
-	if w.primed.Load() && len(addedRoots) > 0 {
-		known, err := w.knownFiles(ctx, newRoots)
-		if err != nil {
-			w.svc.Logger.Warn("loading ingest fingerprints failed, reading every file in new folders", "err", err)
-		}
-		for _, d := range addedRoots {
-			w.absorbDir(ctx, d, known)
+	if !w.primed.Load() {
+		return nil
+	}
+	if all {
+		absorb = newRoots
+	}
+	if len(absorb) == 0 {
+		return nil
+	}
+	var known map[string]library.IngestFingerprint
+	if w.svc.Library != nil {
+		var err error
+		if known, err = w.svc.Library.IngestFingerprints(ctx, newRoots); err != nil {
+			return err
 		}
 	}
+	for _, dir := range absorb {
+		if isNonSymlinkDir(dir) {
+			w.absorbDir(ctx, dir, known)
+		}
+	}
+	return nil
 }
 
 func (w *Watcher) handle(ctx context.Context, ev fsnotify.Event) {
@@ -293,18 +319,11 @@ func (w *Watcher) absorbDir(ctx context.Context, root string, known map[string]l
 	})
 }
 
-// knownFiles returns the files a rescan would skip unless they have changed.
-func (w *Watcher) knownFiles(ctx context.Context, roots []string) (map[string]library.IngestFingerprint, error) {
-	if w.svc.Library == nil {
-		return nil, nil
-	}
-	return w.svc.Library.IngestFingerprints(ctx, roots)
-}
-
-// catchUp re-runs Refresh (to pick up any dirs that appeared while the event
-// channel was saturated) and then schedules the files under every live root
+// catchUp re-runs the refresh (to pick up any dirs that appeared while the
+// event channel was saturated) and schedules the files under every live root
 // that a rescan would read: new, changed or not ingested cleanly. The goal is
-// to recover from fsnotify drops without losing anything.
+// to recover from fsnotify drops without losing anything, so it keeps trying
+// until the database can say which files are known.
 func (w *Watcher) catchUp(ctx context.Context) {
 	// A walk that hasn't started yet will see what this overflow dropped. One
 	// that has may be past it, or hold fingerprints from before it.
@@ -315,26 +334,28 @@ func (w *Watcher) catchUp(ctx context.Context) {
 	defer w.catchUpMu.Unlock()
 	w.catchUpWaiting.Store(false)
 
-	w.Refresh(ctx)
-	roots := w.svc.AllRoots(ctx)
-	known, err := w.knownFiles(ctx, roots)
-	// Without fingerprints this would read the whole library, so wait for the
-	// database to answer.
-	for err != nil {
+	for {
+		err := w.refresh(ctx, true)
+		if err == nil || ctx.Err() != nil {
+			return
+		}
 		w.svc.Logger.Warn("loading ingest fingerprints failed, catch-up walk will retry", "err", err)
 		select {
 		case <-ctx.Done():
 			return
 		case <-time.After(w.catchUpRetry):
 		}
-		known, err = w.knownFiles(ctx, roots)
 	}
-	for _, root := range roots {
-		if !isNonSymlinkDir(root) {
-			continue
+}
+
+// inLiveRoot reports whether a walk of the configured roots gets to path.
+func (w *Watcher) inLiveRoot(ctx context.Context, path string) bool {
+	for _, root := range w.svc.AllRoots(ctx) {
+		if musicroots.Reaches(root, filepath.Dir(path), true) {
+			return true
 		}
-		w.absorbDir(ctx, root, known)
 	}
+	return false
 }
 
 func (w *Watcher) schedule(ctx context.Context, path string) {
@@ -368,7 +389,9 @@ func (w *Watcher) schedule(ctx context.Context, path string) {
 			return
 		}
 		defer func() { <-w.sem }()
-		if !isSupportedRegularFile(path) {
+		// Its root may have been removed since: ingesting the file now would
+		// bring back a track the removal purged.
+		if !isSupportedRegularFile(path) || !w.inLiveRoot(ctx, path) {
 			return
 		}
 		_ = w.svc.IngestFile(ctx, path)

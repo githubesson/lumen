@@ -234,47 +234,226 @@ func TestRewatchedFolderSkipsKnownFiles(t *testing.T) {
 	}
 }
 
-// When the database can't say which files are known, a catch-up waits for it
-// instead of reading everything.
-func TestCatchUpWaitsForFingerprints(t *testing.T) {
-	l := newCatchUpLibrary(t)
-	l.write("known.flac", "known")
-	l.rescan()
-	l.write("added.flac", "added")
+// outage makes the library's fingerprint queries fail while down is set, or
+// wait until hold is closed, and counts the attempts.
+type outage struct {
+	down  atomic.Bool
+	hold  chan struct{}
+	tries atomic.Int32
+}
 
-	var tries atomic.Int32
+func (l *catchUpLibrary) outage(w *Watcher) *outage {
+	l.t.Helper()
+	o := &outage{}
+	o.down.Store(true)
 	cfg := l.pool.Config()
 	cfg.BeforeConnect = func(context.Context, *pgx.ConnConfig) error {
-		if tries.Add(1) <= 3 {
+		o.tries.Add(1)
+		if o.down.Load() {
 			return errors.New("database is down")
+		}
+		if o.hold != nil {
+			<-o.hold
 		}
 		return nil
 	}
 	flaky, err := pgxpool.NewWithConfig(context.Background(), cfg)
 	if err != nil {
-		t.Fatal(err)
+		l.t.Fatal(err)
 	}
-	t.Cleanup(flaky.Close)
-	w := l.watcher()
+	l.t.Cleanup(flaky.Close)
 	l.svc.Library = library.NewStore(flaky)
 	w.catchUpRetry = time.Millisecond
-	w.catchUp(context.Background())
-	if got, want := l.scheduled(w), []string{"added.flac"}; tries.Load() < 4 || !slices.Equal(got, want) {
-		t.Fatalf("after %d tries reads %q, want %q", tries.Load(), got, want)
+	return o
+}
+
+func (l *catchUpLibrary) eventually(what string, ok func() bool) {
+	l.t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); !ok(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			l.t.Fatal("timed out waiting until " + what)
+		}
+	}
+}
+
+// When the database can't say which files are known, a catch-up waits for it
+// instead of reading everything, also in a folder that wasn't watched before.
+func TestCatchUpWaitsForFingerprints(t *testing.T) {
+	l := newCatchUpLibrary(t)
+	l.write("known.flac", "known")
+	l.write("back/known too.flac", "known too")
+	l.rescan()
+	back, away := filepath.Join(l.root, "back"), filepath.Join(t.TempDir(), "away")
+	if err := os.Rename(back, away); err != nil {
+		t.Fatal(err)
+	}
+	w := l.watcher()
+	if err := os.Rename(away, back); err != nil {
+		t.Fatal(err)
+	}
+	l.write("added.flac", "added")
+	l.write("back/added.flac", "added too")
+
+	o := l.outage(w)
+	done := make(chan struct{})
+	go func() { defer close(done); w.catchUp(context.Background()) }()
+	l.eventually("it has retried", func() bool { return o.tries.Load() > 3 })
+	o.down.Store(false)
+	<-done
+	if got, want := l.scheduled(w), []string{"added.flac", "back/added.flac"}; !slices.Equal(got, want) {
+		t.Fatalf("reads %q, want %q", got, want)
 	}
 
 	// Shutting down ends the wait.
-	tries.Store(-1 << 30)
-	flaky.Reset()
+	o = l.outage(w)
 	w.catchUpRetry = time.Hour
 	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
+	done = make(chan struct{})
 	go func() { defer close(done); w.catchUp(ctx) }()
+	l.eventually("it has tried", func() bool { return o.tries.Load() > 0 })
 	cancel()
 	select {
 	case <-done:
 	case <-time.After(10 * time.Second):
 		t.Fatal("still waiting after shutdown")
+	}
+}
+
+// The same goes for a folder added while the database is down.
+func TestRefreshWaitsForFingerprints(t *testing.T) {
+	l := newCatchUpLibrary(t)
+	l.write("known.flac", "known")
+	l.rescan()
+	l.write("added.flac", "added")
+	elsewhere := t.TempDir()
+	l.svc.Roots = func(context.Context) []string { return []string{elsewhere} }
+	w := l.watcher()
+	l.svc.Roots = nil
+
+	o := l.outage(w)
+	w.Refresh(context.Background())
+	l.eventually("it has retried", func() bool { return o.tries.Load() > 3 })
+	o.down.Store(false)
+	l.eventually("the new file is scheduled", func() bool { w.mu.Lock(); defer w.mu.Unlock(); return len(w.pending) > 0 })
+	w.catchUpMu.Lock() // the walk is done
+	w.catchUpMu.Unlock()
+	if got, want := l.scheduled(w), []string{"added.flac"}; !slices.Equal(got, want) {
+		t.Fatalf("reads %q, want %q", got, want)
+	}
+}
+
+// A music folder removed while a catch-up waits for the database, or while a
+// file in it waits to be ingested, stays removed.
+func TestCatchUpLeavesOutRemovedRoot(t *testing.T) {
+	l := newCatchUpLibrary(t)
+	ctx := context.Background()
+	kept, removed := filepath.Join(l.root, "kept"), filepath.Join(l.root, "removed")
+	for _, dir := range []string{kept, removed} {
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var gone atomic.Bool
+	l.svc.Roots = func(context.Context) []string {
+		if gone.Load() {
+			return []string{kept}
+		}
+		return []string{kept, removed}
+	}
+	w := l.watcher()
+	l.write("kept/song.flac", "kept")
+	purged := l.write("removed/song.flac", "removed")
+
+	o := l.outage(w)
+	done := make(chan struct{})
+	go func() { defer close(done); w.catchUp(ctx) }()
+	l.eventually("it has retried", func() bool { return o.tries.Load() > 1 })
+	gone.Store(true)
+	w.Refresh(ctx)
+	o.down.Store(false)
+	<-done
+	if got, want := l.scheduled(w), []string{"kept/song.flac"}; !slices.Equal(got, want) {
+		t.Fatalf("reads %q, want %q", got, want)
+	}
+	if _, watched := w.watchSet[removed]; watched {
+		t.Fatal("the removed folder is watched again")
+	}
+
+	// The folder goes while the walk that includes it is under way.
+	gone.Store(false)
+	w.Refresh(ctx)
+	o = l.outage(w)
+	o.down.Store(false)
+	o.hold = make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() { w.catchUp(ctx) })
+	l.eventually("the walk has its folders", func() bool { return o.tries.Load() > 0 })
+	gone.Store(true)
+	wg.Go(func() { w.Refresh(ctx) })
+	time.Sleep(50 * time.Millisecond)
+	close(o.hold)
+	wg.Wait()
+	if _, watched := w.watchSet[removed]; watched {
+		t.Fatal("the walk put the removed folder back")
+	}
+	w.stopPending()
+
+	// Both files are past their delay and waiting for a turn when one's
+	// folder goes.
+	gone.Store(false)
+	w.debounce = time.Millisecond
+	w.sem = make(chan struct{}, 1)
+	w.sem <- struct{}{}
+	for _, path := range []string{purged, filepath.Join(kept, "song.flac")} {
+		w.schedule(ctx, path)
+		l.eventually("its delay is over", func() bool { w.mu.Lock(); defer w.mu.Unlock(); return len(w.pending) == 0 })
+		time.Sleep(10 * time.Millisecond) // turns are taken in the order asked for
+	}
+	gone.Store(true)
+	<-w.sem
+	var paths []string
+	l.eventually("the other file is ingested", func() bool {
+		rows, err := l.pool.Query(ctx, `SELECT file_path FROM tracks WHERE starts_with(file_path, $1)`, l.root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if paths, err = pgx.CollectRows(rows, pgx.RowTo[string]); err != nil {
+			t.Fatal(err)
+		}
+		return slices.Contains(paths, filepath.Join(kept, "song.flac"))
+	})
+	if len(paths) != 1 {
+		t.Fatalf("the removed folder's file came back: %q", paths)
+	}
+	w.sem <- struct{}{} // both are finished
+}
+
+// Without a working directory the files under an absolute root are still
+// known, so the watcher doesn't wait for something that won't come back.
+func TestFingerprintsWithoutWorkingDirectory(t *testing.T) {
+	l := newCatchUpLibrary(t)
+	known := l.write("known.flac", "known")
+	l.rescan()
+	w := l.watcher()
+	l.write("added.flac", "added")
+	cwd, err := os.MkdirTemp("", "cwd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(cwd)
+	if err := os.Remove(cwd); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Getwd(); err == nil {
+		t.Skip("a removed working directory still has a path here")
+	}
+	got, err := l.svc.Library.IngestFingerprints(context.Background(), []string{"music", l.root})
+	if _, ok := got[known]; err != nil || len(got) != 1 || !ok {
+		t.Fatalf("fingerprints = %v, %v; want only %s", got, err, known)
+	}
+	w.catchUp(context.Background())
+	if got, want := l.scheduled(w), []string{"added.flac"}; !slices.Equal(got, want) {
+		t.Fatalf("reads %q, want %q", got, want)
 	}
 }
 
@@ -285,8 +464,15 @@ func TestCatchUpsDoNotStack(t *testing.T) {
 	w := NewWatcher(&Service{Roots: func(context.Context) []string {
 		entered <- struct{}{}
 		<-leave
-		return []string{t.TempDir()}
+		return nil
 	}})
+	fw, err := fsnotify.NewWatcher()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fw.Close()
+	w.fw = fw
+	w.primed.Store(true)
 	ctx := context.Background()
 	var wg sync.WaitGroup
 	wg.Go(func() { w.catchUp(ctx) })

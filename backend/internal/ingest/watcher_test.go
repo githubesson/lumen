@@ -30,9 +30,10 @@ func TestDeletedTreePrefixBlank(t *testing.T) {
 // recover it. A Service with no database panics once it gets to the insert.
 func TestWatcherRecoversIngestPanic(t *testing.T) {
 	logged := logTo(t)
-	w := NewWatcher(&Service{})
+	path := writeVorbisFLAC(t, "TITLE=Song")
+	w := NewWatcher(&Service{MusicRoot: filepath.Dir(path)})
 	w.debounce = time.Millisecond
-	w.schedule(context.Background(), writeVorbisFLAC(t, "TITLE=Song"))
+	w.schedule(context.Background(), path)
 	timeout := time.After(10 * time.Second)
 	for {
 		select {
