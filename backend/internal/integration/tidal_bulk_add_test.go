@@ -316,6 +316,56 @@ func TestInsertRemoteTracksGetsTheRowOfARivalInsert(t *testing.T) {
 	}
 }
 
+// The same race for "Download album", which also updates the row it finds: one
+// of two requests answered with an error and queued nothing.
+func TestUpsertRemoteTrackUpdatesTheRowOfARivalInsert(t *testing.T) {
+	ctx, pool := openRedteamDB(t)
+	tag := uuid.NewString()
+	t.Cleanup(func() { pool.Exec(ctx, `DELETE FROM tracks WHERE external_id = $1`, tag) })
+	var storage string
+	if err := pool.QueryRow(ctx, `SELECT reltoastrelid::regclass::text FROM pg_class WHERE oid = 'tracks'::regclass`).Scan(&storage); err != nil {
+		t.Fatal(err)
+	}
+	hold, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hold.Rollback(ctx)
+	var want uuid.UUID
+	inserted := make(chan error, 1)
+	inserts := 0
+	lib := tracedStore(t, pool, func(n int, _ *pgx.Conn) {
+		if inserts++; n != 0 {
+			return
+		}
+		if _, err := hold.Exec(ctx, `REINDEX TABLE `+storage); err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			err := waitUntilBlocking(pool, hold.Conn())
+			if err == nil {
+				want, err = library.NewStore(pool).UpsertRemoteTrack(ctx, library.RemoteTrackInput{Source: "tidal", ExternalID: tag, Title: "Listed"})
+			}
+			inserted <- errors.Join(err, hold.Rollback(ctx))
+		}()
+	})
+	long := make([]byte, 8<<10)
+	rand.Read(long)
+	got, err := lib.UpsertRemoteTrack(ctx, library.RemoteTrackInput{
+		Source: "tidal", ExternalID: tag, Title: "In full", Metadata: map[string]any{"long": hex.EncodeToString(long)},
+	})
+	if err := <-inserted; err != nil {
+		t.Fatal(err)
+	}
+	if err != nil || got != want || inserts != 2 {
+		t.Fatalf("got %s after %d inserts, %v, want the rival's row %s after 2", got, inserts, err, want)
+	}
+	var title string
+	if err := pool.QueryRow(ctx, `SELECT title FROM tracks WHERE id = $1`, got).Scan(&title); err != nil || title != "In full" {
+		t.Errorf("title %q, %v, want the full recording's", title, err)
+	}
+}
+
 // A batch holds the artists of all its tracks, so it can deadlock with a scan
 // that saves one file by two of them. Postgres would fail whichever waited
 // first, here the scan, and that file would be reported as broken.
