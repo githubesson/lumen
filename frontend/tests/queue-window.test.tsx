@@ -33,6 +33,9 @@ const playAt = (index: number, queue = tracks) => {
 const row = (title: string) => screen.getByText(title).closest<HTMLElement>("button")!;
 const list = () => document.querySelector<HTMLElement>(".queue-pop-list")!;
 
+/** Height of the list on a small laptop, in px. */
+const VIEWPORT = 338;
+
 const scrollTo = (top: number) => {
   list().scrollTop = top;
   fireEvent.scroll(list());
@@ -51,6 +54,7 @@ beforeEach(() => {
   playAt(0);
   // The "Up next" heading above the rows.
   vi.spyOn(HTMLElement.prototype, "offsetTop", "get").mockReturnValue(28);
+  vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(VIEWPORT);
 });
 afterEach(() => {
   cleanup();
@@ -71,6 +75,16 @@ it("renders the rows near the viewport of a long queue, not all of them", () => 
     screen.getAllByRole("listitem").map((item) => Number(item.getAttribute("aria-posinset"))),
   );
   expect(screen.getAllByRole("listitem").length).toBeLessThan(60);
+});
+
+it("renders every row in view, down to the last one cut off", () => {
+  render(<QueueList />);
+  for (const top of [0, 28, 20_028, 20_050]) {
+    scrollTo(top);
+    const rendered = new Set(places());
+    const [first, last] = [Math.max(0, top - 28), top + VIEWPORT - 28].map((y) => Math.floor(y / 40) + 1);
+    for (let at = first; at <= last; at++) expect(rendered, `row ${at} at ${top}px`).toContain(at);
+  }
 });
 
 it("renders a short queue whole", () => {

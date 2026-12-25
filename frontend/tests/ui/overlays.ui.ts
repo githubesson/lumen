@@ -240,6 +240,7 @@ test("queue rows sit edge to edge", async ({ page }) => {
   await ready(page, rows);
   await settle(page);
   const [first, second] = [await rows.nth(0).boundingBox(), await rows.nth(1).boundingBox()];
+  expect(first!.height).toBe(40);
   expect(second!.y).toBe(first!.y + first!.height);
 });
 
