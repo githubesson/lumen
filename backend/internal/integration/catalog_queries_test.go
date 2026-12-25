@@ -516,8 +516,10 @@ func TestCatalogQueriesNeverScanTheLibrary(t *testing.T) {
 		{"mostly hidden: albums", 500, 10000, albums(0, "")},
 		{"mostly hidden: albums, last page", 500, 10000, albums(10, "")},
 		{"mostly hidden: albums, searched for", 500, 10000, albums(0, "Seed")},
-		{"mostly hidden: albums total", 50, 2000, total(lib.CountAlbums, "", 16)},
-		{"mostly hidden: tracks total", 50, 2000, total(lib.CountTracks, "", 150)},
+		// With an index bloated by earlier runs, Postgres may read the few
+		// visible tracks themselves instead.
+		{"mostly hidden: albums total", 500, 2000, total(lib.CountAlbums, "", 16)},
+		{"mostly hidden: tracks total", 500, 2000, total(lib.CountTracks, "", 150)},
 		{"mostly hidden: artists", 2 * tracks, 10000, artists(0, "")},
 		{"mostly hidden: artists, last page", 2 * tracks, 10000, artists(50, "")},
 		{"mostly hidden: artists, searched for", 2 * tracks, 10000, artists(0, "Seed")},
