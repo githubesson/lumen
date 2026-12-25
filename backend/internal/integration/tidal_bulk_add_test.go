@@ -2,6 +2,8 @@ package integration
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
@@ -220,21 +222,139 @@ func TestInsertRemoteTracksSurvivesADeadlock(t *testing.T) {
 }
 
 // insertTracer calls hook before each insert into tracks, with how many there
-// were before it.
+// were before it and the connection it runs on.
 type insertTracer struct {
-	hook func(n int)
+	hook func(n int, conn *pgx.Conn)
 	n    int
 }
 
-func (q *insertTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+func (q *insertTracer) TraceQueryStart(ctx context.Context, conn *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
 	if strings.Contains(data.SQL, "INSERT INTO tracks") {
-		q.hook(q.n)
+		q.hook(q.n, conn)
 		q.n++
 	}
 	return ctx
 }
 
 func (*insertTracer) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+func tracedStore(t *testing.T, pool *pgxpool.Pool, hook func(n int, conn *pgx.Conn)) *library.Store {
+	t.Helper()
+	cfg := pool.Config().Copy()
+	cfg.ConnConfig.Tracer = &insertTracer{hook: hook}
+	traced, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(traced.Close)
+	return library.NewStore(traced)
+}
+
+// waitUntilBlocking returns once some query waits for a lock conn holds.
+func waitUntilBlocking(pool *pgxpool.Pool, conn *pgx.Conn) error {
+	for start := time.Now(); time.Since(start) < 10*time.Second; time.Sleep(5 * time.Millisecond) {
+		var blocking bool
+		err := pool.QueryRow(context.Background(), `SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted AND $1 = ANY(pg_blocking_pids(pid)))`, int32(conn.PgConn().PID())).Scan(&blocking)
+		if blocking || err != nil {
+			return err
+		}
+	}
+	return errors.New("nothing waited for the lock")
+}
+
+// Two requests saving one track in the same instant both see no row with its
+// id. The later one then fails on the index of the audio hash, which ON
+// CONFLICT doesn't cover, and must still get the other's row. Postgres stores
+// a long value between looking for a conflict and filling the indexes, so
+// holding that storage stops an insert right there while the rival's goes in.
+func TestInsertRemoteTracksGetsTheRowOfARivalInsert(t *testing.T) {
+	ctx, pool := openRedteamDB(t)
+	tag := uuid.NewString()
+	t.Cleanup(func() { pool.Exec(ctx, `DELETE FROM tracks WHERE external_id LIKE $1`, tag+"%") })
+	var storage string
+	if err := pool.QueryRow(ctx, `SELECT reltoastrelid::regclass::text FROM pg_class WHERE oid = 'tracks'::regclass`).Scan(&storage); err != nil {
+		t.Fatal(err)
+	}
+	hold, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hold.Rollback(ctx)
+	long := make([]byte, 8<<10)
+	rand.Read(long)
+	item := library.RemoteTrackInput{Source: "tidal", ExternalID: tag, Title: "Listed"}
+	var want uuid.UUID
+	inserted := make(chan error, 1)
+	lib := tracedStore(t, pool, func(n int, _ *pgx.Conn) {
+		if n != 2 {
+			return
+		}
+		if _, err := hold.Exec(ctx, `REINDEX TABLE `+storage); err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			err := waitUntilBlocking(pool, hold.Conn())
+			if err == nil {
+				want, err = library.NewStore(pool).UpsertRemoteTrack(ctx, item)
+			}
+			inserted <- errors.Join(err, hold.Rollback(ctx))
+		}()
+	})
+	// The second item makes the batch fail. The third insert is then the first
+	// item's again, on its own and with nothing left to fall back on.
+	listed := item
+	listed.Metadata = map[string]any{"long": hex.EncodeToString(long)}
+	ids, err := lib.InsertRemoteTracks(ctx, []library.RemoteTrackInput{
+		listed,
+		{Source: "tidal", ExternalID: tag + "-bad", Title: "Bad", ArtistNames: make([]string, library.MaxTrackArtists+1)},
+	})
+	if err := <-inserted; err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(err, library.ErrInvalidInput) || !slices.Equal(ids, []uuid.UUID{want}) {
+		t.Errorf("got %v, %v, want the rival's row %s and the second item's error", ids, err, want)
+	}
+}
+
+// A batch holds the artists of all its tracks, so it can deadlock with a scan
+// that saves one file by two of them. Postgres would fail whichever waited
+// first, here the scan, and that file would be reported as broken.
+func TestInsertRemoteTracksGivesWayToAScan(t *testing.T) {
+	ctx, pool := openRedteamDB(t)
+	tag := uuid.NewString()
+	t.Cleanup(func() { pool.Exec(ctx, `DELETE FROM tracks WHERE external_id LIKE $1`, tag+"-%") })
+	scan, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer scan.Rollback(ctx)
+	if _, err := library.UpsertArtist(ctx, scan, tag+" second"); err != nil {
+		t.Fatal(err)
+	}
+	scanned := make(chan error, 1)
+	lib := tracedStore(t, pool, func(n int, batch *pgx.Conn) {
+		if n != 1 {
+			return
+		}
+		go func() {
+			_, err := library.UpsertArtist(ctx, scan, tag+" first")
+			scanned <- errors.Join(err, scan.Commit(ctx))
+		}()
+		if err := waitUntilBlocking(pool, batch); err != nil {
+			t.Fatal(err)
+		}
+	})
+	ids, err := lib.InsertRemoteTracks(ctx, []library.RemoteTrackInput{
+		{Source: "tidal", ExternalID: tag + "-1", Title: "First", ArtistNames: []string{tag + " first"}},
+		{Source: "tidal", ExternalID: tag + "-2", Title: "Second", ArtistNames: []string{tag + " second"}},
+	})
+	if err != nil || len(ids) != 2 {
+		t.Errorf("saved %d tracks, %v, want both", len(ids), err)
+	}
+	if err := <-scanned; err != nil {
+		t.Errorf("the scan failed: %v", err)
+	}
+}
 
 // A request that ends while tracks are being saved must not cost those that
 // were as good as saved, and no new batch is started for it.
@@ -253,26 +373,16 @@ func TestInsertRemoteTracksOutlastsItsRequest(t *testing.T) {
 		}
 		return n
 	}
-	traced := func(hook func(n int)) *library.Store {
-		cfg := pool.Config().Copy()
-		cfg.ConnConfig.Tracer = &insertTracer{hook: hook}
-		pool, err := pgxpool.NewWithConfig(ctx, cfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(pool.Close)
-		return library.NewStore(pool)
-	}
-
 	request, end := context.WithCancel(ctx)
 	defer end()
-	ids, err := traced(func(n int) {
-		if n == 3 {
+	inserts := 0
+	ids, err := tracedStore(t, pool, func(n int, _ *pgx.Conn) {
+		if inserts++; n == 3 {
 			end()
 		}
 	}).InsertRemoteTracks(request, items)
-	if len(ids) != 50 || !errors.Is(err, context.Canceled) || saved() != 50 {
-		t.Fatalf("%d ids and %d rows, %v, want the batch of 50 and no more", len(ids), saved(), err)
+	if len(ids) != 50 || !errors.Is(err, context.Canceled) || saved() != 50 || inserts != 50 {
+		t.Fatalf("%d ids and %d rows from %d inserts, %v, want the batch of 50 and no more", len(ids), saved(), inserts, err)
 	}
 
 	// The same while another transaction holds up the second of three tracks:

@@ -217,14 +217,16 @@ var errRemoteTrackExists = errors.New("remote track already exists")
 // the items before the one that failed are saved, and theirs are the ids
 // returned. A batch that was started is saved even if ctx ends meanwhile.
 func (s *Store) InsertRemoteTracks(ctx context.Context, in []RemoteTrackInput) ([]uuid.UUID, error) {
+	saving, cancel := dbutil.Outlast(ctx)
+	defer cancel()
 	ids := make([]uuid.UUID, 0, len(in))
 	for batch := range slices.Chunk(in, remoteTrackBatch) {
 		if len(ids) > 0 && ctx.Err() != nil {
 			return ids, ctx.Err()
 		}
-		added, err := s.insertRemoteTracks(ctx, batch)
+		added, err := s.insertRemoteTracks(saving, batch)
 		if err != nil {
-			added, err = s.insertRemoteTracksSingly(ctx, batch)
+			added, err = s.insertRemoteTracksSingly(saving, batch)
 		}
 		ids = append(ids, added...)
 		if err != nil {
@@ -235,11 +237,9 @@ func (s *Store) InsertRemoteTracks(ctx context.Context, in []RemoteTrackInput) (
 }
 
 // insertRemoteTracksSingly is for when a whole batch was undone, by one bad
-// item, one that got a row meanwhile, a deadlock with a scan or the request
-// ending. That way it costs only the item at fault.
+// item, one that got a row meanwhile or a lock somebody else holds. That way
+// it costs only the item at fault.
 func (s *Store) insertRemoteTracksSingly(ctx context.Context, in []RemoteTrackInput) ([]uuid.UUID, error) {
-	ctx, cancel := dbutil.Outlast(ctx)
-	defer cancel()
 	ids := make([]uuid.UUID, 0, len(in))
 	for i, t := range in {
 		added, err := s.insertRemoteTracks(ctx, in[i:i+1])
@@ -259,6 +259,15 @@ func (s *Store) insertRemoteTracksSingly(ctx context.Context, in []RemoteTrackIn
 func (s *Store) insertRemoteTracks(ctx context.Context, in []RemoteTrackInput) ([]uuid.UUID, error) {
 	ids := make([]uuid.UUID, len(in))
 	err := dbutil.WithTx(ctx, s.db, func(tx pgx.Tx) (err error) {
+		// A batch holds many artists and albums at once, so it can deadlock
+		// with a scan or another request that saves one track. Postgres looks
+		// for deadlocks after a second and fails whoever noticed. The batch
+		// gives up before that, as it's the one that can start over.
+		if len(in) > 1 {
+			if _, err = tx.Exec(ctx, `SET LOCAL lock_timeout = '500ms'`); err != nil {
+				return err
+			}
+		}
 		for i, t := range in {
 			if ids[i], err = writeRemoteTrack(ctx, tx, t, false); err != nil {
 				return err
@@ -348,7 +357,9 @@ func writeRemoteTrack(ctx context.Context, tx pgx.Tx, in RemoteTrackInput, updat
 		source+":"+externalID, source, sum[:],
 		source, externalID, string(metaJSON), update,
 	).Scan(&id)
-	if !update && errors.Is(err, pgx.ErrNoRows) {
+	// Two inserts of one track in the same instant don't see each other as a
+	// conflict of ON CONFLICT's index. The later one fails on the hash's.
+	if !update && (errors.Is(err, pgx.ErrNoRows) || dbutil.IsUniqueViolation(err)) {
 		return uuid.Nil, errRemoteTrackExists
 	}
 	if err != nil {
