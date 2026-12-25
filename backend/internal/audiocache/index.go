@@ -100,13 +100,14 @@ func (x *index) add(n names, s segment, created, played time.Time) {
 	x.files++
 }
 
-func (x *index) remove(e *entry) {
+// remove reports false when the entry isn't there anymore.
+func (x *index) remove(e *entry) bool {
 	u := x.users[e.user]
 	if u == nil {
-		return
+		return false
 	}
 	if _, ok := u.entries[e]; !ok {
-		return
+		return false
 	}
 	delete(u.entries, e)
 	var left []*entry
@@ -125,6 +126,16 @@ func (x *index) remove(e *entry) {
 	if u.files == 0 {
 		delete(x.users, e.user)
 	}
+	return true
+}
+
+func (x *index) has(e *entry) bool {
+	u := x.users[e.user]
+	if u == nil {
+		return false
+	}
+	_, ok := u.entries[e]
+	return ok
 }
 
 func (e *entry) expired(now time.Time) bool {

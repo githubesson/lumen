@@ -10,6 +10,7 @@
 package audiocache
 
 import (
+	"cmp"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -73,8 +74,8 @@ type Config struct {
 	Dir string
 	// MaxBytes caps the files on disk. With 0 there is no cache.
 	MaxBytes int64
-	// MusicRoots are where Dir can't be: these are copies, not a part of the
-	// library.
+	// MusicRoots can't be in Dir, nor Dir in one of them: these are copies,
+	// not a part of the library.
 	MusicRoots []string
 	// MinFreeBytes is how much space the volume must have left.
 	MinFreeBytes int64
@@ -99,10 +100,10 @@ type Cache struct {
 	// Playing never waits for it.
 	writing sync.Mutex
 
-	mu    sync.Mutex
-	index *index // nil until the disk has been read
-	// unsure is set when files may be on disk that the index doesn't have.
-	unsure  bool
+	mu sync.Mutex
+	// index is nil until the disk has been read. It lists a file for as long
+	// as that may be on disk, so what can't be deleted keeps counting.
+	index   *index
 	retryAt time.Time // no writes before this
 	day     int64
 	written map[string]int64 // by user, on day
@@ -119,17 +120,13 @@ func New(cfg Config) *Cache {
 	if log == nil {
 		log = slog.Default()
 	}
-	if pathsafe.WithinAnyRoot(cfg.MusicRoots, cfg.Dir) {
-		log.Warn("tidal audio cache is off: its folder is inside a music folder", "dir", cfg.Dir)
-		return nil
-	}
-	if cfg.MaxBytes <= 0 {
-		if err := os.RemoveAll(cfg.Dir); err != nil {
-			log.Warn("tidal audio cache is off, but its files could not be deleted", "dir", cfg.Dir, "err", err)
+	for _, root := range cfg.MusicRoots {
+		if pathsafe.WithinAnyRoot([]string{root}, cfg.Dir) || pathsafe.WithinAnyRoot([]string{cfg.Dir}, root) {
+			log.Warn("tidal audio cache is off: its folder and a music folder are in one another", "dir", cfg.Dir, "music", root)
+			return nil
 		}
-		return nil
 	}
-	return &Cache{
+	c := &Cache{
 		dir: cfg.Dir, secret: cfg.Secret, log: log,
 		maxBytes: cfg.MaxBytes, minFree: cfg.MinFreeBytes,
 		maxTrack: maxTrack, maxMemory: maxMemory, maxFiles: maxFiles,
@@ -137,6 +134,14 @@ func New(cfg Config) *Cache {
 		written: map[string]int64{},
 		fetches: map[string]*fetch{}, userMemory: map[string]int64{},
 	}
+	if c.maxBytes > 0 {
+		return c
+	}
+	c.load() // with nothing allowed, it all goes
+	if err := os.Remove(c.dir); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		log.Warn("tidal audio cache is off, but its folder could not be deleted", "dir", c.dir, "err", err)
+	}
+	return nil
 }
 
 // Run reads what is on disk and then keeps it within its age and space limits
@@ -227,21 +232,29 @@ func (c *Cache) open(n names) *Audio {
 		}
 		f.Close()
 	}
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil // too many open files, say
+	}
 	// Somebody removed or changed the file, so the rest of the track can't be
 	// trusted either.
-	c.mu.Lock()
-	c.index.remove(e)
-	c.mu.Unlock()
-	safego.Go("tidal audio cache clean-up", func() {
-		c.writing.Lock()
+	cleanUp := func() {
 		defer c.writing.Unlock()
 		c.mu.Lock()
-		again := c.index.entry(n)
+		there := c.index.has(e) // or it has gone, and may have been replaced
 		c.mu.Unlock()
-		if again == nil {
-			_ = c.removeFiles(e)
+		if there {
+			_ = c.remove(e)
 		}
-	})
+	}
+	if c.writing.TryLock() {
+		cleanUp()
+	} else {
+		// Playing doesn't wait for a write.
+		safego.Go("tidal audio cache clean-up", func() {
+			c.writing.Lock()
+			cleanUp()
+		})
+	}
 	return nil
 }
 
@@ -249,9 +262,14 @@ func (c *Cache) open(n names) *Audio {
 func (c *Cache) store(n names, s segment, data []byte) {
 	c.writing.Lock()
 	defer c.writing.Unlock()
+	c.mu.Lock()
+	failing, wait := !c.retryAt.IsZero(), c.now().Before(c.retryAt)
+	c.mu.Unlock()
+	if wait {
+		return
+	}
 	err := c.write(n, s, data)
 	c.mu.Lock()
-	failing := !c.retryAt.IsZero()
 	if err != nil {
 		c.retryAt = c.now().Add(writeRetry)
 	} else {
@@ -314,14 +332,14 @@ func (c *Cache) makeRoom(n names, size int64) (bool, error) {
 		if out == nil {
 			return ok, nil
 		}
-		if err := c.removeFiles(out); err != nil {
+		if err := c.remove(out); err != nil {
 			return false, err
 		}
 	}
 }
 
-// inTheWay takes the next entry that has to go for size more bytes off the
-// index. With none, ok tells whether they fit.
+// inTheWay returns the next entry that has to go for size more bytes. With
+// none, ok tells whether they fit.
 func (c *Cache) inTheWay(n names, size int64) (out *entry, ok bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -342,10 +360,9 @@ func (c *Cache) inTheWay(n names, size int64) (out *entry, ok bool) {
 	default:
 		return nil, true
 	}
-	if out == nil || out == own {
+	if out == own {
 		return nil, false
 	}
-	c.index.remove(out)
 	return out, false
 }
 
@@ -362,13 +379,20 @@ func (c *Cache) today() map[string]int64 {
 
 func day(t time.Time) int64 { return t.Unix() / (24 * 60 * 60) }
 
-// removeFiles deletes an entry that is off the index. The caller holds
-// c.writing.
+// remove deletes an entry's files and then takes it off the index. The caller
+// holds c.writing.
+func (c *Cache) remove(e *entry) error {
+	if err := c.removeFiles(e); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.index.remove(e)
+	return nil
+}
+
 func (c *Cache) removeFiles(e *entry) error {
 	if err := os.RemoveAll(c.path(e)); err != nil {
-		c.mu.Lock()
-		c.unsure = true
-		c.mu.Unlock()
 		return err
 	}
 	_ = os.Remove(filepath.Join(c.dir, e.user)) // unless there's more in it
@@ -381,12 +405,6 @@ func (c *Cache) sweep() {
 	c.writing.Lock()
 	defer c.writing.Unlock()
 	c.mu.Lock()
-	unsure := c.unsure
-	c.mu.Unlock()
-	if unsure {
-		c.load()
-	}
-	c.mu.Lock()
 	var all []*entry
 	for _, u := range c.index.users {
 		for e := range u.entries {
@@ -394,24 +412,18 @@ func (c *Cache) sweep() {
 		}
 	}
 	c.mu.Unlock()
-	remove := func(e *entry) bool {
-		c.mu.Lock()
-		c.index.remove(e)
-		c.mu.Unlock()
-		err := c.removeFiles(e)
-		if err != nil {
-			c.log.Warn("tidal audio cache: could not remove old files", "err", err)
-		}
-		return err == nil
-	}
+	var failed error
 	for _, e := range all {
 		_, err := os.Stat(c.path(e))
 		c.mu.Lock()
 		gone := e.expired(c.now()) || errors.Is(err, fs.ErrNotExist)
 		c.mu.Unlock()
-		if gone && !remove(e) {
-			return
+		if gone {
+			failed = cmp.Or(failed, c.remove(e))
 		}
+	}
+	if failed != nil {
+		c.log.Warn("tidal audio cache: could not remove old files", "err", failed)
 	}
 	free, ok := c.free(c.dir)
 	if !ok || int64(free) >= c.minFree {
@@ -422,7 +434,7 @@ func (c *Cache) sweep() {
 		c.mu.Lock()
 		e := c.index.oldest()
 		c.mu.Unlock()
-		if e == nil || !remove(e) {
+		if e == nil || c.remove(e) != nil {
 			return
 		}
 		need -= e.bytes
@@ -475,21 +487,16 @@ func (c *Cache) load() *index {
 		}
 		_ = os.Remove(userDir)
 	}
-	remove := func(e *entry) {
-		x.remove(e)
-		_ = os.RemoveAll(c.path(e))
-	}
+	remove := func(e *entry) bool { return c.removeFiles(e) == nil && x.remove(e) }
 	for _, u := range x.users {
-		for u.bytes > c.maxBytes/userShare || u.files > c.maxFiles/userShare {
-			remove(u.oldest())
+		for u.files > 0 && (u.bytes > c.maxBytes/userShare || u.files > c.maxFiles/userShare) && remove(u.oldest()) {
 		}
 	}
-	for x.bytes > c.maxBytes || x.files > c.maxFiles {
-		remove(x.oldest())
+	for x.files > 0 && (x.bytes > c.maxBytes || x.files > c.maxFiles) && remove(x.oldest()) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.index, c.unsure = x, false
+	c.index = x
 	for user, n := range written {
 		c.today()[user] = max(c.today()[user], n)
 	}

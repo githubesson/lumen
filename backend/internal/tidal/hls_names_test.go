@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -18,9 +19,11 @@ type playlistHost struct {
 	hifi     *httptest.Server
 	attrs    atomic.Pointer[string]
 	resolved atomic.Int32
+	masters  atomic.Int32
 	variants atomic.Int32
 	refuse   atomic.Bool
-	hang     atomic.Bool
+	refuseIn atomic.Bool                   // only the variant, not the master
+	hold     atomic.Pointer[chan struct{}] // hifi-api answers when it closes
 	entries  []string
 }
 
@@ -29,9 +32,8 @@ func newPlaylistHost(t *testing.T, entries ...string) *playlistHost {
 	attrs := "BANDWIDTH=900000"
 	h.attrs.Store(&attrs)
 	h.hifi = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if h.hang.Load() {
-			<-r.Context().Done()
-			return
+		if hold := h.hold.Load(); hold != nil {
+			<-*hold
 		}
 		if h.refuse.Load() {
 			http.Error(w, `{"detail":"no"}`, http.StatusForbidden)
@@ -49,9 +51,10 @@ func (h *playlistHost) RoundTrip(r *http.Request) (*http.Response, error) {
 	w := httptest.NewRecorder()
 	w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 	switch {
-	case h.refuse.Load():
+	case h.refuse.Load(), h.refuseIn.Load() && strings.HasSuffix(r.URL.Path, "/main.m3u8"):
 		w.WriteHeader(http.StatusForbidden)
 	case strings.HasSuffix(r.URL.Path, "/master.m3u8"):
+		h.masters.Add(1)
 		fmt.Fprintf(w, "#EXTM3U\n#EXT-X-STREAM-INF:%s\nmain.m3u8?%s\n", *h.attrs.Load(), r.URL.RawQuery)
 	default:
 		h.variants.Add(1)
@@ -146,7 +149,10 @@ func TestStaleHLSEntryIsConfirmedInTheBackground(t *testing.T) {
 	}
 
 	age(c, hlsNameTTL)
-	h.hang.Store(true)
+	hold := make(chan struct{})
+	release := sync.OnceFunc(func() { close(hold) })
+	defer release()
+	h.hold.Store(&hold)
 	start := time.Now()
 	for range 3 {
 		if entry, err = c.HLSEntry(context.Background(), "1", name); err != nil || entry.Fresh || !strings.HasSuffix(entry.url, "?t=1") {
@@ -156,8 +162,7 @@ func TestStaleHLSEntryIsConfirmedInTheBackground(t *testing.T) {
 	if waited := time.Since(start); waited > streamResolveTimeout/2 {
 		t.Fatalf("waited %s for TIDAL's API", waited)
 	}
-	h.hifi.CloseClientConnections()
-	h.hang.Store(false)
+	release()
 
 	for deadline := time.Now().Add(5 * time.Second); !entry.Fresh; time.Sleep(time.Millisecond) {
 		if time.Now().After(deadline) {
@@ -190,16 +195,59 @@ func TestRefusedTrackHasNoFreshHLSEntries(t *testing.T) {
 	}
 }
 
-func TestMadeUpHLSNamesAreLookedUpOnce(t *testing.T) {
+// The media host refusing a playlist while the server looks for a name counts
+// as much as when it's a player that asks.
+func TestRefusedVariantLeavesNoFreshHLSEntries(t *testing.T) {
 	h := newPlaylistHost(t, "0.mp4")
 	c := h.client()
-	for i := range 50 {
-		if _, err := c.HLSEntry(context.Background(), "1", fmt.Sprint("made-up", i)); !errors.Is(err, ErrUnknownHLSEntry) {
-			t.Fatalf("err = %v", err)
+	name := h.names(t, c, "1")[0]
+	h.refuseIn.Store(true)
+	if _, err := c.HLSEntry(context.Background(), "1", "made-up"); !errors.Is(err, ErrRefused) {
+		t.Fatalf("err = %v", err)
+	}
+	if entry, known := c.names.entry("1", name); !known || entry.Fresh {
+		t.Errorf("an entry of a refused playlist counts as confirmed (known: %v)", known)
+	}
+}
+
+func TestMadeUpHLSNamesAreLookedUpOnce(t *testing.T) {
+	for _, form := range []string{"names", "addresses"} {
+		h := newPlaylistHost(t, "0.mp4")
+		if form == "addresses" {
+			attrs := "BANDWIDTH=1\n#EXT-X-MEDIA:TYPE=AUDIO"
+			h.attrs.Store(&attrs)
+		}
+		c := h.client()
+		for i := range 50 {
+			if _, err := c.HLSEntry(context.Background(), "1", fmt.Sprint("made-up", i)); !errors.Is(err, ErrUnknownHLSEntry) {
+				t.Fatalf("err = %v", err)
+			}
+		}
+		if resolved, masters, variants := h.resolved.Load(), h.masters.Load(), h.variants.Load(); resolved != 1 || masters != 1 || variants > 1 {
+			t.Errorf("50 made-up names in a playlist of %s had TIDAL asked for %d streams and %d+%d playlists", form, resolved, masters, variants)
 		}
 	}
-	if resolved, variants := h.resolved.Load(), h.variants.Load(); resolved != 1 || variants != 1 {
-		t.Errorf("50 made-up names had TIDAL asked for %d streams and %d playlists", resolved, variants)
+}
+
+func TestLongHLSAddressesAreNotKept(t *testing.T) {
+	h := newPlaylistHost(t)
+	for i := range maxNamedEntries {
+		h.entries = append(h.entries, fmt.Sprintf("%d-%02300d.mp4", i, 0))
+	}
+	c := h.client()
+	var named, raw int
+	links := HLSLinks{
+		Named: func(name string) string { named++; return name },
+		Raw:   func(string) string { raw++; return "" },
+	}
+	variant := HLSEntry{Track: "1", url: "https://fake.audio.tidal.com/1/main.m3u8?t=1"}
+	resp, err := c.HLSEntryResponse(context.Background(), variant, nil, links)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if named != 0 || raw != maxNamedEntries || c.names.bytes != 0 {
+		t.Errorf("%d names, %d addresses, %d bytes kept", named, raw, c.names.bytes)
 	}
 }
 
@@ -226,7 +274,7 @@ func TestMemoryForHLSNamesIsBounded(t *testing.T) {
 		h.names(t, c, fmt.Sprint(i))
 		total := 0
 		for _, track := range c.names.tracks {
-			size := 0
+			size := namedTrackBytes
 			for _, entry := range track.entries {
 				size += entry.bytes()
 			}

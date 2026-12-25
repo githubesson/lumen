@@ -147,6 +147,10 @@ func (c *Client) lookUpHLSNames(id, variant string) <-chan singleflight.Result {
 					return nil, err
 				}
 				resp.Body.Close()
+				if resp.StatusCode == http.StatusForbidden {
+					c.ForgetStreamURL(id)
+					return nil, mediaRefusal(entry.url, resp.Status)
+				}
 			}
 			if variant == "" {
 				c.names.searched(id)
@@ -183,8 +187,8 @@ func (c *Client) hlsName(playlist HLSEntry, rawURL string) string {
 }
 
 // nameHLSEntries lists a playlist's entries by name. ok is false when they
-// can't be named: there are too many, some differ only in what the name leaves
-// out, or the playlist has a form that TIDAL's don't.
+// can't be named: they take too much memory, some differ only in what the name
+// leaves out, or the playlist has a form that TIDAL's don't.
 func (c *Client) nameHLSEntries(playlist string, from HLSEntry) (entries map[string]HLSEntry, ok bool) {
 	parsed, err := parseHLSPlaylist(playlist)
 	if err != nil || strings.Contains(playlist, "BYTERANGE") || strings.Contains(playlist, "#EXT-X-MEDIA:") {
@@ -196,6 +200,7 @@ func (c *Client) nameHLSEntries(playlist string, from HLSEntry) (entries map[str
 		variants[resolveHLSURI(base, v.uri)] = v.attrs
 	}
 	entries, ok = map[string]HLSEntry{}, true
+	size := namedTrackBytes
 	rewriteHLSPlaylist(playlist, from.url, func(rawURL string) string {
 		name := c.hlsName(from, rawURL)
 		if other, taken := entries[name]; (taken && other.url != rawURL) || len(entries) >= maxNamedEntries {
@@ -204,7 +209,10 @@ func (c *Client) nameHLSEntries(playlist string, from HLSEntry) (entries map[str
 		if !ok {
 			return ""
 		}
-		entries[name] = HLSEntry{Track: from.Track, Name: name, url: rawURL, variant: variants[rawURL], parent: from.Name}
+		entry := HLSEntry{Track: from.Track, Name: name, url: rawURL, variant: variants[rawURL], parent: from.Name}
+		entries[name] = entry
+		size += entry.bytes()
+		ok = size <= maxHLSNameTrackBytes
 		return ""
 	})
 	return entries, ok
@@ -243,20 +251,15 @@ func (n *hlsNames) variants(id string) (out []HLSEntry) {
 func (n *hlsNames) add(id string, entries map[string]HLSEntry) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if n.tracks == nil {
-		n.tracks = map[string]*namedTrack{}
-	}
 	now, size := time.Now(), 0
 	for _, entry := range entries {
 		size += entry.bytes()
 	}
-	t := n.tracks[id]
-	if t == nil || t.bytes+size > maxHLSNameTrackBytes {
+	t := n.track(id)
+	if t.bytes+size > maxHLSNameTrackBytes {
 		n.remove(id)
-		t = &namedTrack{entries: map[string]HLSEntry{}}
-		n.tracks[id] = t
+		t = n.track(id)
 	}
-	t.used = now
 	for name, entry := range entries {
 		entry.at = now
 		added := entry.bytes()
@@ -267,6 +270,27 @@ func (n *hlsNames) add(id string, entries map[string]HLSEntry) {
 		t.bytes += added
 		n.bytes += added
 	}
+	n.trim(id)
+}
+
+// track returns what is known of a track, adding it if that's nothing. The
+// caller holds n.mu, and calls trim after adding anything.
+func (n *hlsNames) track(id string) *namedTrack {
+	t := n.tracks[id]
+	if t == nil {
+		if n.tracks == nil {
+			n.tracks = map[string]*namedTrack{}
+		}
+		t = &namedTrack{entries: map[string]HLSEntry{}, bytes: namedTrackBytes}
+		n.tracks[id] = t
+		n.bytes += t.bytes
+	}
+	t.used = time.Now()
+	return t
+}
+
+// trim forgets the least recently used tracks beyond the limit, but not id.
+func (n *hlsNames) trim(id string) {
 	for n.bytes > maxHLSNameBytes && len(n.tracks) > 1 {
 		oldest := ""
 		for other, o := range n.tracks {
@@ -277,6 +301,9 @@ func (n *hlsNames) add(id string, entries map[string]HLSEntry) {
 		n.remove(oldest)
 	}
 }
+
+// namedTrackBytes is about what a track takes in memory without its entries.
+const namedTrackBytes = 500
 
 // bytes is about what an entry takes in memory, with its place in the map.
 func (e HLSEntry) bytes() int { return len(e.url) + len(e.variant) + 300 }
@@ -311,9 +338,8 @@ func (n *hlsNames) justSearched(id string) bool {
 func (n *hlsNames) searched(id string) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if t := n.tracks[id]; t != nil {
-		t.searched = time.Now()
-	}
+	n.track(id).searched = time.Now()
+	n.trim(id)
 }
 
 // distrust has the next request for any of a track's entries ask TIDAL again.

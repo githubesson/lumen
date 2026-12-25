@@ -117,8 +117,7 @@ func (c *Cache) join(ctx context.Context, n names, get func(context.Context) (*h
 		f.listeners++
 		return f, false
 	}
-	if c.index == nil || c.now().Before(c.retryAt) ||
-		c.today()[n.user] >= c.dailyLimit() || c.index.trackBytes(n.track) >= c.maxTrack {
+	if c.index == nil || c.today()[n.user] >= c.dailyLimit() || c.index.trackBytes(n.track) >= c.maxTrack {
 		return nil, false
 	}
 	if e, _ := c.index.find(n, c.now()); e != nil {

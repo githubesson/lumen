@@ -400,23 +400,85 @@ func TestTurnedOffKeepsNothingAndClearsTheFolder(t *testing.T) {
 	}
 }
 
-func TestNeverInsideAMusicFolder(t *testing.T) {
-	music := t.TempDir()
-	dir := filepath.Join(music, "cache", "tidal-audio")
-	song := filepath.Join(dir, "song.flac")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+func TestApartFromMusic(t *testing.T) {
+	top := t.TempDir()
+	dir := filepath.Join(top, "cache", "tidal-audio")
+	library := filepath.Join(dir, "library")
+	song := filepath.Join(library, "song.flac")
+	if err := os.MkdirAll(library, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(song, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	for _, max := range []int64{0, 1 << 30} {
-		if New(Config{Dir: dir, MaxBytes: max, MusicRoots: []string{music}}) != nil {
-			t.Error("there is a cache inside a music folder")
+	for _, music := range []string{top, dir, library} {
+		for _, max := range []int64{0, 1 << 30} {
+			if New(Config{Dir: dir, MaxBytes: max, MusicRoots: []string{t.TempDir(), music}}) != nil {
+				t.Errorf("there is a cache in %s, with music in %s", dir, music)
+			}
 		}
 	}
+	// Turning it off only deletes what it wrote, whatever else is there.
+	New(Config{Dir: dir})
 	if !exists(song) {
 		t.Error("deleted a song")
+	}
+}
+
+// Files that can't be deleted keep counting, so there's never more on disk
+// than allowed.
+func TestWhatCannotBeDeletedCounts(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can delete anything")
+	}
+	const max = 40 * segmentSpace
+	c, now := newCache(t, max)
+	playTrack(t, c, "ann", "1", 5)
+	now.advance(time.Minute)
+	playTrack(t, c, "ann", "2", 5)
+	readOnly(t, filepath.Join(c.dir, c.names(Key{User: "ann"}).user), 0o500)
+	check := func(when string) {
+		t.Helper()
+		if _, files := diskUse(c.dir); files != 10 || c.index.files != 10 {
+			t.Errorf("%s: %d files on disk, %d counted, want 10", when, files, c.index.files)
+		}
+	}
+	for track := range 3 {
+		now.advance(writeRetry)
+		playTrack(t, c, "ann", fmt.Sprint("new", track), 2)
+	}
+	check("after playing on")
+	c.sweep()
+	c.maxBytes /= 2
+	c.reload()
+	check("after a restart with a lower limit")
+}
+
+// One segment of a track being gone takes all of that listener's copy along,
+// also when somebody else runs into it who has a part of their own.
+func TestBrokenTrackGoesAsAWhole(t *testing.T) {
+	c, _ := newCache(t, 100*segmentSpace)
+	playTrack(t, c, "ann", "1", 2)
+	play(t, c, Key{"bob", "1", "2"})
+	settle(t, c)
+	n := c.names(Key{"ann", "1", "0"})
+	ann, bob := filepath.Join(c.dir, n.user, n.track), filepath.Join(c.dir, c.names(Key{User: "bob"}).user, n.track)
+	if err := os.Remove(filepath.Join(ann, segment{size: segmentSize, kind: "a"}.fileName(n.segment))); err != nil {
+		t.Fatal(err)
+	}
+	if c.Get(Key{"bob", "1", "0"}) != nil {
+		t.Fatal("played a file that is gone")
+	}
+	for deadline := time.Now().Add(5 * time.Second); exists(ann); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the rest of the track is still there")
+		}
+	}
+	settle(t, c)
+	c.writing.Lock()
+	defer c.writing.Unlock()
+	if _, files := diskUse(c.dir); files != 1 || c.index.files != 1 || !exists(bob) {
+		t.Errorf("%d files on disk and %d in the index, want bob's 1", files, c.index.files)
 	}
 }
 
@@ -582,6 +644,8 @@ func TestDiskThatCannotBeWritten(t *testing.T) {
 	}
 	c.dir = good
 	playTrack(t, c, "ann", "3", 1)
+	k := Key{"ann", "3", "0"} // one that was on its way when the disk failed
+	c.store(c.names(k), segment{size: segmentSize, kind: "a"}, content(k))
 	if c.has("ann", "3") {
 		t.Error("tried the disk again right after it failed")
 	}
@@ -638,6 +702,25 @@ func readOnly(t *testing.T, dir string, mode fs.FileMode) {
 			return nil
 		})
 	})
+}
+
+func TestUnreadableFileIsNotGivenUp(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read anything")
+	}
+	c, _ := newCache(t, 100*segmentSpace)
+	playTrack(t, c, "ann", "1", 2)
+	n := c.names(Key{"ann", "1", "0"})
+	file := filepath.Join(c.dir, n.user, n.track, segment{size: segmentSize, kind: "a"}.fileName(n.segment))
+	for _, mode := range []fs.FileMode{0, 0o600} {
+		if err := os.Chmod(file, mode); err != nil {
+			t.Fatal(err)
+		}
+		if fetched := play(t, c, Key{"bob", "1", "0"}); fetched != (mode == 0) {
+			t.Errorf("mode %o: fetched %v", mode, fetched)
+		}
+		settle(t, c)
+	}
 }
 
 func TestFilesArePrivateAndSayNothing(t *testing.T) {
