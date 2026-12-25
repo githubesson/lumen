@@ -1,7 +1,7 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import type { PlaylistTrackEntry } from "../src/api";
+import { ApiError, type PlaylistTrackEntry } from "../src/api";
 import PlaylistDetail from "../src/pages/PlaylistDetail";
 import { ConfirmProvider } from "../src/context/Confirm";
 import { clearResourceCache, readCache, writeCache } from "../src/lib/resourceCache";
@@ -42,7 +42,7 @@ vi.mock("../src/pages/playlist/PlaylistTracksPanel", () => ({
 }));
 
 const rows = (titles: string[]) =>
-  titles.map((title, position) => ({ position, track_id: `t-${title}`, title, duration_ms: 1000, source: "local" }) as PlaylistTrackEntry);
+  titles.map((title, position) => ({ position, track_id: `t-${title}`, db_track_id: `db-${title}`, title, duration_ms: 1000, source: "local" }) as PlaylistTrackEntry);
 
 beforeEach(() => {
   mock.getPlaylist.mockResolvedValue({ id: "p1", name: "Mix", visibility: "private", effective_role: "owner", owner_id: "u1" });
@@ -76,7 +76,7 @@ it("queues a second remove behind one still in flight instead of dropping it", a
 
   mock.listPlaylistTracksIfChanged.mockResolvedValue({ etag: "v3", data: { tracks: rows(["C"]) } });
   await act(async () => { finishFirst(); });
-  expect(mock.removePlaylistTrack.mock.calls).toEqual([["p1", 0], ["p1", 0]]);
+  expect(mock.removePlaylistTrack.mock.calls).toEqual([["p1", 0, { track: "db-A" }], ["p1", 0, { track: "db-B" }]]);
   expect(screen.queryByRole("button", { name: "Remove B" })).toBeNull();
   expect(screen.getByRole("button", { name: "Remove C" })).toBeTruthy();
 });
@@ -89,9 +89,9 @@ it("addresses a queued remove by the position the server will have given the row
     etag: "v1",
     data: {
       tracks: [
-        { position: 0, track_id: "t-A", title: "A", duration_ms: 1000, source: "local" },
-        { position: 2, track_id: "t-B", title: "B", duration_ms: 1000, source: "local" },
-        { position: 3, track_id: "t-C", title: "C", duration_ms: 1000, source: "local" },
+        { position: 0, track_id: "t-A", db_track_id: "db-A", title: "A", duration_ms: 1000, source: "local" },
+        { position: 2, track_id: "t-B", db_track_id: "db-B", title: "B", duration_ms: 1000, source: "local" },
+        { position: 3, track_id: "t-C", db_track_id: "db-C", title: "C", duration_ms: 1000, source: "local" },
       ] as PlaylistTrackEntry[],
     },
   });
@@ -105,7 +105,7 @@ it("addresses a queued remove by the position the server will have given the row
   fireEvent.click(screen.getByRole("button", { name: "Remove B" }));
   await act(async () => {});
   await act(async () => { finishFirst(); });
-  expect(mock.removePlaylistTrack.mock.calls).toEqual([["p1", 0], ["p1", 1]]);
+  expect(mock.removePlaylistTrack.mock.calls).toEqual([["p1", 0, { track: "db-A" }], ["p1", 1, { track: "db-B" }]]);
 });
 
 it("discards edits queued behind a failed one and reloads the server's rows", async () => {
@@ -124,6 +124,21 @@ it("discards edits queued behind a failed one and reloads the server's rows", as
   expect(screen.getByRole("button", { name: "Remove A" })).toBeTruthy();
   expect(screen.getByRole("button", { name: "Remove B" })).toBeTruthy();
   expect(await screen.findByText("Failed to remove track.")).toBeTruthy();
+});
+
+it("shows the playlist as it is now when the song has moved since", async () => {
+  mock.removePlaylistTrack.mockRejectedValueOnce(
+    new ApiError(409, "This playlist has changed. Check it and try again."),
+  );
+  await renderPage();
+
+  // Someone else added a song at the top meanwhile.
+  mock.listPlaylistTracksIfChanged.mockResolvedValue({ etag: "v2", data: { tracks: rows(["New", "A", "B", "C"]) } });
+  fireEvent.click(screen.getByRole("button", { name: "Remove A" }));
+  expect(await screen.findByText("This playlist has changed. Check it and try again.")).toBeTruthy();
+  expect(mock.removePlaylistTrack.mock.calls).toEqual([["p1", 0, { track: "db-A" }]]);
+  expect(screen.getByRole("button", { name: "Remove New" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Remove A" })).toBeTruthy();
 });
 
 it("drops the cached rows when an edit fails after leaving the page", async () => {
