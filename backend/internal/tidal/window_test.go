@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -50,6 +51,7 @@ type windowTestTrack struct {
 	starts    func(i int) uint64    // the segment's own start, in samples
 	encrypted bool                  // AES-128 with the default IV, from media sequence 7
 	status    func(name string) int // 0 = serve it
+	pause     time.Duration         // before each quarter of a segment
 }
 
 func (tr windowTestTrack) serve(t *testing.T) (*Client, func() []string) {
@@ -102,7 +104,16 @@ func (tr windowTestTrack) serve(t *testing.T) (*Client, func() []string) {
 			http.Error(w, "no", tr.status(name))
 			return
 		}
-		_, _ = w.Write(files[name])
+		for data := files[name]; len(data) > 0; {
+			n := len(data)
+			if tr.pause > 0 && strings.HasPrefix(name, "seg") {
+				time.Sleep(tr.pause)
+				n = min(n, len(files[name])/4+1)
+			}
+			_, _ = w.Write(data[:n])
+			w.(http.Flusher).Flush()
+			data = data[n:]
+		}
 	}))
 	t.Cleanup(srv.Close)
 	c := NewClient(Config{HifiAPIURL: srv.URL, Quality: "LOSSLESS"})
@@ -114,6 +125,15 @@ func (tr windowTestTrack) serve(t *testing.T) (*Client, func() []string) {
 	}
 }
 
+// readTestWindow returns what ReadWindow passes on.
+func readTestWindow(c *Client, start, length time.Duration) (body []byte, begins time.Duration, err error) {
+	begins, err = c.ReadWindow(context.Background(), "123", start, length, func(r io.Reader) (err error) {
+		body, err = io.ReadAll(r)
+		return err
+	})
+	return body, begins, err
+}
+
 func segmentNames(from, to int) []string {
 	var out []string
 	for i := from; i < to; i++ {
@@ -122,7 +142,7 @@ func segmentNames(from, to int) []string {
 	return out
 }
 
-func TestWindowResponseFetchesOnlyTheWindow(t *testing.T) {
+func TestReadWindowFetchesOnlyTheWindow(t *testing.T) {
 	seconds := func(n int) time.Duration { return time.Duration(n) * time.Second }
 	tests := []struct {
 		name          string
@@ -152,12 +172,7 @@ func TestWindowResponseFetchesOnlyTheWindow(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			c, fetched := tt.track.serve(t)
-			resp, begins, err := c.WindowResponse(context.Background(), "123", seconds(tt.start), seconds(tt.length))
-			if err != nil {
-				t.Fatal(err)
-			}
-			body, err := io.ReadAll(resp.Body)
-			resp.Body.Close()
+			body, begins, err := readTestWindow(c, seconds(tt.start), seconds(tt.length))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -186,7 +201,7 @@ func TestWindowResponseFetchesOnlyTheWindow(t *testing.T) {
 
 // Where a cut file can't be placed on the track's timeline, a clip cut from it
 // would start at the wrong moment, so all of the track is used.
-func TestWindowResponseFallsBackToTheWholeTrack(t *testing.T) {
+func TestReadWindowFallsBackToTheWholeTrack(t *testing.T) {
 	for name, tr := range map[string]windowTestTrack{
 		"not fragmented MP4": {segments: 20, noMap: true},
 		"no segment lengths": {segments: 20, listed: func(int) string { return "" }},
@@ -200,12 +215,7 @@ func TestWindowResponseFallsBackToTheWholeTrack(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			c, _ := tr.serve(t)
-			resp, begins, err := c.WindowResponse(context.Background(), "123", 40*time.Second, 5*time.Second)
-			if err != nil {
-				t.Fatal(err)
-			}
-			body, err := io.ReadAll(resp.Body)
-			resp.Body.Close()
+			body, begins, err := readTestWindow(c, 40*time.Second, 5*time.Second)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -221,7 +231,7 @@ func TestWindowResponseFallsBackToTheWholeTrack(t *testing.T) {
 	}
 }
 
-func TestWindowResponseReportsUpstreamFailure(t *testing.T) {
+func TestReadWindowReportsUpstreamFailure(t *testing.T) {
 	for _, first := range []bool{true, false} {
 		t.Run(fmt.Sprintf("first segment %v", first), func(t *testing.T) {
 			bad := "seg26.mp4"
@@ -234,11 +244,7 @@ func TestWindowResponseReportsUpstreamFailure(t *testing.T) {
 				}
 				return 0
 			}}.serve(t)
-			resp, _, err := c.WindowResponse(context.Background(), "123", 100*time.Second, 30*time.Second)
-			if err == nil {
-				_, err = io.ReadAll(resp.Body)
-				resp.Body.Close()
-			}
+			_, _, err := readTestWindow(c, 100*time.Second, 30*time.Second)
 			if err == nil || !strings.Contains(err.Error(), "502") {
 				t.Fatalf("err = %v, want the segment's status", err)
 			}
@@ -250,41 +256,63 @@ func TestWindowResponseReportsUpstreamFailure(t *testing.T) {
 	}
 }
 
-// A hung connection ends the download instead of holding up everyone who waits
-// for the clip, while a slow one that keeps sending may take its time.
-func TestWindowResponseEndsAStalledDownload(t *testing.T) {
-	old := windowStallTimeout
-	windowStallTimeout = 200 * time.Millisecond
-	defer func() { windowStallTimeout = old }()
+// A connection that hangs is given up and everything is read again, so it holds
+// nobody up for long. A download that is slow but moving is left alone, also
+// while an encrypted segment comes in, which shows nothing until it is complete.
+func TestReadWindowRetriesAStalledDownload(t *testing.T) {
+	old := windowStallTimeouts
+	windowStallTimeouts = []time.Duration{400 * time.Millisecond, 600 * time.Millisecond}
+	defer func() { windowStallTimeouts = old }()
 
 	for _, tt := range []struct {
-		name  string
-		hangs string // the file that never arrives
-		want  error
+		name      string
+		encrypted bool
+		pause     time.Duration // before each quarter of a segment
+		hangs     string        // the file that doesn't arrive
+		times     int32         // how often it doesn't
+		tries     int
+		want      error
 	}{
-		{"slow", "", nil},
-		{"playlist hangs", "playlist.m3u8", errWindowStalled},
-		{"first segment hangs", "seg24.mp4", errWindowStalled},
-		{"later segment hangs", "seg27.mp4", errWindowStalled},
+		{name: "slow encrypted segments", pause: 120 * time.Millisecond, encrypted: true, tries: 1},
+		{name: "playlist hangs once", hangs: "playlist.m3u8", times: 1, tries: 1},
+		{name: "first segment hangs once", hangs: "seg24.mp4", times: 1, tries: 1},
+		{name: "later segment hangs once", hangs: "seg26.mp4", times: 1, tries: 2},
+		{name: "later segment always hangs", hangs: "seg26.mp4", times: 100, tries: 2, want: errWindowStalled},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			release := make(chan struct{})
-			client, _ := windowTestTrack{segments: 60, status: func(name string) int {
-				if name == tt.hangs {
+			var hung atomic.Int32
+			c, fetched := windowTestTrack{segments: 60, encrypted: tt.encrypted, pause: tt.pause, status: func(name string) int {
+				if name == tt.hangs && hung.Add(1) <= tt.times {
 					<-release
 				}
-				time.Sleep(40 * time.Millisecond) // 8 segments take longer than the timeout
 				return 0
 			}}.serve(t)
 			// Before the server's own cleanup, which waits for its requests.
 			t.Cleanup(func() { close(release) })
-			resp, _, err := client.WindowResponse(context.Background(), "1", 100*time.Second, 30*time.Second)
-			if err == nil {
-				_, err = io.Copy(io.Discard, resp.Body)
-				resp.Body.Close()
-			}
+
+			var body []byte
+			tries := 0
+			_, err := c.ReadWindow(context.Background(), "123", 100*time.Second, 5*time.Second, func(r io.Reader) (err error) {
+				tries++
+				body, err = io.ReadAll(r)
+				return err
+			})
 			if !errors.Is(err, tt.want) {
 				t.Fatalf("err = %v, want %v", err, tt.want)
+			}
+			if tries != tt.tries {
+				t.Errorf("read %d times, want %d", tries, tt.tries)
+			}
+			if tt.want != nil {
+				return
+			}
+			file := windowTestInit()
+			for i := 24; i < 27; i++ {
+				file = append(file, windowTestSegment(uint64(i)*4*windowTestRate, fmt.Sprintf("seg%d.mp4", i))...)
+			}
+			if !bytes.Equal(body, file) {
+				t.Errorf("body is not the init section and segments 24-26; fetched %v", fetched())
 			}
 		})
 	}

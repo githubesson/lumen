@@ -429,8 +429,10 @@ func (b *Builder) ffmpeg(parent context.Context, args []string, stdin io.Reader,
 	defer cancel()
 
 	tmp := outPath + ".part"
-	// In case a previous aborted run left a .part behind.
+	// In case a previous run was killed and left a .part behind.
 	_ = os.Remove(tmp)
+	// Once renamed it is gone; after a failure nothing else would remove it.
+	defer os.Remove(tmp)
 	args = rewriteOutputPath(args, outPath, tmp)
 
 	bin := b.FFmpegPath

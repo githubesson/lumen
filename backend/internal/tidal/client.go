@@ -538,7 +538,12 @@ func (c *Client) openStream(ctx context.Context, streamURL string, incoming *htt
 			}
 		}
 	}
-	return tidalMediaClient(c.stream).Do(req)
+	resp, err := tidalMediaClient(c.stream).Do(req)
+	if err != nil {
+		return nil, err
+	}
+	reportMediaProgress(ctx, resp)
+	return resp, nil
 }
 
 // maxTIDALMediaRedirects mirrors net/http's default, which a custom

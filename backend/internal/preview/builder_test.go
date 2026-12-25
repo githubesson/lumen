@@ -352,3 +352,79 @@ func TestStoryEncodesOneGOP(t *testing.T) {
 		})
 	}
 }
+
+// A render that fails or is canceled at any step leaves nothing behind. Files
+// for custom stories have names of their own, so no later render would replace
+// them.
+func TestFailedRendersLeaveNoFiles(t *testing.T) {
+	photo := filepath.Join(t.TempDir(), "photo.jpg")
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 90, 160)), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(photo, buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	in := Input{TrackID: "t", AudioPath: "/music/x.flac", DurationSec: 5}
+	for _, render := range []struct {
+		name  string
+		steps int // ffmpeg runs
+		build func(context.Context, *Builder) error
+	}{
+		{"preview", 1, func(ctx context.Context, b *Builder) error {
+			_, err := b.EnsureBuilt(ctx, in)
+			return err
+		}},
+		{"story", 2, func(ctx context.Context, b *Builder) error {
+			_, err := b.EnsureStoryBackgroundBuilt(ctx, in)
+			return err
+		}},
+		{"custom story", 3, func(ctx context.Context, b *Builder) error {
+			return b.BuildCustomStoryBackground(ctx, in, CustomBackground{ImagePath: photo}, filepath.Join(b.CacheDir, "custom.mp4"))
+		}},
+	} {
+		for step := 1; step <= render.steps; step++ {
+			for _, end := range []string{"exit 1", "exec sleep 60"} {
+				t.Run(fmt.Sprintf("%s step %d %s", render.name, step, end), func(t *testing.T) {
+					// An ffmpeg that writes something every time and ends badly
+					// at this step.
+					dir := t.TempDir()
+					runs := filepath.Join(dir, "runs")
+					script := fmt.Sprintf("#!/bin/sh\nfor out; do :; done\necho x > \"$out\"\necho x >> '%s'\n[ $(wc -l < '%s') -lt %d ] && exit 0\n%s\n",
+						runs, runs, step, end)
+					ffmpeg := filepath.Join(dir, "ffmpeg")
+					if err := os.WriteFile(ffmpeg, []byte(script), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					b := &Builder{CacheDir: t.TempDir(), FFmpegPath: ffmpeg}
+					ctx, cancel := context.WithCancel(context.Background())
+					defer cancel()
+					done := make(chan error, 1)
+					go func() { done <- render.build(ctx, b) }()
+					if end != "exit 1" {
+						for {
+							if ran, _ := os.ReadFile(runs); len(ran) == 2*step {
+								break
+							}
+							time.Sleep(5 * time.Millisecond)
+						}
+						cancel()
+					}
+					if err := <-done; err == nil {
+						t.Fatal("render succeeded")
+					}
+					// A canceled caller of a cached render stops waiting before
+					// the render has cleaned up.
+					var left []os.DirEntry
+					for range 200 {
+						if left, _ = os.ReadDir(b.CacheDir); len(left) == 0 {
+							return
+						}
+						time.Sleep(10 * time.Millisecond)
+					}
+					t.Errorf("left behind: %v", left)
+				})
+			}
+		}
+	}
+}

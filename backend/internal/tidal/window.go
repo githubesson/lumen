@@ -28,63 +28,80 @@ type windowCut struct {
 	begins  time.Duration // where in the track the rest begins, by the playlist
 }
 
-// WindowResponse is FileResponse for a caller that only needs length of audio
-// from start on. It fetches just the segments that cover those, which play as
-// a file of their own; begins is where in the track that file starts. When
-// that can't be told exactly, the response is the whole track and begins is
-// zero. A download that stalls fails with errWindowStalled.
-func (c *Client) WindowResponse(ctx context.Context, id string, start, length time.Duration) (*http.Response, time.Duration, error) {
-	ctx, cancel := context.WithCancelCause(ctx)
-	watchdog := time.AfterFunc(windowStallTimeout, func() { cancel(errWindowStalled) })
-	resp, begins, err := c.windowResponse(ctx, id, start, length)
-	if err != nil {
-		err = watchedError(ctx, err)
-		watchdog.Stop()
-		cancel(nil)
-		return nil, 0, err
-	}
-	resp.Body = &watchedBody{ReadCloser: resp.Body, ctx: ctx, cancel: cancel, watchdog: watchdog}
-	return resp, begins, nil
-}
-
-// windowStallTimeout is how long a window's download may go without a byte. One
-// caller's download serves everyone waiting for the clip, so a connection that
-// hangs must not hold them up for as long as the whole build may take. It is
-// more than a request to hifi-api can take.
-var windowStallTimeout = 45 * time.Second
+// windowStallTimeouts is how long each try at reading a window may go without a
+// byte from upstream. One read serves everyone waiting for the clip, so a
+// connection that hangs is given up early and, a window being small, the whole
+// read done again. The second try is patient, for an upstream that is merely
+// slow: it allows more than resolving a stream can take.
+var windowStallTimeouts = []time.Duration{5 * time.Second, 45 * time.Second}
 
 var errWindowStalled = errors.New("tidal window download stalled")
 
-type watchedBody struct {
-	io.ReadCloser
-	ctx      context.Context
-	cancel   context.CancelCauseFunc
-	watchdog *time.Timer
+// ReadWindow is FileResponse for a caller that only needs length of audio from
+// start on. It fetches just the segments that cover those, which play as a file
+// of their own, and passes that file to read; begins is where in the track it
+// starts. When that can't be told exactly, the file is the whole track and
+// begins is zero. After a download that stalled, read is called again with the
+// file from its first byte.
+func (c *Client) ReadWindow(ctx context.Context, id string, start, length time.Duration, read func(io.Reader) error) (begins time.Duration, err error) {
+	for _, timeout := range windowStallTimeouts {
+		begins, err = c.readWindow(ctx, id, start, length, timeout, read)
+		if !errors.Is(err, errWindowStalled) {
+			break
+		}
+		slog.Warn("tidal window download stalled", "track", id, "timeout", timeout)
+	}
+	return begins, err
 }
 
-func (b *watchedBody) Read(p []byte) (int, error) {
+func (c *Client) readWindow(ctx context.Context, id string, start, length, stallTimeout time.Duration, read func(io.Reader) error) (time.Duration, error) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	watchdog := time.AfterFunc(stallTimeout, func() { cancel(errWindowStalled) })
+	defer watchdog.Stop()
+	ctx = context.WithValue(ctx, mediaProgressKey{}, func() { watchdog.Reset(stallTimeout) })
+
+	resp, begins, err := c.windowResponse(ctx, id, start, length)
+	if err == nil {
+		err = read(resp.Body)
+		resp.Body.Close()
+	}
+	if err != nil && errors.Is(context.Cause(ctx), errWindowStalled) {
+		// It shows up as some canceled request.
+		err = errWindowStalled
+	}
+	return begins, err
+}
+
+// mediaProgressKey is the context key of a func() that openStream calls
+// whenever something arrives from TIDAL's media host. What comes out of an
+// assembled file doesn't show that: an encrypted segment is only passed on once
+// all of it is there.
+type mediaProgressKey struct{}
+
+func reportMediaProgress(ctx context.Context, resp *http.Response) {
+	progress, ok := ctx.Value(mediaProgressKey{}).(func())
+	if !ok {
+		return
+	}
+	progress()
+	resp.Body = &progressBody{resp.Body, progress}
+}
+
+type progressBody struct {
+	io.ReadCloser
+	progress func()
+}
+
+func (b *progressBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
 	if n > 0 {
-		b.watchdog.Reset(windowStallTimeout)
+		b.progress()
 	}
-	return n, watchedError(b.ctx, err)
+	return n, err
 }
 
-func (b *watchedBody) Close() error {
-	b.watchdog.Stop()
-	b.cancel(nil)
-	return b.ReadCloser.Close()
-}
-
-// watchedError names a stall as the reason for the canceled request it shows
-// up as.
-func watchedError(ctx context.Context, err error) error {
-	if err != nil && errors.Is(context.Cause(ctx), errWindowStalled) {
-		return errWindowStalled
-	}
-	return err
-}
-
+// windowResponse is one try at what ReadWindow reads.
 func (c *Client) windowResponse(ctx context.Context, id string, start, length time.Duration) (resp *http.Response, begins time.Duration, err error) {
 	resp, cut, err := c.fileResponse(ctx, id, trackWindow{start, length})
 	if err != nil || cut.skipped == 0 {

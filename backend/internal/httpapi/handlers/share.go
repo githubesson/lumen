@@ -655,13 +655,6 @@ func (h *Share) resolveBuildAudio(ctx context.Context, t *library.TrackDetail, i
 	}
 	var releaseOnce sync.Once
 	release := func() { releaseOnce.Do(func() { tidalAudioSem.Release(1) }) }
-	resp, begins, err := h.TIDAL.WindowResponse(ctx, t.ExternalID,
-		time.Duration(in.StartSec)*time.Second, time.Duration(in.DurationSec)*time.Second)
-	if err != nil {
-		release()
-		return noop, err
-	}
-	defer resp.Body.Close()
 	tmp, err := os.CreateTemp("", "lumen-tidal-audio-*")
 	if err != nil {
 		release()
@@ -671,16 +664,27 @@ func (h *Share) resolveBuildAudio(ctx context.Context, t *library.TrackDetail, i
 		_ = os.Remove(tmp.Name())
 		release()
 	}
-	// Bounded: most callers are signature-only (no cookie), and the temp dir
-	// is commonly tmpfs — i.e. RAM. A misbehaving proxy that streams
-	// indefinitely, or a handful of concurrent preview builds for long
-	// lossless tracks, would otherwise fill it.
-	if _, err := copyFileLimited(tmp, resp.Body, maxPreviewSourceBytes); err != nil {
-		_ = tmp.Close()
-		cleanup()
-		return noop, err
+	begins, err := h.TIDAL.ReadWindow(ctx, t.ExternalID,
+		time.Duration(in.StartSec)*time.Second, time.Duration(in.DurationSec)*time.Second,
+		func(audio io.Reader) error {
+			// A second try starts the file over.
+			if err := tmp.Truncate(0); err != nil {
+				return err
+			}
+			if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+				return err
+			}
+			// Bounded: most callers are signature-only (no cookie), and the temp
+			// dir is commonly tmpfs — i.e. RAM. A misbehaving proxy that streams
+			// indefinitely, or a handful of concurrent preview builds for long
+			// lossless tracks, would otherwise fill it.
+			_, err := copyFileLimited(tmp, audio, maxPreviewSourceBytes)
+			return err
+		})
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
 	}
-	if err := tmp.Close(); err != nil {
+	if err != nil {
 		cleanup()
 		return noop, err
 	}
