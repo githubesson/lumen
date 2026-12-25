@@ -215,29 +215,43 @@ var errRemoteTrackExists = errors.New("remote track already exists")
 // order. An item that already has a row keeps it as it is: another request
 // may have saved more about the recording than a listing says. On an error,
 // the items before the one that failed are saved, and theirs are the ids
-// returned.
+// returned. A batch that was started is saved even if ctx ends meanwhile.
 func (s *Store) InsertRemoteTracks(ctx context.Context, in []RemoteTrackInput) ([]uuid.UUID, error) {
 	ids := make([]uuid.UUID, 0, len(in))
 	for batch := range slices.Chunk(in, remoteTrackBatch) {
+		if len(ids) > 0 && ctx.Err() != nil {
+			return ids, ctx.Err()
+		}
 		added, err := s.insertRemoteTracks(ctx, batch)
-		if err == nil {
-			ids = append(ids, added...)
-			continue
+		if err != nil {
+			added, err = s.insertRemoteTracksSingly(ctx, batch)
 		}
-		// One bad item, one that got a row meanwhile or a deadlock with a
-		// scan undid the whole batch. Go one by one, so it costs only itself.
-		for i := range batch {
-			added, err := s.insertRemoteTracks(ctx, batch[i:i+1])
-			if errors.Is(err, errRemoteTrackExists) {
-				var id uuid.UUID
-				id, err = s.TrackIDForExternal(ctx, batch[i].Source, batch[i].ExternalID)
-				added = []uuid.UUID{id}
-			}
-			if err != nil {
-				return ids, err
-			}
-			ids = append(ids, added...)
+		ids = append(ids, added...)
+		if err != nil {
+			return ids, err
 		}
+	}
+	return ids, nil
+}
+
+// insertRemoteTracksSingly is for when a whole batch was undone, by one bad
+// item, one that got a row meanwhile, a deadlock with a scan or the request
+// ending. That way it costs only the item at fault.
+func (s *Store) insertRemoteTracksSingly(ctx context.Context, in []RemoteTrackInput) ([]uuid.UUID, error) {
+	ctx, cancel := dbutil.Outlast(ctx)
+	defer cancel()
+	ids := make([]uuid.UUID, 0, len(in))
+	for i, t := range in {
+		added, err := s.insertRemoteTracks(ctx, in[i:i+1])
+		if errors.Is(err, errRemoteTrackExists) {
+			var id uuid.UUID
+			id, err = s.TrackIDForExternal(ctx, t.Source, t.ExternalID)
+			added = []uuid.UUID{id}
+		}
+		if err != nil {
+			return ids, err
+		}
+		ids = append(ids, added...)
 	}
 	return ids, nil
 }

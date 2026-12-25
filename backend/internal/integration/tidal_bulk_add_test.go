@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/githubesson/lumen/internal/library"
@@ -215,5 +216,96 @@ func TestInsertRemoteTracksSurvivesADeadlock(t *testing.T) {
 	slices.Reverse(got[1])
 	if errs[0] != nil || errs[1] != nil || !slices.Equal(got[0], got[1]) {
 		t.Errorf("got %v and %v, errors %v", got[0], got[1], errs)
+	}
+}
+
+// insertTracer calls hook before each insert into tracks, with how many there
+// were before it.
+type insertTracer struct {
+	hook func(n int)
+	n    int
+}
+
+func (q *insertTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	if strings.Contains(data.SQL, "INSERT INTO tracks") {
+		q.hook(q.n)
+		q.n++
+	}
+	return ctx
+}
+
+func (*insertTracer) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+// A request that ends while tracks are being saved must not cost those that
+// were as good as saved, and no new batch is started for it.
+func TestInsertRemoteTracksOutlastsItsRequest(t *testing.T) {
+	ctx, pool := openRedteamDB(t)
+	tag := uuid.NewString()
+	t.Cleanup(func() { pool.Exec(context.Background(), `DELETE FROM tracks WHERE external_id LIKE $1`, tag+"-%") })
+	items := make([]library.RemoteTrackInput, 60)
+	for i := range items {
+		items[i] = library.RemoteTrackInput{Source: "tidal", ExternalID: fmt.Sprintf("%s-%02d", tag, i), Title: "Listed", ArtistNames: []string{fmt.Sprintf("%s artist %02d", tag, i)}}
+	}
+	saved := func() (n int) {
+		t.Helper()
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM tracks WHERE external_id LIKE $1`, tag+"-%").Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	traced := func(hook func(n int)) *library.Store {
+		cfg := pool.Config().Copy()
+		cfg.ConnConfig.Tracer = &insertTracer{hook: hook}
+		pool, err := pgxpool.NewWithConfig(ctx, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(pool.Close)
+		return library.NewStore(pool)
+	}
+
+	request, end := context.WithCancel(ctx)
+	defer end()
+	ids, err := traced(func(n int) {
+		if n == 3 {
+			end()
+		}
+	}).InsertRemoteTracks(request, items)
+	if len(ids) != 50 || !errors.Is(err, context.Canceled) || saved() != 50 {
+		t.Fatalf("%d ids and %d rows, %v, want the batch of 50 and no more", len(ids), saved(), err)
+	}
+
+	// The same while another transaction holds up the second of three tracks:
+	// the first is saved without waiting for it.
+	items = items[50:53]
+	if _, err := library.NewStore(pool).UpsertRemoteTrack(ctx, library.RemoteTrackInput{Source: "tidal", ExternalID: tag + "-x", Title: "x", ArtistNames: items[1].ArtistNames}); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Rollback(context.Background())
+	if _, err := lock.Exec(ctx, `SELECT 1 FROM artists WHERE name=$1 FOR UPDATE`, items[1].ArtistNames[0]); err != nil {
+		t.Fatal(err)
+	}
+	request, end = context.WithTimeout(ctx, 200*time.Millisecond)
+	defer end()
+	done := make(chan error, 1)
+	go func() {
+		ids, err := library.NewStore(pool).InsertRemoteTracks(request, items)
+		if err == nil && len(ids) != 3 {
+			err = fmt.Errorf("got %d ids, want 3", len(ids))
+		}
+		done <- err
+	}()
+	for start := time.Now(); saved() != 52; time.Sleep(10 * time.Millisecond) {
+		if time.Since(start) > 4*time.Second {
+			t.Fatal("the track before the held up one wasn't saved")
+		}
+	}
+	lock.Rollback(ctx)
+	if err := <-done; err != nil || saved() != 54 {
+		t.Errorf("%v with %d rows, want the rest once the lock was gone", err, saved())
 	}
 }

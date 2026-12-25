@@ -2,6 +2,7 @@ package tidal
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -116,6 +117,13 @@ func TestTracksReusesWhatTIDALJustListed(t *testing.T) {
 		if !reflect.DeepEqual(got[i], want) {
 			t.Errorf("listed track %s = %+v, a lookup says %+v", id, got[i], want)
 		}
+	}
+	// Nothing but a number is looked up, so nothing else may skip that either.
+	bad := got[0]
+	bad.ID = "31a"
+	f.remember([]Track{bad})
+	if tracks, err := f.Tracks(ctx, []string{"31a"}); !errors.Is(err, ErrInvalidID) {
+		t.Errorf("a listing with a bad id gave %v, %v, want ErrInvalidID", tracks, err)
 	}
 	// A video, and an item listed without its album or performers.
 	before, _ := f.counts()

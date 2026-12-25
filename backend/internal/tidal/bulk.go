@@ -35,7 +35,7 @@ func (c *Client) remember(tracks []Track) {
 		maps.DeleteFunc(c.recent, func(_ string, r recentTrack) bool { return now.Sub(r.at) >= recentTrackTTL })
 	}
 	for _, t := range tracks {
-		if t.ID == "" || t.Title == "" || t.ISRC == "" || t.AlbumID == "" || t.AlbumTitle == "" || t.CoverID == "" || len(t.Artists) == 0 {
+		if !validID(t.ID) || t.Title == "" || t.ISRC == "" || t.AlbumID == "" || t.AlbumTitle == "" || t.CoverID == "" || len(t.Artists) == 0 {
 			continue
 		}
 		if _, known := c.recent[t.ID]; !known && len(c.recent) >= maxRecentTracks {
@@ -63,6 +63,9 @@ func (c *Client) recentTrack(id string) (Track, bool) {
 // lookup failed, and that failure. It only looks up those TIDAL hasn't listed
 // lately.
 func (c *Client) Tracks(ctx context.Context, ids []string) ([]Track, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	tracks := make([]Track, len(ids))
 	errs := make([]error, len(ids))
 	slots := make(chan struct{}, trackLookups)
