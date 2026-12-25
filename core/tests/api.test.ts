@@ -18,6 +18,17 @@ import {
   trackSharePreviewVideoUrl,
 } from "../src/api";
 
+it("tells the server it can handle provisional lyrics", async () => {
+  const fetchMock = vi.fn(async () => Response.json({}));
+  vi.stubGlobal("fetch", fetchMock);
+  await api.getLyrics({ track_name: "Song", artist_name: "Artist", duration: 200 });
+  vi.unstubAllGlobals();
+  expect(fetchMock).toHaveBeenCalledWith(
+    "/api/lyrics?track_name=Song&artist_name=Artist&duration=200&provisional=1",
+    expect.anything(),
+  );
+});
+
 describe("discovery requests", () => {
   afterEach(() => vi.unstubAllGlobals());
 

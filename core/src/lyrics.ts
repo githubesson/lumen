@@ -168,6 +168,12 @@ export function lyricsRequest(
 }
 
 /**
+ * How long to show provisional lyrics before asking once more. The server keeps
+ * waiting for the slow provider in the meantime, and answers with what it got.
+ */
+export const PROVISIONAL_LYRICS_RETRY_MS = 10_000;
+
+/**
  * The lines of `wordLyrics`, if any has usable word times. The server passes
  * some providers' replies on as they are, so a field of that name that isn't
  * ours counts as missing.

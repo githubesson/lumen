@@ -61,6 +61,7 @@ export async function fetchLyricsCached(track: {
         : { status: "hit", lyrics: result },
     )
     .then((entry) => {
+      if (entry.status === "hit" && entry.lyrics.provisional) return entry;
       cache.set(key, entry);
       trimCache();
       return entry;

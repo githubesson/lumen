@@ -1,5 +1,6 @@
 import {
   LYRICS_NOT_FOUND_MESSAGE,
+  PROVISIONAL_LYRICS_RETRY_MS,
   lyricsContent,
   lyricsErrorMessage,
   lyricsRequest,
@@ -205,8 +206,13 @@ export const LyricsSection = forwardRef<
     queryFn: ({ client, queryKey }) =>
       fetchLyrics(request, client.getQueryData<LyricsResult>(queryKey)),
     // Saved lyrics stay on screen while newer ones load, and offline.
-    staleTime: ({ state: { data } }) =>
-      data && lyricsDetail(data) === 3 ? Number.POSITIVE_INFINITY : LINE_TIMED_STALE_MS,
+    staleTime: ({ state: { data } }) => {
+      if (data?.provisional) return 0;
+      return data && lyricsDetail(data) === 3 ? Number.POSITIVE_INFINITY : LINE_TIMED_STALE_MS;
+    },
+    // Once: neither another provisional answer nor an error is worth a third try.
+    refetchInterval: ({ state: { data, dataUpdateCount, status } }) =>
+      data?.provisional && dataUpdateCount === 1 && status === "success" ? PROVISIONAL_LYRICS_RETRY_MS : false,
   });
 
   const content = useMemo(

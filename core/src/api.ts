@@ -741,6 +741,8 @@ export const api = {
         artist_name: params.artist_name,
         album_name: params.album_name,
         duration: params.duration,
+        // Lets the server answer before a slow provider has: see LyricsResult.
+        provisional: 1,
       })}`,
       options,
     ),

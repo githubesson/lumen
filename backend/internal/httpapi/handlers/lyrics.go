@@ -22,6 +22,8 @@ import (
 	"github.com/bogdanfinn/tls-client/profiles"
 	"golang.org/x/net/html"
 	"golang.org/x/text/unicode/norm"
+
+	"github.com/githubesson/lumen/internal/safego"
 )
 
 const (
@@ -29,6 +31,13 @@ const (
 	defaultGeniusBase = "https://genius.com"
 	maxLyricsBody     = 4 << 20
 	lrclibMaxAttempts = 3
+	// Plain lyrics from Genius wait this long for LRCLIB, whose lyrics are
+	// usually timed, if the client takes provisional ones. LRCLIB can take 45
+	// seconds to give up.
+	lrclibGrace = 2 * time.Second
+	// How much longer a reply that missed the grace period is waited for, to
+	// answer the next request for the song.
+	lrclibLateTimeout = 15 * time.Second
 	geniusUserAgent   = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36"
 )
 
@@ -51,7 +60,7 @@ type Lyrics struct {
 	LyricsPlusBaseURL string
 	Client            *http.Client
 
-	words wordLyricsCache
+	cache lyricsCache
 }
 
 type lyricsResponse struct {
@@ -91,6 +100,9 @@ type geniusLyricsResult struct {
 	Instrumental bool    `json:"instrumental"`
 	TrackName    string  `json:"trackName"`
 	ArtistName   string  `json:"artistName"`
+	// Provisional tells clients that LRCLIB hadn't answered yet, so that they
+	// ask again rather than keep these.
+	Provisional bool `json:"provisional,omitempty"`
 }
 
 type geniusSong struct {
@@ -166,10 +178,19 @@ func (h *Lyrics) Handle(w http.ResponseWriter, r *http.Request) {
 // lookup asks every provider at once and returns the best answer: word-timed
 // lyrics (when words is set), then LRCLIB, which can provide synced lyrics,
 // then Genius. A completed result is held until every better provider has
-// definitively failed.
-func (h *Lyrics) lookup(ctx context.Context, q url.Values, words bool) (lyricsResponse, bool) {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+// definitively failed, or LRCLIB has used up its grace period. Only clients that
+// ask with provisional=1 are answered that early: others would keep the result.
+func (h *Lyrics) lookup(request context.Context, q url.Values, words bool) (lyricsResponse, bool) {
+	// Not a child of the request's context: a late LRCLIB reply outlives it.
+	ctx, cancel := context.WithCancel(context.WithoutCancel(request))
+	detach := context.AfterFunc(request, cancel)
+	late := false
+	defer func() {
+		if !late {
+			detach()
+			cancel()
+		}
+	}()
 
 	type provider struct {
 		name  string
@@ -196,10 +217,26 @@ func (h *Lyrics) lookup(ctx context.Context, q url.Values, words bool) (lyricsRe
 	}
 
 	var failures []error
+	var grace <-chan time.Time
+	early := q.Get("provisional") == "1" && !h.isSearch(q)
 	done := make(map[string]lyricsResponse, len(providers))
 	for range providers {
-		result := <-results
+		var result lyricsResponse
+		select {
+		case result = <-results:
+		case <-grace:
+			late = true
+			detach()
+			safego.Go("late lyrics", func() {
+				defer cancel()
+				h.keepLateLRCLib(q, results)
+			})
+			return provisionalLyrics(done["genius"]), true
+		}
 		done[result.provider] = result
+		if early && result.provider == "genius" && result.err == nil {
+			grace = time.After(lrclibGrace)
+		}
 		if result.err != nil && !errors.Is(result.err, context.Canceled) {
 			failures = append(failures, fmt.Errorf("%s: %w", result.provider, result.err))
 		}
@@ -220,6 +257,38 @@ func (h *Lyrics) lookup(ctx context.Context, q url.Values, words bool) (lyricsRe
 	return lyricsResponse{}, false
 }
 
+// keepLateLRCLib saves LRCLIB's reply for the next request for the song.
+func (h *Lyrics) keepLateLRCLib(q url.Values, results <-chan lyricsResponse) {
+	timeout := time.After(lrclibLateTimeout)
+	for {
+		select {
+		case result := <-results:
+			if result.provider != "lrclib" {
+				continue
+			}
+			if result.err == nil {
+				h.cache.put(lyricsCacheKey("lrclib", q), result.body)
+			}
+			return
+		case <-timeout:
+			return
+		}
+	}
+}
+
+// provisionalLyrics marks a Genius result as one to ask about again.
+func provisionalLyrics(result lyricsResponse) lyricsResponse {
+	var lyrics geniusLyricsResult
+	if json.Unmarshal(result.body, &lyrics) != nil {
+		return result
+	}
+	lyrics.Provisional = true
+	if body, err := json.Marshal(lyrics); err == nil {
+		result.body = body
+	}
+	return result
+}
+
 func writeLyricsResponse(w http.ResponseWriter, result lyricsResponse) {
 	copyLyricsHeaders(w.Header(), result.header)
 	w.Header().Set("X-Lyrics-Provider", result.provider)
@@ -232,6 +301,9 @@ func writeLyricsResponse(w http.ResponseWriter, result lyricsResponse) {
 
 func (h *Lyrics) fetchLRCLib(ctx context.Context, query url.Values) lyricsResponse {
 	result := lyricsResponse{provider: "lrclib"}
+	if body, ok := h.cache.get(lyricsCacheKey("lrclib", query)); ok {
+		return cachedLyrics(result, body)
+	}
 
 	values := url.Values{}
 	// Album is deliberately omitted from the upstream search because deluxe,

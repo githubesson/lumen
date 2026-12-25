@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { TrackListItem } from "@music-library/core";
 import {
   LYRICS_NOT_FOUND_MESSAGE,
+  PROVISIONAL_LYRICS_RETRY_MS,
   lyricsErrorMessage,
 } from "@music-library/core/lyrics";
 import type { LyricsResult } from "../api";
@@ -39,6 +40,7 @@ export function useTrackLyrics(track: TrackListItem | null, enabled: boolean) {
     }
 
     let cancelled = false;
+    let retry: ReturnType<typeof setTimeout> | undefined;
     const cached = peekLyricsCache(key);
 
     if (cached) {
@@ -65,6 +67,16 @@ export function useTrackLyrics(track: TrackListItem | null, enabled: boolean) {
         if (entry.status === "hit") {
           setLyrics(entry.lyrics);
           setError(null);
+          if (!entry.lyrics.provisional) return;
+          retry = setTimeout(() => {
+            fetchLyricsCached(track).then(
+              (later) => {
+                if (cancelled || later.status !== "hit" || later.lyrics.provisional) return;
+                setLyrics(later.lyrics);
+              },
+              () => {}, // The lyrics on screen will do.
+            );
+          }, PROVISIONAL_LYRICS_RETRY_MS);
         } else {
           setLyrics(null);
           setError(LYRICS_NOT_FOUND_MESSAGE);
@@ -82,6 +94,7 @@ export function useTrackLyrics(track: TrackListItem | null, enabled: boolean) {
 
     return () => {
       cancelled = true;
+      clearTimeout(retry);
     };
   }, [enabled, key]);
 

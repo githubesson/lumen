@@ -9,6 +9,7 @@ type Options = {
   queryKey: readonly unknown[];
   queryFn: QueryFunction<LyricsResult>;
   staleTime: (query: { state: { data?: LyricsResult } }) => number;
+  refetchInterval: (query: { state: { data?: LyricsResult; dataUpdateCount: number; status: string } }) => number | false;
 };
 const mock = vi.hoisted(() => ({
   options: undefined as unknown,
@@ -72,6 +73,20 @@ it("asks again for lyrics saved without word timings, and keeps the rest", () =>
   expect(
     staleTime({ state: { data: lyrics({ wordLyrics: [{ time: 1, text: "Hi", words: [1] }] }) } }),
   ).toBe(Number.POSITIVE_INFINITY);
+});
+
+it("asks once more for provisional lyrics, and again whenever they are opened", () => {
+  render();
+  const { staleTime, refetchInterval } = mock.options as Options;
+  const provisional = lyrics({ plainLyrics: "Hi", provisional: true });
+  expect(staleTime({ state: { data: provisional } })).toBe(0);
+  const wait = (data: LyricsResult | undefined, dataUpdateCount: number, status = "success") =>
+    refetchInterval({ state: { data, dataUpdateCount, status } });
+  expect(wait(provisional, 1)).toBe(10_000);
+  expect(wait(provisional, 2)).toBe(false);
+  expect(wait(provisional, 1, "error")).toBe(false);
+  expect(wait(lyrics({ plainLyrics: "Hi" }), 1)).toBe(false);
+  expect(wait(undefined, 0, "pending")).toBe(false);
 });
 
 it("keeps showing saved lyrics when asking again fails", () => {
