@@ -24,3 +24,31 @@ func TestPlaylistTracksValidator(t *testing.T) {
 		t.Fatal("track metadata changes must invalidate the response")
 	}
 }
+
+func TestClientHas(t *testing.T) {
+	for _, test := range []struct {
+		sent string
+		want bool
+	}{
+		{`"tag"`, true},
+		{`W/"tag"`, true},
+		{`"old", W/"tag"`, true},
+		{`"old","tag","older"`, true},
+		{`*`, true},
+		{``, false},
+		{`"old"`, false},
+		{`tag`, false},
+		// Commas belong to a tag as much as anything between its quotes.
+		{`"old,*,tag"`, false},
+		{`"old,", "tag"`, true},
+		{`"old, W/"`, false},
+		{`"old", *`, false},
+		{`"tag`, false},
+	} {
+		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		r.Header.Set("If-None-Match", test.sent)
+		if got := clientHas(r, `"tag"`); got != test.want {
+			t.Errorf("If-None-Match: %s has it: %t, want %t", test.sent, got, test.want)
+		}
+	}
+}

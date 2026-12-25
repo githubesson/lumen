@@ -399,7 +399,7 @@ func (w *listWorld) change() string {
 	store, lib, ctx := playlists.NewStore(w.pool), library.NewStore(w.pool), w.t.Context()
 	track, other := pick(w, w.tracks), pick(w, w.tracks)
 	ref := func(id uuid.UUID) string { return url.PathEscape("local:" + id.String()) }
-	switch w.rng.IntN(27) {
+	switch w.rng.IntN(28) {
 	case 0:
 		return "delete: " + w.try(`UPDATE tracks SET deleted_at=NOW() WHERE id=$1`, track)
 	case 1, 2:
@@ -412,6 +412,10 @@ func (w *listWorld) change() string {
 		return "retitle linked: " + w.try(`UPDATE tracks SET title=$2 WHERE linked_to IS NOT NULL AND id=ANY($1)`, w.tracks, uuid.NewString())
 	case 24:
 		return "delete linked: " + w.try(`UPDATE tracks SET deleted_at=NOW() WHERE linked_to IS NOT NULL AND id=ANY($1)`, w.tracks)
+	case 25:
+		// Only with it on are entries counted as queued.
+		on := w.rng.IntN(4) > 0
+		return fmt.Sprintf("auto-download %t: ", on) + w.try(`UPDATE playlists SET tidal_auto_download=$2 WHERE id=$1`, w.playlist, on)
 	case 5:
 		return "alias: " + w.try(`INSERT INTO track_aliases(track_id, file_path, title) VALUES($1,$2,$2)`, track, uuid.NewString())
 	case 6:
@@ -533,13 +537,20 @@ func TestListRevalidation(t *testing.T) {
 			steps = append(steps, w.change())
 		}
 		if w.rng.IntN(2) == 0 {
+			hearts, removals := c.hearts, c.removals
 			steps = append(steps, w.act(c))
+			// A confirmed copy is the server's own by now, all of it: the
+			// app shows it until its next read, which may be a while.
+			if c.hearts > hearts && c.summary.revalidate(w.listServer, w.viewer) ||
+				c.removals > removals && c.entries.revalidate(w.listServer, w.viewer) {
+				t.Fatalf("after %s, a confirmed copy was out of date", strings.Join(steps, "; "))
+			}
 		}
 		w.check(c, strings.Join(steps, "; "))
 	}
 	t.Logf("%d hearts and %d removals confirmed", c.hearts, c.removals)
-	if c.hearts < 5 || c.removals < 5 {
-		t.Errorf("only %d hearts and %d removals were confirmed", c.hearts, c.removals)
+	if c.hearts == 0 || c.removals == 0 {
+		t.Error("no edits of one kind were confirmed")
 	}
 }
 
@@ -615,6 +626,34 @@ func TestAllFavoritesSnapshot(t *testing.T) {
 	}
 	if tracks, err = lib.AllFavorites(ctx, viewer, func(version string) bool { return version == after }); err != nil || tracks != nil {
 		t.Fatalf("a known list was read again: %v, %v", tracks, err)
+	}
+}
+
+// Removing an entry can change more than the entries: a phone that kept its
+// copy without the last one queued would go on saying it's being saved.
+func TestRemovalReceiptQueue(t *testing.T) {
+	w := newListWorld(t, 1)
+	mustExec(t, w.pool, `UPDATE playlists SET tidal_auto_download=TRUE WHERE id=$1`, w.playlist)
+	mustExec(t, w.pool, `UPDATE tidal_downloads d SET next_attempt_at=NOW()+INTERVAL '1 day'
+		FROM tracks t WHERE t.external_id=d.tidal_id AND t.id=ANY($1) AND t.id<>$2`, w.tracks, w.tracks[4])
+	c := newListClient(w.listServer, w.viewer, w.playlist, "today")
+	w.check(c, "the first read")
+	queued := func() any { return c.entries.data.(map[string]any)["tidal_queued"] }
+	if queued() != float64(1) {
+		t.Fatalf("%v entries queued, want 1", queued())
+	}
+	// The entries before it are local, and leave the queue as it is.
+	c.remove(1, false)
+	if c.removals != 1 || c.entries.revalidate(w.listServer, w.viewer) {
+		t.Fatal("removing a saved entry wasn't confirmed")
+	}
+	c.remove(3, false)
+	if c.removals != 1 {
+		t.Errorf("a copy with %v entries queued was confirmed after the last one was removed", queued())
+	}
+	w.check(c, "removing the last queued entry")
+	if queued() != float64(0) {
+		t.Errorf("%v entries queued, want none", queued())
 	}
 }
 

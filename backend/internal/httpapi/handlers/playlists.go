@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"path"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -582,13 +583,14 @@ func (h *Playlists) RemoveTrack(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	tracks, queue, err := h.Store.RemoveTrackFrom(r.Context(), pid, u.ID, pos)
+	tracks, queue, left, err := h.Store.RemoveTrackFrom(r.Context(), pid, u.ID, pos)
 	if err != nil {
 		writeStoreError(w, err)
 		return
 	}
 	list := makeTracksResp(tracks, queue)
-	if _, tag, err := contentTag(list); err == nil && tag == base && list.remove(pos) {
+	// The client's copy keeps the queue it came with.
+	if _, tag, err := contentTag(list); err == nil && tag == base && reflect.DeepEqual(queue, left) && list.remove(pos) {
 		if _, tag, err = contentTag(list); err == nil {
 			writeJSON(w, http.StatusOK, listReceipt{ETag: tag})
 			return
@@ -605,9 +607,7 @@ type listReceipt struct {
 }
 
 // remove is what clients do to their copy of the list: it drops the entry at
-// position and moves later ones up. False if no listed entry is there. What
-// else the removal changes (how many TIDAL entries are queued) is left for
-// the next read, which then finds the tag no longer matches.
+// position and moves later ones up. False if no listed entry is there.
 func (l *tracksResp) remove(position int) bool {
 	at := slices.IndexFunc(l.Tracks, func(t trackItem) bool { return t.Position == position })
 	if at < 0 {

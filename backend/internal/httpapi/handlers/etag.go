@@ -29,14 +29,26 @@ func strongTag(tag string) string {
 	return strings.TrimPrefix(strings.TrimSpace(tag), "W/")
 }
 
-// clientHas reports whether tag is one the client says it has.
+// clientHas reports whether tag is one the client says it has: "*" for any, or
+// a list to read tag by tag, since what's between a tag's quotes may have
+// commas.
 func clientHas(r *http.Request, tag string) bool {
-	for _, candidate := range strings.Split(r.Header.Get("If-None-Match"), ",") {
-		if candidate = strongTag(candidate); candidate == tag || candidate == "*" {
+	sent := strings.TrimSpace(r.Header.Get("If-None-Match"))
+	if sent == "*" {
+		return true
+	}
+	for {
+		sent = strings.TrimPrefix(strings.TrimLeft(sent, ", \t"), "W/")
+		opaque, isTag := strings.CutPrefix(sent, `"`)
+		end := strings.IndexByte(opaque, '"')
+		if !isTag || end < 0 {
+			return false
+		}
+		if `"`+opaque[:end+1] == tag {
 			return true
 		}
+		sent = opaque[end+1:]
 	}
-	return false
 }
 
 // notModified labels the answer with tag, and is all of it (a 304) for a

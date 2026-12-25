@@ -174,6 +174,32 @@ describe("complete favorites", () => {
       "POST /api/tracks/local%3Aa/favorite?base=%22old%22&seed=today",
     ]);
   });
+  it("takes an edit the server accepted as made when the receipt stalls, and no other", async () => {
+    vi.useFakeTimers();
+    try {
+      const stalled = (status: number) => new Response(new ReadableStream({
+        start: (body) => body.enqueue(new TextEncoder().encode('{"etag":')),
+      }), { status, headers: { "Content-Type": "application/json" } });
+      const settle = async () => {
+        const outcome = Promise.allSettled([api.removePlaylistTrack("p", 0, '"old"'), api.favorite("local:a")]);
+        await vi.advanceTimersByTimeAsync(30_000);
+        return (await outcome).map(({ status }) => status);
+      };
+      vi.stubGlobal("fetch", vi.fn(async () => stalled(200)));
+      expect(await settle()).toEqual(["fulfilled", "fulfilled"]);
+      expect(vi.getTimerCount()).toBe(0);
+      vi.stubGlobal("fetch", vi.fn(async () => stalled(500)));
+      expect(await settle()).toEqual(["rejected", "rejected"]);
+      // No answer at all: nothing says the edit was made.
+      vi.stubGlobal("fetch", vi.fn((_path: string, init: RequestInit) => new Promise((_, reject) =>
+        init.signal!.addEventListener("abort", () => reject(init.signal!.reason)))));
+      expect(await settle()).toEqual(["rejected", "rejected"]);
+      vi.stubGlobal("fetch", vi.fn(async () => { throw new TypeError("Network request failed"); }));
+      expect(await settle()).toEqual(["rejected", "rejected"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("playlist list", () => {

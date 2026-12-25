@@ -130,11 +130,20 @@ const readIfChanged = <T>(
   );
 
 /** An edit to a list, and what the server confirms about it. */
-const sendEdit = <T extends ListReceipt>(path: string, method: string): Promise<T | void> =>
-  fetchAndRead(path, { method }, {}, async (response) => {
-    // The edit is made by now: losing the receipt mustn't look like a failure.
-    if (response.status === 200) return readJson<T>(response).catch(() => undefined);
-  });
+const sendEdit = async <T extends ListReceipt>(path: string, method: string): Promise<T | void> => {
+  let made = false;
+  try {
+    return await fetchAndRead(path, { method }, {}, (response) => {
+      made = true;
+      return response.status === 200 ? readJson<T>(response) : undefined;
+    });
+  } catch (error) {
+    // Once the server has accepted the edit, a receipt that's broken or that
+    // stalls past the deadline mustn't look like a failure: whoever tries a
+    // removal again would remove the entry that moved up.
+    if (!made) throw error;
+  }
+};
 
 export const api = {
   login: (username: string, password: string) =>

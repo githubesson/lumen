@@ -37,6 +37,8 @@ const server = {
   old: false,
   /** Edits happen, and their answers never arrive. */
   loseAnswers: false,
+  /** Edits happen and are accepted, and their receipts never arrive. */
+  loseReceipts: false,
   held: new Map<string, Promise<void>>(),
   log: [] as string[],
 };
@@ -66,6 +68,9 @@ async function answer(path: string, init: RequestInit): Promise<Response> {
   };
   const edited = (receipt: object | null) => {
     if (server.loseAnswers) throw new TypeError("Network request failed");
+    if (server.loseReceipts) {
+      return new Response(new ReadableStream(), { headers: { "Content-Type": "application/json" } });
+    }
     return receipt && !server.old ? Response.json(receipt) : new Response(null, { status: 204 });
   };
   if (route === "favorites/summary") {
@@ -132,7 +137,7 @@ beforeEach(() => {
   state.client = new QueryClient({ defaultOptions: { queries: { gcTime: Infinity, retry: false } } });
   state.client.mount();
   Object.assign(server, {
-    favorites: [a, b, c], old: false, loseAnswers: false, held: new Map(), log: [],
+    favorites: [a, b, c], old: false, loseAnswers: false, loseReceipts: false, held: new Map(), log: [],
     playlist: { tracks: [a, b, c].map((row, position) => ({ ...row, track_id: row.id, position })) },
   });
   vi.stubGlobal("fetch", vi.fn(async (path: string, init: RequestInit) => {
@@ -239,6 +244,18 @@ describe("favorites", () => {
     expect(summary()?.ids).toEqual(["d", "b", "c"]);
   });
 
+  it("keeps a toggle that was accepted when its receipt stalls", async () => {
+    const { toggle } = useFavoriteActions();
+    server.loseReceipts = true;
+    const toggled = toggle(d);
+    await vi.advanceTimersByTimeAsync(30_000);
+    await toggled;
+    expect(summary()?.ids).toEqual(["d", "a", "b", "c"]);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(server.log.at(-1)).toBe("GET favorites/summary 200");
+    expectCurrent();
+  });
+
   it("ends up with the server's list when a toggle's answer is lost", async () => {
     const { toggle } = useFavoriteActions();
     server.loseAnswers = true;
@@ -328,6 +345,16 @@ describe("playlist tracks", () => {
     await remove(1, state.client.setQueryData<PlaylistSnapshot>(key, { ...shown(), etag })!);
     arrive();
     await vi.advanceTimersByTimeAsync(10);
+    expect(shown().tracks).toEqual(server.playlist.tracks);
+  });
+
+  it("shows the server's list when a removal is accepted and its receipt stalls", async () => {
+    server.loseReceipts = true;
+    const removal = remove(0);
+    await vi.advanceTimersByTimeAsync(30_000);
+    await removal;
+    // Trying again from here removes the row that is shown, not its neighbor.
+    expect(shown().tracks.map((row) => row.track_id)).toEqual(["b", "c"]);
     expect(shown().tracks).toEqual(server.playlist.tracks);
   });
 
