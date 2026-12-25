@@ -468,6 +468,22 @@ func (s *Store) EntryIDs(ctx context.Context, id, viewerID uuid.UUID, refs []tra
 // tracks + viewer's own personal tracks). Other users' personal tracks are
 // silently omitted.
 func tracksDetailed(ctx context.Context, db queryer, id, viewerID uuid.UUID, limit, offset int) ([]TrackDetail, error) {
+	// OFFSET alone builds every row it skips, artists included, so a later page
+	// first finds the position it starts at. The first page and the whole list
+	// have nothing to skip.
+	from, skip := "", "$4"
+	if offset > 0 {
+		from, skip = `
+		  AND pt.position >= (
+		    SELECT p.position
+		    FROM playlist_tracks p
+		    JOIN tracks v ON v.id = p.track_id AND v.deleted_at IS NULL
+		    WHERE p.playlist_id = $1
+		      AND (v.owner_id IS NULL OR v.owner_id = $2)
+		    ORDER BY p.position ASC
+		    LIMIT 1 OFFSET $4
+		  )`, "0"
+	}
 	rows, err := db.Query(ctx, `
 		SELECT
 			pt.position, pt.track_id, t.title, t.album_id, COALESCE(a.title, ''),
@@ -492,9 +508,9 @@ func tracksDetailed(ctx context.Context, db queryer, id, viewerID uuid.UUID, lim
 		LEFT JOIN users u ON u.id = pt.added_by
 		LEFT JOIN user_track_stats uts ON uts.track_id = t.id AND uts.user_id = $2
 		WHERE pt.playlist_id = $1
-		  AND (t.owner_id IS NULL OR t.owner_id = $2)
+		  AND (t.owner_id IS NULL OR t.owner_id = $2)`+from+`
 		ORDER BY pt.position ASC
-		LIMIT $3 OFFSET $4`, id, viewerID, limit, offset)
+		LIMIT $3 OFFSET `+skip, id, viewerID, limit, offset)
 	if err != nil {
 		return nil, err
 	}
