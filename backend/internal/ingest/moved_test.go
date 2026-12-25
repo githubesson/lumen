@@ -545,7 +545,7 @@ func TestWatcherKeepsASavedTIDALTrackThatMoves(t *testing.T) {
 func TestRescanLeavesHeldRemovalsToTheWatcher(t *testing.T) {
 	l := watchLibraryHolding(t, time.Hour)
 	path, id := l.add(l.primary, "song.flac", "Song")
-	l.write(l.primary, "other.flac", "Other")
+	l.add(l.primary, "other.flac", "Other")
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}

@@ -1,18 +1,21 @@
 package ingest
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/githubesson/lumen/internal/library"
 	"github.com/githubesson/lumen/internal/musicroots"
+	"github.com/githubesson/lumen/internal/pathsafe"
 )
 
 // RescanProgress is updated during a walk; callers can snapshot it for
@@ -31,6 +34,9 @@ type RescanProgress struct {
 	// from a completed empty one: status reported running:false with all-zero
 	// counters and nothing was logged.
 	Failure atomic.Pointer[string]
+	// Kept lists the folders whose missing files stay in the library because
+	// their drive may only be away.
+	Kept atomic.Pointer[[]KeptFolder]
 }
 
 // FailureMessage returns the recorded abort reason, or "" if the scan did not
@@ -44,6 +50,9 @@ func (p *RescanProgress) FailureMessage() string {
 
 type RescanOptions struct {
 	Force bool // re-read even files whose successful-ingest fingerprint matches
+	// Gone lists folders whose missing files are gone for good, whatever it
+	// looks like: someone who knows said so.
+	Gone []string
 }
 
 // Rescan walks the configured roots, skipping unchanged successful ingests,
@@ -56,6 +65,14 @@ func (s *Service) RescanWithOptions(ctx context.Context, p *RescanProgress, opti
 	defer p.Done.Store(true)
 	roots := s.AllRoots(ctx)
 	s.log().Info("rescan starting", "roots", roots)
+	var noted map[string]library.MusicDrive
+	if s.Library != nil {
+		var err error
+		if noted, err = s.Library.MusicDrives(ctx); err != nil {
+			return fmt.Errorf("load music drives: %w", err)
+		}
+	}
+	drives := findDrives(roots, noted)
 	liveRoots := make([]string, 0, len(roots))
 	for _, root := range roots {
 		if _, err := os.Stat(root); err != nil {
@@ -72,7 +89,8 @@ func (s *Service) RescanWithOptions(ctx context.Context, p *RescanProgress, opti
 			return fmt.Errorf("load ingest fingerprints: %w", err)
 		}
 	}
-	var started time.Time
+	var started time.Time // by the database's clock
+	begun := time.Now()
 	if s.Library != nil {
 		deleted, err := s.Library.DeletedTracks(ctx)
 		if err != nil {
@@ -85,7 +103,7 @@ func (s *Service) RescanWithOptions(ctx context.Context, p *RescanProgress, opti
 	for _, root := range uniqueScanRoots(liveRoots) {
 		before := p.Processed.Load()
 		beforeInserted := p.Inserted.Load()
-		if err := s.rescanRoot(ctx, root, p, fingerprints); err != nil {
+		if err := s.rescanRoot(ctx, root, p, fingerprints, drives); err != nil {
 			s.log().Warn("rescan root aborted", "root", root, "err", err)
 			return err
 		}
@@ -104,8 +122,15 @@ func (s *Service) RescanWithOptions(ctx context.Context, p *RescanProgress, opti
 			s.log().Info("adopted fuller alias metadata", "tracks", n)
 		}
 	}
-	if err := s.pruneMissing(ctx, liveRoots, started, p); err != nil {
-		s.log().Warn("prune missing failed", "err", err)
+	if s.Library != nil {
+		if err := s.pruneMissing(ctx, roots, drives, options.Gone, started, p); err != nil {
+			s.log().Warn("prune missing failed", "err", err)
+		} else {
+			drives.noteDown(noted, started.Add(time.Since(begun)))
+			if err := s.Library.SaveMusicDrives(ctx, noted); err != nil {
+				s.log().Warn("noting down the music drives failed", "err", err)
+			}
+		}
 	}
 	s.log().Info("rescan complete",
 		"total", p.Total.Load(),
@@ -119,7 +144,7 @@ func (s *Service) RescanWithOptions(ctx context.Context, p *RescanProgress, opti
 	return nil
 }
 
-func (s *Service) rescanRoot(ctx context.Context, root string, p *RescanProgress, fingerprints map[string]library.IngestFingerprint) error {
+func (s *Service) rescanRoot(ctx context.Context, root string, p *RescanProgress, fingerprints map[string]library.IngestFingerprint, drives scanDrives) error {
 	s.log().Info("rescan walking", "root", root)
 	// Fix non-UTF-8 names before enumerating: renaming a directory during the
 	// ingest walk would strand its already-listed children until the next
@@ -129,6 +154,7 @@ func (s *Service) rescanRoot(ctx context.Context, root string, p *RescanProgress
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			s.log().Warn("rescan walk error", "root", root, "path", path, "err", err)
+			drives.failed(path, err)
 			return nil
 		}
 		if d.IsDir() {
@@ -208,43 +234,109 @@ func uniqueScanRoots(roots []string) []string {
 	return out
 }
 
-// pruneMissing reconciles tracks + ingest_errors against disk: any row under a
-// live root whose file no longer exists leaves the library, unless its track
-// has another copy to play (PruneByPath). Rows under roots that are currently
-// unavailable (e.g. an unmounted drive) are left alone so a transient outage
-// never nukes the catalog. started is when the rescan did.
-func (s *Service) pruneMissing(ctx context.Context, liveRoots []string, started time.Time, p *RescanProgress) error {
-	if s.Library == nil || len(liveRoots) == 0 {
-		return nil
+// pruneMissing reconciles tracks + ingest_errors against disk: any row under
+// a root whose file no longer exists leaves the library, unless its track has
+// another copy to play (PruneByPath), or its drive may only be away, like one
+// that isn't mounted. started is when the rescan did.
+func (s *Service) pruneMissing(ctx context.Context, roots []string, drives scanDrives, gone []string, started time.Time, p *RescanProgress) error {
+	prefixes := make([]string, len(roots))
+	for i, root := range roots {
+		prefixes[i] = folderPrefix(root)
 	}
-	paths, err := s.Library.DistinctPathsUnder(ctx, liveRoots)
+	paths, err := s.Library.DistinctPathsUnder(ctx, prefixes)
 	if err != nil {
 		return err
 	}
 	var missing []string
+	absent := map[string]bool{}
+	kept := map[string]KeptFolder{} // by missing file
 	for _, fp := range paths {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		d := drives.of(fp)
+		var err error
+		if d.out == "" {
+			if _, err = os.Stat(fp); err == nil {
+				continue
+			}
+			drives.failed(fp, err)
+		}
+		absent[fp] = true
 		// The watcher settles what it just saw go: the new file of a move may
 		// still be waiting to be ingested.
-		if _, err := os.Stat(fp); errors.Is(err, os.ErrNotExist) && !s.gone.has(fp) {
+		if d.out != "" || errors.Is(err, os.ErrNotExist) && !s.gone.has(fp) {
 			missing = append(missing, fp)
-			s.gone.add(fp)
-			defer s.gone.remove(fp)
+		} else if errors.Is(err, fs.ErrPermission) {
+			kept[fp] = KeptFolder{Folder: lockedFolder(fp), Reason: KeptUnreadable}
 		}
 	}
 	if len(missing) == 0 {
-		return nil
+		return s.reportKept(ctx, prefixes, kept, p)
 	}
-	s.playOtherCopies(ctx, missing, nil)
+
+	files, err := s.Library.LiveFiles(ctx, prefixes)
+	if err != nil {
+		return err
+	}
+	live := map[string]bool{}
+	for _, f := range files {
+		live[f.Path] = true
+	}
+	left := drives.countSongs(files, absent, started)
+	twins, err := s.Library.DeletedTwins(ctx, started)
+	if err != nil {
+		return err
+	}
+	neighbor := map[string]string{} // a song still there for each file to prune, as proof of its drive
+	var prune, elsewhere, stale []string
 	for _, fp := range missing {
+		d := drives.of(fp)
+		if !live[fp] && !twins[fp] {
+			if !d.isOut() {
+				stale = append(stale, fp)
+			}
+			continue
+		}
+		if !pathsafe.WithinAnyRoot(gone, fp) {
+			if d.isOut() {
+				kept[fp] = KeptFolder{Folder: d.dir, Reason: d.out}
+			} else if _, err := os.Lstat(fp); err == nil { // a link to where nothing is now
+				kept[fp] = KeptFolder{Folder: filepath.Dir(fp), Reason: KeptAway}
+			} else if folder, song := d.emptied(fp, left); song != "" {
+				neighbor[fp] = song
+			} else if folder == d.dir {
+				kept[fp] = KeptFolder{Folder: folder, Reason: KeptAway}
+			} else {
+				kept[fp] = KeptFolder{Folder: folder, Reason: KeptEmpty}
+			}
+		}
+		if _, ok := kept[fp]; !ok {
+			prune = append(prune, fp)
+		} else if !d.unchanged() {
+			continue
+		}
+		// All of a folder's songs may also have been moved to another one.
+		elsewhere = append(elsewhere, fp)
+		s.gone.add(fp)
+		defer s.gone.remove(fp)
+	}
+	s.playOtherCopies(ctx, elsewhere, nil)
+	for _, fp := range prune {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		// A long rescan checked the first ones a while ago.
+		// A long rescan checked the first ones a while ago. Their drive comes
+		// second: were it to go in between, it would seem to have lost them.
 		if _, err := os.Stat(fp); !errors.Is(err, os.ErrNotExist) {
 			continue
+		}
+		if song := neighbor[fp]; song != "" {
+			d := drives.of(fp)
+			if _, err := os.Stat(song); err != nil || !d.unchanged() {
+				kept[fp] = KeptFolder{Folder: d.dir, Reason: KeptAway}
+				continue
+			}
 		}
 		removed, err := s.Library.PruneByPath(ctx, fp, started)
 		if err != nil {
@@ -255,5 +347,39 @@ func (s *Service) pruneMissing(ctx context.Context, liveRoots []string, started 
 			p.Pruned.Add(1)
 		}
 	}
+	if n, err := s.Library.ClearIngestErrors(ctx, stale); err != nil {
+		s.log().Warn("clearing ingest errors failed", "err", err)
+	} else {
+		p.Pruned.Add(n)
+	}
+	return s.reportKept(ctx, prefixes, kept, p)
+}
+
+// reportKept sums up the missing files that are still in the library.
+func (s *Service) reportKept(ctx context.Context, prefixes []string, kept map[string]KeptFolder, p *RescanProgress) error {
+	if len(kept) == 0 {
+		return nil
+	}
+	files, err := s.Library.LiveFiles(ctx, prefixes)
+	if err != nil {
+		return err
+	}
+	tracks := map[KeptFolder]int{}
+	for _, f := range files {
+		if folder, ok := kept[f.Path]; ok {
+			tracks[folder]++
+		}
+	}
+	folders := make([]KeptFolder, 0, len(tracks))
+	for folder, n := range tracks {
+		s.log().Warn("missing files kept in the library: their drive may be away",
+			"folder", folder.Folder, "reason", folder.Reason, "tracks", n)
+		folder.Tracks = n
+		folders = append(folders, folder)
+	}
+	slices.SortFunc(folders, func(a, b KeptFolder) int {
+		return cmp.Or(cmp.Compare(b.Tracks, a.Tracks), strings.Compare(a.Folder, b.Folder))
+	})
+	p.Kept.Store(&folders)
 	return nil
 }

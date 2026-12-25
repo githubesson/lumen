@@ -495,13 +495,17 @@ func TestRescanDropsAFileThatIsReallyGone(t *testing.T) {
 	if len(m.live()) != 1 {
 		t.Fatalf("library = %v, want only the other song", m.live())
 	}
-	// Nothing turned up by the next one, so nothing is kept.
+	// It is out of sight for good, unless the file turns up again.
 	if p := m.rescan(); p.Pruned.Load() != 0 {
 		t.Errorf("pruned %d again", p.Pruned.Load())
 	}
-	var n int
-	if err := m.pool.QueryRow(m.ctx, `SELECT COUNT(*) FROM tracks WHERE id = $1`, id).Scan(&n); err != nil || n != 0 {
-		t.Fatalf("%d rows left (%v)", n, err)
+	back := m.write(m.primary, "found.flac", "Song")
+	m.rescan()
+	if got := m.live()[id]; got != back {
+		t.Fatalf("track plays %q, want %q", got, back)
+	}
+	if got := m.refs(id); got != loved {
+		t.Errorf("track has %s; want %s", got, loved)
 	}
 }
 
@@ -877,6 +881,7 @@ func TestRescanWithTwoCopiesOfASong(t *testing.T) {
 func TestRescanKeepsReferencesOfSavedAndLinkedTracks(t *testing.T) {
 	t.Run("saved from TIDAL", func(t *testing.T) {
 		m := newMovedLibrary(t)
+		m.ingest(m.write(m.primary, "unrelated.flac", "Unrelated"))
 		old := m.write(m.primary, "tidal/song.flac", "Song")
 		id := m.ingest(old)
 		m.love(id)
@@ -895,7 +900,12 @@ func TestRescanKeepsReferencesOfSavedAndLinkedTracks(t *testing.T) {
 		moved := filepath.Join(m.primary, "mine.flac")
 		m.move(old, moved)
 		m.rescan()
-		m.wantOnly(id, moved)
+		if got := m.live(); got[id] != moved || len(got) != 2 {
+			t.Fatalf("library = %v, want %s at %s", got, id, moved)
+		}
+		if got := m.refs(id); got != loved {
+			t.Fatalf("track has %s; want %s", got, loved)
+		}
 		// Once it's really gone, the TIDAL track has it all again.
 		if err := os.Remove(moved); err != nil {
 			t.Fatal(err)

@@ -197,13 +197,37 @@ func (s *Store) TrackFilesAt(ctx context.Context, path, folder string) ([]TrackF
 	})
 }
 
+// DeletedTwins lists the files of the tracks that were soft-deleted before
+// then and whose audio another track has now.
+func (s *Store) DeletedTwins(ctx context.Context, then time.Time) (map[string]bool, error) {
+	rows, err := s.db.Query(ctx, `
+		SELECT DISTINCT d.file_path`+deletedTwins+` AND d.deleted_at < $1`, then)
+	if err != nil {
+		return nil, err
+	}
+	paths, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]bool, len(paths))
+	for _, p := range paths {
+		out[p] = true
+	}
+	return out, nil
+}
+
+const deletedTwins = `
+	FROM tracks d JOIN tracks l ON l.audio_sha256 = d.audio_sha256 AND l.deleted_at IS NULL
+	     AND l.source = 'local' AND l.owner_id IS NOT DISTINCT FROM d.owner_id
+	WHERE d.source = 'local' AND d.deleted_at IS NOT NULL`
+
 // PruneByPath takes a file a rescan found missing out of the library: its
-// tracks are soft-deleted, so that one whose file was moved while the rescan
-// ran, or to where it couldn't be read, still comes back with it
-// (InsertTrack). Those that already were when the rescan started have had
-// their chance and are deleted for good. If the file did come back, as a new
-// track, that track takes what the old one had in playlists, stats and
-// history. removed reports whether there was anything to take out.
+// tracks are soft-deleted. They stay that way, with their places in playlists,
+// stats and history, for the file to turn up again: it may have been moved to
+// where it couldn't be read, or be on a drive nobody could tell was away
+// (InsertTrack). If it did come back, as a new track, one deleted before the
+// rescan started hands all of that to the new track and goes for good.
+// removed reports whether there was anything to take out.
 func (s *Store) PruneByPath(ctx context.Context, path string, started time.Time) (removed bool, err error) {
 	path = dbtext.Clean(path)
 	err = s.retryLink(ctx, func(tx pgx.Tx) error {
@@ -231,16 +255,19 @@ func (s *Store) PruneByPath(ctx context.Context, path string, started time.Time)
 			return err
 		}
 		removed = errs.RowsAffected()+live.RowsAffected() > 0
-		if _, err := tx.Exec(ctx, `
-			SELECT move_track_refs(d.id, COALESCE(l.linked_to, l.id))
-			FROM tracks d JOIN tracks l ON l.audio_sha256 = d.audio_sha256 AND l.deleted_at IS NULL
-			     AND l.source = 'local' AND l.owner_id IS NOT DISTINCT FROM d.owner_id
-			WHERE d.id = ANY($1) AND d.file_path = $2 AND d.source = 'local' AND d.deleted_at < $3`,
-			ids, path, started); err != nil {
+		rows, err = tx.Query(ctx, `
+			SELECT d.id, move_track_refs(d.id, COALESCE(l.linked_to, l.id))::text`+deletedTwins+`
+			  AND d.id = ANY($1) AND d.file_path = $2 AND d.deleted_at < $3`, ids, path, started)
+		if err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, `
-			DELETE FROM tracks WHERE id = ANY($1) AND file_path = $2 AND deleted_at < $3`, ids, path, started)
+		handedOver, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (id uuid.UUID, err error) {
+			return id, row.Scan(&id, nil)
+		})
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `DELETE FROM tracks WHERE id = ANY($1)`, handedOver)
 		return err
 	})
 	return removed, err
