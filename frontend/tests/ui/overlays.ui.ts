@@ -232,6 +232,17 @@ test("queue popover", async ({ page }, testInfo) => {
   await checkUI(page, testInfo);
 });
 
+// Rows are placed by a fixed height (ROW_HEIGHT in QueuePopover.tsx) that the
+// CSS has to agree with, or they overlap or leave gaps.
+test("queue rows sit edge to edge", async ({ page }) => {
+  await page.locator(".player-bar").getByRole("button", { name: "Queue", exact: true }).dispatchEvent("click");
+  const rows = page.locator(".queue-pop-list .queue-pop-row");
+  await ready(page, rows);
+  await settle(page);
+  const [first, second] = [await rows.nth(0).boundingBox(), await rows.nth(1).boundingBox()];
+  expect(second!.y).toBe(first!.y + first!.height);
+});
+
 test("command palette", async ({ page }, testInfo) => {
   await page.keyboard.press("ControlOrMeta+k");
   await ready(page, page.locator(".cmdk-list [cmdk-item]"));
