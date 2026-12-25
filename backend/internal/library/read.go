@@ -547,7 +547,7 @@ func (s *Store) ListAlbums(ctx context.Context, viewerID uuid.UUID, limit, offse
 		matches = albumSearch("$4", ` ORDER BY a.title ASC, a.id ASC LIMIT $2::bigint + $3::bigint`)
 		args = append(args, query)
 	}
-	rows, err := s.queryPlanned(ctx, `
+	rows, err := s.db.Query(ctx, `
 		WITH page AS MATERIALIZED (
 			SELECT a.id FROM (`+matches+`) a
 			ORDER BY a.title ASC, a.id ASC
@@ -565,7 +565,7 @@ func (s *Store) ListAlbums(ctx context.Context, viewerID uuid.UUID, limit, offse
 			FROM tracks t
 			WHERE t.album_id = a.id AND `+artistPageTrackP1+`
 		) c
-		ORDER BY a.title ASC, a.id ASC`, args...)
+		ORDER BY a.title ASC, a.id ASC`, s.planned(args...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -587,7 +587,7 @@ func (s *Store) ListAlbums(ctx context.Context, viewerID uuid.UUID, limit, offse
 func (s *Store) CountAlbums(ctx context.Context, viewerID uuid.UUID, query string) (int64, error) {
 	var total int64
 	if query != "" {
-		err := s.db.QueryRow(ctx, `SELECT COUNT(*) FROM (`+albumSearch("$2", "")+`) a`, viewerID, query).Scan(&total)
+		err := s.db.QueryRow(ctx, `SELECT COUNT(*) FROM (`+albumSearch("$2", "")+`) a`, s.planned(viewerID, query)...).Scan(&total)
 		return total, err
 	}
 	err := s.db.QueryRow(ctx, `
@@ -723,13 +723,21 @@ func clampListPage(limit, offset, def int) (int, int) {
 	return limit, min(max(offset, 0), math.MaxInt32)
 }
 
-// queryPlanned runs a list query that Postgres plans anew for its arguments.
-// The best plan depends on how common the searched text is and how deep the
-// page lies. For a prepared statement, pgx's default, Postgres may settle
-// after five runs on one plan made without either, and it does here: up to
-// a full scan for every page.
-func (s *Store) queryPlanned(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
-	return s.db.Query(ctx, sql, append([]any{pgx.QueryExecModeCacheDescribe}, args...)...)
+// planned prepares args for a catalog query that Postgres should plan anew for
+// them. The best plan depends on how common the searched text is, how deep the
+// page lies and how much the viewer can see. For a prepared statement, pgx's
+// default, Postgres may settle after five runs on one plan made without any of
+// it, and it does here: up to a full scan for every page.
+func (s *Store) planned(args ...any) []any {
+	cfg := s.db.Config().ConnConfig
+	if cfg.DefaultQueryExecMode != pgx.QueryExecModeCacheStatement {
+		return args // no other mode prepares statements
+	}
+	mode := pgx.QueryExecModeCacheDescribe
+	if cfg.DescriptionCacheCapacity == 0 {
+		mode = pgx.QueryExecModeDescribeExec
+	}
+	return append([]any{mode}, args...)
 }
 
 // akaSubquery aggregates alternate titles from track_aliases, and from the
@@ -747,48 +755,56 @@ const akaSubquery = `
 		''
 	)`
 
-// trackSearchHits selects columns, t.id among them, of the visible tracks
-// matching query, bound to the placeholder q, each track once. A track matches
-// by its title, its album's, an artist in any role, the tags or path of a file
-// deduplicated into it, or a track linked to it, whose own row is hidden. Each
-// of these is looked up on its own, because each can then use its column's
-// trigram index; one OR over them checks every track. With order set, a
-// trackOrder over the track's own columns, it leaves out matches that can't be
-// in the first $2 + $3 by that order, so a common word doesn't read everything
-// it matches.
-func trackSearchHits(query, q, columns, order string) string {
+// trackSearch returns the ways a track `t` can match query, bound to the
+// placeholder q: by its title, its album's, an artist in any role, the tags or
+// path of a file deduplicated into it, or a track linked to it, whose own row
+// is hidden. They are separate because each can then use its column's trigram
+// index; one OR over them checks every track.
+//
+// The indexes look up three letters at a time. For a shorter query every track
+// is checked either way, and should be checked once: then short is that OR,
+// and else empty. It needs the track's album joined as `a`, which also keeps
+// Postgres' cost estimate low. Above 100,000 it would spend longer compiling
+// the query (JIT) than running it.
+func trackSearch(query, q string) (hits []string, short string) {
 	like := ` ILIKE '%' || ` + q + ` || '%'`
-	// Too short for the trigram indexes, which look up three letters at a time:
-	// every row is checked either way, so check it once.
-	short := utf8.RuneCountInString(query) < 3
 	aliased := []string{`title` + like, `artist_names` + like, `album_title` + like, `file_path` + like}
 	const aliases = `SELECT track_id FROM track_aliases WHERE `
-	orAlias := ` UNION ALL ` + aliases
-	if short {
-		orAlias = ` OR `
+	aliasedAny := `(` + strings.Join(aliased, ` OR `) + `)`
+	isShort := utf8.RuneCountInString(query) < 3
+	alias := aliases + aliasedAny
+	if !isShort {
+		alias = aliases + strings.Join(aliased, ` UNION ALL `+aliases)
 	}
-	ids := []string{
-		`SELECT sta.track_id FROM track_artists sta
+	title, album := `t.title`+like, `EXISTS (SELECT 1 FROM albums sa WHERE sa.id = t.album_id AND sa.title`+like+`)`
+	others := []string{
+		`EXISTS (SELECT 1 FROM track_artists sta
 			JOIN artists sar ON sar.id = sta.artist_id
-			WHERE sar.name` + like,
-		aliases + strings.Join(aliased, orAlias),
-		`SELECT lt.linked_to FROM tracks lt
-			WHERE lt.linked_to IS NOT NULL AND lt.deleted_at IS NULL
+			WHERE sta.track_id = t.id AND sar.name` + like + `)`,
+		`EXISTS (SELECT 1 FROM (` + alias + `) al WHERE al.track_id = t.id)`,
+		// Few tracks are linked, so OFFSET 0 has Postgres look up the aliases
+		// of each. Else it may search all aliases a second time for them.
+		`EXISTS (SELECT 1 FROM tracks lt
+			WHERE lt.linked_to = t.id AND lt.linked_to IS NOT NULL AND lt.deleted_at IS NULL
 			  AND (lt.title` + like + ` OR lt.file_path` + like + `
-			    OR EXISTS (` + aliases + `track_id = lt.id AND (` + strings.Join(aliased, ` OR `) + `)))`,
+			    OR EXISTS (` + aliases + `track_id = lt.id AND ` + aliasedAny + ` OFFSET 0)))`,
 	}
-	if order == "" && short {
-		// The other matches are joined, not tested with IN: in an OR, Postgres
-		// goes through the whole list for each track when it is too long to
-		// hash in work_mem.
-		return `SELECT ` + columns + ` FROM tracks t
-			LEFT JOIN albums sa ON sa.id = t.album_id
-			LEFT JOIN ((` + strings.Join(ids, `) UNION (`) + `)) other(id) ON other.id = t.id
-			WHERE ` + artistPageTrackP1 + ` AND (t.title` + like + ` OR sa.title` + like + ` OR other.id IS NOT NULL)`
+	if isShort {
+		short = `(` + strings.Join(append([]string{title, `a.title` + like}, others...), ` OR `) + `)`
 	}
-	hits := []string{`t.title` + like, `t.album_id IN (SELECT id FROM albums WHERE title` + like + `)`}
-	for _, match := range ids {
-		hits = append(hits, `t.id IN (`+match+`)`)
+	return append([]string{title, album}, others...), short
+}
+
+// trackSearchHits selects columns, t.id among them, of the visible tracks
+// matching query, bound to the placeholder q, each track once. With order
+// set, a trackOrder over the track's own columns, it leaves out matches that
+// can't be in the first $2 + $3 by that order, so a common word doesn't read
+// everything it matches.
+func trackSearchHits(query, q, columns, order string) string {
+	hits, short := trackSearch(query, q)
+	if short != "" && order == "" {
+		return `SELECT ` + columns + ` FROM tracks t LEFT JOIN albums a ON a.id = t.album_id
+			WHERE ` + artistPageTrackP1 + ` AND ` + short
 	}
 	for i, match := range hits {
 		top := ""
@@ -829,14 +845,11 @@ func scanTrackListItems(rows pgx.Rows, capHint int) ([]TrackListItem, error) {
 	return out, rows.Err()
 }
 
-// artistVisible is whether artist `ar` has a track visible to the viewer in
-// $1. The one-element array keeps Postgres to index lookups that stop at the
-// artist's first such track: given a plain equality it may join every credit
-// to every track instead, at twice the cost.
+// artistVisible is whether artist `ar` has a track visible to the viewer in $1.
 const artistVisible = `EXISTS (
 	SELECT 1 FROM track_artists ta
 	JOIN tracks t ON t.id = ta.track_id
-	WHERE ta.artist_id = ANY(ARRAY[ar.id]) AND ` + artistPageTrackP1 + `)`
+	WHERE ta.artist_id = ar.id AND ` + artistPageTrackP1 + `)`
 
 // ListArtists returns artists with track/album counts, paginated + optional
 // name search. Only artists with at least one visible track are included.
@@ -848,7 +861,7 @@ func (s *Store) ListArtists(ctx context.Context, viewerID uuid.UUID, limit, offs
 		filter = ` AND ar.name ILIKE '%' || $4 || '%'`
 		args = append(args, query)
 	}
-	rows, err := s.queryPlanned(ctx, `
+	rows, err := s.db.Query(ctx, `
 		WITH page AS MATERIALIZED (
 			SELECT ar.id, ar.name FROM artists ar
 			WHERE `+artistVisible+filter+`
@@ -863,7 +876,7 @@ func (s *Store) ListArtists(ctx context.Context, viewerID uuid.UUID, limit, offs
 			JOIN tracks t ON t.id = ta.track_id
 			WHERE ta.artist_id = page.id AND `+artistPageTrackP1+`
 		) c
-		ORDER BY LOWER(page.name) ASC, page.id ASC`, args...)
+		ORDER BY LOWER(page.name) ASC, page.id ASC`, s.planned(args...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -881,14 +894,21 @@ func (s *Store) ListArtists(ctx context.Context, viewerID uuid.UUID, limit, offs
 
 // CountArtists matches ListArtists.
 func (s *Store) CountArtists(ctx context.Context, viewerID uuid.UUID, query string) (int64, error) {
-	filter := ""
-	args := []any{viewerID}
-	if query != "" {
-		filter = ` AND ar.name ILIKE '%' || $2 || '%'`
-		args = append(args, query)
-	}
 	var total int64
-	err := s.db.QueryRow(ctx, `SELECT COUNT(*) FROM artists ar WHERE `+artistVisible+filter, args...).Scan(&total)
+	if query != "" {
+		err := s.db.QueryRow(ctx, `
+			SELECT COUNT(*) FROM artists ar
+			WHERE ar.name ILIKE '%' || $2 || '%' AND `+artistVisible, s.planned(viewerID, query)...).Scan(&total)
+		return total, err
+	}
+	// Not COUNT(DISTINCT), which Postgres can't split between workers.
+	err := s.db.QueryRow(ctx, `
+		SELECT COUNT(*) FROM (
+			SELECT DISTINCT ta.artist_id
+			FROM track_artists ta
+			JOIN tracks t ON t.id = ta.track_id
+			WHERE `+artistPageTrackP1+`
+		) a`, s.planned(viewerID)...).Scan(&total)
 	return total, err
 }
 
@@ -953,7 +973,7 @@ func (s *Store) ListArtistTracks(ctx context.Context, artistID, viewerID uuid.UU
 func (s *Store) CountTracks(ctx context.Context, viewerID uuid.UUID, query string) (int64, error) {
 	var total int64
 	if query != "" {
-		err := s.db.QueryRow(ctx, `SELECT COUNT(*) FROM (`+trackSearchHits(query, "$2", "t.id", "")+`) hits`, viewerID, query).Scan(&total)
+		err := s.db.QueryRow(ctx, `SELECT COUNT(*) FROM (`+trackSearchHits(query, "$2", "t.id", "")+`) hits`, s.planned(viewerID, query)...).Scan(&total)
 		return total, err
 	}
 	err := s.db.QueryRow(ctx, `
@@ -965,15 +985,13 @@ func (s *Store) CountTracks(ctx context.Context, viewerID uuid.UUID, query strin
 // ListTracks returns a paginated list of tracks visible to ViewerID, most
 // recently added first. When Query is non-empty, filters by substring match
 // against title, album title, any artist name, or the versions and linked
-// tracks behind a track (see trackSearchHits).
+// tracks behind a track (see trackSearch).
 func (s *Store) ListTracks(ctx context.Context, p ListTracksParams) ([]TrackListItem, error) {
 	limit, offset := clampListPage(p.Limit, p.Offset, 100)
 	order := trackOrder(p.Sort)
-	query := s.db.Query
 	args := []any{p.ViewerID, limit, offset}
 	if p.Query != "" {
-		query = s.queryPlanned
-		args = append(args, p.Query)
+		args = s.planned(append(args, p.Query)...)
 	}
 	fields := `
 			t.id, t.title, t.album_id, COALESCE(a.title, ''),
@@ -992,6 +1010,10 @@ func (s *Store) ListTracks(ctx context.Context, p ListTracksParams) ([]TrackList
 		filter := artistPageTrackP1
 		if p.Query != "" {
 			filter = `t.id IN (` + trackSearchHits(p.Query, "$4", "t.id", "") + `)`
+			// This checks every track, so not twice: first for the IN, then here.
+			if _, short := trackSearch(p.Query, "$4"); short != "" {
+				filter = artistPageTrackP1 + ` AND ` + short
+			}
 		}
 		sql = `
 		SELECT ` + fields + `
@@ -1007,8 +1029,10 @@ func (s *Store) ListTracks(ctx context.Context, p ListTracksParams) ([]TrackList
 		const columns = `t.id, t.title, t.created_at, t.duration_ms, t.album_id, t.disc_no, t.track_no`
 		matches := `SELECT ` + columns + ` FROM tracks t WHERE ` + artistPageTrackP1
 		if p.Query != "" {
+			// The first matches by an order are only worth picking while they
+			// are few. And for the album order, the title is the album's.
 			ownOrder := order
-			if p.Sort == "album" { // the title is the album's
+			if p.Sort == "album" || offset > 10000 {
 				ownOrder = ""
 			}
 			matches = trackSearchHits(p.Query, "$4", columns, ownOrder)
@@ -1027,7 +1051,7 @@ func (s *Store) ListTracks(ctx context.Context, p ListTracksParams) ([]TrackList
 		GROUP BY t.id, a.title
 		ORDER BY ` + order
 	}
-	rows, err := query(ctx, sql, args...)
+	rows, err := s.db.Query(ctx, sql, args...)
 	if err != nil {
 		return nil, err
 	}

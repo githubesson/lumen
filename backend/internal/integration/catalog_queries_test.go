@@ -2,7 +2,6 @@ package integration
 
 import (
 	"context"
-	"crypto/md5"
 	"fmt"
 	"math"
 	"math/rand"
@@ -203,47 +202,54 @@ func compareRandomPages(t *testing.T, ctx context.Context, pool *pgxpool.Pool, r
 func TestCatalogQueriesMatchPlainOnes(t *testing.T) {
 	ctx, pool := openRedteamDB(t)
 	owner, other, none := redteamUser(t, ctx, pool), redteamUser(t, ctx, pool), redteamUser(t, ctx, pool)
-	seedCatalog(t, ctx, pool, 900)
+	bystander(t, ctx, pool)
+	seed := seedCatalog(t, ctx, pool, 900)
+	// exec changes rows of the seed, which $1 lists, and no others.
 	exec := func(sql string, args ...any) {
 		t.Helper()
-		if _, err := pool.Exec(ctx, sql, args...); err != nil {
+		if _, err := pool.Exec(ctx, sql, append([]any{seed.ids}, args...)...); err != nil {
 			t.Fatal(err)
 		}
 	}
-	// n is the number the seed gave the track; two in five get odd text.
-	const n = `(ingested_file_size % 900)`
+	// Two in five get odd text.
 	exec(`UPDATE tracks SET title = (ARRAY['100% Pure', '50%_off', 'under_score', 'Back\slash', 'It''s "Quoted"', 'AC/DC (Live)',
 			'Björk Öä', 'İstanbul ışık', 'Straße', 'ΌΣΟΣ Σίσυφος', 'Привет МИР', '東京事変', '🎵 Emoji 🎶', 'étude', E'e\u0301tude',
-			'!!!', 'a', 'ab', 'A B', 'two  spaces', 'ﬁne ligature'])[1 + ` + n + ` % 21]
-		WHERE ingested_file_size IS NOT NULL AND ` + n + ` % 5 < 2`)
+			'!!!', 'a', 'ab', 'A B', 'two  spaces', 'ﬁne ligature'])[1 + ingested_file_size % 21]
+		WHERE id = ANY($1) AND ingested_file_size % 5 < 2`)
 	// Linked groups: tracks 0-99 show, 100-199 hide behind them, and a third
 	// of the groups have two hidden tracks. Some hidden ones are deleted.
 	exec(`UPDATE tracks h SET linked_to = s.id, library_visible = FALSE, title = 'Hidden ' || h.title, file_path = h.file_path || '.linked'
 		FROM tracks s
-		WHERE h.ingested_file_size IN (s.ingested_file_size + 100, s.ingested_file_size + 200)
+		WHERE h.id = ANY($1) AND s.id = ANY($1) AND h.ingested_file_size IN (s.ingested_file_size + 100, s.ingested_file_size + 200)
 		  AND s.ingested_file_size < 100 AND (h.ingested_file_size < 200 OR h.ingested_file_size % 3 = 0)`)
-	exec(`UPDATE tracks SET deleted_at = NOW() WHERE linked_to IS NOT NULL AND ingested_file_size % 7 = 0`)
+	exec(`UPDATE tracks SET deleted_at = NOW() WHERE id = ANY($1) AND linked_to IS NOT NULL AND ingested_file_size % 7 = 0`)
 	exec(`INSERT INTO track_aliases(track_id, file_path, title, artist_names, album_title)
 		SELECT id, 'versions/' || title || '/' || ingested_file_size,
-			CASE WHEN ` + n + ` % 2 = 0 THEN 'Alias ' || title END, CASE WHEN ` + n + ` % 3 = 0 THEN 'Ghost Singer' END,
-			CASE WHEN ` + n + ` % 4 = 0 THEN 'Spectral Album' END
-		FROM tracks WHERE ingested_file_size IS NOT NULL AND ` + n + ` % 9 < 2`)
+			CASE WHEN ingested_file_size % 2 = 0 THEN 'Alias ' || title END, CASE WHEN ingested_file_size % 3 = 0 THEN 'Ghost Singer' END,
+			CASE WHEN ingested_file_size % 4 = 0 THEN 'Spectral Album' END
+		FROM tracks WHERE id = ANY($1) AND ingested_file_size % 9 < 2`)
 	// Personal uploads, deleted, hidden and TIDAL tracks, by the album so
 	// that some albums and artists are left with nothing to show.
 	for i, set := range []string{`owner_id = '` + owner.String() + `'`, `owner_id = '` + other.String() + `'`, `deleted_at = NOW()`,
 		`library_visible = FALSE`, `library_visible = FALSE, source = 'tidal', external_id = id::text`} {
-		exec(`UPDATE tracks SET `+set+` WHERE linked_to IS NULL AND ingested_file_size >= 300 AND ingested_file_size / 10 % 12 = $1`, i)
-		exec(`UPDATE tracks SET `+set+` WHERE linked_to IS NULL AND ingested_file_size >= 300 AND ingested_file_size % 50 = $1`, i)
+		exec(`UPDATE tracks SET `+set+` WHERE id = ANY($1) AND linked_to IS NULL AND ingested_file_size >= 300 AND ingested_file_size / 10 % 12 = $2`, i)
+		exec(`UPDATE tracks SET `+set+` WHERE id = ANY($1) AND linked_to IS NULL AND ingested_file_size >= 300 AND ingested_file_size % 50 = $2`, i)
 	}
-	exec(`UPDATE tracks SET album_id = NULL WHERE ingested_file_size % 13 = 0`)
-	exec(`DELETE FROM track_artists WHERE track_id IN (SELECT id FROM tracks WHERE ingested_file_size % 17 = 0)`)
+	exec(`UPDATE tracks SET album_id = NULL WHERE id = ANY($1) AND ingested_file_size % 13 = 0`)
+	exec(`DELETE FROM track_artists WHERE track_id IN (SELECT id FROM tracks WHERE id = ANY($1) AND ingested_file_size % 17 = 0)`)
 	exec(`INSERT INTO album_personal_covers(album_id, user_id, cover_art_path)
-		SELECT DISTINCT album_id, $1::uuid, 'covers/own.jpg' FROM tracks WHERE ingested_file_size % 40 = 1 AND album_id IS NOT NULL`, owner)
-	exec(`UPDATE albums SET title = title || ' 50%_ Ünder' WHERE starts_with(title, 'Seed Album ') AND right(title, 1) < '5'`)
-	exec(`UPDATE artists SET name = name || ' (Ænima)' WHERE starts_with(name, 'Seed Artist ') AND right(name, 1) < '5'`)
-	exec(`ANALYZE tracks, albums, artists, track_artists, track_aliases`)
-
-	compareRandomPages(t, ctx, pool, rand.New(rand.NewSource(1)), []uuid.UUID{owner, other, none}, 400)
+		SELECT DISTINCT album_id, $2::uuid, 'covers/own.jpg' FROM tracks WHERE id = ANY($1) AND ingested_file_size % 40 = 1 AND album_id IS NOT NULL`, owner)
+	exec(`UPDATE albums SET title = title || ' 50%_ Ünder' WHERE id = ANY($1) AND right(title, 1) < '5'`)
+	exec(`UPDATE artists SET name = name || ' (Ænima)' WHERE id = ANY($1) AND right(name, 1) < '5'`)
+	analyze := func() {
+		t.Helper()
+		if _, err := pool.Exec(ctx, `ANALYZE tracks, albums, artists, track_artists, track_aliases`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	analyze()
+	rng, viewers := rand.New(rand.NewSource(1)), []uuid.UUID{owner, other, none}
+	compareRandomPages(t, ctx, pool, rng, viewers, 400)
 
 	// An offset near the integer limit is an empty page, not an overflow.
 	for _, query := range []string{"", "Seed"} {
@@ -251,44 +257,119 @@ func TestCatalogQueriesMatchPlainOnes(t *testing.T) {
 			t.Errorf("query %q past the end = %d rows, %v", query, len(rows), err)
 		}
 	}
-}
 
-// seedCatalog adds n shared tracks, numbered by ingested_file_size, ten to an
-// album and an album to an artist, and removes them after the test.
-func seedCatalog(t *testing.T, ctx context.Context, pool *pgxpool.Pool, n int) {
-	t.Helper()
-	t.Cleanup(func() {
-		bg := context.Background()
-		pool.Exec(bg, `DELETE FROM tracks WHERE starts_with(file_path, '/seed-catalog/')`)
-		pool.Exec(bg, `DELETE FROM albums WHERE starts_with(title, 'Seed Album ')`)
-		pool.Exec(bg, `DELETE FROM artists WHERE starts_with(name, 'Seed Artist ')`)
-	})
-	for _, sql := range []string{
-		`INSERT INTO artists(name)
-		 SELECT 'Seed Artist ' || md5(i::text) FROM generate_series(0, ($1::int - 1) / 10) i`,
-		`INSERT INTO albums(title, album_artist_id, cover_art_path)
-		 SELECT 'Seed Album ' || md5('a' || i), CASE WHEN i % 11 <> 0 THEN ar.id END, CASE WHEN i % 4 <> 0 THEN 'covers/shared.jpg' END
-		 FROM generate_series(0, ($1::int - 1) / 10) i JOIN artists ar ON ar.name = 'Seed Artist ' || md5(i::text)`,
-		`INSERT INTO tracks(title, album_id, track_no, duration_ms, file_path, file_size, format, audio_sha256, created_at, ingested_file_size)
-		 SELECT 'Seed ' || md5('t' || i), al.id, i % 10, 1000 + i % 500, '/seed-catalog/' || i || '.mp3', 1, 'mp3', sha256(convert_to('seed-catalog' || i, 'UTF8')),
-			'2020-01-01'::timestamptz + (i / 7) * INTERVAL '1 minute', i
-		 FROM generate_series(0, $1::int - 1) i JOIN albums al ON al.title = 'Seed Album ' || md5('a' || i / 10)`,
-		`INSERT INTO track_artists(track_id, artist_id, role, position)
-		 SELECT t.id, ar.id, v.role, v.position FROM tracks t
-		 CROSS JOIN LATERAL (VALUES ('primary', 0, t.ingested_file_size / 10), ('primary', 1, t.ingested_file_size % 37), ('featured', 2, t.ingested_file_size % 53)) v(role, position, i)
-		 JOIN artists ar ON ar.name = 'Seed Artist ' || md5(v.i::text)
-		 WHERE t.ingested_file_size < $1::int AND (v.position = 0 OR t.ingested_file_size % 5 = v.position)
-		 ON CONFLICT DO NOTHING`,
-	} {
-		if _, err := pool.Exec(ctx, sql, n); err != nil {
+	// The library of someone who mostly streams from TIDAL: nearly every
+	// track stored is hidden, and Postgres picks other plans.
+	exec(hideMostTracks)
+	analyze()
+	compareRandomPages(t, ctx, pool, rng, viewers, 200)
+
+	// A connection string may turn pgx's caches off, or choose how it runs
+	// queries.
+	for _, setting := range []string{"description_cache_capacity=0", "default_query_exec_mode=exec"} {
+		cfg, err := pgxpool.ParseConfig(pool.Config().ConnString() + "&" + setting)
+		if err != nil {
 			t.Fatal(err)
+		}
+		own, err := pgxpool.NewWithConfig(ctx, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(own.Close)
+		for _, kind := range []string{"tracks", "albums", "artists"} {
+			for _, query := range []string{"", "e", "Seed"} {
+				if err := compareCatalog(ctx, own, owner, kind, "recent", query, 20, 0); err != nil {
+					t.Errorf("with %s: %s, query %q: %v", setting, kind, query, err)
+				}
+			}
 		}
 	}
 }
 
-// Catalog pages and searches read the rows they show, not the library. The
-// counts below are for a library of 8,000 tracks; before, each of these read
-// all of them, some several times over.
+// hideMostTracks turns the tracks of all but every 50th album of the seed,
+// which $1 lists, into hidden ones streamed from TIDAL.
+const hideMostTracks = `
+	UPDATE tracks SET library_visible = FALSE, source = 'tidal', external_id = id::text
+	WHERE id = ANY($1) AND linked_to IS NULL AND owner_id IS NULL AND ingested_file_size / 10 % 50 <> 0`
+
+// catalogSeed is what seedCatalog added: the ids of its tracks, albums and
+// artists, for tests to change those and no others, and one album's title and
+// artist.
+type catalogSeed struct {
+	ids           []uuid.UUID
+	album, artist string
+}
+
+// seedCatalog adds n shared tracks, numbered by ingested_file_size, ten to an
+// album and an album to an artist, and removes them after the test.
+func seedCatalog(t *testing.T, ctx context.Context, pool *pgxpool.Pool, n int) (seed catalogSeed) {
+	t.Helper()
+	t.Cleanup(func() {
+		for _, table := range []string{"tracks", "albums", "artists"} {
+			if _, err := pool.Exec(context.Background(), `DELETE FROM `+table+` WHERE id = ANY($1)`, seed.ids); err != nil {
+				t.Errorf("remove the seeded %s: %v", table, err)
+			}
+		}
+	})
+	run := uuid.NewString() // keeps the names apart from any other run's
+	for _, sql := range []string{
+		`INSERT INTO artists(name)
+		 SELECT 'Seed Artist ' || md5($2::text || i) FROM generate_series(0, ($1::int - 1) / 10) i RETURNING id`,
+		`INSERT INTO albums(title, album_artist_id, cover_art_path)
+		 SELECT 'Seed Album ' || md5('a' || $2::text || i), CASE WHEN i % 11 <> 0 THEN ar.id END, CASE WHEN i % 4 <> 0 THEN 'covers/shared.jpg' END
+		 FROM generate_series(0, ($1::int - 1) / 10) i JOIN artists ar ON ar.name = 'Seed Artist ' || md5($2::text || i) RETURNING id`,
+		`INSERT INTO tracks(title, album_id, track_no, duration_ms, file_path, file_size, format, audio_sha256, created_at, ingested_file_size)
+		 SELECT 'Seed ' || md5('t' || i), al.id, i % 10, 1000 + i % 500, '/seed-catalog/' || $2::text || '/' || i || '.mp3', 1, 'mp3', sha256(convert_to($2::text || i, 'UTF8')),
+			'2020-01-01'::timestamptz + (i / 7) * INTERVAL '1 minute', i
+		 FROM generate_series(0, $1::int - 1) i JOIN albums al ON al.title = 'Seed Album ' || md5('a' || $2::text || i / 10) RETURNING id`,
+		`INSERT INTO track_artists(track_id, artist_id, role, position)
+		 SELECT t.id, ar.id, v.role, v.position FROM tracks t
+		 CROSS JOIN LATERAL (VALUES ('primary', 0, t.ingested_file_size / 10), ('primary', 1, t.ingested_file_size % 37), ('featured', 2, t.ingested_file_size % 53)) v(role, position, i)
+		 JOIN artists ar ON ar.name = 'Seed Artist ' || md5($2::text || v.i)
+		 WHERE starts_with(t.file_path, '/seed-catalog/' || $2::text) AND t.ingested_file_size < $1::int AND (v.position = 0 OR t.ingested_file_size % 5 = v.position)
+		 ON CONFLICT DO NOTHING`,
+	} {
+		rows, err := pool.Query(ctx, sql, n, run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids, err := pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
+		if err != nil {
+			t.Fatal(err)
+		}
+		seed.ids = append(seed.ids, ids...)
+	}
+	if err := pool.QueryRow(ctx, `
+		SELECT a.title, ar.name FROM albums a JOIN artists ar ON ar.id = a.album_artist_id WHERE a.id = ANY($1) LIMIT 1`, seed.ids).
+		Scan(&seed.album, &seed.artist); err != nil {
+		t.Fatal(err)
+	}
+	return seed
+}
+
+// bystander adds a track that isn't of the seed, but numbered like one, and
+// checks that the test leaves it as it was.
+func bystander(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
+	t.Helper()
+	id := redteamTrack(t, ctx, pool, nil, nil)
+	read := func(sql string) (row string) {
+		if err := pool.QueryRow(context.Background(), sql, id).Scan(&row); err != nil {
+			t.Error(err)
+		}
+		return row
+	}
+	before := read(`UPDATE tracks t SET ingested_file_size = 100 WHERE id = $1 RETURNING t::text`)
+	t.Cleanup(func() {
+		if after := read(`SELECT t::text FROM tracks t WHERE id = $1`); after != before {
+			t.Errorf("a track of someone else's changed:\n got %s\nwant %s", after, before)
+		}
+	})
+}
+
+// Catalog pages and searches read the rows they show, not the library, and
+// where most of the library is hidden, not the hidden part either. The counts
+// below are for 8,000 stored tracks; before, each of these read all of them,
+// some several times over.
 func TestCatalogQueriesNeverScanTheLibrary(t *testing.T) {
 	ctx, shared := openRedteamDB(t)
 	viewer := redteamUser(t, ctx, shared)
@@ -303,42 +384,51 @@ func TestCatalogQueriesNeverScanTheLibrary(t *testing.T) {
 	}
 	t.Cleanup(pool.Close)
 	const tracks = 8000
-	seedCatalog(t, ctx, pool, tracks)
-	for _, sql := range []string{
+	bystander(t, ctx, pool)
+	seed := seedCatalog(t, ctx, pool, tracks)
+	// change changes rows of the seed, which $1 lists, and no others. Then it
+	// vacuums, as autovacuum would, so totals can be read off the index.
+	change := func(statements ...string) {
+		t.Helper()
+		for _, sql := range statements {
+			if _, err := pool.Exec(ctx, sql, seed.ids); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, table := range []string{"tracks", "albums", "artists", "track_artists", "track_aliases"} {
+			if _, err := pool.Exec(ctx, `VACUUM ANALYZE `+table); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	change(
 		`INSERT INTO track_aliases(track_id, file_path, title, artist_names, album_title)
-		 SELECT id, file_path || '.copy', 'Copy of ' || title, 'Copy Artist', 'Copy Album' FROM tracks WHERE ingested_file_size % 3 = 0`,
-		`UPDATE tracks SET title = title || ' commonword' WHERE ingested_file_size IS NOT NULL`,
+		 SELECT id, file_path || '.copy', 'Copy of ' || title, 'Copy Artist', 'Copy Album' FROM tracks WHERE id = ANY($1) AND ingested_file_size % 3 = 0`,
+		`UPDATE tracks SET title = title || ' commonword' WHERE id = ANY($1)`,
 		// A word whose tracks were all added long ago, and one only the titles
 		// of hidden linked tracks have.
-		`UPDATE tracks SET title = title || ' clumpedword' WHERE ingested_file_size BETWEEN 100 AND 180`,
+		`UPDATE tracks SET title = title || ' clumpedword' WHERE id = ANY($1) AND ingested_file_size BETWEEN 100 AND 180`,
 		`UPDATE tracks h SET linked_to = s.id, library_visible = FALSE, title = 'hiddenword ' || h.title
-		 FROM tracks s WHERE h.ingested_file_size = s.ingested_file_size + 1 AND s.ingested_file_size IN (500, 600, 700)`,
-	} {
-		if _, err := pool.Exec(ctx, sql); err != nil {
-			t.Fatal(err)
-		}
-	}
-	// Vacuumed, as autovacuum would, so totals can be read off the index.
-	for _, table := range []string{"tracks", "albums", "artists", "track_artists", "track_aliases"} {
-		if _, err := pool.Exec(ctx, `VACUUM ANALYZE `+table); err != nil {
-			t.Fatal(err)
-		}
-	}
+		 FROM tracks s WHERE h.id = ANY($1) AND s.id = ANY($1)
+		   AND h.ingested_file_size = s.ingested_file_size + 1 AND s.ingested_file_size IN (500, 600, 700)`,
+	)
 
 	lib := library.NewStore(pool)
-	// rowsRead is how many rows of the big tables have been read so far, and
-	// how many times one was read whole.
-	rowsRead := func() (rows, scans int64) {
+	// read is how many rows of the big tables have been read so far, and how
+	// many blocks of them and their indexes that took.
+	read := func() (rows, blocks int64) {
 		t.Helper()
 		if _, err := pool.Exec(ctx, `SELECT pg_stat_force_next_flush()`); err != nil {
 			t.Fatal(err)
 		}
 		if err := pool.QueryRow(ctx, `
-			SELECT SUM(seq_tup_read + COALESCE(idx_tup_fetch, 0)), SUM(seq_scan) FROM pg_stat_user_tables
-			WHERE relname IN ('tracks', 'track_artists', 'track_aliases')`).Scan(&rows, &scans); err != nil {
+			SELECT SUM(seq_tup_read + COALESCE(idx_tup_fetch, 0)),
+			       SUM(heap_blks_read + heap_blks_hit + COALESCE(idx_blks_read + idx_blks_hit, 0))
+			FROM pg_stat_user_tables JOIN pg_statio_user_tables io USING (relid)
+			WHERE io.relname IN ('tracks', 'track_artists', 'track_aliases')`).Scan(&rows, &blocks); err != nil {
 			t.Fatal(err)
 		}
-		return rows, scans
+		return rows, blocks
 	}
 	search := func(query string, want int) func() error {
 		return func() error {
@@ -346,6 +436,12 @@ func TestCatalogQueriesNeverScanTheLibrary(t *testing.T) {
 			if err == nil && len(rows) != want {
 				err = fmt.Errorf("%d tracks, want %d", len(rows), want)
 			}
+			return err
+		}
+	}
+	pastTheEnd := func(query string) func() error {
+		return func() error {
+			_, err := lib.ListTracks(ctx, library.ListTracksParams{ViewerID: viewer, Query: query, Limit: 25, Offset: 20000})
 			return err
 		}
 	}
@@ -358,38 +454,70 @@ func TestCatalogQueriesNeverScanTheLibrary(t *testing.T) {
 			return err
 		}
 	}
-	for _, op := range []struct {
-		name string
-		most int64 // rows read by one run
-		run  func() error
-	}{
-		{"search: no match", 50, search("nosuchword", 0)},
-		{"search: a word in every title", 1500, search("commonword", 25)},
-		{"search: old tracks only", 1500, search("clumpedword", 25)},
-		{"search: linked tracks", 200, search("hiddenword", 3)},
-		{"search total: no match", 50, total(lib.CountTracks, "nosuchword", 0)},
-		{"search total: old tracks only", 500, total(lib.CountTracks, "clumpedword", 81)},
-		{"albums", 1000, func() error { _, err := lib.ListAlbums(ctx, viewer, 25, 0, ""); return err }},
-		{"albums, one searched for", 200, func() error { _, err := lib.ListAlbums(ctx, viewer, 25, 0, "Seed Album "+md5Hex("a7")); return err }},
-		{"albums total", 50, total(lib.CountAlbums, "", tracks/10)},
-		{"tracks total", 50, total(lib.CountTracks, "", tracks-3)},
-		{"artists", 2500, func() error { _, err := lib.ListArtists(ctx, viewer, 25, 0, ""); return err }},
-		{"artists, one searched for", 200, func() error { _, err := lib.ListArtists(ctx, viewer, 25, 0, "Seed Artist "+md5Hex("7")); return err }},
-		{"artists total", 2500, total(lib.CountArtists, "", tracks/10)},
-	} {
-		const runs = 8
-		rows, scans := rowsRead()
-		for range runs {
-			if err := op.run(); err != nil {
-				t.Fatalf("%s: %v", op.name, err)
-			}
-		}
-		rowsAfter, scansAfter := rowsRead()
-		if n := (rowsAfter - rows) / runs; n > op.most || scansAfter != scans {
-			t.Errorf("%s read %d rows a run, want at most %d, and %d full scans, want none", op.name, n, op.most, scansAfter-scans)
-		}
-		t.Logf("%-32s %5d rows", op.name, (rowsAfter-rows)/runs)
+	artists := func(offset int, query string) func() error {
+		return func() error { _, err := lib.ListArtists(ctx, viewer, 25, offset, query); return err }
 	}
-}
+	albums := func(offset int, query string) func() error {
+		return func() error { _, err := lib.ListAlbums(ctx, viewer, 25, offset, query); return err }
+	}
+	type op struct {
+		name         string
+		rows, blocks int64 // the most one run may read
+		run          func() error
+	}
+	check := func(ops []op) {
+		t.Helper()
+		for _, op := range ops {
+			const runs = 8
+			rows, blocks := read()
+			for range runs {
+				if err := op.run(); err != nil {
+					t.Fatalf("%s: %v", op.name, err)
+				}
+			}
+			rowsAfter, blocksAfter := read()
+			rows, blocks = (rowsAfter-rows)/runs, (blocksAfter-blocks)/runs
+			if rows > op.rows || blocks > op.blocks {
+				t.Errorf("%s: a run reads %d rows and %d blocks, want at most %d and %d", op.name, rows, blocks, op.rows, op.blocks)
+			}
+			t.Logf("%-45s %6d rows %6d blocks", op.name, rows, blocks)
+		}
+	}
+	check([]op{
+		{"search: no match", 50, 500, search("nosuchword", 0)},
+		{"search: a word in every title", 1500, 1500, search("commonword", 25)},
+		{"search: old tracks only", 1500, 1500, search("clumpedword", 25)},
+		{"search: linked tracks", 200, 600, search("hiddenword", 3)},
+		{"search: a letter, past the end", 2 * tracks, 1500, pastTheEnd("e")},
+		{"search total: no match", 50, 400, total(lib.CountTracks, "nosuchword", 0)},
+		{"search total: old tracks only", 500, 500, total(lib.CountTracks, "clumpedword", 81)},
+		{"albums", 1000, 500, albums(0, "")},
+		{"albums, one searched for", 200, 100, albums(0, seed.album)},
+		{"albums total", 50, 100, total(lib.CountAlbums, "", tracks/10)},
+		{"tracks total", 50, 100, total(lib.CountTracks, "", tracks-3)},
+		{"artists", 2500, 4000, artists(0, "")},
+		{"artists, one searched for", 200, 300, artists(0, seed.artist)},
+		// Every visible track counts here, so it may read them all, once.
+		{"artists total", 3 * tracks, 2000, total(lib.CountArtists, "", tracks/10)},
+	})
 
-func md5Hex(s string) string { return fmt.Sprintf("%x", md5.Sum([]byte(s))) }
+	// Now all but 160 tracks are hidden.
+	change(hideMostTracks)
+	check([]op{
+		{"mostly hidden: search: no match", 50, 500, search("nosuchword", 0)},
+		{"mostly hidden: search: a word in every title", 600, 1000, search("commonword", 25)},
+		{"mostly hidden: search: a letter", 4000, 1500, search("e", 25)},
+		{"mostly hidden: search total: a letter", 500, 300, total(lib.CountTracks, "e", 150)},
+		{"mostly hidden: search total: a word", 500, 500, total(lib.CountTracks, "commonword", 150)},
+		{"mostly hidden: albums", 500, 3500, albums(0, "")},
+		{"mostly hidden: albums, last page", 500, 3500, albums(10, "")},
+		{"mostly hidden: albums, searched for", 500, 7000, albums(0, "Seed")},
+		{"mostly hidden: albums total", 50, 100, total(lib.CountAlbums, "", 16)},
+		{"mostly hidden: tracks total", 50, 100, total(lib.CountTracks, "", 150)},
+		{"mostly hidden: artists", 2 * tracks, 10000, artists(0, "")},
+		{"mostly hidden: artists, last page", 2 * tracks, 1000, artists(50, "")},
+		{"mostly hidden: artists, searched for", 2 * tracks, 10000, artists(0, "Seed")},
+		{"mostly hidden: artists total", 2 * tracks, 1000, total(lib.CountArtists, "", 16)},
+		{"mostly hidden: artists total: a letter", 2 * tracks, 1000, total(lib.CountArtists, "e", 16)},
+	})
+}
