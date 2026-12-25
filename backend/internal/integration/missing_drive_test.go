@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/githubesson/lumen/internal/httpapi/handlers"
 	"github.com/githubesson/lumen/internal/ingest"
+	"github.com/githubesson/lumen/internal/playlists"
 )
 
 // mountTest is set for a test that runs again where it can mount drives.
@@ -131,6 +133,43 @@ func TestRescanKeepsTracksOfAMissingRootNextToOthers(t *testing.T) {
 			}
 			m.wantAll(there)
 		})
+	}
+}
+
+// A song that is hidden for now keeps its place in a playlist, also if someone
+// moves the others around.
+func TestAHiddenSongStaysInAPlaylistThatIsReordered(t *testing.T) {
+	m := newMovedLibrary(t)
+	var ids []uuid.UUID
+	var paths []string
+	for _, name := range []string{"A", "B", "C"} {
+		paths = append(paths, m.write(m.primary, "album/"+name+".flac", name))
+		ids = append(ids, m.ingest(paths[len(paths)-1]))
+	}
+	store := playlists.NewStore(m.pool)
+	list, err := store.CreateWithTracks(m.ctx, m.user, "List", ids)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.remove(paths[1])
+	m.rescan()
+	for _, order := range [][]uuid.UUID{{ids[2], ids[0]}, {ids[0], ids[2]}, {ids[2], ids[0]}} {
+		if err := store.ReplaceOrder(m.ctx, list.ID, m.user, order); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m.write(m.primary, "album/B.flac", "B")
+	m.rescan()
+	tracks, err := store.TrackPage(m.ctx, list.ID, m.user, 10, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []uuid.UUID
+	for _, track := range tracks {
+		got = append(got, track.TrackID)
+	}
+	if want := []uuid.UUID{ids[2], ids[1], ids[0]}; !slices.Equal(got, want) {
+		t.Errorf("the playlist has %v, want %v", got, want)
 	}
 }
 
