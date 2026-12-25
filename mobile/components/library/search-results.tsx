@@ -9,9 +9,7 @@ import {
   mergeSearchWarnings,
   nextPageParam,
   searchEntityTarget,
-  SEARCH_DEBOUNCE_MS,
   SEARCH_TYPE_OPTIONS,
-  TIDAL_SEARCH_DEBOUNCE_MS,
   useAuth,
   type SearchAlbum,
   type SearchArtist,
@@ -42,7 +40,10 @@ export function SearchResults({ search }: { search: string }) {
   const query = useInfiniteQuery({
     queryKey: qk.search(me?.id, search, type),
     enabled: !!search && !!me,
-    staleTime: QUERY_STALE_TIME.libraryList,
+    // A page TIDAL's results are missing from is shown, but asked for again
+    // the next time the search is opened or the connection returns.
+    staleTime: (query: { state: { data?: { pages: SearchPage[] } } }) =>
+      query.state.data?.pages[0]?.partial ? 0 : QUERY_STALE_TIME.libraryList,
     // Preserve the full result set while viewing or briefly navigating back.
     gcTime: 2 * 60_000,
     refetchOnWindowFocus: false,
@@ -50,25 +51,24 @@ export function SearchResults({ search }: { search: string }) {
       offset: number;
       searchOffsets?: SearchOffsets;
     },
-    queryFn: ({ pageParam, signal, client, queryKey }) =>
-      api.searchPage({
+    queryFn: ({ pageParam, signal, client, queryKey }) => {
+      const shown = client.getQueryData<InfiniteData<SearchPage>>(queryKey);
+      return api.searchPage({
         q: search,
         type,
         limit: 25,
         ...pageParam,
         signal,
-        tidalDelayMs: TIDAL_SEARCH_DEBOUNCE_MS - SEARCH_DEBOUNCE_MS,
-        // Shown while the query keeps fetching. Stale from the start: a search
-        // left before it's done keeps this page, and must finish next time.
-        onLocal: client.getQueryData(queryKey)
+        // The library's results are shown while the query keeps fetching,
+        // unless they already are. A whole list is refreshed in one request,
+        // so that losing the connection leaves it as it was.
+        onLocal: shown && !shown.pages[0]?.partial
           ? undefined
-          : (page) =>
-              client.setQueryData<InfiniteData<SearchPage, typeof pageParam>>(
-                queryKey,
-                { pages: [page], pageParams: [pageParam] },
-                { updatedAt: 0 },
-              ),
-      }),
+          : (page) => {
+              if (!shown) client.setQueryData(queryKey, { pages: [page], pageParams: [pageParam] });
+            },
+      });
+    },
     getNextPageParam: (last, pages) =>
       nextPageParam(last, pages.reduce((sum, page) => sum + page.items.length, 0)),
   });
@@ -171,7 +171,7 @@ export function SearchResults({ search }: { search: string }) {
               {warning}
             </Text>
           ))}
-          {query.isError && results.length > 0 && (
+          {query.isFetchNextPageError && (
             <Text
               selectable
               style={{ color: theme.color.fgMuted }}

@@ -34,7 +34,7 @@ import {
   errorMessage,
   trackCoverUrl,
   SEARCH_TYPE_OPTIONS,
-  TIDAL_SEARCH_DEBOUNCE_MS,
+  searchTyped,
   type SearchResponse,
   type SearchType,
   type SearchAlbum,
@@ -60,8 +60,6 @@ const SEARCH_PLACEHOLDER_NOUN: Record<SearchType, string> = {
   album: "albums",
   artist: "artists",
 };
-
-const DEBOUNCE_MS = 160;
 
 interface Props {
   open: boolean;
@@ -163,7 +161,6 @@ export default function CommandPalette({
             type: searchType,
             limit: searchType === "all" ? 8 : 20,
             signal: controller.signal,
-            tidalDelayMs: TIDAL_SEARCH_DEBOUNCE_MS - DEBOUNCE_MS,
           },
           (local) => show(local, true),
         );
@@ -179,7 +176,7 @@ export default function CommandPalette({
           setLoading(false);
         }
       }
-    }, DEBOUNCE_MS);
+    }, 160);
     return () => {
       controller.abort();
       window.clearTimeout(t);
@@ -345,7 +342,10 @@ export default function CommandPalette({
           autoFocus
           ref={inputRef}
           value={query}
-          onValueChange={setQuery}
+          onValueChange={(value) => {
+            searchTyped();
+            setQuery(value);
+          }}
           onKeyDown={(e) => {
             // While a library search is in flight, swallow Enter so the user
             // doesn't accidentally activate a stale highlight from the previous

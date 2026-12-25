@@ -2,8 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
   mergeSearchWarnings,
-  SEARCH_DEBOUNCE_MS,
-  TIDAL_SEARCH_DEBOUNCE_MS,
   type Page,
   type SearchResult,
   type SearchType,
@@ -39,12 +37,7 @@ export default function SearchResults({
   const fetcher = useCallback(
     async ({ onPartial, ...params }: PageRequest<SearchResult>): Promise<Page<SearchResult>> => {
       if (!params.q) return { items: [], total: 0, nextOffsets: {} };
-      const result = await api.searchPage({
-        ...params,
-        type,
-        onLocal: onPartial,
-        tidalDelayMs: TIDAL_SEARCH_DEBOUNCE_MS - SEARCH_DEBOUNCE_MS,
-      });
+      const result = await api.searchPage({ ...params, type, onLocal: onPartial });
       const search = `${type}\u0000${params.q}`;
       if (!params.signal.aborted)
         setWarnings((previous) => ({

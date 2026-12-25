@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { api, searchEntityID, setOfflineCheck, type SearchPage, type SearchResponse } from "../src/api";
+import { api, SEARCH_DEBOUNCE_MS, searchEntityID, searchTyped, setOfflineCheck, TIDAL_SEARCH_DEBOUNCE_MS, type SearchPage, type SearchResponse } from "../src/api";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -144,10 +144,12 @@ it("keeps legacy song-only consumers on track search and forwards cancellation",
 /** A server whose library and TIDAL answers each wait to be sent. */
 function fakeServer(local: Partial<SearchResponse> = {}, tidal: Partial<SearchResponse> = {}) {
   const urls: URL[] = [];
+  const signals: (AbortSignal | null | undefined)[] = [];
   const waiting = new Map<string, { resolve: (response: Response) => void; reject: (error: Error) => void }>();
   const fetch = vi.fn((input: string, init: RequestInit) => {
     const url = new URL(input, "https://example.test");
     urls.push(url);
+    signals.push(init.signal);
     return new Promise<Response>((resolve, reject) => {
       waiting.set(url.searchParams.get("sources") ?? "both", { resolve, reject });
       init.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")));
@@ -157,6 +159,7 @@ function fakeServer(local: Partial<SearchResponse> = {}, tidal: Partial<SearchRe
   return {
     urls,
     sources: () => urls.map((url) => url.searchParams.get("sources")),
+    aborted: (request: number) => signals[request]?.aborted,
     answer: async (source: "local" | "tidal", body = source === "local" ? local : tidal) => {
       await vi.waitFor(() => expect(waiting.has(source)).toBe(true));
       waiting.get(source)!.resolve(Response.json(body));
@@ -213,8 +216,9 @@ it("asks a server without TIDAL once, and answers as soon as it does", async () 
   const server = fakeServer({ tracks: [], albums: [], artists: [], tidal: false });
   for (let i = 1; i <= 2; i++) {
     const onLocal = vi.fn();
-    // Would never settle if it waited the delay out: nothing runs the timers.
-    const search = api.searchLocalFirst({ q: "hello", tidalDelayMs: 60_000 }, onLocal);
+    // Would never settle if it waited the typing pause out: nothing runs the timers.
+    searchTyped();
+    const search = api.searchLocalFirst({ q: "hello" }, onLocal);
     await server.answer("local");
     expect((await search).tracks).toEqual([]);
     await vi.advanceTimersByTimeAsync(60_000);
@@ -253,7 +257,8 @@ it("keeps library results when TIDAL fails, and fails when the library does", as
   search = api.searchPage({ q: "hello", onLocal: vi.fn() });
   await dropped.fail("tidal");
   await dropped.answer("local");
-  expect(await search).toMatchObject({ items: { length: 4 }, warnings: ["TIDAL search is unavailable. Try again later."] });
+  // Still marked as lacking TIDAL's, so whoever keeps it knows to ask again.
+  expect(await search).toMatchObject({ items: { length: 4 }, warnings: ["TIDAL search is unavailable. Try again later."], partial: true });
 
   const broken = fakeServer(LOCAL, TIDAL);
   search = api.searchPage({ q: "hello", onLocal: vi.fn() });
@@ -262,14 +267,81 @@ it("keeps library results when TIDAL fails, and fails when the library does", as
   await expect(search).rejects.toMatchObject({ status: 500 });
 });
 
+it("stops asking TIDAL once the library has failed", async () => {
+  vi.useFakeTimers();
+  const server = fakeServer(LOCAL, TIDAL);
+  const before = api.searchLocalFirst({ q: "gold" }, vi.fn());
+  await server.answer("local");
+  await server.answer("tidal");
+  await before;
+  // Not asked yet: it never is.
+  searchTyped();
+  let search = api.searchLocalFirst({ q: "river" }, vi.fn());
+  await server.fail("local", new Response("server error", { status: 500 }));
+  await expect(search).rejects.toMatchObject({ status: 500 });
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(server.sources()).toEqual(["local", "tidal", "local"]);
+  // Already asked: the request is dropped.
+  search = api.searchLocalFirst({ q: "river" }, vi.fn());
+  await vi.waitFor(() => expect(server.sources()).toEqual(["local", "tidal", "local", "local", "tidal"]));
+  await server.fail("local", new Response("server error", { status: 500 }));
+  await expect(search).rejects.toMatchObject({ status: 500 });
+  expect(server.aborted(4)).toBe(true);
+});
+
+it("asks for just the sources a search names", async () => {
+  const server = fakeServer(LOCAL, TIDAL);
+  const onLocal = vi.fn();
+  const search = api.searchPage({ q: "hello", sources: ["local"], onLocal });
+  await server.answer("local");
+  expect(ids(await search)).toEqual(["artist ar1", "album al1", "track t1", "track t2"]);
+  expect(server.sources()).toEqual(["local"]);
+  expect(onLocal).not.toHaveBeenCalled();
+});
+
+it("asks TIDAL once typing has paused, however the search box is debounced", async () => {
+  vi.useFakeTimers();
+  const server = fakeServer(LOCAL, TIDAL);
+  const found = api.searchLocalFirst({ q: "river" }, vi.fn());
+  await server.answer("local");
+  await server.answer("tidal");
+  await found;
+  server.urls.length = 0;
+  // Slow enough for a search per letter, not for TIDAL to be asked for each.
+  let controller = new AbortController();
+  const searches: Promise<SearchResponse | void>[] = [];
+  const search = (q: string) => {
+    controller.abort();
+    controller = new AbortController();
+    const result = api.searchLocalFirst({ q, signal: controller.signal }, vi.fn());
+    searches.push(result.catch(() => {}));
+  };
+  for (const q of ["go", "gol", "gold"]) {
+    searchTyped();
+    await vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS);
+    search(q);
+    await vi.advanceTimersByTimeAsync(TIDAL_SEARCH_DEBOUNCE_MS - SEARCH_DEBOUNCE_MS - 1);
+  }
+  // A letter typed and taken back starts no new search; this one still finishes.
+  searchTyped();
+  await vi.advanceTimersByTimeAsync(TIDAL_SEARCH_DEBOUNCE_MS - 1);
+  expect(server.sources()).toEqual(["local", "local", "local"]);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(server.urls.filter((url) => url.searchParams.get("sources") === "tidal").map((url) => url.searchParams.get("q"))).toEqual(["gold"]);
+  await server.answer("local");
+  await server.answer("tidal");
+  expect((await searches[2])!.tracks).toHaveLength(3);
+});
+
 it("never asks TIDAL for a search dropped while typing goes on, or while offline", async () => {
   vi.useFakeTimers();
   const server = fakeServer(LOCAL, TIDAL);
   for (const q of ["go", "gol", "gold"]) {
     const controller = new AbortController();
-    const search = api.searchLocalFirst({ q, signal: controller.signal, tidalDelayMs: 2000 }, vi.fn());
+    searchTyped();
+    const search = api.searchLocalFirst({ q, signal: controller.signal }, vi.fn());
     await server.answer("local");
-    await vi.advanceTimersByTimeAsync(1000);
+    await vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS);
     controller.abort();
     await expect(search).rejects.toMatchObject({ name: "AbortError" });
   }

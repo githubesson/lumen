@@ -1,8 +1,9 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { createRef } from "react";
+import { createRef, useState } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { MemoryRouter } from "react-router-dom";
-import { SEARCH_DEBOUNCE_MS, TIDAL_SEARCH_DEBOUNCE_MS } from "../src/api";
+import { TIDAL_SEARCH_DEBOUNCE_MS } from "../src/api";
+import BrowseToolbar from "../src/components/library/BrowseToolbar";
 import CommandPalette from "../src/components/CommandPalette";
 import HoldRow from "../src/components/HoldRow";
 import SearchResults from "../src/pages/library/SearchResults";
@@ -96,14 +97,44 @@ it("palette: steady typing asks TIDAL once, for what was typed last", async () =
   expect(asked("local").at(-1)).toBe(word);
 });
 
+function LibraryPage() {
+  const [query, setQuery] = useState("");
+  return (
+    <>
+      <BrowseToolbar {...({ view: "tracks", searchType: "all", query, onQueryChange: setQuery } as React.ComponentProps<typeof BrowseToolbar>)} />
+      {query && libraryPage(query)}
+    </>
+  );
+}
+
+// 300 ms a letter is slow enough for a library search per letter.
+it("library page: asks TIDAL once typing has paused", async () => {
+  render(<LibraryPage />);
+  const box = () => screen.getByRole("searchbox");
+  for (const value of ["go", "gol", "gold"]) {
+    fireEvent.change(box(), { target: { value } });
+    await pause(300);
+  }
+  // A letter typed and taken back leaves the search as it was, and unfinished.
+  fireEvent.change(box(), { target: { value: "golds" } });
+  await pause(100);
+  fireEvent.change(box(), { target: { value: "gold" } });
+  expect(asked("local")).toEqual(["go", "gol", "gold"]);
+  await pause(TIDAL_SEARCH_DEBOUNCE_MS - 1);
+  expect(asked("tidal")).toEqual([]);
+  await pause(1);
+  expect(asked("tidal")).toEqual(["gold"]);
+  expect(asked("local")).toHaveLength(3);
+});
+
 const libraryPage = (query: string) => <SearchResults query={query} type="all" onOpenAlbum={vi.fn()} onOpenArtist={vi.fn()} />;
 
 it("library page: shows library results at once and TIDAL's in their place later", async () => {
   render(libraryPage("own"));
   await pause(0);
   expect(text("li, .card-title")).toEqual(["Own album", "Own song"]);
-  expect(asked("tidal")).toEqual([]);
-  await pause(TIDAL_SEARCH_DEBOUNCE_MS - SEARCH_DEBOUNCE_MS);
+  // Nothing was typed, a link opened the search: TIDAL is asked at once.
+  expect(asked("tidal")).toEqual(["own"]);
   await act(async () => { server.tidal({ tracks: [track("tidal:1", "Remote song")], albums: [album("tidal:2", "Remote album")] }); });
   await pause(0);
   expect(text("li, .card-title")).toEqual(["Own album", "Remote album", "Own song", "Remote song"]);
@@ -122,7 +153,11 @@ it("library page: says nothing matches only once TIDAL has answered", async () =
 
 it("a server without TIDAL gets one request per search", async () => {
   server.library = answer({ tidal: false });
-  render(libraryPage("nothing"));
+  // The first answer tells: the server asked before this one had TIDAL.
+  const page = render(libraryPage("some"));
+  await pause(0);
+  server.requests = [];
+  page.rerender(libraryPage("nothing"));
   await pause(0);
   expect(screen.getByText("No matching results.")).toBeTruthy();
   await pause(5000);
