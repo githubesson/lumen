@@ -45,6 +45,37 @@ func TestHubCancelIsIdempotent(t *testing.T) {
 	assertClosed(t, sub.Done)
 }
 
+func TestHubNumbersFurtherPagesOfOneDevice(t *testing.T) {
+	h := NewHub()
+	user := uuid.New()
+	first, closeFirst := h.RegisterPage(user, "web", "one")
+	h.Announce(first, "Web", nil, true)
+	for _, want := range []string{"web~2", "web~3"} {
+		refused, cancel := h.RegisterPage(user, "web", "page for "+want)
+		assertClosed(t, refused.Done)
+		if got := refused.FreeDeviceID(); got != want {
+			t.Fatalf("free ID = %q, want %q", got, want)
+		}
+		cancel()
+		_, disconnect := h.RegisterPage(user, want, "page for "+want)
+		defer disconnect()
+	}
+	if len(h.Devices(user)) != 1 || first.FreeDeviceID() != "" {
+		t.Fatal("first page was disturbed")
+	}
+	other, disconnectOther := h.RegisterPage(uuid.New(), "web", "two")
+	defer disconnectOther()
+	if other.FreeDeviceID() != "" {
+		t.Fatal("device IDs collided across users")
+	}
+	closeFirst()
+	next, disconnectNext := h.RegisterPage(user, "web", "two")
+	defer disconnectNext()
+	if next.FreeDeviceID() != "" {
+		t.Fatal("a closed page still held the device ID")
+	}
+}
+
 func TestHubListsOnlyAnnouncedDevices(t *testing.T) {
 	t.Parallel()
 

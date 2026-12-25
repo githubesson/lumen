@@ -77,6 +77,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     controls,
     controlEnabled: true,
     enabled: status === "authed" && !me?.must_reset_password,
+    sharedStorage: !isElectron(),
   });
   const {
     displayedState,

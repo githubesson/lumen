@@ -29,6 +29,11 @@ const PLAYING_HEARTBEAT_MS = 10_000;
 const PAUSED_HEARTBEAT_MS = 30_000;
 const RECONNECT_BASE_MS = 500;
 const RECONNECT_MAX_MS = 15_000;
+// Another tab of this browser is the device; the close reason is a free device
+// ID. Must match playbackDeviceInUseStatus in backend/internal/httpapi/handlers/activity.go.
+const DEVICE_IN_USE_CLOSE_CODE = 4001;
+// Tells this page's reconnects from another tab's connection.
+const PAGE_ID = createDeviceId();
 const DEFAULT_PLAYBACK_CAPABILITIES: PlaybackCapability[] = [
   "playback",
   "seek",
@@ -169,6 +174,8 @@ interface PlaybackSyncDevicesMessage {
     connected_at: string;
     activity: PlaybackActivity | null;
     queue?: PlaybackQueueSnapshot | null;
+    /** Sent instead of `queue` when it is the one last sent on this connection. */
+    queue_unchanged?: boolean;
   }>;
 }
 
@@ -231,6 +238,11 @@ export interface PlaybackActivityPublisherOptions {
   capabilities?: PlaybackCapability[];
   controlEnabled?: boolean;
   enabled?: boolean;
+  /**
+   * Other pages may run with the same storage (browser tabs). The first keeps
+   * the stored device ID and each further one gets its own from the server.
+   */
+  sharedStorage?: boolean;
   /** Also guard timers, queued commands and teardown before React sees the change. */
   isOffline?: () => boolean;
 }
@@ -342,6 +354,7 @@ export function usePlaybackActivityPublisher({
   capabilities = DEFAULT_PLAYBACK_CAPABILITIES,
   controlEnabled = !!controls,
   enabled = true,
+  sharedStorage = false,
   isOffline,
 }: PlaybackActivityPublisherOptions): string | null {
   const [deviceId, setDeviceId] = useState<string | null>(null);
@@ -466,7 +479,7 @@ export function usePlaybackActivityPublisher({
 
   useEffect(() => {
     if (!enabled || !deviceId || isOffline?.()) return;
-    const endpoint = playbackSocketURL(deviceId);
+    const endpoint = playbackSocketURL(deviceId, sharedStorage);
     if (!endpoint) return;
 
     latestRemoteActivity = null;
@@ -544,7 +557,7 @@ export function usePlaybackActivityPublisher({
           // list) identical so views only re-render for real changes.
           const devices = reuseUnchangedDevices(
             remoteSessionSnapshot.devices,
-            normalizeDevices(message.devices),
+            normalizeDevices(message.devices, remoteSessionSnapshot.devices),
           );
           if (devices !== remoteSessionSnapshot.devices || !remoteSessionSnapshot.devicesReady) {
             updateRemoteSession({ devices, devicesReady: true });
@@ -559,7 +572,7 @@ export function usePlaybackActivityPublisher({
         // onclose owns reconnect scheduling; browsers intentionally expose
         // very little detail for WebSocket handshake failures.
       };
-      socket.onclose = () => {
+      socket.onclose = (event) => {
         if (socketRef.current === socket) socketRef.current = null;
         if (commandTransport?.socket === socket) {
           commandTransport = null;
@@ -567,6 +580,13 @@ export function usePlaybackActivityPublisher({
           failPendingCommands("playback socket disconnected");
         }
         if (disposed || isOffline?.()) return;
+        if (event.code === DEVICE_IN_USE_CLOSE_CODE && event.reason) {
+          // The old ID's activity belongs to the other tab: leave it alone.
+          published.current = false;
+          setDeviceId(event.reason);
+          updateRemoteSession({ deviceId: event.reason });
+          return;
+        }
         const exponential = Math.min(
           RECONNECT_MAX_MS,
           RECONNECT_BASE_MS * 2 ** attempt++,
@@ -610,7 +630,7 @@ export function usePlaybackActivityPublisher({
     // capabilitiesKey, not `capabilities`: a caller passing an inline array
     // literal creates a new identity every render, which would tear down and
     // re-open the WebSocket each time.
-  }, [capabilitiesKey, controlEnabled, deviceId, deviceName, enabled, isOffline]);
+  }, [capabilitiesKey, controlEnabled, deviceId, deviceName, enabled, isOffline, sharedStorage]);
 
   useEffect(() => {
     publish();
@@ -759,6 +779,7 @@ function parseServerMessage(data: unknown): PlaybackSyncIncomingMessage | null {
 
 function normalizeDevices(
   devices: PlaybackSyncDevicesMessage["devices"],
+  previous: PlaybackDevice[],
 ): PlaybackDevice[] {
   return devices
     .filter(
@@ -775,7 +796,9 @@ function normalizeDevices(
       capabilities: device.capabilities.filter(isPlaybackCapability),
       connectedAt:
         typeof device.connected_at === "string" ? device.connected_at : "",
-      queue: Array.isArray(device.queue?.tracks) ? device.queue : null,
+      queue: device.queue_unchanged
+        ? previous.find((old) => old.deviceId === device.device_id)?.queue ?? null
+        : Array.isArray(device.queue?.tracks) ? device.queue : null,
       activity:
         device.activity && typeof device.activity === "object"
           ? device.activity
@@ -1113,7 +1136,7 @@ function isRemoteCommandAction(
   );
 }
 
-function playbackSocketURL(deviceId: string): string | null {
+function playbackSocketURL(deviceId: string, sharedStorage: boolean): string | null {
   const configuredBase = getBaseUrl();
   const runtimeLocation = globalThis.location;
   const base = configuredBase || runtimeLocation?.origin;
@@ -1124,6 +1147,8 @@ function playbackSocketURL(deviceId: string): string | null {
     else if (endpoint.protocol === "http:") endpoint.protocol = "ws:";
     else return null;
     endpoint.searchParams.set("device_id", deviceId);
+    endpoint.searchParams.set("queue_delta", "1");
+    if (sharedStorage) endpoint.searchParams.set("page_id", PAGE_ID);
     return endpoint.toString();
   } catch {
     return null;

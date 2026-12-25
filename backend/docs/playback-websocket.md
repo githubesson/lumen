@@ -15,6 +15,36 @@ message types they do not recognize are safe to ignore.
 Every client message carries a monotonically increasing `revision` for that
 connection. Replayed or out-of-order revisions are ignored.
 
+Two optional query parameters opt a client into newer behavior. Servers that
+do not know them ignore them.
+
+- `queue_delta=1`: [send each queue once](#queues) instead of in every
+  snapshot.
+- `page_id=<id>`: this client is a [browser tab](#browser-tabs), and other tabs
+  may use the same device ID.
+
+### Browser tabs
+
+The tabs of one browser share a stored device ID, but each has its own player,
+so each is a device of its own. A tab sends a `page_id` that is unique to the
+loaded page and stays the same across its reconnects:
+
+- The first tab keeps the stored ID.
+- A tab that connects while another holds the ID is closed with code `4001`.
+  The close reason is an unused ID, such as `<device-id>~2`. The tab reconnects
+  with it right away and keeps it until the page is reloaded, without storing
+  it. Tabs opened together may be offered the same ID; the later one is offered
+  the next.
+- The same page reconnecting replaces its previous connection, which may not
+  have timed out yet.
+- When a tab closes, its ID is free again at once. After an unclean disconnect
+  it is freed by the ping timeout, within about 35 seconds. The other tabs keep
+  the IDs they have.
+
+Without `page_id` (the apps, and web pages loaded before it existed) the newest
+connection always takes over the device ID. If it takes over from a tab that
+did send one, that tab gets the `4001` close and moves to a free ID.
+
 ## Activity messages
 
 Existing clients publish playback state with `activity.update` and remove it
@@ -85,6 +115,19 @@ Activity-only clients continue to work but are not remotely controllable.
   ]
 }
 ```
+
+### Queues
+
+A device may add a `queue` to `activity.update`: up to 50 tracks around the
+current one, resent only when it changes. An omitted queue means it is
+unchanged. `devices.snapshot` then carries it in that device's entry:
+
+- A client's own entry never has a `queue`.
+- With `queue_delta=1`, a queue is sent once per connection and again whenever
+  it changes. In between, the entry has `"queue_unchanged": true` and the client
+  keeps the queue it has. An entry with neither field has no queue.
+- Without `queue_delta=1`, every snapshot has every other device's full queue,
+  because older clients read a missing queue as an empty one.
 
 The snapshot is refreshed when devices connect, announce, disconnect, or
 publish activity. Online presence is intentionally ephemeral and in-memory;

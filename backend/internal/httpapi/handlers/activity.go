@@ -36,6 +36,9 @@ const (
 	playbackDeviceNameMaxLength   = 100
 	playbackCommandErrorMaxLength = 500
 	playbackCommandMaxPerSecond   = 30
+	// Tells a browser tab that another one is the device. The close reason is a
+	// free device ID to reconnect with. Matches core/src/player/activity-sync.ts.
+	playbackDeviceInUseStatus websocket.StatusCode = 4001
 )
 
 const (
@@ -141,6 +144,7 @@ type playbackSocketServerMessage struct {
 
 type playbackDeviceResp struct {
 	Queue          json.RawMessage       `json:"queue,omitempty"`
+	QueueUnchanged bool                  `json:"queue_unchanged,omitempty"`
 	DeviceID       string                `json:"device_id"`
 	DeviceName     string                `json:"device_name"`
 	Online         bool                  `json:"online"`
@@ -259,6 +263,13 @@ func (h *Activity) Socket(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "valid device_id required", http.StatusBadRequest)
 		return
 	}
+	pageID := strings.TrimSpace(r.URL.Query().Get("page_id"))
+	if pageID != "" && (len(pageID) > 100 || len(deviceID) > 100) {
+		// A free device ID also has to fit in a close reason.
+		http.Error(w, "device_id or page_id too long", http.StatusBadRequest)
+		return
+	}
+	queueDelta := r.URL.Query().Get("queue_delta") == "1"
 
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		CompressionMode: websocket.CompressionDisabled,
@@ -268,8 +279,12 @@ func (h *Activity) Socket(w http.ResponseWriter, r *http.Request) {
 	}
 	defer conn.CloseNow()
 	conn.SetReadLimit(playbackSocketReadLimit)
-	subscription, unsubscribe := h.Hub.Register(u.ID, deviceID)
+	subscription, unsubscribe := h.Hub.RegisterPage(u.ID, deviceID, pageID)
 	defer unsubscribe()
+	if id := subscription.FreeDeviceID(); id != "" {
+		_ = conn.Close(playbackDeviceInUseStatus, id)
+		return
+	}
 
 	background := h.Background
 	if background == nil {
@@ -298,13 +313,18 @@ func (h *Activity) Socket(w http.ResponseWriter, r *http.Request) {
 				writerDone <- errors.New("write pump panicked")
 			}
 		}()
-		writerDone <- h.writePlaybackSocket(ctx, conn, subscription, sessionToken)
+		writerDone <- h.writePlaybackSocket(ctx, conn, subscription, sessionToken, queueDelta)
 	}()
 
 	var firstErr error
 	select {
 	case firstErr = <-readDone:
 	case firstErr = <-writerDone:
+	}
+	if id := subscription.FreeDeviceID(); id != "" {
+		// Before cancel, which would drop the connection without a close frame.
+		_ = conn.Close(playbackDeviceInUseStatus, id)
+		return
 	}
 	cancel()
 	if normalSocketClose(firstErr) {
@@ -442,7 +462,14 @@ func (h *Activity) writePlaybackSocket(
 	conn *websocket.Conn,
 	subscription *activity.Subscription,
 	sessionToken string,
+	queueDelta bool,
 ) error {
+	// The queue version this connection last received per device; nil for
+	// clients that read a missing queue as an empty one.
+	var sentQueues map[string]uint64
+	if queueDelta {
+		sentQueues = make(map[string]uint64)
+	}
 	if err := h.writePlaybackSnapshot(
 		ctx,
 		conn,
@@ -474,7 +501,7 @@ func (h *Activity) writePlaybackSocket(
 			}
 		case <-subscription.DeviceChanges:
 			if h.Hub.IsAnnounced(subscription) {
-				if err := h.writeDeviceSnapshot(ctx, conn, subscription.UserID); err != nil {
+				if err := h.writeDeviceSnapshot(ctx, conn, subscription, sentQueues); err != nil {
 					return err
 				}
 			}
@@ -504,7 +531,7 @@ func (h *Activity) writePlaybackSocket(
 				return err
 			}
 			if h.Hub.IsAnnounced(subscription) {
-				if err := h.writeDeviceSnapshot(ctx, conn, subscription.UserID); err != nil {
+				if err := h.writeDeviceSnapshot(ctx, conn, subscription, sentQueues); err != nil {
 					return err
 				}
 			}
@@ -550,9 +577,10 @@ func (h *Activity) writePlaybackSnapshot(
 func (h *Activity) writeDeviceSnapshot(
 	ctx context.Context,
 	conn *websocket.Conn,
-	userID uuid.UUID,
+	subscription *activity.Subscription,
+	sentQueues map[string]uint64,
 ) error {
-	recent, err := h.recentPlayback(ctx, userID)
+	recent, err := h.recentPlayback(ctx, subscription.UserID)
 	if err != nil {
 		return err
 	}
@@ -564,9 +592,20 @@ func (h *Activity) writeDeviceSnapshot(
 		}
 	}
 
-	devices := h.Hub.Devices(userID)
+	devices := h.Hub.Devices(subscription.UserID)
 	response := make([]playbackDeviceResp, 0, len(devices))
 	for _, device := range devices {
+		queueUnchanged := false
+		if device.DeviceID == subscription.DeviceID {
+			// No client reads its own queue back.
+			device.Queue = nil
+		} else if sentQueues != nil && len(device.Queue) > 0 {
+			queueUnchanged = sentQueues[device.DeviceID] == device.QueueVersion
+			if queueUnchanged {
+				device.Queue = nil
+			}
+			sentQueues[device.DeviceID] = device.QueueVersion
+		}
 		response = append(response, playbackDeviceResp{
 			DeviceID:       device.DeviceID,
 			DeviceName:     device.DeviceName,
@@ -576,6 +615,7 @@ func (h *Activity) writeDeviceSnapshot(
 			ConnectedAt:    device.ConnectedAt.Format(time.RFC3339Nano),
 			Activity:       activityByDevice[device.DeviceID],
 			Queue:          device.Queue,
+			QueueUnchanged: queueUnchanged,
 		})
 	}
 
