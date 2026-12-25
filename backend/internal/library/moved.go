@@ -30,7 +30,7 @@ func MoveTrack(ctx context.Context, q pgx.Tx, trackID uuid.UUID, t TrackInsert) 
 			sample_rate = COALESCE(NULLIF($7,0), sample_rate),
 			channels = COALESCE(NULLIF($8,0)::smallint, channels), bit_depth = COALESCE(NULLIF($9,0), bit_depth),
 			ingested_file_path = NULL, ingested_file_size = NULL, ingested_mtime_ns = NULL,
-			deleted_at = NULL, updated_at = NOW()
+			deleted_at = NULL, external_meta = external_meta - '`+replacedByKey+`', updated_at = NOW()
 		WHERE id = $1`,
 		trackID, t.FilePath, t.FileSize, dbtext.Clean(t.Format), t.DurationMS, t.Bitrate,
 		t.SampleRate, t.Channels, t.BitDepth); err != nil {
@@ -166,13 +166,19 @@ type TrackFile struct {
 	Fingerprint *IngestFingerprint
 }
 
-// TrackFilesAt lists the own files of the live local tracks at path or in the
-// folder path is.
-func (s *Store) TrackFilesAt(ctx context.Context, path, folder string) ([]TrackFile, error) {
-	rows, err := s.db.Query(ctx, `
-		SELECT file_path, ingested_file_size, ingested_mtime_ns FROM tracks
-		WHERE deleted_at IS NULL AND source = 'local' AND (file_path = $1 OR file_path ^@ $2)
-		ORDER BY file_path`, dbtext.Clean(path), dbtext.Clean(folder))
+// TrackFilesAt lists the own files of the live local tracks at paths or in
+// folders, which end with the path separator, by path.
+func (s *Store) TrackFilesAt(ctx context.Context, paths, folders []string) ([]TrackFile, error) {
+	const files = `
+		SELECT file_path, ingested_file_size, ingested_mtime_ns FROM tracks t
+		WHERE deleted_at IS NULL AND source = 'local'
+		  AND (file_path = ANY($1) `
+	sql, args := files+`) ORDER BY file_path`, []any{cleanPaths(paths)}
+	if len(folders) > 0 {
+		sql = files + `OR EXISTS (SELECT 1 FROM unnest($2::text[]) f WHERE starts_with(t.file_path, f))) ORDER BY file_path`
+		args = append(args, cleanPaths(folders))
+	}
+	rows, err := s.db.Query(ctx, sql, args...)
 	if err != nil {
 		return nil, err
 	}

@@ -119,6 +119,17 @@ in `tracks.metadata_edited_at`, which edits have only been since migration
 file lacks stay. Otherwise the track shows what it did until the file's tag
 changes once more.
 
+A file that is written over with another recording of the same song, such as a
+better rip, gets a new track in place of the old one, with its playlists,
+favorites, plays, history and links. Same song means the same title and
+performers, not counting remarks like "2011 Remaster"; a live version, a remix
+or a file without a title tag is another one, and then the old track leaves
+the library. This is settled at the end of a rescan, or about four seconds
+after the watcher read the new file, because the old recording may have moved:
+then its track follows it. The old track stays as a hidden row with
+`external_meta.replaced_by`, so that links to it lead to the new one. Nothing
+made from the old audio, such as shared clips, is used for it.
+
 A moved or renamed file is recognized by its audio and keeps its track, with
 playlists, favorites, plays and history: while the server runs, or at the next
 rescan if it was off. If its tags were rewritten as well, the new ones show,

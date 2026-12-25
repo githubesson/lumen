@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/fsnotify/fsnotify"
+	"github.com/google/uuid"
 
 	"github.com/githubesson/lumen/internal/safego"
 )
@@ -325,7 +326,9 @@ func (w *Watcher) schedule(ctx context.Context, path string) {
 		if !isSupportedRegularFile(path) {
 			return
 		}
-		_ = w.svc.IngestFile(ctx, path)
+		if out := w.svc.IngestFile(ctx, path); out.TrackID != uuid.Nil {
+			w.removals.add(path, true)
+		}
 	})
 	w.pending[path] = timer
 	if w.ingests == nil {

@@ -70,6 +70,11 @@ func (h *Tracks) Stream(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
+	if t.ID != id {
+		// Another recording took its place. What the browser has kept of the
+		// old one is out of date even if the new file has an older date.
+		r.Header.Del("If-Modified-Since")
+	}
 	if strings.EqualFold(t.Source, trackref.SourceTIDAL) && t.ExternalID != "" {
 		h.log().Debug("stream: bare uuid resolved to tidal row; rerouting",
 			"track", id, "user", u.ID, "tidal_track", t.ExternalID, "download", download)

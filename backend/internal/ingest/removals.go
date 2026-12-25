@@ -18,8 +18,9 @@ const removalHold = 4 * time.Second
 // their tracks are deleted. A moved or renamed file is reported gone first and
 // new right after, and by the time the new one is ingested its track would
 // have lost what the deletion hands on: a linked file or the TIDAL original
-// takes over its playlist entries, plays and favorites. The zero value is
-// ready to use.
+// takes over its playlist entries, plays and favorites. Files it read are held
+// as well: what was there before may turn up elsewhere. The zero value is ready
+// to use.
 type removals struct {
 	hold time.Duration // removalHold if 0
 
@@ -32,6 +33,7 @@ type removals struct {
 
 type removal struct {
 	path string
+	read bool // it didn't go, but was read: other audio may be there now
 	at   time.Time
 }
 
@@ -46,10 +48,10 @@ func (r *removals) due() <-chan time.Time {
 	return r.timer.C
 }
 
-func (r *removals) add(path string) {
+func (r *removals) add(path string, read bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.held = append(r.held, removal{path: path, at: time.Now()})
+	r.held = append(r.held, removal{path: path, read: read, at: time.Now()})
 	if len(r.held) == 1 && r.timer != nil {
 		r.timer.Reset(r.hold)
 	}
@@ -57,12 +59,12 @@ func (r *removals) add(path string) {
 
 // take returns what is due by now and sets the timer for the rest, leaving
 // them a moment to be taken together.
-func (r *removals) take() []string {
+func (r *removals) take() []removal {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	var due []string
+	var due []removal
 	for len(r.held) > 0 && time.Since(r.held[0].at) >= r.hold {
-		due = append(due, r.held[0].path)
+		due = append(due, r.held[0])
 		r.held = r.held[1:]
 	}
 	if len(r.held) > 0 {
@@ -73,16 +75,16 @@ func (r *removals) take() []string {
 
 func (w *Watcher) holdRemoval(path string) {
 	w.svc.gone.add(path)
-	w.removals.add(path)
+	w.removals.add(path, false)
 }
 
-// dropRemovals deletes the tracks of the held removals that are due, once the
-// files that turned up meanwhile are ingested. Run calls it between events, so
-// that the new files of a move, which come right after the old ones went, are
-// all scheduled.
+// dropRemovals deletes the tracks of the held removals that are due, and those
+// of recordings that were written over, once the files that turned up meanwhile
+// are ingested. Run calls it between events, so that the new files of a move,
+// which come right after the old ones went, are all scheduled.
 func (w *Watcher) dropRemovals(ctx context.Context) {
-	paths := w.removals.take()
-	if len(paths) == 0 {
+	due := w.removals.take()
+	if len(due) == 0 {
 		return
 	}
 	w.mu.Lock()
@@ -93,10 +95,26 @@ func (w *Watcher) dropRemovals(ctx context.Context) {
 	w.mu.Unlock()
 	safego.Go("watched file removal", func() {
 		defer func() {
-			for _, p := range paths {
-				w.svc.gone.remove(p)
+			for _, r := range due {
+				if !r.read {
+					w.svc.gone.remove(r.path)
+				}
 			}
 		}()
+		var gone, read []string
+		for _, r := range due {
+			if r.read {
+				read = append(read, r.path)
+			} else {
+				gone = append(gone, r.path)
+			}
+		}
+		if len(read) > 0 {
+			read = w.svc.replacedFiles(ctx, read, nil)
+		}
+		if len(gone)+len(read) == 0 {
+			return // as for most new files; don't wait for the others
+		}
 		for _, done := range ingests {
 			select {
 			case <-done:
@@ -106,15 +124,18 @@ func (w *Watcher) dropRemovals(ctx context.Context) {
 		}
 		w.removals.dropping.Lock()
 		defer w.removals.dropping.Unlock()
-		settled := make([]string, 0, len(paths))
-		for _, p := range paths {
+		settled := make([]string, 0, len(gone))
+		for _, p := range gone {
 			if w.scheduled(p) {
 				w.holdRemoval(p) // it is back, and still being written
 			} else {
 				settled = append(settled, p)
 			}
 		}
-		w.svc.dropMissing(ctx, settled)
+		if len(settled) > 0 {
+			w.svc.dropMissing(ctx, settled)
+		}
+		w.svc.settleReplaced(ctx, read, false)
 	})
 }
 

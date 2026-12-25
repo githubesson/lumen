@@ -252,6 +252,7 @@ func (h *Share) Create(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "personal uploads can't be shared; only tracks in the shared library can", http.StatusForbidden)
 		return
 	}
+	id = t.ID // another one if its file was replaced
 	durationSec, hasDurationSec, err := requestedPreviewDuration(r.URL.Query().Get("d"), t.DurationMS)
 	if err != nil {
 		http.Error(w, "bad d", http.StatusBadRequest)
@@ -620,7 +621,7 @@ func (h *Share) parseSignedMediaRequest(w http.ResponseWriter, r *http.Request, 
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return req, false
 		}
-		return req, true
+		return h.currentMediaRequest(w, r, req)
 	}
 	if req.hasDurationSec {
 		err = auth.VerifyShareURLWithDuration(h.ShareSignKey, id.String(), req.startSec, req.durationSec, sig)
@@ -631,6 +632,20 @@ func (h *Share) parseSignedMediaRequest(w http.ResponseWriter, r *http.Request, 
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return req, false
 	}
+	return h.currentMediaRequest(w, r, req)
+}
+
+// currentMediaRequest points req at the track that took the place of the
+// shared one, if its file was replaced: clips are stored by track id, and one
+// of the old recording may still be there.
+func (h *Share) currentMediaRequest(w http.ResponseWriter, r *http.Request, req signedMediaRequest) (signedMediaRequest, bool) {
+	now, err := h.Library.CurrentTrack(r.Context(), req.id)
+	if err != nil {
+		slog.Error("share: track lookup failed", "track_id", req.id.String(), "err", err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return req, false
+	}
+	req.id = now
 	return req, true
 }
 

@@ -173,11 +173,23 @@ func (s *Store) LinkedTracks(ctx context.Context, trackID uuid.UUID) ([]LinkedTr
 // otherwise id itself.
 func (s *Store) ShownTrack(ctx context.Context, id uuid.UUID) (uuid.UUID, error) {
 	var shown uuid.UUID
+	var replaced bool
 	err := s.db.QueryRow(ctx, `
-		SELECT COALESCE((SELECT h.id FROM tracks h WHERE h.id = t.linked_to AND h.deleted_at IS NULL), t.id)
-		FROM tracks t WHERE t.id = $1`, id).Scan(&shown)
+		SELECT COALESCE((SELECT h.id FROM tracks h WHERE h.id = t.linked_to AND h.deleted_at IS NULL), t.id),
+		       t.deleted_at IS NOT NULL AND `+liveOrReplaced+`
+		FROM tracks t WHERE t.id = $1`, id).Scan(&shown, &replaced)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return id, nil
+	}
+	if replaced {
+		now, err := s.successor(ctx, id)
+		if errors.Is(err, ErrNotFound) {
+			return id, nil
+		}
+		if err != nil {
+			return uuid.Nil, err
+		}
+		return s.ShownTrack(ctx, now)
 	}
 	return shown, err
 }
