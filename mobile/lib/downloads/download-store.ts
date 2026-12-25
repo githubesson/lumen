@@ -586,7 +586,9 @@ export class DownloadStore {
       // The library expects a plain path (not a file:// URI); its documents
       // dir is the same container as expo-file-system's Paths.document.
       destination: `${directories.documents}/${this.directoryName}/${partName}`,
-      headers,
+      // Android's downloader resumes without naming the version it began with.
+      // This names none, so every server sends the whole file again.
+      headers: process.env.EXPO_OS === "android" ? { ...headers, "If-Range": '"none"' } : headers,
       metadata: meta,
     });
     this.observe(task, track, meta, url);

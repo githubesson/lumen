@@ -152,6 +152,19 @@ func TestTIDALDownloadPastTheSizeLimitIsRefused(t *testing.T) {
 	}
 }
 
+// Where the system doesn't tell when a file last changed, a raw download gets
+// no ETag, so a client can't resume it into another file.
+func TestFileStateWithoutChangeTimeHasNoETag(t *testing.T) {
+	state := fileState{size: 1, modified: 2, inode: 3, changed: 4}
+	if state.etag("song.mp3") == "" {
+		t.Error("no ETag for a known state")
+	}
+	state.changed = 0
+	if etag := state.etag("song.mp3"); etag != "" {
+		t.Errorf("ETag %s for an unknown state", etag)
+	}
+}
+
 // A raw TIDAL download asks TIDAL for nothing but the audio: the metadata and
 // cover it leaves out are a lookup each.
 func TestRawTIDALDownloadLooksUpNoTags(t *testing.T) {

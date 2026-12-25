@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/githubesson/lumen/internal/downloadfile"
 	"github.com/githubesson/lumen/internal/library"
@@ -40,6 +41,12 @@ func (h *Tracks) Stream(w http.ResponseWriter, r *http.Request) {
 	}
 	query := r.URL.Query()
 	download, raw := query.Has("download"), query.Get("download") == "raw"
+	if raw && r.Header.Get("If-Range") == "" {
+		// Android's downloader asks for the rest without saying of which file.
+		// It may have begun with another version, or with the tagged copy a
+		// server from before raw sends. It gets the whole file and starts over.
+		r.Header.Del("Range")
+	}
 	if ref.Source == trackref.SourceTIDAL {
 		if download {
 			h.streamTIDALDownload(w, r, ref.ID, raw)
@@ -110,13 +117,17 @@ func (h *Tracks) Stream(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", audioContentType(t.Format, t.FilePath))
 	w.Header().Set("Accept-Ranges", "bytes")
 	w.Header().Set("Cache-Control", "private, max-age=0")
+	modified := stat.ModTime()
 	var content io.ReadSeeker = f
 	if raw {
 		state := stateOf(stat)
-		w.Header().Set("ETag", state.etag(t.FilePath))
-		content = &unchangedFile{f, state}
+		if etag := state.etag(t.FilePath); etag != "" {
+			w.Header().Set("ETag", etag)
+		}
+		// Only the ETag may resume a download: the date has whole seconds.
+		modified, content = time.Time{}, &unchangedFile{f, state}
 	}
-	http.ServeContent(w, r, filepath.Base(t.FilePath), stat.ModTime(), content)
+	http.ServeContent(w, r, filepath.Base(t.FilePath), modified, content)
 }
 
 // openLocalAudio picks the same readable, in-root file for streaming and MCP.

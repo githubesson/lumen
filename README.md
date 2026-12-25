@@ -389,8 +389,9 @@ streams it as stored.
 - Songs the mobile app keeps for offline playback use `?download=raw`, since
   the app never reads the tags: a local file is served as stored, without
   ffmpeg. For a TIDAL track the server still builds a single file, untagged.
-- An interrupted download can resume with `Range` and `If-Range`. If the file
-  changed in the meantime, it starts over.
+- An interrupted download can resume with `Range` and its `ETag` in `If-Range`.
+  If the file changed in the meantime, it starts over. A raw download also
+  starts over without the `ETag`.
 
 ## Putting it on the internet
 

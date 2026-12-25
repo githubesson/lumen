@@ -49,7 +49,6 @@ export function isRejectedStreamContentType(contentType?: string) {
   return (
     !!type &&
     (type.startsWith("text/") ||
-      type.includes("mpegurl") || // an HLS playlist, not the song
       type === "application/json" ||
       type === "application/problem+json" ||
       type === "application/xml")
@@ -58,6 +57,9 @@ export function isRejectedStreamContentType(contentType?: string) {
 
 export function looksLikeMediaBytes(bytes: Uint8Array, contentType?: string) {
   if (bytes.length < 4) return false;
+  // An HLS playlist, not the song. The type can't tell: the server goes by the
+  // file's name.
+  if (String.fromCharCode(...bytes.slice(0, 7)) === "#EXTM3U") return false;
   const type = contentType?.split(";")[0]?.toLowerCase().trim();
   if (type?.startsWith("audio/") || type?.startsWith("video/")) return true;
   if (type === "application/octet-stream" || !type) {
@@ -84,6 +86,9 @@ export function extensionForMediaBytes(
   if (ascii(0, 4) === "OggS") return "ogg";
   if (ascii(0, 4) === "RIFF") return "wav";
   if (ascii(4, 4) === "ftyp") return "m4a";
+  // Some MP4 files start with another box. Its size comes first, and no text
+  // starts with a byte that low.
+  if (bytes[0] < 9 && ["free", "skip", "wide", "mdat", "moov"].includes(ascii(4, 4))) return "m4a";
   if (hasMp3Frames(bytes)) return "mp3";
   return undefined;
 }

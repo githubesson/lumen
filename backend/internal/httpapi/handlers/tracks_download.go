@@ -93,8 +93,13 @@ func stateOf(info os.FileInfo) fileState {
 }
 
 // etag names the file at path in this state. The path counts too: a linked
-// song can switch playback files between requests.
+// song can switch playback files between requests. It is empty when the change
+// time is unknown, as another file could then pass for this one: a download
+// that was cut off starts over.
 func (s fileState) etag(path string) string {
+	if s.changed == 0 {
+		return ""
+	}
 	return fmt.Sprintf(`"%x"`, sha256.Sum256(fmt.Appendf(nil, "%s:%v", path, s)))
 }
 

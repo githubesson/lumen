@@ -79,12 +79,14 @@ func TestRawDownloadResumesTheStoredFile(t *testing.T) {
 			}
 			return c, err
 		}}}
-	get := func(id, token string, have int, validator string) *http.Response {
+	request := func(id, query, token string, have int, validator string) *http.Response {
 		t.Helper()
-		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+"/tracks/"+id+"/stream?download=raw", nil)
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+"/tracks/"+id+"/stream"+query, nil)
 		req.AddCookie(&http.Cookie{Name: "session", Value: token})
 		if have > 0 {
 			req.Header.Set("Range", "bytes="+strconv.Itoa(have)+"-")
+		}
+		if validator != "" {
 			req.Header.Set("If-Range", validator)
 		}
 		resp, err := client.Do(req)
@@ -93,6 +95,10 @@ func TestRawDownloadResumesTheStoredFile(t *testing.T) {
 		}
 		t.Cleanup(func() { resp.Body.Close() })
 		return resp
+	}
+	get := func(id, token string, have int, validator string) *http.Response {
+		t.Helper()
+		return request(id, "?download=raw", token, have, validator)
 	}
 
 	data := random(2<<20 + 123)
@@ -106,7 +112,7 @@ func TestRawDownloadResumesTheStoredFile(t *testing.T) {
 			want := http.StatusPartialContent
 			if cuts == 0 {
 				want = http.StatusOK
-				if resp.ContentLength != int64(len(data)) || resp.Header.Get("Content-Type") != "audio/mpeg" || resp.Header.Get("Last-Modified") == "" {
+				if resp.ContentLength != int64(len(data)) || resp.Header.Get("Content-Type") != "audio/mpeg" {
 					t.Fatalf("headers = %v", resp.Header)
 				}
 			}
@@ -122,6 +128,38 @@ func TestRawDownloadResumesTheStoredFile(t *testing.T) {
 		}
 		if !bytes.Equal(got, data) {
 			t.Fatal("the pieces don't add up to the stored file")
+		}
+	})
+
+	// Android's downloader names no version, and a date can't tell two files
+	// written in the same second apart. Seeking while playing needs neither.
+	t.Run("resumes only from the ETag", func(t *testing.T) {
+		stat, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		date := stat.ModTime().UTC().Format(http.TimeFormat)
+		if got := get(id, viewerToken, 0, "").Header.Get("Last-Modified"); got != "" {
+			t.Errorf("Last-Modified = %q: a client may resume from it", got)
+		}
+		for _, tc := range []struct {
+			name, query, validator string
+			status                 int
+		}{
+			{"no validator", "?download=raw", "", http.StatusOK},
+			{"date", "?download=raw", date, http.StatusOK},
+			{"playback, no validator", "", "", http.StatusPartialContent},
+			{"playback, date", "", date, http.StatusPartialContent},
+		} {
+			want := data
+			if tc.status == http.StatusPartialContent {
+				want = data[1<<20:]
+			}
+			resp := request(id, tc.query, viewerToken, 1<<20, tc.validator)
+			body, err := io.ReadAll(resp.Body)
+			if err != nil || resp.StatusCode != tc.status || !bytes.Equal(body, want) {
+				t.Errorf("%s: %s, %d bytes, %v; want %d with %d bytes", tc.name, resp.Status, len(body), err, tc.status, len(want))
+			}
 		}
 	})
 
