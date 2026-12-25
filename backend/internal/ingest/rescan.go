@@ -113,6 +113,11 @@ func (s *Service) RescanWithOptions(ctx context.Context, p *RescanProgress, opti
 			"inserted", p.Inserted.Load()-beforeInserted,
 		)
 	}
+	if s.Library != nil {
+		if err := s.findUploads(ctx, liveRoots); err != nil {
+			return err
+		}
+	}
 	// Tracks merged before ingest compared duplicates may still show an
 	// untagged original's metadata while a tagged copy sits in an alias.
 	if s.Library != nil {
@@ -232,6 +237,24 @@ func uniqueScanRoots(roots []string) []string {
 		}
 	}
 	return out
+}
+
+// findUploads brings back personal uploads whose file was missing and is there
+// again. They aren't walked, as the walk doesn't know whose they are.
+func (s *Service) findUploads(ctx context.Context, roots []string) error {
+	uploads, err := s.Library.DeletedUploads(ctx)
+	if err != nil {
+		return fmt.Errorf("load deleted uploads: %w", err)
+	}
+	for _, u := range uploads {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if _, err := os.Stat(u.Path); err == nil && pathsafe.WithinAnyRoot(roots, u.Path) {
+			s.IngestFileAs(ctx, u.Path, &u.OwnerID)
+		}
+	}
+	return nil
 }
 
 // pruneMissing reconciles tracks + ingest_errors against disk: any row under

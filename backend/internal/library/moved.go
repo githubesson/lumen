@@ -88,6 +88,28 @@ func (s *Store) DeletedTracks(ctx context.Context) (*DeletedTracks, error) {
 	return d, rows.Err()
 }
 
+// Upload is a file a user uploaded for themselves.
+type Upload struct {
+	Path    string
+	OwnerID uuid.UUID
+}
+
+// DeletedUploads lists the files of soft-deleted personal uploads, but for
+// songs that their owner has from elsewhere.
+func (s *Store) DeletedUploads(ctx context.Context) ([]Upload, error) {
+	rows, err := s.db.Query(ctx, `
+		SELECT DISTINCT d.file_path, d.owner_id FROM tracks d
+		WHERE d.deleted_at IS NOT NULL AND d.owner_id IS NOT NULL AND d.source = 'local'
+		  AND NOT EXISTS (
+		      SELECT 1 FROM tracks l
+		      WHERE l.audio_sha256 = d.audio_sha256 AND l.deleted_at IS NULL
+		        AND (l.owner_id IS NULL OR l.owner_id = d.owner_id))`)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[Upload])
+}
+
 // reviveTrack brings back the soft-deleted track t's file belongs to, with
 // that file: one with the same audio and the same owner, so a personal upload
 // only ever comes back for its own user. uuid.Nil when there is none. The

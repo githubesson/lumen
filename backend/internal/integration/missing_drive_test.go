@@ -173,6 +173,46 @@ func TestAHiddenSongStaysInAPlaylistThatIsReordered(t *testing.T) {
 	}
 }
 
+// Personal uploads aren't walked, but come back too, for their owner only.
+func TestHiddenUploadsComeBack(t *testing.T) {
+	m := newMovedLibrary(t)
+	other := redteamUser(t, m.ctx, m.pool)
+	upload := func(user uuid.UUID, name string) (string, uuid.UUID) {
+		t.Helper()
+		path := m.write(m.primary, ".users/"+user.String()+"/"+name+".flac", name)
+		out := m.svc.IngestFileAs(m.ctx, path, &user)
+		if out.Err != nil || !out.Inserted {
+			t.Fatalf("upload = %+v", out)
+		}
+		return path, out.TrackID
+	}
+	upload(m.user, "Kept")
+	path, id := upload(m.user, "Song")
+	m.love(id)
+	shared, sharedID := upload(m.user, "Shared")
+	upload(other, "Also kept")
+	theirs, _ := upload(other, "Theirs")
+	m.rescan()
+	m.remove(path, shared, theirs)
+	m.rescan()
+	m.wantHidden(songs{path: id})
+	m.ingest(m.write(m.primary, "shared.flac", "Shared")) // everyone has that now
+	m.write(m.primary, ".users/"+m.user.String()+"/Song.flac", "Song")
+	m.write(m.primary, ".users/"+m.user.String()+"/Shared.flac", "Shared")
+	m.rescan()
+	m.wantAll(songs{path: id})
+	if _, err := os.Stat(shared); err != nil {
+		t.Error(err)
+	}
+	var owner uuid.UUID
+	if err := m.pool.QueryRow(m.ctx, `SELECT owner_id FROM tracks WHERE id = $1`, id).Scan(&owner); err != nil || owner != m.user {
+		t.Errorf("it is %s's now, not %s's (%v)", owner, m.user, err)
+	}
+	if live := m.live(); len(live) != 4 || live[sharedID] != "" {
+		t.Errorf("library = %v", live)
+	}
+}
+
 // Songs can also be links to files on a drive that goes away. One whose link is
 // deleted is gone.
 func TestRescanKeepsTracksOfLinksToADriveThatIsAway(t *testing.T) {
