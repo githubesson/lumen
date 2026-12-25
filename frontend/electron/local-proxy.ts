@@ -278,6 +278,10 @@ export function createLocalProxy(options: {
           } else if (req.url?.startsWith("/api/")) proxyApi(req, res);
           else void serveStatic(req, res);
         });
+        // Node answers 408 to a request that takes longer than 5 minutes to
+        // arrive, which a big upload on a slow line does: it is only read as
+        // fast as the server takes it. Headers still have their own limit.
+        nextServer.requestTimeout = 0;
         nextServer.on("upgrade", (req, socket, head) => {
           if (isAllowedHost(req) && req.url?.startsWith("/api/")) proxyWebSocket(req, socket, head);
           else socket.destroy();

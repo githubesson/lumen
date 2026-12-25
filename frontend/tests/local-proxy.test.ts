@@ -360,3 +360,19 @@ it("uses the forward proxy Node is configured with, for the repeated request too
     forward.close();
   }
 });
+
+it("gives an upload all the time it needs, but not the headers before it", async () => {
+  const distDir = await makeDist();
+  const listen = vi.spyOn(net.Server.prototype, "listen");
+  const proxy = createLocalProxy({ distDir, getBackendUrl: () => "" });
+  try {
+    await proxy.start(0);
+    const server = listen.mock.contexts[0] as http.Server;
+    expect(server.requestTimeout).toBe(0);
+    expect(server.headersTimeout).toBeGreaterThan(0);
+  } finally {
+    vi.restoreAllMocks();
+    proxy.close();
+    await rm(distDir, { recursive: true, force: true });
+  }
+});
