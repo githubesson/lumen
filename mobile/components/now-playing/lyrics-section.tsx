@@ -210,10 +210,17 @@ export const LyricsSection = forwardRef<
       if (data?.provisional) return 0;
       return data && lyricsDetail(data) === 3 ? Number.POSITIVE_INFINITY : LINE_TIMED_STALE_MS;
     },
-    // Once: neither another provisional answer nor an error is worth a third try.
-    refetchInterval: ({ state: { data, dataUpdateCount, status } }) =>
-      data?.provisional && dataUpdateCount === 1 && status === "success" ? PROVISIONAL_LYRICS_RETRY_MS : false,
   });
+
+  const provisional = lyricsQuery.data?.provisional === true;
+  const { refetch } = lyricsQuery;
+  // Once each time they are opened: if they are still provisional after that,
+  // or asking failed, nothing here changes and there is no third try.
+  useEffect(() => {
+    if (!provisional) return;
+    const retry = setTimeout(() => void refetch({ cancelRefetch: false }), PROVISIONAL_LYRICS_RETRY_MS);
+    return () => clearTimeout(retry);
+  }, [provisional, refetch, track.id]);
 
   const content = useMemo(
     () => lyricsContent(lyricsQuery.data),

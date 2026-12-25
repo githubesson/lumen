@@ -9,11 +9,17 @@ type Options = {
   queryKey: readonly unknown[];
   queryFn: QueryFunction<LyricsResult>;
   staleTime: (query: { state: { data?: LyricsResult } }) => number;
-  refetchInterval: (query: { state: { data?: LyricsResult; dataUpdateCount: number; status: string } }) => number | false;
 };
 const mock = vi.hoisted(() => ({
   options: undefined as unknown,
   query: {} as Record<string, unknown>,
+  effects: [] as (() => void | (() => void))[],
+}));
+
+// Rendering to a string runs no effects, so tests that need them do it.
+vi.mock("react", async (original) => ({
+  ...(await original<typeof import("react")>()),
+  useEffect: (effect: () => void | (() => void)) => void mock.effects.push(effect),
 }));
 
 vi.mock("@tanstack/react-query", async (original) => ({
@@ -75,18 +81,28 @@ it("asks again for lyrics saved without word timings, and keeps the rest", () =>
   ).toBe(Number.POSITIVE_INFINITY);
 });
 
-it("asks once more for provisional lyrics, and again whenever they are opened", () => {
-  render();
-  const { staleTime, refetchInterval } = mock.options as Options;
-  const provisional = lyrics({ plainLyrics: "Hi", provisional: true });
-  expect(staleTime({ state: { data: provisional } })).toBe(0);
-  const wait = (data: LyricsResult | undefined, dataUpdateCount: number, status = "success") =>
-    refetchInterval({ state: { data, dataUpdateCount, status } });
-  expect(wait(provisional, 1)).toBe(10_000);
-  expect(wait(provisional, 2)).toBe(false);
-  expect(wait(provisional, 1, "error")).toBe(false);
-  expect(wait(lyrics({ plainLyrics: "Hi" }), 1)).toBe(false);
-  expect(wait(undefined, 0, "pending")).toBe(false);
+it("asks once more for provisional lyrics while they are open", () => {
+  vi.useFakeTimers();
+  const refetch = vi.fn();
+  const open = (fields: Partial<LyricsResult>) => {
+    mock.query = { data: lyrics({ plainLyrics: "Hi", ...fields }), isPending: false, isError: false, refetch };
+    mock.effects = [];
+    render();
+    const cleanups = mock.effects.map((effect) => effect());
+    return () => cleanups.forEach((cleanup) => cleanup?.());
+  };
+  open({ provisional: true });
+  expect((mock.options as Options).staleTime({ state: { data: lyrics({ provisional: true }) } })).toBe(0);
+  vi.advanceTimersByTime(9_999);
+  expect(refetch).not.toHaveBeenCalled();
+  vi.advanceTimersByTime(60_000);
+  expect(refetch).toHaveBeenCalledTimes(1);
+
+  open({ provisional: true })(); // closed again at once
+  open({});
+  vi.advanceTimersByTime(60_000);
+  expect(refetch).toHaveBeenCalledTimes(1);
+  vi.useRealTimers();
 });
 
 it("keeps showing saved lyrics when asking again fails", () => {
