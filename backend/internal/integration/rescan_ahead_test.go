@@ -391,37 +391,52 @@ func TestRescanCancelledThenResumed(t *testing.T) {
 	}
 }
 
-// The duplicate check of a new shared file may not read the whole table.
+// The duplicate check of a new shared file may not read the whole table, nor,
+// where most tracks are personal, the whole index of those.
 func TestInsertTrackFindsDuplicatesByIndex(t *testing.T) {
 	ctx, pool := openRedteamDB(t)
-	tx, err := pool.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback(ctx)
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO tracks (title, duration_ms, file_path, file_size, format, audio_sha256)
-		SELECT 'filler', 1, '/filler/'||g, 1, 'FLAC', sha256(('filler'||g)::bytea) FROM generate_series(1,5000) g`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tx.Exec(ctx, `ANALYZE tracks`); err != nil {
-		t.Fatal(err)
-	}
-	read := func() (rows int64) {
-		t.Helper()
-		if err := tx.QueryRow(ctx, `SELECT seq_tup_read FROM pg_stat_xact_user_tables WHERE relid='tracks'::regclass`).Scan(&rows); err != nil {
-			t.Fatal(err)
-		}
-		return rows
-	}
-	before := read()
-	sha := []byte(uuid.NewString())
-	if _, inserted, _, err := library.InsertTrack(ctx, tx, library.TrackInsert{
-		Title: "new", DurationMS: 1, FilePath: "/filler/new", FileSize: 1, Format: "FLAC", AudioSHA256: sha,
-	}); err != nil || !inserted {
-		t.Fatalf("insert = %v, %v", inserted, err)
-	}
-	if n := read() - before; n != 0 {
-		t.Fatalf("inserting one track scanned %d rows", n)
+	for name, personal := range map[string]int{"shared": 0, "mostly personal": 7500} {
+		t.Run(name, func(t *testing.T) {
+			tx, err := pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback(ctx)
+			if _, err := tx.Exec(ctx, `
+				WITH owners AS (
+					INSERT INTO users (username, password_hash, role)
+					SELECT 'filler_'||g||'_'||$2, 'x', 'user' FROM generate_series(0,3) g RETURNING id, username
+				)
+				INSERT INTO tracks (owner_id, title, duration_ms, file_path, file_size, format, audio_sha256)
+				SELECT (SELECT id FROM owners WHERE username LIKE 'filler_'||g%4||'_%' AND g <= $1),
+					'filler', 1, '/filler/'||g, 1, 'FLAC', sha256(('filler'||g)::bytea) FROM generate_series(1,10000) g`,
+				personal, uuid.NewString()[:8]); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tx.Exec(ctx, `ANALYZE tracks, users`); err != nil {
+				t.Fatal(err)
+			}
+			read := func() (rows, pages int64) {
+				t.Helper()
+				if err := tx.QueryRow(ctx, `
+					SELECT pg_stat_get_xact_tuples_returned('tracks'::regclass),
+						pg_stat_get_xact_blocks_fetched('tracks_personal_sha_uniq'::regclass)`).Scan(&rows, &pages); err != nil {
+					t.Fatal(err)
+				}
+				return rows, pages
+			}
+			rows, pages := read()
+			if _, inserted, _, err := library.InsertTrack(ctx, tx, library.TrackInsert{
+				Title: "new", DurationMS: 1, FilePath: "/filler/new", FileSize: 1, Format: "FLAC", AudioSHA256: []byte(uuid.NewString()),
+			}); err != nil || !inserted {
+				t.Fatalf("insert = %v, %v", inserted, err)
+			}
+			rowsAfter, pagesAfter := read()
+			// The index keeps the rows of earlier, rolled back runs of this
+			// test, so its size only means something where it is probed.
+			if rowsAfter != rows || personal > 0 && pagesAfter-pages > 40 {
+				t.Fatalf("inserting one track scanned %d rows and %d index pages", rowsAfter-rows, pagesAfter-pages)
+			}
+		})
 	}
 }
