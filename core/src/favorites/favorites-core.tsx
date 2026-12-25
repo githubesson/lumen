@@ -16,7 +16,10 @@ import { createFavoritesStore, type FavoritesSnapshot } from "./favorites-store"
 export interface FavoritesState extends FavoritesSnapshot {
   /** Takes a track's id in any form the server lists it in. */
   isFavorite: (id: string) => boolean;
+  /** Changes what's shown for the track: for a heart that's pressed. */
   toggle: (id: string) => Promise<void>;
+  /** Makes the track a favorite, or no longer one, whatever it is by now. */
+  setFavorite: (id: string, favorited: boolean) => Promise<void>;
   refresh: () => Promise<void>;
   /** Has the first `count` rows, and a few more, loaded and up to date. */
   loadTo: (count: number) => void;
@@ -47,8 +50,8 @@ export function FavoritesProvider({ children }: { children: ReactNode }) {
   const isFavorite = useCallback((id: string) => ids.has(canonicalTrackId(id)), [ids]);
 
   const value = useMemo<FavoritesState>(() => {
-    const { toggle, refresh, loadTo, loadAll } = store;
-    return { ...state, isFavorite, toggle, refresh, loadTo, loadAll };
+    const { toggle, setFavorite, refresh, loadTo, loadAll } = store;
+    return { ...state, isFavorite, toggle, setFavorite, refresh, loadTo, loadAll };
   }, [state, isFavorite, store]);
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;

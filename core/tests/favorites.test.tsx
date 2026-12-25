@@ -264,6 +264,33 @@ describe("FavoritesProvider with a long list", () => {
     expect(pageRequests()).toEqual([[0, 12]]);
   });
 
+  it("asks for a selection's rows when the last one lands, and only for those", async () => {
+    const { result } = await renderFavorites(many(1_000));
+    // That leaves fewer rows than were loaded first, which is no reason to load more.
+    for (const id of ["f3", "f4", "f5"]) await act(() => result.current.toggle(id));
+    const last = hold("favorite");
+    act(() => void result.current.toggle("x"));
+    await act(() => result.current.toggle("y"));
+    act(() => result.current.loadTo(50));
+    await act(async () => {});
+    expect(requests()).toBe(0);
+    await last.release();
+    expect(ids(result.current.tracks).slice(0, 3)).toEqual(["y", "x", "f0"]);
+    expect(pageRequests()).toEqual([[0, 11]]);
+  });
+
+  it("makes a track a favorite, or not, without a request if it is so", async () => {
+    const { result } = await renderFavorites(["a"]);
+    await act(() => result.current.setFavorite("a", true));
+    await act(() => result.current.setFavorite("b", false));
+    expect(api.favorite).not.toHaveBeenCalled();
+    expect(api.unfavorite).not.toHaveBeenCalled();
+    await act(() => result.current.setFavorite("b", true));
+    await act(() => result.current.setFavorite("a", false));
+    expect(server.list).toEqual(["b"]);
+    expect([...result.current.ids]).toEqual(["b"]);
+  });
+
   it("revalidates with two requests, and joins a refresh that's running", async () => {
     const { result } = await renderFavorites(many(5_000));
     await act(async () => {
@@ -350,6 +377,8 @@ describe("FavoritesProvider while requests are out", () => {
     await act(() => result.current.toggle("new"));
     const last = hold("unfavorite");
     act(() => void result.current.toggle("f1"));
+    // This one won't get there.
+    server.list.splice(1, 0, "f1");
     await summary.release();
     await rows.release();
     for (const id of ["f0", "f1", "f900"]) expect(result.current.isFavorite(id)).toBe(false);
@@ -357,7 +386,6 @@ describe("FavoritesProvider while requests are out", () => {
     expect(result.current.total).toBe(998);
     // The refresh had it, so a failure puts it back where it was.
     await last.fail();
-    server.list.splice(1, 0, "f1");
     expect(ids(result.current.tracks).slice(0, 3)).toEqual(["new", "f1", "f2"]);
     await act(() => result.current.refresh());
     expect([...result.current.ids]).toEqual(server.list);
@@ -374,6 +402,100 @@ describe("FavoritesProvider while requests are out", () => {
     server.remove("f700");
     await act(() => result.current.refresh());
     expect([...result.current.ids]).toEqual(server.list);
+  });
+
+  it("doesn't let an answer from before a refresh undo it", async () => {
+    const { result } = await renderFavorites(["a", "b"]);
+    const row = hold("listFavoritesPage");
+    await act(() => result.current.toggle("new"));
+    server.remove("a");
+    server.add("there");
+    act(() => void result.current.refresh());
+    await row.release();
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(ids(result.current.tracks)).toEqual(["there", "new", "b"]);
+    expect([...result.current.ids]).toEqual(server.list);
+  });
+
+  it("keeps the ids' order when the first rows are from before them", async () => {
+    const { result } = await renderFavorites(many(300));
+    const rows = hold("listFavoritesPage");
+    vi.mocked(api.favoriteSummary).mockImplementationOnce(async () => {
+      await Promise.resolve();
+      server.add("there");
+      return { ids: [...server.list], tracks: [] };
+    });
+    act(() => void result.current.refresh());
+    await rows.release();
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(ids(result.current.tracks).slice(0, 2)).toEqual(["there", "f0"]);
+    expect([...result.current.ids]).toEqual(server.list);
+  });
+
+  it("puts tracks favorited at the same time in the server's order", async () => {
+    const { result } = await renderFavorites(["a", "b", "c"]);
+    await act(() => result.current.toggle("a"));
+    await act(() => result.current.toggle("b"));
+    const first = hold("favorite");
+    act(() => void result.current.toggle("a"));
+    await act(() => result.current.toggle("b"));
+    await first.release();
+    expect(server.list).toEqual(["b", "a", "c"]);
+    expect(ids(result.current.tracks)).toEqual(server.list);
+  });
+
+  it("leaves a like where the server has it when it's confirmed during a refresh", async () => {
+    for (const later of [1, 35]) {
+      const { result, unmount } = await renderFavorites(many(300));
+      await act(() => result.current.toggle("f50"));
+      const like = hold("favorite");
+      act(() => void result.current.toggle("f50"));
+      for (let i = 0; i < later; i++) server.add(`there${i}`);
+      const summary = hold("favoriteSummary");
+      const rows = hold("listFavoritesPage");
+      act(() => void result.current.refresh());
+      await like.release();
+      await summary.release();
+      await rows.release();
+      await waitFor(() => expect(result.current.loading).toBe(false));
+      expect([...result.current.ids]).toEqual(server.list);
+      expect(ids(result.current.tracks)).toEqual(server.list.slice(0, result.current.tracks.length));
+      unmount();
+    }
+  });
+
+  it("ends the rows where some are missing, however many were added elsewhere", async () => {
+    const { result } = await renderFavorites(many(300));
+    for (let i = 0; i < 101; i++) server.add(`there${i}`);
+    const rows = hold("listFavoritesPage");
+    act(() => void result.current.refresh());
+    await waitFor(() => expect(result.current.total).toBe(401));
+    // What's known stays until the newest are here.
+    expect(ids(result.current.tracks)).toEqual(many(100));
+    await rows.release();
+    expect(ids(result.current.tracks)).toEqual(server.list.slice(0, 100));
+    await act(() => result.current.toggle("there50"));
+    expect(ids(result.current.tracks)).toEqual(server.list.slice(0, 99));
+    expect(result.current.hasMore).toBe(true);
+    let list!: TrackListItem[];
+    await act(async () => {
+      list = await result.current.loadAll();
+    });
+    expect(ids(list)).toEqual(server.list);
+  });
+
+  it("finishes a full load around likes on their way", async () => {
+    const { result } = await renderFavorites(["a", "b"]);
+    await act(() => result.current.toggle("a"));
+    const last = hold("favorite");
+    act(() => void result.current.toggle("a"));
+    await act(() => result.current.toggle("new"));
+    const done = vi.fn();
+    await act(async () => void result.current.loadAll().then((list) => done(ids(list))));
+    expect(done).not.toHaveBeenCalled();
+    await act(() => result.current.toggle("new"));
+    await last.release();
+    expect(done).toHaveBeenCalledExactlyOnceWith(["a", "b"]);
   });
 
   it("completes the list when it's changed elsewhere halfway", async () => {

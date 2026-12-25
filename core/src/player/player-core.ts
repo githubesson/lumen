@@ -58,7 +58,8 @@ export interface PlayOptions {
   /**
    * Fetches the complete list, for a queue that only has the start of it.
    * Playback doesn't wait: the missing tracks join the queue when they
-   * arrive, unless something else was played by then.
+   * arrive, unless something else was played by then. If it got to the end of
+   * the queue first, it goes on from there.
    */
   rest?: () => Promise<TrackListItem[]>;
 }

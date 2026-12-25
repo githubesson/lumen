@@ -419,10 +419,19 @@ export function usePlayerCore({
     [adapter, clearPlaybackError, clearPreparedNext, moveClock, resolvePlayableUri, startPlayback],
   );
 
+  // What `play`'s list is still missing, while it loads. When the queue runs
+  // out before it's here, playback goes on once it is, unless something else
+  // is asked for in the meantime.
+  const restRef = useRef<Promise<TrackListItem[]>>(undefined);
+  const waitingRef = useRef(false);
+  const advanceRef = useRef(() => {});
+
   const followingRoom = useRef(false);
   const setFollowingRoom = useCallback((following: boolean) => {
     followingRoom.current = following;
-    if (following) clearPreparedNext();
+    if (!following) return;
+    waitingRef.current = false;
+    clearPreparedNext();
   }, [clearPreparedNext]);
 
   // Start the selected track: the failed one is retried, and any other
@@ -497,13 +506,15 @@ export function usePlayerCore({
     return () => controller.abort();
   }, [radio, low, isPlaying, index, offline, isOffline]);
 
-  const restRef = useRef<Promise<TrackListItem[]>>(undefined);
-  // Adds what `play`'s queue was missing of its list: at the end, or when
-  // shuffled among the tracks still to come, behind any Play Next picks.
-  const addRest = useCallback((list: TrackListItem[]) => {
+  // Adds what follows `start`, the part of the list `play` was given: at the
+  // end, or when shuffled among the tracks still to come, behind any Play Next
+  // picks.
+  const addRest = useCallback((list: TrackListItem[], start: TrackListItem[]) => {
     const state = queueStateRef.current;
     const queued = new Set(state.queue.map((track) => track.id));
-    const extra = playableTracks(list).filter((track) => !queued.has(track.id));
+    const started = new Set(start.map((track) => track.id));
+    const end = list.findLastIndex((track) => started.has(track.id)) + 1;
+    const extra = playableTracks(list.slice(end)).filter((track) => !queued.has(track.id));
     if (!extra.length) return;
     let nextQueue = state.queue.concat(extra);
     if (state.shuffle) {
@@ -528,13 +539,22 @@ export function usePlayerCore({
       if (!canStartTrack(track, isTrackPlayable)) return false;
       notePick();
       playNextRunRef.current = null;
+      const base = q && q.length ? q : [track];
       const rest = options?.rest?.();
       restRef.current = rest;
+      waitingRef.current = false;
+      const settle = (list: TrackListItem[]) => {
+        if (restRef.current !== rest) return;
+        restRef.current = undefined;
+        addRest(list, base);
+        if (!waitingRef.current) return;
+        waitingRef.current = false;
+        advanceRef.current();
+      };
       // Failed: the queue stays what it is.
-      rest?.then((list) => { if (restRef.current === rest) addRest(list); }, () => {});
+      rest?.then(settle, () => settle([]));
       station.current = options?.radio;
       setRadio(options?.radio);
-      const base = q && q.length ? q : [track];
       // Set here, with the queue, rather than through setShuffle: that
       // reorders the queue this render has, not the one starting now.
       const shuffled = options?.shuffle ?? shuffle;
@@ -648,6 +668,7 @@ export function usePlayerCore({
   }, [current, startTrack]);
 
   const pause = useCallback<PlayerControls["pause"]>(() => {
+    waitingRef.current = false;
     if (current) setIsPlaying(false);
   }, [current]);
 
@@ -680,6 +701,10 @@ export function usePlayerCore({
         : -1;
     let nextQueue: TrackListItem[] | null = null;
     if (nextIndex === -1) {
+      if (restRef.current) {
+        if (!crossfade) waitingRef.current = true;
+        return stop();
+      }
       if (repeat !== "all") return stop();
       // Wrap. If shuffle is on, reshuffle for a fresh pass so you don't
       // replay the same permutation. Nothing was prepared from that one, so
@@ -776,9 +801,13 @@ export function usePlayerCore({
   const next = useCallback<PlayerControls["next"]>(() => {
     advance();
   }, [advance]);
+  useEffect(() => {
+    advanceRef.current = next;
+  }, [next]);
 
   const seek = useCallback<PlayerControls["seek"]>(
     (seconds) => {
+      waitingRef.current = false;
       adapter.seek(seconds);
       moveClock(seconds, adapter.duration());
     },
@@ -966,6 +995,7 @@ export function usePlayerCore({
     const handoff = handoffRef.current;
     handoffRef.current = null;
     if (isPlaying) {
+      waitingRef.current = false;
       // next() has already started this selection synchronously. Do not
       // restart the native player or supersede its pending failure handler.
       if (handoff?.track === current && handoff.attempt === playbackAttemptRef.current) return;
@@ -976,7 +1006,10 @@ export function usePlayerCore({
     }
   }, [adapter, isPlaying, current, startPlayback]);
 
-  useEffect(() => () => { playbackAttemptRef.current += 1; }, [adapter]);
+  useEffect(() => () => {
+    playbackAttemptRef.current += 1;
+    restRef.current = undefined;
+  }, [adapter]);
 
   // Values the adapter event handlers read at fire time. Held in a ref so the
   // subscription effect below can depend on `[adapter]` alone: it previously

@@ -20,9 +20,9 @@ export interface FavoritesSnapshot {
   /** How many favorites there are; null until all their ids are known. */
   total: number | null;
   /**
-   * The rows loaded so far, in the same order. Always agrees with `ids`: a row
-   * leaves when its track is unfavorited, and a newly favorited track's row
-   * follows its id.
+   * The rows loaded so far, in the same order and from the first one on. Always
+   * agrees with `ids`: a row leaves when its track is unfavorited, and a newly
+   * favorited track's row follows its id.
    */
   tracks: TrackListItem[];
   /** Some favorites have no row in `tracks` yet. */
@@ -72,6 +72,10 @@ function worthRetrying(error: unknown): boolean {
  *
  * What's fetched survives a failed request, so a load that breaks off carries
  * on where it stopped, by itself a few times and then when asked again.
+ *
+ * The order is the server's as of the last answer, with the toggles confirmed
+ * since its request on top. Requests go out one after the other (a refresh is
+ * two at once), so an answer is never older than the one before.
  */
 export function createFavoritesStore() {
   // The ids as the server last gave them, with the toggles it has confirmed.
@@ -83,8 +87,8 @@ export function createFavoritesStore() {
   // before the ones confirmed since its request, so those are applied to it.
   const confirmed: [id: string, favorited: boolean][] = [];
   const guard = createToggleGuard();
-  // New favorites whose rows are still to be fetched.
-  const unlisted = new Set<string>();
+  // New favorites whose row, or place among other new ones, only the server knows.
+  const unsettled = new Set<string>();
 
   const rows = new Map<string, TrackListItem>();
   let rowsChanged = false;
@@ -120,9 +124,17 @@ export function createFavoritesStore() {
     let { tracks } = snapshot;
     if (ids !== snapshot.ids || rowsChanged) {
       tracks = [];
+      let index = 0;
       for (const id of ids) {
         const row = rows.get(id);
         if (row) tracks.push(row);
+        // A new favorite's row, and during a refresh the newest, are on their
+        // way and go in where they belong. Any other gap ends the list.
+        else if (
+          !sending.has(id) && !unsettled.has(id)
+          && !(firstWanted && (index < FIRST_ROWS || tracks.length === 0))
+        ) break;
+        index += 1;
       }
       rowsChanged = false;
     }
@@ -157,13 +169,24 @@ export function createFavoritesStore() {
     for (const [id, favorited] of confirmed.slice(since)) {
       older.delete(id);
       newest.delete(id);
-      if (favorited) newest.add(id);
+      if (!favorited) continue;
+      newest.add(id);
+      unsettled.add(id);
     }
     saved = new Set([...[...newest].reverse(), ...older]);
   }
 
+  /** The same for the newest rows. Any this didn't know were favorited elsewhere, so their ids join too. */
+  function setNewest(page: TrackListItem[], limit: number, since: number) {
+    const ids = page.map((row) => row.id);
+    const everything = page.length < limit;
+    setSaved(everything ? ids : [...ids, ...saved], since);
+    complete ||= everything;
+  }
+
   async function fetchIds(signal: AbortSignal) {
     const since = confirmed.length;
+    const asked = [...unsettled];
     let ids: string[];
     try {
       ({ ids } = await api.favoriteSummary("", { signal }));
@@ -173,27 +196,46 @@ export function createFavoritesStore() {
       keepRows(list);
       ids = list.map((row) => row.id);
     }
+    for (const id of asked) unsettled.delete(id);
     setSaved(ids, since);
     complete = true;
     idsWanted = false;
     publish();
   }
 
-  /** The newest rows. Any this didn't know were favorited elsewhere, so their ids join too. */
-  async function fetchNewest(limit: number, signal: AbortSignal) {
-    const since = confirmed.length;
-    const page = await api.listFavoritesPage(limit, 0, { signal });
-    keepRows(page);
-    const ids = page.map((row) => row.id);
-    const everything = page.length < limit;
-    setSaved(everything ? ids : [...ids, ...saved], since);
-    complete ||= everything;
-  }
-
   async function fetchFirst(signal: AbortSignal) {
-    await fetchNewest(FIRST_ROWS, signal);
+    const since = confirmed.length;
+    const page = await api.listFavoritesPage(FIRST_ROWS, 0, { signal });
+    keepRows(page);
+    // The ids asked for along with it say more.
+    if (idsWanted) setNewest(page, FIRST_ROWS, since);
     firstWanted = false;
     loaded = true;
+    publish();
+  }
+
+  /** Whether to ask about new favorites: once for a whole selection, when the last has landed. */
+  function settleWanted(): boolean {
+    return unsettled.size > 0 && !favoriting();
+  }
+
+  function favoriting(): boolean {
+    return [...sending.values()].includes(true);
+  }
+
+  async function settleNew(signal: AbortSignal) {
+    const since = confirmed.length;
+    const asked = [...unsettled];
+    // Down to the last of them, and a few extra, for ones favorited elsewhere since.
+    const last = [...saved].findLastIndex((id) => unsettled.has(id));
+    const limit = Math.min(PAGE_ROWS, last + 10);
+    const page = await api.listFavoritesPage(limit, 0, { signal });
+    keepRows(page);
+    for (const id of asked) {
+      // Not where it was expected: the list was changed elsewhere.
+      if (unsettled.delete(id) && !page.some((row) => row.id === id)) idsWanted = firstWanted = true;
+    }
+    setNewest(page, limit, since);
     publish();
   }
 
@@ -204,7 +246,7 @@ export function createFavoritesStore() {
     let covered = 0;
     for (const id of saved) {
       if (index >= target && !all) break;
-      const missing = index < target ? !fresh.has(id) : !rows.has(id);
+      const missing = !unsettled.has(id) && (index < target ? !fresh.has(id) : !rows.has(id));
       if (missing && index >= covered) {
         if (offsets.length === PARALLEL_PAGES) break;
         offsets.push(index);
@@ -221,6 +263,10 @@ export function createFavoritesStore() {
     for (;;) {
       if (idsWanted || firstWanted) {
         await settled([idsWanted && fetchIds(signal), firstWanted && fetchFirst(signal)]);
+        continue;
+      }
+      if (settleWanted()) {
+        await settleNew(signal);
         continue;
       }
       const offsets = missingPages();
@@ -246,7 +292,7 @@ export function createFavoritesStore() {
       if (saved.has(expected) && !fresh.has(expected)) {
         moves += 1;
         if (moves > MAX_MOVES) throw new Error("Favorites kept changing while they loaded.");
-        idsWanted = true;
+        idsWanted = firstWanted = true;
       }
     }
   }
@@ -268,7 +314,7 @@ export function createFavoritesStore() {
   function finish(current: NonNullable<typeof work>, failure: { reason: unknown } | null) {
     if (work === current) work = null;
     if (session !== current.session) return;
-    if (!failure && (idsWanted || firstWanted || missingPages().length > 0)) {
+    if (!failure && (idsWanted || firstWanted || settleWanted() || missingPages().length > 0)) {
       // Asked for between the last look and here.
       void load();
       return;
@@ -279,6 +325,8 @@ export function createFavoritesStore() {
       retries = 0;
       error = null;
       publish();
+      // A new favorite's row is asked for once the last of them has landed.
+      if (unsettled.size > 0) return;
       all?.resolve(snapshot.tracks);
       all = null;
       return;
@@ -336,24 +384,11 @@ export function createFavoritesStore() {
     return promise;
   }
 
-  /** Fetches the rows of new favorites, which `toggle`, given only an id, can't build. */
-  async function listNew() {
-    if (!session) return;
-    // A few extra, for ones favorited elsewhere since.
-    const limit = Math.min(PAGE_ROWS, unlisted.size + 9);
-    unlisted.clear();
-    try {
-      await fetchNewest(limit, session.signal);
-      publish();
-    } catch {
-      // They arrive with the next refresh instead.
-    }
-  }
-
-  async function toggle(trackId: string): Promise<void> {
+  /** Makes a track a favorite, or no longer one. Does nothing if that's what it is. */
+  async function setFavorite(trackId: string, favorited: boolean): Promise<void> {
     const id = canonicalTrackId(trackId);
     await guard.run(id, async () => {
-      const favorited = !snapshot.ids.has(id);
+      if (snapshot.ids.has(id) === favorited) return;
       sending.set(id, favorited);
       publish();
       try {
@@ -366,15 +401,26 @@ export function createFavoritesStore() {
       }
       sending.delete(id);
       confirmed.push([id, favorited]);
+      if (!favorited) {
+        unsettled.delete(id);
+        // One row fewer is ready now, which is no reason to fetch the next page.
+        target -= 1;
+      } else if (!rows.has(id) || favoriting() || saved.has(id)) {
+        // Not surely the newest: another is on its way too, or an answer had it
+        // meanwhile, at a place it may have left.
+        unsettled.add(id);
+      } else {
+        fresh.add(id);
+      }
       // With nothing else on its way this is what's shown already.
       saved = sending.size === 0 ? snapshot.ids : withFavoriteId(saved, id, favorited);
-      if (!favorited) unlisted.delete(id);
-      else if (rows.has(id)) fresh.add(id);
-      else unlisted.add(id);
       publish();
     });
-    // Once for a whole selection: the last one to land fetches every row.
-    if (sending.size === 0 && unlisted.size > 0) void listNew();
+    if (settleWanted() || all) void load();
+  }
+
+  function toggle(trackId: string): Promise<void> {
+    return setFavorite(trackId, !snapshot.ids.has(canonicalTrackId(trackId)));
   }
 
   /** Starts loading; returns what stops it. What's known stays. */
@@ -398,6 +444,7 @@ export function createFavoritesStore() {
     refresh,
     loadTo,
     loadAll,
+    setFavorite,
     toggle,
     getSnapshot: () => snapshot,
     subscribe(listener: () => void) {

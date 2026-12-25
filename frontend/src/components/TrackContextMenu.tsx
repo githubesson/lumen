@@ -131,7 +131,7 @@ export default function TrackContextMenu({
   // Displayed state: `shuffle` is the controlled device's while casting.
   const { play, shuffle } = usePlayer();
   const navigate = useNavigate();
-  const { isFavorite, toggle: toggleFav } = useFavorites();
+  const { isFavorite, setFavorite } = useFavorites();
   const { me } = useAuth();
   const confirm = useConfirm();
   const isAdmin = me?.role === "admin";
@@ -289,16 +289,18 @@ export default function TrackContextMenu({
   };
 
   const runFav = async () => {
+    const favorited = fav !== "all";
     if (!many) {
-      await toggleFav(track.id);
+      await setFavorite(track.id, favorited);
       onClose();
       return;
     }
     // One request per track, a few at a time. The hearts in the list fill
-    // as each lands, so the menu needn't wait.
+    // as each lands, so the menu needn't wait. What's known of a track may
+    // change before its turn, so each is told what to become.
     const ids = favoriteToggleIds(many, isFavorite);
     onClose();
-    await runLimited(ids, 4, toggleFav);
+    await runLimited(ids, 4, (id) => setFavorite(id, favorited));
   };
 
   const runExport = () => {
