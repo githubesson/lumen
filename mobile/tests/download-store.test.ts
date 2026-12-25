@@ -923,6 +923,43 @@ describe("journal and transfer scheduling", () => {
     expect(h.tasks).toHaveLength(1);
   });
 
+  // The response's type is gone by then, so the bytes have to do.
+  it("judges a transfer that finished while the app was closed by its bytes", async () => {
+    // 128 kbps, 44.1 kHz: a header every 417 bytes.
+    const frames = (count: number) => {
+      const bytes = new Uint8Array(417 * count);
+      for (let at = 0; at < bytes.length; at += 417) bytes.set([0xff, 0xfb, 0x90, 0x00], at);
+      return bytes;
+    };
+    const join = (...parts: Uint8Array[]) => new Uint8Array(parts.flatMap((part) => [...part]));
+    const text = (value: string) => new TextEncoder().encode(value);
+    const cases: [string, Uint8Array, boolean][] = [
+      ["padding, then MP3 frames", join(new Uint8Array(5_000), frames(4)), true],
+      ["junk with a false start, then MP3 frames", join(new Uint8Array([1, 0xff, 0xfb, 0x90, 0]), frames(4)), true],
+      ["one stray frame header", join(new Uint8Array(300), frames(1), new Uint8Array(2_000)), false],
+      ["an error page", text(`<html>${"Přihlášení ÿ ".repeat(5_000)}</html>`), false],
+      ["an error body", text("file missing on disk\n"), false],
+      ["an HLS playlist", text("#EXTM3U\n#EXT-X-VERSION:7\n"), false],
+    ];
+    for (const [name, bytes, stored] of cases) {
+      h.files.clear();
+      h.tasks.length = 0;
+      vi.mocked(getExistingDownloadTasks).mockResolvedValue([]);
+      const store = await freshStore();
+      await store.downloadTrack(t("a"), "track");
+      const task = { ...h.tasks[0], state: "DONE" };
+      h.files.set(task.destination, bytes);
+      vi.mocked(getExistingDownloadTasks).mockResolvedValue([
+        task as unknown as Awaited<ReturnType<typeof getExistingDownloadTasks>>[number],
+      ]);
+      const restored = await freshStore();
+      await restored.hydrate();
+      await vi.waitFor(() => expect(restored.isActive("a"), name).toBe(false));
+      expect(restored.isDownloaded("a"), name).toBe(stored);
+      if (stored) expect(restored.uriFor("a"), name).toMatch(/a\.mp3$/);
+    }
+  });
+
   it("enumerates shared files once and caches local URI objects", async () => {
     const ids = Array.from({ length: 1_000 }, (_, i) => `id${i}`);
     seedDownloads(ids, "track", true);

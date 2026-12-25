@@ -130,7 +130,6 @@ func TestRawDownloadResumesTheStoredFile(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		validator := get(id, viewerToken, 0, "").Header.Get("ETag")
 		for _, tc := range []struct {
 			name  string
 			data  []byte
@@ -138,7 +137,9 @@ func TestRawDownloadResumesTheStoredFile(t *testing.T) {
 		}{
 			{"same length, a moment later", random(len(data)), stat.ModTime().Add(time.Millisecond)},
 			{"another length, same time", random(len(data) + 1), stat.ModTime()},
+			{"same length again, same time", random(len(data) + 1), stat.ModTime()},
 		} {
+			validator := get(id, viewerToken, 0, "").Header.Get("ETag")
 			if err := os.WriteFile(path+".new", tc.data, 0o600); err != nil {
 				t.Fatal(err)
 			}
@@ -156,33 +157,41 @@ func TestRawDownloadResumesTheStoredFile(t *testing.T) {
 		}
 	})
 
-	t.Run("cuts off when the file is rewritten meanwhile", func(t *testing.T) {
-		id, path := track("long.mp3", random(8<<20), nil)
-		resp := get(id, viewerToken, 0, "")
-		if _, err := io.CopyN(io.Discard, resp.Body, 1<<20); err != nil {
-			t.Fatal(err)
-		}
-		rewritten := random(8 << 20)
-		f, err := os.OpenFile(path, os.O_WRONLY, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := f.Write(rewritten); err != nil {
-			t.Fatal(err)
-		}
-		f.Close()
-		if err := os.Chtimes(path, time.Now(), time.Now().Add(time.Second)); err != nil {
-			t.Fatal(err)
-		}
-		if n, err := io.Copy(io.Discard, resp.Body); err == nil {
-			t.Fatalf("the response ran to its end (%d more bytes): a mix of two files", n)
-		}
-		resp = get(id, viewerToken, 1<<20, resp.Header.Get("ETag"))
-		body, err := io.ReadAll(resp.Body)
-		if err != nil || resp.StatusCode != http.StatusOK || !bytes.Equal(body, rewritten) {
-			t.Fatalf("retry: %s, %d bytes, %v; want the whole rewritten file", resp.Status, len(body), err)
-		}
-	})
+	// Tag editors can put the old modification time back.
+	for name, moved := range map[string]time.Duration{"new time": time.Second, "old time": 0} {
+		t.Run("cuts off when the file is rewritten meanwhile, "+name, func(t *testing.T) {
+			id, path := track(name+".mp3", random(8<<20), nil)
+			before, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp := get(id, viewerToken, 0, "")
+			if _, err := io.CopyN(io.Discard, resp.Body, 1<<20); err != nil {
+				t.Fatal(err)
+			}
+			rewritten := random(8 << 20)
+			f, err := os.OpenFile(path, os.O_WRONLY, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.Write(rewritten); err != nil {
+				t.Fatal(err)
+			}
+			f.Close()
+			mtime := before.ModTime().Add(moved)
+			if err := os.Chtimes(path, mtime, mtime); err != nil {
+				t.Fatal(err)
+			}
+			if n, err := io.Copy(io.Discard, resp.Body); err == nil {
+				t.Fatalf("the response ran to its end (%d more bytes): a mix of two files", n)
+			}
+			resp = get(id, viewerToken, 1<<20, resp.Header.Get("ETag"))
+			body, err := io.ReadAll(resp.Body)
+			if err != nil || resp.StatusCode != http.StatusOK || !bytes.Equal(body, rewritten) {
+				t.Fatalf("retry: %s, %d bytes, %v; want the whole rewritten file", resp.Status, len(body), err)
+			}
+		})
+	}
 
 	t.Run("another user's upload", func(t *testing.T) {
 		id, _ := track("private.mp3", data, &other)

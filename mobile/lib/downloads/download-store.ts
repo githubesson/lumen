@@ -21,6 +21,7 @@ import {
   extensionForMediaBytes,
   isRejectedStreamContentType,
   looksLikeMediaBytes,
+  MP3_PROBE_BYTES,
 } from "../track-download";
 import {
   describeError,
@@ -694,9 +695,10 @@ export class DownloadStore {
       // same buffer is the server's error body ("not found", "forbidden",
       // "file missing on disk"), which is what actually identifies the cause.
       // NSURLSession does not fail the task on a 4xx/5xx, so this is the only
-      // place that text is ever visible.
+      // place that text is ever visible. A download that finished while the
+      // app was closed comes without its type, so the bytes have to tell more.
       const handle = part.open();
-      const head = handle.readBytes(Math.min(size, BODY_PROBE_BYTES));
+      const head = handle.readBytes(Math.min(size, contentType ? BODY_PROBE_BYTES : MP3_PROBE_BYTES));
       handle.close();
       if (
         isRejectedStreamContentType(contentType) ||

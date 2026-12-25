@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/githubesson/lumen/internal/downloadfile"
 	"github.com/githubesson/lumen/internal/mediaembed"
@@ -62,24 +63,41 @@ func TestServeTaggedTIDAL(t *testing.T) {
 		}
 	})
 
-	// A phone's download has no metadata, only the plain container. It is
-	// built anew each time, so it can resume only because it comes out the same.
+	// A phone's download has no metadata, only the plain container. It is built
+	// anew for each request, so it can resume only if it comes out the same,
+	// whenever that is: MP4 has fields for dates.
 	t.Run("resumes", func(t *testing.T) {
-		serve := func(header http.Header) *httptest.ResponseRecorder {
+		m4a := filepath.Join(t.TempDir(), "in.m4a")
+		if out, err := exec.Command("ffmpeg", "-nostdin", "-v", "error", "-i", flac,
+			"-c:a", "aac", "-movflags", "frag_keyframe+empty_moov", m4a).CombinedOutput(); err != nil {
+			t.Fatalf("generate fragmented mp4: %v: %s", err, out)
+		}
+		fragmented, err := os.ReadFile(m4a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sources := map[string][]byte{"audio/flac": audio, "audio/mp4": fragmented}
+		serve := func(contentType string, header http.Header) *httptest.ResponseRecorder {
 			rec, req := httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil)
 			req.Header = header
-			h.serveTaggedTIDAL(rec, req, "1", spoolFile(t, audio), "audio/flac", mediaembed.Metadata{}, nil)
+			h.serveTaggedTIDAL(rec, req, "1", spoolFile(t, sources[contentType]), contentType, mediaembed.Metadata{}, nil)
 			return rec
 		}
-		whole := serve(http.Header{})
-		etag := whole.Header().Get("ETag")
-		rest := serve(http.Header{"Range": {"bytes=100-"}, "If-Range": {etag}})
-		if etag == "" || rest.Code != http.StatusPartialContent || !bytes.Equal(rest.Body.Bytes(), whole.Body.Bytes()[100:]) {
-			t.Fatalf("status=%d etag=%q", rest.Code, etag)
+		whole := map[string]*httptest.ResponseRecorder{}
+		for contentType := range sources {
+			whole[contentType] = serve(contentType, http.Header{})
 		}
-		changed := serve(http.Header{"Range": {"bytes=100-"}, "If-Range": {`"another file"`}})
-		if changed.Code != http.StatusOK || !bytes.Equal(changed.Body.Bytes(), whole.Body.Bytes()) {
-			t.Fatalf("status=%d, want the whole file", changed.Code)
+		time.Sleep(1100 * time.Millisecond)
+		for contentType, first := range whole {
+			etag := first.Header().Get("ETag")
+			rest := serve(contentType, http.Header{"Range": {"bytes=100-"}, "If-Range": {etag}})
+			if etag == "" || rest.Code != http.StatusPartialContent || !bytes.Equal(rest.Body.Bytes(), first.Body.Bytes()[100:]) {
+				t.Errorf("%s: status=%d etag=%q", contentType, rest.Code, etag)
+			}
+			changed := serve(contentType, http.Header{"Range": {"bytes=100-"}, "If-Range": {`"another file"`}})
+			if changed.Code != http.StatusOK || !bytes.Equal(changed.Body.Bytes(), first.Body.Bytes()) {
+				t.Errorf("%s: status=%d, want the whole file", contentType, changed.Code)
+			}
 		}
 	})
 

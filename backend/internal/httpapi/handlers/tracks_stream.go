@@ -112,8 +112,9 @@ func (h *Tracks) Stream(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "private, max-age=0")
 	var content io.ReadSeeker = f
 	if raw {
-		w.Header().Set("ETag", `"`+audioFileVersion(t.FilePath, stat)+`"`)
-		content = &unchangedFile{f, stat}
+		state := stateOf(stat)
+		w.Header().Set("ETag", state.etag(t.FilePath))
+		content = &unchangedFile{f, state}
 	}
 	http.ServeContent(w, r, filepath.Base(t.FilePath), stat.ModTime(), content)
 }
