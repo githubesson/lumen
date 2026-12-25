@@ -62,7 +62,7 @@ func NewStore(db *pgxpool.Pool) *Store { return &Store{db: db} }
 // resolve to the same row. The stored name keeps whatever casing the first
 // ingest used.
 func UpsertArtist(ctx context.Context, q pgx.Tx, name string) (uuid.UUID, error) {
-	name = dbtext.Clean(name)
+	name = dbtext.Name(name)
 	var id uuid.UUID
 	err := q.QueryRow(ctx, `
 		INSERT INTO artists (name) VALUES ($1)
@@ -93,7 +93,7 @@ const albumHasGlobalTrack = `SELECT 1 FROM tracks g
 // year / compilation on albums that have no global tracks. For the first
 // global track of an album, global metadata wins over personal uploads'.
 func UpsertAlbum(ctx context.Context, q pgx.Tx, title string, albumArtistID *uuid.UUID, year int, isCompilation bool, coverPath string, ownerID *uuid.UUID) (uuid.UUID, error) {
-	title = dbtext.Clean(title)
+	title = dbtext.Name(title)
 	coverPath = dbtext.Clean(coverPath)
 	var ptrYear *int
 	if year > 0 {
@@ -209,7 +209,7 @@ func (s *Store) writeRemoteTrack(ctx context.Context, in RemoteTrackInput, updat
 	if source == "" || source == "local" || externalID == "" {
 		return uuid.Nil, fmt.Errorf("%w: remote source and external id are required", ErrInvalidInput)
 	}
-	title := dbtext.Clean(in.Title)
+	title := dbtext.Name(in.Title)
 	if title == "" {
 		title = source + ":" + externalID
 	}
@@ -415,7 +415,7 @@ func (s *Store) ResolveSavedTIDAL(ctx context.Context, id uuid.UUID) (uuid.UUID,
 // `inserted` is true when a brand-new row was written or a personal row was
 // promoted and rewritten; either way the caller must link artists.
 func InsertTrack(ctx context.Context, q pgx.Tx, t TrackInsert) (id uuid.UUID, inserted bool, replacedPath string, err error) {
-	t.Title = dbtext.Clean(t.Title)
+	t.Title = dbtext.Name(t.Title)
 	t.Genre = dbtext.Clean(t.Genre)
 	t.Composer = dbtext.Clean(t.Composer)
 	t.ISRC = dbtext.Clean(t.ISRC)
@@ -633,7 +633,7 @@ func ReplaceTrackArtists(ctx context.Context, q pgx.Tx, trackID uuid.UUID, names
 		if name == "" {
 			continue
 		}
-		kept = append(kept, dbtext.Clean(name))
+		kept = append(kept, dbtext.Name(name))
 		positions = append(positions, int32(i))
 		if i == 0 {
 			roles = append(roles, "primary")
@@ -748,7 +748,7 @@ func (s *Store) UpdateTrack(ctx context.Context, id uuid.UUID, p TrackPatch) err
 		if *p.Title == "" {
 			return fmt.Errorf("%w: title cannot be empty", ErrInvalidInput)
 		}
-		set.Add("title = $%d", *p.Title)
+		set.Add("title = $%d", dbtext.Name(*p.Title))
 	}
 	if p.Year != nil {
 		set.Add("year = NULLIF($%d::int, 0)", *p.Year)
@@ -870,7 +870,7 @@ func (s *Store) UpdateAlbum(ctx context.Context, id uuid.UUID, p AlbumPatch) err
 		if *p.Title == "" {
 			return fmt.Errorf("%w: title cannot be empty", ErrInvalidInput)
 		}
-		set.Add("title = $%d", *p.Title)
+		set.Add("title = $%d", dbtext.Name(*p.Title))
 	}
 	if p.ReleaseYear != nil {
 		set.Add("release_year = NULLIF($%d::int, 0)", *p.ReleaseYear)
