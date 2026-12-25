@@ -15,7 +15,7 @@ type source struct {
 	audioSHA string // hex
 	info     *AudioInfo
 	probeErr error
-	err      error // the file can't be ingested; the fields above may be unset
+	err      error // the file can't be ingested; what was read of it is dropped
 
 	coverPath string
 	coverErr  error
@@ -29,6 +29,7 @@ func readSource(ctx context.Context, path string, stat os.FileInfo) *source {
 		return src
 	}
 	if src.audioSHA, src.err = AudioSHA256(ctx, path); src.err != nil {
+		src.md = nil // a rescan holds on to src for a while, and md to a picture
 		return src
 	}
 

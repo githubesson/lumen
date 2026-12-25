@@ -3,6 +3,7 @@ package ingest
 import (
 	"context"
 	"crypto/sha256"
+	"io"
 	"sync"
 
 	"github.com/githubesson/lumen/internal/storage"
@@ -19,14 +20,9 @@ type pictureHash = [sha256.Size]byte
 // encoding it again for every one of them took most of a scan.
 type coverCache struct {
 	mu     sync.Mutex
-	stored map[pictureHash]storedCover
-	order  []pictureHash // stored's keys, oldest first
+	stored map[pictureHash]string // storage keys
+	order  []pictureHash          // stored's keys, oldest first
 	busy   map[pictureHash]chan struct{}
-}
-
-type storedCover struct {
-	key  string
-	size int64
 }
 
 // claim waits until no other caller works on the picture, so files ingested
@@ -59,18 +55,18 @@ func (c *coverCache) claim(ctx context.Context, source pictureHash) (release fun
 	}
 }
 
-func (c *coverCache) get(source pictureHash) (storedCover, bool) {
+func (c *coverCache) get(source pictureHash) (key string, ok bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	cover, ok := c.stored[source]
-	return cover, ok
+	key, ok = c.stored[source]
+	return key, ok
 }
 
-func (c *coverCache) add(source pictureHash, cover storedCover) {
+func (c *coverCache) add(source pictureHash, key string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.stored == nil {
-		c.stored = map[pictureHash]storedCover{}
+		c.stored = map[pictureHash]string{}
 	}
 	if _, ok := c.stored[source]; !ok {
 		if len(c.order) == maxCachedCovers {
@@ -79,20 +75,29 @@ func (c *coverCache) add(source pictureHash, cover storedCover) {
 		}
 		c.order = append(c.order, source)
 	}
-	c.stored[source] = cover
+	c.stored[source] = key
 }
 
 // refreshCover renews a stored cover's mtime in place of the rewrite that
 // would otherwise keep it from the orphan sweep (see StoreCoverImage). It
-// reports false when the object is gone or no longer the size it was written
-// with, and it has to be stored again.
-func (s *Service) refreshCover(ctx context.Context, cover storedCover) bool {
+// reports false when the object is gone or damaged, and has to be stored
+// again.
+func (s *Service) refreshCover(ctx context.Context, key string) bool {
 	toucher, ok := s.Storage.(storage.Toucher)
 	if !ok || ctx.Err() != nil {
 		return false
 	}
 	s.coverMu.RLock()
 	defer s.coverMu.RUnlock()
-	info, err := toucher.Touch(ctx, cover.key)
-	return err == nil && info.Size == cover.size
+	if err := toucher.Touch(ctx, key); err != nil {
+		return false
+	}
+	stored, _, err := s.Storage.Get(ctx, key)
+	if err != nil {
+		return false
+	}
+	defer stored.Close()
+	sum := sha256.New()
+	_, err = io.Copy(sum, storage.ContextReader(ctx, stored))
+	return err == nil && key == coverKey(sum.Sum(nil))
 }

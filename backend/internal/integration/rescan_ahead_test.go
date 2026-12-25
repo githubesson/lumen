@@ -15,8 +15,8 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -189,16 +189,15 @@ func TestRescanMatchesOneFileAtATime(t *testing.T) {
 	}
 }
 
-// heldStore calls hold before it stores the nth object.
+// heldStore calls hold before it stores the object at key.
 type heldStore struct {
 	storage.Storage
-	nth  int64
-	puts atomic.Int64
+	key  string
 	hold func() error
 }
 
 func (s *heldStore) Put(ctx context.Context, key string, r io.Reader, size int64, contentType string) (storage.ObjectInfo, error) {
-	if s.puts.Add(1) == s.nth {
+	if key == s.key {
 		if err := s.hold(); err != nil {
 			return storage.ObjectInfo{}, err
 		}
@@ -206,8 +205,18 @@ func (s *heldStore) Put(ctx context.Context, key string, r io.Reader, size int64
 	return s.Storage.Put(ctx, key, r, size, contentType)
 }
 
+// coverKey is where a scan stores the cover made from picture.
+func coverKey(t *testing.T, picture []byte) string {
+	t.Helper()
+	key, err := (&ingest.Service{Storage: storage.NewLocal(t.TempDir())}).StoreCoverImage(context.Background(), picture, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return key
+}
+
 func waitFor(t *testing.T, what string, done func() bool) error {
-	for deadline := time.Now().Add(20 * time.Second); !done(); time.Sleep(time.Millisecond) {
+	for deadline := time.Now().Add(time.Minute); !done(); time.Sleep(time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Errorf("timed out waiting for %s", what)
 			return errors.New(what)
@@ -225,7 +234,8 @@ func TestRescanReadsAheadOfSlowCover(t *testing.T) {
 	writeAlbumTree(t, root, sfx)
 	t.Cleanup(func() { scannedRows(t, context.Background(), pool, root, sfx) })
 	p := &ingest.RescanProgress{}
-	store := &heldStore{Storage: storage.NewLocal(root), nth: 1, hold: func() error {
+	first := coverKey(t, coverJPEG(t, 0))
+	store := &heldStore{Storage: storage.NewLocal(root), key: first, hold: func() error {
 		err := waitFor(t, "the scan to read ahead", func() bool { return p.Total.Load() >= 8 })
 		if n := p.Processed.Load(); n != 0 {
 			t.Errorf("%d files overtook the first", n)
@@ -234,6 +244,99 @@ func TestRescanReadsAheadOfSlowCover(t *testing.T) {
 	}}
 	if err := scanService(pool, root, store).Rescan(ctx, p); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A file can be overwritten in place while it waits its turn, with its size
+// and modification time as before. Nothing may be decided, least of all which
+// copy to delete, from what it held when it was read.
+func TestRescanKeepsAudioReplacedWhileQueued(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("ingest compares change times on Linux only")
+	}
+	ctx, pool := openRedteamDB(t)
+	sfx := uuid.NewString()[:8]
+	root := t.TempDir()
+	t.Cleanup(func() { scannedRows(t, context.Background(), pool, root, sfx) })
+	audio := func(name string) string { return "ahead-" + sfx + "-" + name }
+	full := []string{"TITLE=Full", "ARTIST=Ahead Artist " + sfx, "ALBUM=Ahead 0 " + sfx}
+	write := func(rel, content string, comments ...string) string {
+		path := filepath.Join(root, rel)
+		writeFLAC(t, path, audio(content), comments...)
+		return path
+	}
+
+	// Already in the library: an untagged track, and a user's own upload.
+	untagged := write("z/untagged.flac", "adopt")
+	var user uuid.UUID
+	if err := pool.QueryRow(ctx, `INSERT INTO users (username, password_hash, role) VALUES ($1,'x','user') RETURNING id`,
+		"ahead_"+sfx).Scan(&user); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { pool.Exec(context.Background(), `DELETE FROM users WHERE id=$1`, user) })
+	upload := write(".users/"+user.String()+"/upload.flac", "promote")
+	svc := scanService(pool, root, storage.NewLocal(root))
+	for path, owner := range map[string]*uuid.UUID{untagged: nil, upload: &user} {
+		if out := svc.IngestFileAs(ctx, path, owner); out.Err != nil || !out.Inserted {
+			t.Fatalf("%s = %+v", path, out)
+		}
+	}
+
+	held := coverJPEG(t, 1)
+	paths := []string{
+		write("0.flac", "held", append(full, pictureTag(held))...),
+		write("1 replaced.flac", "first"), // the copy of it that follows is now the only one
+		write("2.flac", "first"),
+		write("3.flac", "second"),
+		write("4 replaced.flac", "second"),         // no longer a duplicate of 3
+		write("5 replaced.flac", "adopt", full...), // nor a fuller copy of the untagged track
+		write("6 replaced.flac", "promote"),        // nor a shared copy of the upload
+		untagged, upload,
+	}
+	p := &ingest.RescanProgress{}
+	svc.Storage = &heldStore{Storage: svc.Storage, key: coverKey(t, held), hold: func() error {
+		// The untagged track is walked last, so by then all others are read.
+		if err := waitFor(t, "the scan to read ahead", func() bool { return p.Total.Load() == 8 }); err != nil {
+			return err
+		}
+		for _, path := range paths {
+			if !strings.HasSuffix(path, " replaced.flac") {
+				continue
+			}
+			stat, err := os.Stat(path)
+			if err != nil {
+				return err
+			}
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			copy(data[len(data)-6:], fmt.Sprintf("new %2s", filepath.Base(path)[:1]))
+			if err := os.WriteFile(path, data, 0o600); err != nil {
+				return err
+			}
+			if err := os.Chtimes(path, time.Time{}, stat.ModTime()); err != nil {
+				return err
+			}
+		}
+		return nil
+	}}
+	if err := svc.Rescan(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range paths {
+		sum, err := ingest.AudioSHA256(ctx, path)
+		if err != nil {
+			t.Errorf("audio lost: %v", err)
+			continue
+		}
+		var found string
+		if err := pool.QueryRow(ctx, `SELECT COALESCE((SELECT encode(audio_sha256,'hex') FROM tracks WHERE file_path=$1),'none')`, path).Scan(&found); err != nil {
+			t.Fatal(err)
+		}
+		if found != sum {
+			t.Errorf("%s: the library has audio %s, the file %s", strings.TrimPrefix(path, root), found, sum)
+		}
 	}
 }
 
@@ -251,9 +354,11 @@ func TestRescanCancelledThenResumed(t *testing.T) {
 			scanCtx, cancel := context.WithCancel(ctx)
 			defer cancel()
 			p := &ingest.RescanProgress{}
-			svc.Storage = &heldStore{Storage: svc.Storage, nth: 6, hold: func() error {
+			// The sixth file waits here, so exactly five can be ingested.
+			sixth := coverKey(t, coverJPEG(t, 5))
+			svc.Storage = &heldStore{Storage: svc.Storage, key: sixth, hold: func() error {
 				defer cancel()
-				return waitFor(t, "files to be ingested", func() bool { return p.Processed.Load() >= 2 })
+				return waitFor(t, "files to be ingested", func() bool { return p.Processed.Load() >= 5 })
 			}}
 			if err := svc.Rescan(scanCtx, p); !errors.Is(err, context.Canceled) {
 				t.Fatalf("cancelled scan = %v", err)

@@ -125,7 +125,8 @@ func (s *Service) IngestFileAs(ctx context.Context, path string, ownerID *uuid.U
 }
 
 // ingestFile ingests a file. src is what a rescan already read from it, used
-// only if the file is still the same one; nil reads it here.
+// only if the file is still the same one and turns out to be a new track; nil
+// reads it here.
 func (s *Service) ingestFile(ctx context.Context, path string, ownerID *uuid.UUID, src *source) Outcome {
 	out := Outcome{Path: path}
 	if !IsSupported(path) {
@@ -154,7 +155,8 @@ func (s *Service) ingestFile(ctx context.Context, path string, ownerID *uuid.UUI
 		s.recordErr(ctx, path, err)
 		return out
 	}
-	if src == nil || src.path != path || !sameFile(src.stat, stat) {
+	readAhead := src != nil && src.path == path && sameFile(src.stat, stat) && sameChangeTime(src.stat, stat)
+	if !readAhead {
 		src = readSource(ctx, path, stat)
 		// Write the cover to storage *before* opening the transaction. A storage
 		// Put can be a network or S3 round-trip; doing it mid-transaction pinned a
@@ -261,6 +263,17 @@ func (s *Service) ingestFile(ctx context.Context, path string, ownerID *uuid.UUI
 		return out
 	}
 
+	// When the library already has this audio, one of the two files is removed
+	// below. That must not rest on what a rescan read a while ago: where change
+	// times aren't kept, the file may have been overwritten since unnoticed.
+	reread := func() Outcome {
+		tx.Rollback(ctx)
+		return s.ingestFile(ctx, path, ownerID, nil)
+	}
+	if readAhead && replacedPath != "" {
+		return reread()
+	}
+
 	// dropPath is the copy removed after commit: normally the incoming
 	// duplicate, but the old canonical file when the duplicate replaces it,
 	// and none when the duplicate only lends its tags.
@@ -280,6 +293,9 @@ func (s *Service) ingestFile(ctx context.Context, path string, ownerID *uuid.UUI
 			out.Err = fmt.Errorf("lookup canonical track path: %w", err)
 			s.recordErr(ctx, path, out.Err)
 			return out
+		}
+		if readAhead && !sameCleanPath(canonicalPath, path) {
+			return reread()
 		}
 		// A dedup hit folded this file into an existing track. If its tags
 		// identify the track better (an untagged original arrived first),
@@ -566,15 +582,16 @@ func (s *Service) storeCover(ctx context.Context, data []byte, normalize normali
 		return "", fmt.Errorf("cover image: %w", err)
 	}
 	defer release()
-	if cover, ok := s.covers.get(source); ok && s.refreshCover(ctx, cover) {
-		return cover.key, nil
+	if key, ok := s.covers.get(source); ok && s.refreshCover(ctx, key) {
+		return key, nil
 	}
 	coverBytes, err := normalize(ctx, data)
 	if err != nil {
 		return "", fmt.Errorf("cover image: %w", err)
 	}
 	// Key by SHA of the cover bytes so identical art across an album is shared.
-	key := "covers/" + coverKey(coverBytes) + ".jpg"
+	sum := sha256.Sum256(coverBytes)
+	key := coverKey(sum[:])
 	// Rewrite even when the key exists: the write refreshes the object's
 	// mtime, which is what keeps SweepOrphanCovers from deleting a cover an
 	// in-flight ingest is about to reference.
@@ -584,7 +601,7 @@ func (s *Service) storeCover(ctx context.Context, data []byte, normalize normali
 	if err != nil {
 		return "", err
 	}
-	s.covers.add(source, storedCover{key: key, size: int64(len(coverBytes))})
+	s.covers.add(source, key)
 	return key, nil
 }
 

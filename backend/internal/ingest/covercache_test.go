@@ -9,6 +9,7 @@ import (
 	"image/png"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -78,6 +79,7 @@ func TestSharedCoverIsNormalizedOnce(t *testing.T) {
 	for name, spoil := range map[string]func() error{
 		"removed":   func() error { return os.Remove(file) },
 		"truncated": func() error { return os.Truncate(file, 3) },
+		"damaged":   func() error { return os.WriteFile(file, make([]byte, len(want)), 0o600) },
 	} {
 		if err := spoil(); err != nil {
 			t.Fatal(err)
@@ -158,14 +160,14 @@ func TestBrokenCoverIsRetried(t *testing.T) {
 func TestCoverCacheIsBounded(t *testing.T) {
 	var c coverCache
 	for i := range 3 * maxCachedCovers {
-		c.add(pictureHash{byte(i), byte(i >> 8)}, storedCover{size: int64(i)})
+		c.add(pictureHash{byte(i), byte(i >> 8)}, strconv.Itoa(i))
 	}
 	if len(c.stored) != maxCachedCovers || len(c.order) != maxCachedCovers {
 		t.Fatalf("%d covers, %d in order, want %d", len(c.stored), len(c.order), maxCachedCovers)
 	}
 	last := 3*maxCachedCovers - 1
-	if cover, ok := c.get(pictureHash{byte(last), byte(last >> 8)}); !ok || cover.size != int64(last) {
-		t.Fatalf("newest cover = %+v, %v", cover, ok)
+	if key, ok := c.get(pictureHash{byte(last), byte(last >> 8)}); !ok || key != strconv.Itoa(last) {
+		t.Fatalf("newest cover = %q, %v", key, ok)
 	}
 	if _, ok := c.get(pictureHash{}); ok {
 		t.Fatal("oldest cover kept")

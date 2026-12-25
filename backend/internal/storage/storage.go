@@ -39,6 +39,6 @@ type Walker interface {
 // modification time without rewriting it. It is optional: callers rewrite the
 // object on backends without.
 type Toucher interface {
-	// Touch sets the object's ModTime to now and returns its metadata.
-	Touch(ctx context.Context, key string) (ObjectInfo, error)
+	// Touch sets the object's ModTime to now.
+	Touch(ctx context.Context, key string) error
 }
