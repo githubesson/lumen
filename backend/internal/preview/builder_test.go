@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -34,6 +35,19 @@ func TestBuildArgsUseSelectedDuration(t *testing.T) {
 	for i, arg := range args {
 		if arg == "-t" && (i+1 >= len(args) || args[i+1] != "75") {
 			t.Fatalf("-t does not use selected duration: %#v", args)
+		}
+	}
+}
+
+// A TIDAL track's audio file can begin partway into the track.
+func TestAudioInputArgsSeekWithinPartialAudio(t *testing.T) {
+	for _, tt := range []struct {
+		start time.Duration
+		want  string
+	}{{0, "100"}, {96026122 * time.Microsecond, "3.973878"}} {
+		args := audioInputArgs(Input{AudioPath: "/a.mp4", AudioStart: tt.start, StartSec: 100, DurationSec: 30})
+		if i := slices.Index(args, "-ss"); i < 0 || args[i+1] != tt.want {
+			t.Errorf("audio from %v: args = %q, want -ss %s", tt.start, args, tt.want)
 		}
 	}
 }
@@ -132,7 +146,6 @@ func TestBuildArgsRestrictAudioInput(t *testing.T) {
 	for name, args := range map[string][]string{
 		"preview":      buildArgs(Input{AudioPath: "/music/x.mp3", CoverPath: "/c.jpg"}, "/out.mp4"),
 		"preview-bare": buildArgs(Input{AudioPath: "/music/x.mp3"}, "/out.mp4"),
-		"story":        buildStoryArgs(Input{AudioPath: "/music/x.mp3"}, "/frame.png", "/out.mp4"),
 	} {
 		audio := slices.Index(args, "/music/x.mp3")
 		if audio < 1 || args[audio-1] != "-i" {
@@ -233,21 +246,109 @@ func TestPreviewRendersEachCoverFormat(t *testing.T) {
 	}
 }
 
-func TestWritePNG(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "frame.png")
-	if err := writePNG(path, image.NewRGBA(image.Rect(0, 0, 2, 2)), "test frame"); err != nil {
-		t.Fatal(err)
-	}
-	f, err := os.Open(path)
+// probe returns ffprobe's answer for one stream of a file.
+func probe(t *testing.T, path, stream, entries string) string {
+	t.Helper()
+	out, err := exec.Command("ffprobe", "-v", "error", "-count_packets", "-select_streams", stream,
+		"-show_entries", entries, "-of", "csv=p=0", path).CombinedOutput()
 	if err != nil {
+		t.Fatalf("ffprobe %s: %v (%s)", path, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// A story is one still frame, so however long the clip, only one GOP may go
+// through the encoder. The rest repeats it, and the preview's audio is copied.
+func TestStoryEncodesOneGOP(t *testing.T) {
+	for _, bin := range []string{"ffmpeg", "ffprobe"} {
+		if _, err := exec.LookPath(bin); err != nil {
+			t.Skip(bin + " not available")
+		}
+	}
+	dir := t.TempDir()
+	// An ffmpeg that notes its arguments, one run per line.
+	runs := filepath.Join(dir, "runs")
+	wrapper := filepath.Join(dir, "ffmpeg")
+	script := "#!/bin/sh\necho \"$*\" >> '" + runs + "'\nexec ffmpeg \"$@\"\n"
+	if err := os.WriteFile(wrapper, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	defer f.Close()
-	if _, err := png.Decode(f); err != nil {
-		t.Fatalf("written frame does not decode: %v", err)
+	audio := filepath.Join(dir, "tone.flac")
+	if out, err := exec.Command("ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "sine=duration=22",
+		"-c:a", "flac", audio).CombinedOutput(); err != nil {
+		t.Fatalf("%v (%s)", err, out)
 	}
-	if err := writePNG(filepath.Join(dir, "missing", "frame.png"), image.NewRGBA(image.Rect(0, 0, 1, 1)), "test frame"); err == nil || !strings.Contains(err.Error(), "test frame") {
-		t.Fatalf("err = %v", err)
+	photo := filepath.Join(dir, "photo.jpg")
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 90, 160)), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(photo, buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tt := range []struct {
+		name                         string
+		start, length                int
+		wantSec, wantFrames, encoded int
+	}{
+		{"longer than a GOP", 1, 20, 20, 600, 250},
+		{"shorter than a GOP", 1, 5, 5, 150, 150},
+		{"cut short by the end of the track", 12, 30, 10, 300, 250},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			b := &Builder{CacheDir: t.TempDir(), FFmpegPath: wrapper}
+			in := Input{TrackID: "t", AudioPath: audio, StartSec: tt.start, DurationSec: tt.length}
+			preview, err := b.EnsureBuilt(context.Background(), in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = os.Remove(runs)
+			fromPreview := in
+			fromPreview.AudioPath = preview
+			story, err := b.EnsureStoryBackgroundBuilt(context.Background(), fromPreview)
+			if err != nil {
+				t.Fatal(err)
+			}
+			custom := filepath.Join(b.CacheDir, "custom.mp4")
+			if err := b.BuildCustomStoryBackground(context.Background(), in, CustomBackground{ImagePath: photo}, custom); err != nil {
+				t.Fatal(err)
+			}
+
+			log, err := os.ReadFile(runs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lines := strings.Split(strings.TrimSpace(string(log)), "\n")
+			encode, mux := "-frames:v "+strconv.Itoa(tt.encoded)+" ", " -c copy "
+			// The custom one cuts its own audio first.
+			want := []string{encode, mux, "-r 1 ", encode, mux}
+			if len(lines) != len(want) {
+				t.Fatalf("ffmpeg ran %d times for two stories, want %d:\n%s", len(lines), len(want), log)
+			}
+			for i, line := range lines {
+				if !strings.Contains(line, want[i]) {
+					t.Errorf("run %d has no %q: %s", i, want[i], line)
+				}
+			}
+
+			previewAudio := probe(t, preview, "a", "packet=size,pts_time")
+			for name, path := range map[string]string{"generated": story, "custom": custom} {
+				want := fmt.Sprintf("1080,1920,30/1,%d.000000,%d", tt.wantSec, tt.wantFrames)
+				if got := probe(t, path, "v", "stream=width,height,avg_frame_rate,duration,nb_read_packets"); got != want {
+					t.Errorf("%s: video = %s, want %s", name, got, want)
+				}
+				if got := probe(t, path, "a", "packet=size,pts_time"); got != previewAudio {
+					t.Errorf("%s: audio differs from the preview's", name)
+				}
+			}
+			left, err := os.ReadDir(b.CacheDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(left) != 3 {
+				t.Errorf("cache holds %v, want the preview and two stories", left)
+			}
+		})
 	}
 }

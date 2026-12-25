@@ -100,7 +100,7 @@ func (h *Share) CustomStoryBackground(w http.ResponseWriter, r *http.Request) {
 	}
 	defer file.Close()
 	// Reject oversized or undecodable images before materializing audio (a
-	// full TIDAL download) or handing the file to the decoder.
+	// TIDAL download) or handing the file to the decoder.
 	if _, _, err := imagesafe.DecodeConfig(file); err != nil {
 		http.Error(w, "file is not a supported image or is too large", http.StatusBadRequest)
 		return
@@ -110,7 +110,12 @@ func (h *Share) CustomStoryBackground(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	audioPath, cleanupAudio, err := h.audioPathForBuild(r.Context(), t)
+	in := preview.Input{
+		TrackID:     id.String(),
+		StartSec:    startSec,
+		DurationSec: durationSec,
+	}
+	cleanupAudio, err := h.resolveBuildAudio(r.Context(), t, &in)
 	if err != nil {
 		slog.Error("custom story background: audio materialize failed",
 			"track_id", id.String(), "user", u.ID, "source", t.Source, "err", err)
@@ -147,12 +152,7 @@ func (h *Share) CustomStoryBackground(w http.ResponseWriter, r *http.Request) {
 	defer os.Remove(outPath)
 	defer os.Remove(outPath + ".part")
 
-	err = h.Preview.BuildCustomStoryBackground(r.Context(), preview.Input{
-		TrackID:     id.String(),
-		AudioPath:   audioPath,
-		StartSec:    startSec,
-		DurationSec: durationSec,
-	}, preview.CustomBackground{
+	err = h.Preview.BuildCustomStoryBackground(r.Context(), in, preview.CustomBackground{
 		ImagePath: bgPath,
 		Crop: preview.Crop{
 			X:      formFloatDefault(r, "crop_x", 0),
@@ -198,13 +198,16 @@ func (h *Share) servePublicStory(w http.ResponseWriter, r *http.Request, backgro
 	}
 	key := publicBuildKey(kind, req.id.String(), req.startSec, req.durationSec)
 	outPath, err := buildPublicMedia(r, key, func(ctx context.Context) (string, error) {
-		audioPath, cleanupAudio, err := h.audioPathForBuild(ctx, t)
-		if err != nil {
-			slog.Error("story serve: audio materialize failed",
-				"track_id", req.id.String(), "source", t.Source, "err", err)
-			return "", audioResolveError{err}
+		// The story's audio is copied from the clip's preview, which was built,
+		// or is being built, since the link was created.
+		var err error
+		previewPath, ok := h.Preview.CachedPreview(req.id.String(), req.startSec, req.durationSec)
+		if !ok {
+			previewPath, err = h.buildPublicPreview(ctx, t, req, true, "story serve")
+			if err != nil {
+				return "", err
+			}
 		}
-		defer cleanupAudio()
 		coverFSPath, cleanupCover := h.coverPathWithFallback(ctx, t, req.id,
 			"story serve: cover materialize failed; falling back to no-cover card")
 		defer cleanupCover()
@@ -215,7 +218,7 @@ func (h *Share) servePublicStory(w http.ResponseWriter, r *http.Request, backgro
 		}
 		input := preview.Input{
 			TrackID:     req.id.String(),
-			AudioPath:   audioPath,
+			AudioPath:   previewPath,
 			CoverPath:   coverFSPath,
 			StartSec:    req.startSec,
 			DurationSec: req.durationSec,
@@ -234,7 +237,7 @@ func (h *Share) servePublicStory(w http.ResponseWriter, r *http.Request, backgro
 				"start_sec", req.startSec,
 				"duration_sec", req.durationSec,
 				"background_only", backgroundOnly,
-				"audio_path", audioPath,
+				"audio_path", previewPath,
 				"cover_path", coverFSPath,
 				"err", err)
 			return "", err

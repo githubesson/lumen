@@ -121,6 +121,60 @@ func TestBuildPublicMediaSurvivesPanickingBuild(t *testing.T) {
 	}
 }
 
+// A prewarm is only a head start: whatever happens to it, the first request for
+// the clip still gets a build of its own. Nor may a build that fails because of
+// another key's remembered failure keep that failure alive under its own key.
+func TestRunPublicBuildFailuresNotRemembered(t *testing.T) {
+	boom := errors.New("ffmpeg exploded")
+	for _, tt := range []struct {
+		name        string
+		useFailures bool
+		err         error
+	}{
+		{"prewarm", false, boom},
+		{"nested", true, errRecentBuildFailure},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			key := publicBuildKey("test", t.Name(), 0, 30)
+			_, err := runPublicBuild(context.Background(), key, tt.useFailures, func(context.Context) (string, error) {
+				return "", tt.err
+			})
+			if !errors.Is(err, tt.err) {
+				t.Fatalf("err = %v, want %v", err, tt.err)
+			}
+			out, err := buildPublicMedia(httptest.NewRequest(http.MethodGet, "/", nil), key,
+				func(context.Context) (string, error) { return "/cache/out.mp4", nil })
+			if err != nil || out != "/cache/out.mp4" {
+				t.Fatalf("next request = %q, %v; want a fresh build", out, err)
+			}
+		})
+	}
+
+	// The same goes for a request that joins the prewarm before it fails.
+	key := publicBuildKey("test", t.Name(), 0, 30)
+	started, release := make(chan struct{}), make(chan struct{})
+	go runPublicBuild(context.Background(), key, false, func(context.Context) (string, error) {
+		close(started)
+		<-release
+		return "", boom
+	})
+	<-started
+	time.AfterFunc(20*time.Millisecond, func() { close(release) })
+	out, err := buildPublicMedia(httptest.NewRequest(http.MethodGet, "/", nil), key,
+		func(context.Context) (string, error) { return "/cache/out.mp4", nil })
+	if err != nil || out != "/cache/out.mp4" {
+		t.Fatalf("request that joined a failing prewarm = %q, %v; want a fresh build", out, err)
+	}
+
+	// And sharing a clip again tries again, even right after a failed request.
+	publicBuildFails.add(key)
+	if _, err := runPublicBuild(context.Background(), key, false, func(context.Context) (string, error) {
+		return "/cache/out.mp4", nil
+	}); err != nil {
+		t.Fatalf("prewarm after a failure: %v", err)
+	}
+}
+
 func TestFailureCacheExpiresAndStaysBounded(t *testing.T) {
 	c := newFailureCache(time.Hour, 2)
 	c.add("a")
