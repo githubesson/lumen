@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -68,19 +67,7 @@ type Subscription struct {
 	Results         chan CommandResult
 	Done            chan struct{}
 
-	once         sync.Once
-	freeDeviceID string
-}
-
-// FreeDeviceID is an unused device ID to reconnect with when this connection
-// ended because another page of the same browser is the device. Empty otherwise.
-func (s *Subscription) FreeDeviceID() string {
-	select {
-	case <-s.Done:
-		return s.freeDeviceID
-	default:
-		return ""
-	}
+	once sync.Once
 }
 
 type pendingCommand struct {
@@ -101,7 +88,6 @@ type commandExpiry struct {
 type deviceConnection struct {
 	queue        json.RawMessage
 	queueVersion uint64
-	pageID       string
 	subscription *Subscription
 	announced    bool
 	deviceName   string
@@ -143,16 +129,7 @@ func NewHubWithCommandTimeout(timeout time.Duration) *Hub {
 	}
 }
 
-// Register connects a device, replacing the connection it had before.
 func (h *Hub) Register(userID uuid.UUID, deviceID string) (*Subscription, func()) {
-	return h.RegisterPage(userID, deviceID, "")
-}
-
-// RegisterPage is Register for browser tabs, which share one stored device ID.
-// pageID names the page: the same page reconnecting replaces its connection,
-// but a second page does not displace the first. It gets a subscription that is
-// already done, with a FreeDeviceID to use instead.
-func (h *Hub) RegisterPage(userID uuid.UUID, deviceID, pageID string) (*Subscription, func()) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
@@ -174,21 +151,10 @@ func (h *Hub) RegisterPage(userID uuid.UUID, deviceID, pageID string) (*Subscrip
 		h.snapshots[userID] = &playbackSnapshot{}
 	}
 	if previous := h.connections[userID][deviceID]; previous != nil {
-		if previous.pageID != "" && previous.pageID != pageID {
-			if pageID != "" {
-				sub.freeDeviceID = h.freeDeviceIDLocked(userID, deviceID)
-				sub.once.Do(func() { close(sub.Done) })
-				return sub, func() {}
-			}
-			// The newcomer predates page IDs and would come straight back if it
-			// were turned away, so the page that can take another ID moves.
-			previous.subscription.freeDeviceID = h.freeDeviceIDLocked(userID, deviceID)
-		}
 		previous.subscription.once.Do(func() { close(previous.subscription.Done) })
 		h.failPendingForTargetLocked(userID, deviceID, "offline", "target connection replaced")
 	}
 	h.connections[userID][deviceID] = &deviceConnection{
-		pageID:       pageID,
 		subscription: sub,
 		connectedAt:  time.Now(),
 	}
@@ -199,17 +165,6 @@ func (h *Hub) RegisterPage(userID uuid.UUID, deviceID, pageID string) (*Subscrip
 		once.Do(func() { h.unregister(sub) })
 	}
 	return sub, cancel
-}
-
-// freeDeviceIDLocked numbers a browser's further tabs, so the IDs in use (and
-// their playback_activity rows) stay as few as the tabs open at once.
-func (h *Hub) freeDeviceIDLocked(userID uuid.UUID, deviceID string) string {
-	base, _, _ := strings.Cut(deviceID, "~")
-	for n := 2; ; n++ {
-		if id := fmt.Sprintf("%s~%d", base, n); h.connections[userID][id] == nil {
-			return id
-		}
-	}
 }
 
 func (h *Hub) unregister(sub *Subscription) {

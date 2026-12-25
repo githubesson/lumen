@@ -15,35 +15,22 @@ message types they do not recognize are safe to ignore.
 Every client message carries a monotonically increasing `revision` for that
 connection. Replayed or out-of-order revisions are ignored.
 
-Two optional query parameters opt a client into newer behavior. Servers that
-do not know them ignore them.
+The optional query parameter `queue_delta=1` makes the server
+[send each queue once](#queues) instead of in every snapshot. Servers that do
+not know it ignore it.
 
-- `queue_delta=1`: [send each queue once](#queues) instead of in every
-  snapshot.
-- `page_id=<id>`: this client is a [browser tab](#browser-tabs), and other tabs
-  may use the same device ID.
+### Device IDs
 
-### Browser tabs
+A device has one connection at a time: a new one with the same `device_id`
+replaces the previous one, which may not have timed out yet.
 
-The tabs of one browser share a stored device ID, but each has its own player,
-so each is a device of its own. A tab sends a `page_id` that is unique to the
-loaded page and stays the same across its reconnects:
+The desktop and mobile apps store one ID per installation. In a browser every
+tab has its own player, so every tab is a device with its own ID. It keeps that
+ID across reloads and reconnects. The ID of a closed tab is not used again, so
+its last playback and commands meant for it never reach another tab. Older web
+builds share one ID per browser, so their tabs replace each other's connection.
 
-- The first tab keeps the stored ID.
-- A tab that connects while another holds the ID is closed with code `4001`.
-  The close reason is an unused ID, such as `<device-id>~2`. The tab reconnects
-  with it right away and keeps it until the page is reloaded, without storing
-  it. Tabs opened together may be offered the same ID; the later one is offered
-  the next.
-- The same page reconnecting replaces its previous connection, which may not
-  have timed out yet.
-- When a tab closes, its ID is free again at once. After an unclean disconnect
-  it is freed by the ping timeout, within about 35 seconds. The other tabs keep
-  the IDs they have.
-
-Without `page_id` (the apps, and web pages loaded before it existed) the newest
-connection always takes over the device ID. If it takes over from a tab that
-did send one, that tab gets the `4001` close and moves to a free ID.
+`playback_activity` rows of devices that have been gone for a day are deleted.
 
 ## Activity messages
 

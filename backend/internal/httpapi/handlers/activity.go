@@ -36,9 +36,6 @@ const (
 	playbackDeviceNameMaxLength   = 100
 	playbackCommandErrorMaxLength = 500
 	playbackCommandMaxPerSecond   = 30
-	// Tells a browser tab that another one is the device. The close reason is a
-	// free device ID to reconnect with. Matches core/src/player/activity-sync.ts.
-	playbackDeviceInUseStatus websocket.StatusCode = 4001
 )
 
 const (
@@ -263,12 +260,6 @@ func (h *Activity) Socket(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "valid device_id required", http.StatusBadRequest)
 		return
 	}
-	pageID := strings.TrimSpace(r.URL.Query().Get("page_id"))
-	if pageID != "" && (len(pageID) > 100 || len(deviceID) > 100) {
-		// A free device ID also has to fit in a close reason.
-		http.Error(w, "device_id or page_id too long", http.StatusBadRequest)
-		return
-	}
 	queueDelta := r.URL.Query().Get("queue_delta") == "1"
 
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
@@ -279,12 +270,8 @@ func (h *Activity) Socket(w http.ResponseWriter, r *http.Request) {
 	}
 	defer conn.CloseNow()
 	conn.SetReadLimit(playbackSocketReadLimit)
-	subscription, unsubscribe := h.Hub.RegisterPage(u.ID, deviceID, pageID)
+	subscription, unsubscribe := h.Hub.Register(u.ID, deviceID)
 	defer unsubscribe()
-	if id := subscription.FreeDeviceID(); id != "" {
-		_ = conn.Close(playbackDeviceInUseStatus, id)
-		return
-	}
 
 	background := h.Background
 	if background == nil {
@@ -320,11 +307,6 @@ func (h *Activity) Socket(w http.ResponseWriter, r *http.Request) {
 	select {
 	case firstErr = <-readDone:
 	case firstErr = <-writerDone:
-	}
-	if id := subscription.FreeDeviceID(); id != "" {
-		// Before cancel, which would drop the connection without a close frame.
-		_ = conn.Close(playbackDeviceInUseStatus, id)
-		return
 	}
 	cancel()
 	if normalSocketClose(firstErr) {

@@ -23,6 +23,7 @@ import { useHtmlAudioAdapter } from "../adapters/html-audio-adapter";
 import { AudioOutputProvider } from "../lib/audioOutput";
 import { useKey } from "../lib/keybindings";
 import { isElectron } from "../lib/platform";
+import { tabDeviceStorage } from "../lib/tabDeviceStorage";
 import { useMediaSession } from "../lib/useMediaSession";
 import { usePageVisible } from "../lib/usePageVisible";
 import { useAuth } from "./Auth";
@@ -71,13 +72,12 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   usePlaybackActivityPublisher({
     state,
     time,
-    storage: webStorage,
+    storage: isElectron() ? webStorage : tabDeviceStorage,
     deviceName: isElectron() ? "Desktop" : "Web",
     adapter,
     controls,
     controlEnabled: true,
     enabled: status === "authed" && !me?.must_reset_password,
-    sharedStorage: !isElectron(),
   });
   const {
     displayedState,

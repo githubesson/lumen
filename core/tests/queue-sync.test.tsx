@@ -12,12 +12,12 @@ class Socket {
   static instances: Socket[] = [];
   readyState = 0;
   onopen = () => {};
-  onclose = (_event: { code: number; reason: string }) => {};
+  onclose = () => {};
   onmessage = (_event: { data: string }) => {};
   sent: Array<Record<string, unknown>> = [];
   constructor(readonly url: string) { Socket.instances.push(this); }
   send(data: string) { this.sent.push(JSON.parse(data)); }
-  close(code = 1000, reason = "") { this.readyState = 3; this.onclose({ code, reason }); }
+  close() { this.readyState = 3; this.onclose(); }
   open() { this.readyState = 1; this.onopen(); }
   receive(message: object) { this.onmessage({ data: JSON.stringify({ protocol: 1, ...message }) }); }
   queue() {
@@ -425,42 +425,4 @@ it("keeps a device's queue while the server marks it unchanged", async () => {
   // Neither field: the device stopped, or the server predates queue_unchanged.
   send(21, {});
   expect(result.current.devices[0].queue).toBeNull();
-});
-
-it("goes on under the device ID the server offers when another tab has this one", async () => {
-  vi.stubGlobal("WebSocket", Socket);
-  setBaseUrl("https://lumen.test");
-  vi.spyOn(api, "upsertPlaybackActivity").mockResolvedValue(undefined as never);
-  const clear = vi.spyOn(api, "clearPlaybackActivity").mockResolvedValue(undefined as never);
-  const { result } = renderHook(() => {
-    usePlaybackActivityPublisher({ state, time, storage, deviceName: "Web", sharedStorage: true });
-    return usePlaybackRemoteSession();
-  });
-  await act(async () => {});
-  const params = (socket: Socket) => new URL(socket.url).searchParams;
-  const [refused] = Socket.instances;
-  expect(params(refused).get("device_id")).toBe("local");
-  act(() => refused.open());
-  act(() => refused.close(4001, "local~2"));
-  // At once, as the same page, and without touching the other tab's activity.
-  expect(Socket.instances).toHaveLength(2);
-  const socket = Socket.instances[1];
-  expect(params(socket).get("device_id")).toBe("local~2");
-  expect(params(socket).get("page_id")).toBe(params(refused).get("page_id"));
-  expect(clear).not.toHaveBeenCalled();
-  act(() => socket.open());
-  expect(socket.sent.at(-1)).toMatchObject({ activity: { device_id: "local~2" } });
-  expect(socket.queue().tracks).toHaveLength(50);
-  expect(result.current.deviceId).toBe("local~2");
-  expect(storage.setItem).not.toHaveBeenCalled();
-  // An ordinary drop keeps the new ID.
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-  act(() => socket.close());
-  act(() => vi.advanceTimersByTime(1000));
-  expect(params(Socket.instances[2]).get("device_id")).toBe("local~2");
-});
-
-it("names no page where the stored device ID is this app's alone", async () => {
-  const { socket } = await setup();
-  expect(new URL(socket.url).searchParams.has("page_id")).toBe(false);
 });

@@ -102,7 +102,7 @@ func main() {
 		Library: libraryStore,
 	}
 	sessions := auth.NewSessionStore(pool, cfg.CookieName, cfg.CookieSecure, cfg.SessionTTL)
-	startWorker(func() { runSessionCleanup(ctx, logger, sessions) })
+	startWorker(func() { runRowCleanup(ctx, logger, sessions, activityStore) })
 
 	if err := auth.SeedAdmin(ctx, logger, usersStore, cfg.AdminUsername, cfg.AdminPassword, cfg.AdminPasswordFiles()); err != nil {
 		logger.Error("admin seed failed", "err", err)
@@ -309,17 +309,17 @@ func main() {
 	}
 }
 
-func runSessionCleanup(ctx context.Context, logger *slog.Logger, sessions *auth.SessionStore) {
+func runRowCleanup(ctx context.Context, logger *slog.Logger, sessions *auth.SessionStore, playback *activity.Store) {
 	cleanup := func() {
 		deleted, err := sessions.DeleteExpired(ctx)
-		if err != nil {
-			if !errors.Is(err, context.Canceled) {
-				logger.Warn("expired session cleanup failed", "err", err)
-			}
-			return
+		if err != nil && !errors.Is(err, context.Canceled) {
+			logger.Warn("expired session cleanup failed", "err", err)
 		}
 		if deleted > 0 {
 			logger.Info("expired sessions removed", "count", deleted)
+		}
+		if err := playback.DeleteStale(ctx); err != nil && !errors.Is(err, context.Canceled) {
+			logger.Warn("stale playback activity cleanup failed", "err", err)
 		}
 	}
 	cleanup()
