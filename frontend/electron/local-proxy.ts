@@ -3,6 +3,7 @@ import * as http from "node:http";
 import * as https from "node:https";
 import * as fsp from "node:fs/promises";
 import { createHash } from "node:crypto";
+import { pipeline } from "node:stream";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
 
@@ -29,6 +30,13 @@ const MIME: Record<string, string> = {
 const FONT_CSS_ORIGIN = "https://fonts.googleapis.com";
 const FONT_FILE_ORIGIN = "https://fonts.gstatic.com";
 
+// How long an idle connection to the server is kept for the next request.
+// Node's default of 5 s is over before the next click, and connecting again
+// costs several round trips. Kept below the idle limits of the servers it
+// talks to (load balancers 60 s, nginx 65-75 s, the backend 2 min), so that
+// this side normally closes first.
+const UPSTREAM_IDLE_MS = 55_000;
+
 export interface LocalProxy {
   readonly port: number;
   start(preferredPort?: number): Promise<number>;
@@ -42,6 +50,9 @@ export function createLocalProxy(options: {
   let port = 0;
   let server: http.Server | null = null;
   let inlineScriptHashes: string[] | null = null;
+  const agentOptions = { keepAlive: true, timeout: UPSTREAM_IDLE_MS };
+  const httpAgent = new http.Agent(agentOptions);
+  const httpsAgent = new https.Agent(agentOptions);
 
   function mimeFor(filePath: string): string {
     return MIME[path.extname(filePath).toLowerCase()] ?? "application/octet-stream";
@@ -74,27 +85,49 @@ export function createLocalProxy(options: {
     const transport = target.protocol === "https:" ? https : http;
     const headers = { ...req.headers, host: target.host };
     delete headers["content-length"];
-    const upstream = transport.request(
-      {
-        protocol: target.protocol,
-        hostname: target.hostname,
-        port: target.port || (target.protocol === "https:" ? 443 : 80),
-        path: target.pathname + target.search,
-        method: req.method,
-        headers,
-      },
-      (response) => {
-        res.writeHead(response.statusCode ?? 502, response.headers);
-        response.pipe(res);
-      },
-    );
-    upstream.on("error", (error) => {
-      if (!res.headersSent) {
+    const send = (): void => {
+      const upstream = transport.request(
+        {
+          protocol: target.protocol,
+          hostname: target.hostname,
+          port: target.port || (target.protocol === "https:" ? 443 : 80),
+          path: target.pathname + target.search,
+          method: req.method,
+          headers,
+          agent: target.protocol === "https:" ? httpsAgent : httpAgent,
+        },
+        (response) => {
+          res.writeHead(response.statusCode ?? 502, response.headers);
+          // Unlike pipe(), breaks off the renderer's response when the server's
+          // is cut short. The renderer then sees a failed download, which its
+          // media stack resumes, instead of waiting for the rest forever.
+          pipeline(response, res, () => {});
+        },
+      );
+      // The renderer gave up (a skipped song, a cancelled upload): stop too.
+      res.on("close", () => {
+        if (!res.writableFinished) upstream.destroy();
+      });
+      upstream.on("error", (error) => {
+        // A response under way is settled by the pipeline above.
+        if (res.headersSent || res.destroyed) return;
+        // The server may close a kept connection just as it is used again.
+        if (upstream.reusedSocket && (req.method === "GET" || req.method === "HEAD")) {
+          send();
+          return;
+        }
+        // In mid-song an <audio> element retries a broken connection for half a
+        // minute, but gives up at the first error status.
+        if (req.headers["sec-fetch-dest"] === "audio") {
+          res.destroy();
+          return;
+        }
         res.writeHead(502, { "Content-Type": "text/plain; charset=utf-8" });
-      }
-      res.end(`Bad gateway: ${error.message}`);
-    });
-    req.pipe(upstream);
+        res.end(`Bad gateway: ${error.message}`);
+      });
+      req.pipe(upstream);
+    };
+    send();
   }
 
   function writeRawResponseHead(socket: Duplex, response: IncomingMessage): void {

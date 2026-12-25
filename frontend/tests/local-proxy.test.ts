@@ -49,6 +49,51 @@ function upgradeFor(port: number, host: string): Promise<number | "destroyed"> {
   });
 }
 
+// A backend and a proxy in front of it. `connections` counts what the proxy opened.
+async function withBackend(
+  handler: http.RequestListener,
+  run: (context: { port: number; connections: () => number; stopBackend: () => Promise<void> }) => Promise<void>,
+): Promise<void> {
+  let connections = 0;
+  const backend = http.createServer(handler);
+  backend.keepAliveTimeout = 60_000;
+  backend.on("connection", () => { connections += 1; });
+  await new Promise<void>((resolve) => backend.listen(0, "127.0.0.1", resolve));
+  const backendPort = (backend.address() as net.AddressInfo).port;
+  const stopBackend = () => new Promise<void>((resolve) => {
+    backend.close(() => resolve());
+    backend.closeAllConnections();
+  });
+  const proxy = createLocalProxy({ distDir: "", getBackendUrl: () => `http://127.0.0.1:${backendPort}` });
+  try {
+    await run({ port: await proxy.start(0), connections: () => connections, stopBackend });
+  } finally {
+    proxy.close();
+    await stopBackend();
+  }
+}
+
+// Kept alive like the renderer's connections, so an answer that never ends hangs here too.
+function request(
+  port: number,
+  path: string,
+  { method = "GET", headers = {} }: { method?: string; headers?: http.OutgoingHttpHeaders } = {},
+): Promise<{ status: number; body: string } | "broken off"> {
+  return new Promise((resolve) => {
+    const req = http.request(
+      { hostname: "127.0.0.1", port, path, method, agent: false, headers: { connection: "keep-alive", ...headers } },
+      (res) => {
+        let body = "";
+        res.on("data", (chunk: Buffer) => { body += chunk.toString(); });
+        res.on("end", () => { req.destroy(); resolve({ status: res.statusCode ?? 0, body }); });
+        res.on("error", () => resolve("broken off"));
+      },
+    );
+    req.on("error", () => resolve("broken off"));
+    req.end();
+  });
+}
+
 it("reuses a saved origin, caches assets and falls back safely on port collisions", async () => {
   const distDir = await makeDist();
   const options = { distDir, getBackendUrl: () => "" };
@@ -124,4 +169,106 @@ it("rejects requests and upgrades whose Host is not the proxy's own loopback ori
     backend.close();
     await rm(distDir, { recursive: true, force: true });
   }
+});
+
+it("stops the backend's response when the renderer goes away, before and during the body", async () => {
+  const started: string[] = [];
+  const closed: string[] = [];
+  await withBackend((req, res) => {
+    if (req.url === "/api/ping") {
+      res.end("ok");
+      return;
+    }
+    started.push(req.url!);
+    res.on("close", () => closed.push(req.url!));
+    if (req.url === "/api/song") {
+      res.writeHead(200, { "content-length": 30_000_000 });
+      res.write("first bytes");
+    }
+  }, async ({ port }) => {
+    // On a kept connection, where cancelling must not look like the backend closing it.
+    await request(port, "/api/ping");
+    const waiting = http.get({ hostname: "127.0.0.1", port, path: "/api/slow", agent: false }).on("error", () => {});
+    await vi.waitFor(() => expect(started).toContain("/api/slow"), 5_000);
+    waiting.destroy();
+    await vi.waitFor(() => expect(closed).toEqual(["/api/slow"]), 5_000);
+
+    const song = http.get({ hostname: "127.0.0.1", port, path: "/api/song", agent: false }, (res) => {
+      res.on("error", () => {});
+      res.once("data", () => song.destroy());
+    }).on("error", () => {});
+    await vi.waitFor(() => expect(closed).toEqual(["/api/slow", "/api/song"]), 5_000);
+    expect(started).toEqual(["/api/slow", "/api/song"]);
+  });
+});
+
+it("releases the backend when an upload is cancelled", async () => {
+  let received = 0;
+  let upload: "open" | "cut" | "complete" = "open";
+  await withBackend((req) => {
+    req.on("data", (chunk: Buffer) => { received += chunk.length; });
+    req.on("end", () => { upload = "complete"; });
+    req.on("error", () => { upload = "cut"; });
+  }, async ({ port }) => {
+    const req = http.request({
+      hostname: "127.0.0.1", port, path: "/api/library/upload", method: "POST", agent: false,
+      headers: { "content-length": 512 * 1024 * 1024 },
+    }).on("error", () => {});
+    req.write("part of a file");
+    await vi.waitFor(() => expect(received).toBeGreaterThan(0), 5_000);
+    req.destroy();
+    await vi.waitFor(() => expect(upload).toBe("cut"), 5_000);
+  });
+});
+
+it.each([
+  ["closed", (socket: net.Socket) => socket.destroy()],
+  ["reset", (socket: net.Socket) => socket.resetAndDestroy()],
+])("breaks off a response whose backend connection is %s midway", async (_name, cut) => {
+  await withBackend((req, res) => {
+    res.writeHead(200, req.url === "/api/sized" ? { "content-length": 1000 } : {});
+    res.write("half", () => cut(req.socket));
+  }, async ({ port }) => {
+    expect(await request(port, "/api/sized")).toBe("broken off");
+    expect(await request(port, "/api/chunked")).toBe("broken off");
+  });
+});
+
+it("answers 502 when the backend is down, except to an audio element", async () => {
+  await withBackend((_req, res) => res.end("ok"), async ({ port, stopBackend }) => {
+    await stopBackend();
+    expect(await request(port, "/api/ping")).toMatchObject({ status: 502 });
+    expect(await request(port, "/api/song", { headers: { range: "bytes=0-0" } })).toMatchObject({ status: 502 });
+    const audio = { range: "bytes=4096-", "sec-fetch-dest": "audio" };
+    expect(await request(port, "/api/song", { headers: audio })).toBe("broken off");
+  });
+});
+
+it("keeps the backend connection through a pause longer than Node's default 5 s", async () => {
+  await withBackend((_req, res) => res.end("ok"), async ({ port, connections }) => {
+    await request(port, "/api/ping");
+    await new Promise((resolve) => setTimeout(resolve, 5_500));
+    expect(await request(port, "/api/ping")).toEqual({ status: 200, body: "ok" });
+    expect(connections()).toBe(1);
+  });
+}, 15_000);
+
+it("repeats a read, but not a write, when the backend had closed the kept connection", async () => {
+  const served = new WeakSet<net.Socket>();
+  const seen: string[] = [];
+  await withBackend((req, res) => {
+    seen.push(req.method!);
+    if (served.has(req.socket)) {
+      req.socket.destroy();
+      return;
+    }
+    served.add(req.socket);
+    res.end("ok");
+  }, async ({ port }) => {
+    await request(port, "/api/ping");
+    expect(await request(port, "/api/ping")).toEqual({ status: 200, body: "ok" });
+    expect(seen).toEqual(["GET", "GET", "GET"]);
+    expect(await request(port, "/api/favorites", { method: "POST" })).toMatchObject({ status: 502 });
+    expect(seen).toEqual(["GET", "GET", "GET", "POST"]);
+  });
 });
