@@ -82,6 +82,13 @@ it("asks for a thumbnail in the lyrics panel", () => {
   expect(sources()).toEqual(["/api/albums/a1/cover?size=128"]);
 });
 
+it("shares one file of a TIDAL cover between the player bar and larger art", () => {
+  const cover_url = "/api/covers/remote?url=https%3A%2F%2Fresources.tidal.com%2Fimages%2Fa%2F640x640.jpg";
+  mock.canSetMiniPlayer.mockReturnValue(true);
+  render(<NowPlaying track={{ ...track, cover_url }} title="Song" artist="Artist" />);
+  expect(sources()).toEqual([cover_url]);
+});
+
 it("asks for the header's size on list pages", () => {
   render(<ListPageHeader kind="Playlist" title="Favorites" heroTrack={track} />);
   expect(document.querySelector<HTMLElement>(".detail-art")?.style.backgroundImage)

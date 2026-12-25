@@ -255,6 +255,18 @@ describe("cover URL resolution", () => {
       "https://resources.tidal.com/cover.jpg",
     );
   });
+
+  it("uses one URL for every size TIDAL answers with the linked 640px cover", () => {
+    const remote = (file: string) =>
+      `/api/covers/remote?url=${encodeURIComponent(`https://resources.tidal.com/images/a/b/${file}`)}`;
+    const cover = remote("640x640.jpg");
+    expect([undefined, 128, 256, 384, 512].map((size) => resolveCoverUrl(cover, size)))
+      .toEqual(Array(5).fill(cover));
+    // 80px, 1280px and artist pictures (750px) are other files.
+    expect([64, 768, 1024].map((size) => resolveCoverUrl(cover, size)))
+      .toEqual([64, 768, 1024].map((size) => `${cover}&size=${size}`));
+    expect(resolveCoverUrl(remote("750x750.jpg"), 384)).toBe(`${remote("750x750.jpg")}&size=384`);
+  });
 });
 
 describe("track file URLs", () => {
