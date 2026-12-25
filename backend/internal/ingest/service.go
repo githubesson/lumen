@@ -13,6 +13,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -595,11 +596,17 @@ func (s *Service) StoreCoverImage(ctx context.Context, data []byte, _ string) (s
 	return key, nil
 }
 
+// storedCover is the key of a cover StoreCoverImage saved (see coverKey), some
+// of which had other extensions in earlier versions.
+var storedCover = regexp.MustCompile(`^covers/[0-9a-f]{32}\.[a-z]+$`)
+
 // SweepOrphanCovers deletes objects under covers/ that no album or playlist
 // row references and that were last written more than grace ago. Covers are
 // written before the ingest transaction commits and are never removed when a
 // track or album goes away, so without this sweep repeated upload/delete
 // cycles grow covers/ without bound. It returns the number of objects removed.
+// The storage is the music folder, where covers/ may well be someone's folder
+// of songs or scans, so only what has the name of a cover is one.
 func (s *Service) SweepOrphanCovers(ctx context.Context, grace time.Duration) (int, error) {
 	walker, ok := s.Storage.(storage.Walker)
 	if !ok || s.DB == nil {
@@ -672,7 +679,7 @@ func (s *Service) SweepOrphanCovers(ctx context.Context, grace time.Duration) (i
 		removed++
 	}
 	err = walker.Walk(ctx, "covers", func(key string, modTime time.Time) error {
-		if _, ok := referenced[key]; !ok && modTime.Before(cutoff) {
+		if _, ok := referenced[key]; !ok && storedCover.MatchString(key) && modTime.Before(cutoff) {
 			remove(key)
 		}
 		return nil
@@ -687,7 +694,7 @@ func (s *Service) SweepOrphanCovers(ctx context.Context, grace time.Duration) (i
 			return nil
 		}
 		source := strings.TrimSuffix(parts[2], path.Ext(parts[2]))
-		if _, ok := referencedThumbs[source]; !ok && modTime.Before(cutoff) {
+		if _, ok := referencedThumbs[source]; !ok && storedCover.MatchString(source+".jpg") && modTime.Before(cutoff) {
 			remove(key)
 		}
 		return nil
