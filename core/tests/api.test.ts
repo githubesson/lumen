@@ -111,6 +111,69 @@ describe("complete favorites", () => {
     expect(await api.listPlaylistTracksIfChanged("playlist", '"rows"')).toEqual({ data: null, etag: '"rows"' });
     expect(fetchMock).toHaveBeenCalledWith("/api/playlists/playlist/tracks", expect.objectContaining({ headers: expect.objectContaining({ "If-None-Match": '"rows"' }) }));
   });
+  it("reads all favorites at once, and by pages from servers that can't", async () => {
+    const song = (_: unknown, index: number) => ({ id: String(index) });
+    const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) =>
+      Response.json(Array.from({ length: 700 }, song), { headers: { ETag: '"all"' } }));
+    vi.stubGlobal("fetch", fetchMock);
+    expect(await api.listFavoritesIfChanged()).toMatchObject({ etag: '"all"', data: { length: 700 } });
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 304 }));
+    expect(await api.listFavoritesIfChanged('"all"')).toEqual({ etag: '"all"', data: null });
+    expect(fetchMock.mock.lastCall?.[1]?.headers).toMatchObject({ "If-None-Match": '"all"' });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    let saved = 700;
+    fetchMock.mockImplementation(async (path) => {
+      const query = new URL(path, "https://test.invalid").searchParams;
+      const [limit, offset] = [Number(query.get("limit")) || 200, Number(query.get("offset"))];
+      return Response.json(Array.from({ length: Math.min(limit, saved - offset) }, song));
+    });
+    expect(await api.listFavoritesIfChanged()).toMatchObject({ data: { length: 700 } });
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+    saved = 199;
+    expect(await api.listFavoritesIfChanged()).toMatchObject({ data: { length: 199 } });
+    expect(fetchMock).toHaveBeenCalledTimes(6);
+  });
+  it("reads favorites by pages when one answer can't beat the deadline", async () => {
+    vi.useFakeTimers();
+    try {
+      const fetchMock = vi.fn((path: string, init?: RequestInit) => path.includes("limit=all")
+        ? new Promise<Response>((_, reject) => init!.signal!.addEventListener("abort", () => reject(init!.signal!.reason)))
+        : Promise.resolve(Response.json([{ id: "a" }])));
+      vi.stubGlobal("fetch", fetchMock);
+      const slow = api.listFavoritesIfChanged('"old"');
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(await slow).toEqual({ data: [{ id: "a" }] });
+      // Someone who left isn't sent the pages.
+      const caller = new AbortController();
+      const left = expect(api.listFavoritesIfChanged('"old"', { signal: caller.signal })).rejects.toThrow();
+      caller.abort();
+      await left;
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it("sends which list an edit was made to, and returns what the server confirms", async () => {
+    const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) => new Response(null, { status: 204 }));
+    vi.stubGlobal("fetch", fetchMock);
+    // An old server's answer, or that of one that couldn't confirm the edit.
+    expect(await api.favorite("local:a")).toBeUndefined();
+    expect(await api.removePlaylistTrack("p", 3)).toBeUndefined();
+    fetchMock.mockImplementation(async () => Response.json({ etag: '"new"' }));
+    expect(await api.unfavorite("local:a", { base: '"old"', seed: "today", at: 0 })).toEqual({ etag: '"new"' });
+    expect(await api.removePlaylistTrack("p", 3, '"old"')).toEqual({ etag: '"new"' });
+    // The edit is made, whatever becomes of the rest of the answer.
+    fetchMock.mockImplementation(async () => new Response('{"etag', { headers: { "Content-Type": "application/json" } }));
+    expect(await api.favorite("local:a", { base: '"old"', seed: "today" })).toBeUndefined();
+    expect(fetchMock.mock.calls.map(([path, init]) => `${init?.method} ${path}`)).toEqual([
+      "POST /api/tracks/local%3Aa/favorite",
+      "DELETE /api/playlists/p/tracks/3",
+      "DELETE /api/tracks/local%3Aa/favorite?base=%22old%22&seed=today&at=0",
+      "DELETE /api/playlists/p/tracks/3?base=%22old%22",
+      "POST /api/tracks/local%3Aa/favorite?base=%22old%22&seed=today",
+    ]);
+  });
 });
 
 describe("playlist list", () => {

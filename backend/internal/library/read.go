@@ -1117,7 +1117,68 @@ func (s *Store) FavoriteSummary(ctx context.Context, userID uuid.UUID, seed stri
 // ListFavorites returns the user's favorited tracks that are still visible
 // to them (global or their own personal), most-recently-favorited first.
 func (s *Store) ListFavorites(ctx context.Context, userID uuid.UUID, limit, offset int) ([]TrackListItem, error) {
-	return favoriteTracks(ctx, s.db, userID, limit, offset, nil)
+	if limit <= 0 || limit > 500 {
+		limit = 200
+	}
+	return favoriteTracks(ctx, s.db, userID, limit, max(offset, 0), nil)
+}
+
+// favoritesVersion condenses everything ListFavorites reads for $1 into one
+// row, for a fraction of the cost of reading it: any change to the list, its
+// order or a value it shows gives another version. The parts are sums, which
+// need no sorting, so each hash holds the track it's about. A column added to
+// listStatsTracks belongs here too (TestListRevalidation).
+const favoritesVersion = `
+	WITH page AS MATERIALIZED (
+		SELECT t.id, t.album_id, hashtextextended(ROW(
+			t.id, uts.favorited_at, t.title, t.album_id, t.track_no, t.duration_ms,
+			t.owner_id, t.source, t.external_id, t.external_meta->>'cover_url')::text, 0) AS hash
+		FROM user_track_stats uts
+		JOIN tracks t ON t.id = uts.track_id
+		WHERE uts.user_id = $1 AND uts.favorited
+		  AND t.deleted_at IS NULL AND ` + trackVisibleP1 + `
+	)
+	SELECT (SELECT COUNT(*) FROM page), ROW(
+		(SELECT COUNT(*) FROM page),
+		(SELECT SUM(hash) FROM page),
+		(SELECT SUM(hashtextextended(ROW(p.id, a.title)::text, 0))
+		 FROM page p JOIN albums a ON a.id = p.album_id),
+		(SELECT SUM(hashtextextended(ROW(p.id, ta.position, ar.name)::text, 0))
+		 FROM page p JOIN track_artists ta ON ta.track_id = p.id AND ta.role = 'primary'
+		 JOIN artists ar ON ar.id = ta.artist_id),
+		(SELECT SUM(hashtextextended(ROW(p.id, al.title)::text, 0))
+		 FROM page p JOIN track_aliases al ON al.track_id = p.id),
+		(SELECT SUM(hashtextextended(ROW(p.id, lt.title)::text, 0))
+		 FROM page p JOIN tracks lt ON lt.linked_to = p.id AND lt.deleted_at IS NULL)
+	)::text`
+
+// AllFavorites is ListFavorites without pages. It first asks known about the
+// list's version, and returns a nil list if the caller has that one already.
+// Both are read from one snapshot, so a version never names another's list.
+func (s *Store) AllFavorites(ctx context.Context, userID uuid.UUID, known func(version string) bool) ([]TrackListItem, error) {
+	tx, err := s.db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	// A long list is costly enough for Postgres to compile the queries, which
+	// takes longer than running them.
+	if _, err := tx.Exec(ctx, `SET LOCAL jit = off`); err != nil {
+		return nil, err
+	}
+	var count int
+	var version string
+	if err := tx.QueryRow(ctx, favoritesVersion, userID).Scan(&count, &version); err != nil {
+		return nil, err
+	}
+	if known(version) {
+		return nil, tx.Commit(ctx)
+	}
+	tracks, err := favoriteTracks(ctx, tx, userID, count, 0, nil)
+	if err != nil {
+		return nil, err
+	}
+	return tracks, tx.Commit(ctx)
 }
 
 type statsQueryer interface {
@@ -1125,12 +1186,6 @@ type statsQueryer interface {
 }
 
 func favoriteTracks(ctx context.Context, q statsQueryer, userID uuid.UUID, limit, offset int, sample []uuid.UUID) ([]TrackListItem, error) {
-	if limit <= 0 || limit > 500 {
-		limit = 200
-	}
-	if offset < 0 {
-		offset = 0
-	}
 	filter := ""
 	var extra []any
 	if sample != nil {

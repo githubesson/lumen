@@ -2,7 +2,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { onlineManager, QueryClient, QueryObserver } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ApiError, type TrackListItem } from "@music-library/core";
+import { api, ApiError, type TrackListItem } from "@music-library/core";
 import {
   favoriteSummaryOptions,
   favoritesQueryOptions,
@@ -45,6 +45,13 @@ vi.mock("@music-library/core", async (importOriginal) => ({
   api: { favorite: state.favorite, unfavorite: state.unfavorite, listFavorites: state.list, favoriteSummary: state.summary },
   useAuth: () => ({ me: { id: "user" } }),
 }));
+
+// As from a server without ETags; list-revalidation.test.ts has one with them.
+Object.assign(api, {
+  favoriteSummaryIfChanged: async (seed: string, _etag?: string, options?: object) =>
+    ({ data: await state.summary(seed, options) }),
+  listFavoritesIfChanged: async (_etag?: string, options?: object) => ({ data: await state.list(options) }),
+});
 
 const track: TrackListItem = { id: "t1", title: "Song", duration_ms: 1 };
 const rows = () => state.client.getQueryData<TrackListItem[]>(qk.favorites("user"));

@@ -1,0 +1,92 @@
+package handlers
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
+)
+
+// contentTag is the ETag of a JSON answer: the hash of its bytes, so a client
+// told "not modified" holds exactly what it would have been sent.
+func contentTag(v any) (data []byte, tag string, err error) {
+	data, err = json.Marshal(v)
+	return data, `"` + digest(data) + `"`, err
+}
+
+func digest(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+// strongTag undoes what a compressing proxy does to an ETag.
+func strongTag(tag string) string {
+	return strings.TrimPrefix(strings.TrimSpace(tag), "W/")
+}
+
+// clientHas reports whether tag is one the client says it has.
+func clientHas(r *http.Request, tag string) bool {
+	for _, candidate := range strings.Split(r.Header.Get("If-None-Match"), ",") {
+		if candidate = strongTag(candidate); candidate == tag || candidate == "*" {
+			return true
+		}
+	}
+	return false
+}
+
+// notModified labels the answer with tag, and is all of it (a 304) for a
+// client that has it already.
+func notModified(w http.ResponseWriter, r *http.Request, tag string) bool {
+	w.Header().Set("ETag", tag)
+	w.Header().Set("Cache-Control", "private, no-cache")
+	if !clientHas(r, tag) {
+		return false
+	}
+	w.WriteHeader(http.StatusNotModified)
+	return true
+}
+
+// writeTagged answers with v and its contentTag, or a 304.
+func writeTagged(w http.ResponseWriter, r *http.Request, v any) {
+	data, tag, err := contentTag(v)
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	if !notModified(w, r, tag) {
+		writeJSONBytes(w, data)
+	}
+}
+
+func writeJSONBytes(w http.ResponseWriter, data []byte) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
+// versionTag is the ETag of an answer known by the version of the data it
+// shows rather than by its bytes. The same data can look different from
+// another build of the server, so the build is part of it.
+func versionTag(version string) string {
+	return `"` + digest([]byte(buildID()+version)) + `"`
+}
+
+// buildID is the hash of the running executable: a restart keeps it and an
+// update changes it. If that can't be read, no tag outlives the process.
+var buildID = sync.OnceValue(func() string {
+	if path, err := os.Executable(); err == nil {
+		if file, err := os.Open(path); err == nil {
+			defer file.Close()
+			hash := sha256.New()
+			if _, err := io.Copy(hash, file); err == nil {
+				return string(hash.Sum(nil))
+			}
+		}
+	}
+	return rand.Text()
+})

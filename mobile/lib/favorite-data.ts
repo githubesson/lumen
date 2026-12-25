@@ -1,5 +1,6 @@
 import { replaceEqualDeep } from "@tanstack/react-query";
 import { withFavorite, type TrackListItem } from "@music-library/core";
+import { listTag, tagList } from "./list-tags";
 
 const SHELF_SIZE = 12;
 
@@ -24,6 +25,12 @@ function tracksById(rows: readonly TrackListItem[]) {
   const index = new Map<string, TrackListItem>();
   for (const track of rows) index.set(track.id, track);
   return index;
+}
+
+/** Structural sharing for both favorites queries. What it returns equals
+ * `next`, so the ETag `next` came with is its own. */
+export function shareFavorites(previous: unknown, next: unknown): unknown {
+  return tagList(shareFavoriteRows(previous, next), listTag(next));
 }
 
 /** The query also applies structural sharing to selector results, e.g. booleans. */
