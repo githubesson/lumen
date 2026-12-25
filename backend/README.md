@@ -104,6 +104,21 @@ time, or to retry artwork processing. Both routes require an admin session.
 `GET /api/admin/library/rescan` reports `unchanged` alongside the existing
 progress counters; unchanged files also count toward `dedup` and `processed`.
 
+Tags that change in a file show once it is read again, and tags it lost go. A
+track that was edited in the app, or that shows fuller tags than the file has,
+stays as it is, and so does an album that was renamed in the app or comes from
+TIDAL. To tell a change in the file from one in the app, Lumen keeps a hash of
+each tag it read (in `tracks.external_meta`). Files added by earlier versions,
+which kept none, are read once in the background after upgrading.
+
+Those versions also ignored most corrections. A forced rescan makes up for it
+where the difference can't be an edit made in the app: the file was written to
+after the track was added, and the track was added after the first edit marked
+in `tracks.metadata_edited_at`, which edits have only been since migration
+0030. An album follows only if nothing but its songs changed it, and tags the
+file lacks stay. Otherwise the track shows what it did until the file's tag
+changes once more.
+
 A moved or renamed file is recognized by its audio and keeps its track, with
 playlists, favorites, plays and history: while the server runs, or at the next
 rescan if it was off. If its tags were rewritten as well, the new ones show,

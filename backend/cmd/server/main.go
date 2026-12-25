@@ -168,6 +168,11 @@ func main() {
 			logger.Warn("track bit depth backfill failed", "err", err)
 		}
 	})
+	startWorker(func() {
+		if err := ingestSvc.KeepFileTags(ctx); err != nil && ctx.Err() == nil {
+			logger.Warn("remembering the tags of files failed", "err", err)
+		}
+	})
 
 	previewBuilder := &preview.Builder{CacheDir: cfg.PreviewCacheDir}
 	startWorker(func() { runPreviewCachePrune(ctx, logger, previewBuilder) })

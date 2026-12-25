@@ -173,12 +173,15 @@ type TrackInsert struct {
 	Deleted     *DeletedTracks // the soft-deleted tracks, when already loaded
 
 	// What a track needs to take over this file with its tags (MoveTrack).
-	Fingerprint *IngestFingerprint // nil keeps the track's tags
+	Fingerprint *IngestFingerprint
 	Full        Fullness
 	ArtistIDs   []uuid.UUID
+	ArtistNames []string
 	ArtistRoles []string
+	AlbumTitle  string
+	AlbumArtist string // "" for a compilation
 
-	retagged bool // the track's own file, rewritten: see AdoptDuplicate
+	retagged bool // tags corrected in a file the track had already: see AdoptDuplicate
 }
 
 type RemoteTrackInput struct {
@@ -484,11 +487,11 @@ func InsertTrack(ctx context.Context, q pgx.Tx, t TrackInsert) (id uuid.UUID, in
 					isrc = NULLIF($10,''), comments = NULLIF($11,''),
 					file_path = $12, file_size = $13, format = $14, bitrate = NULLIF($15,0),
 					sample_rate = NULLIF($16,0), channels = NULLIF($17,0)::smallint, bit_depth = $18,
-					metadata_edited_at = NULL, updated_at = NOW()
+					metadata_edited_at = NULL, external_meta = $19, updated_at = NOW()
 				WHERE id = $1`,
 				personalID, t.AlbumID, t.Title, t.TrackNo, t.DiscNo, t.DurationMS, t.Genre, t.Year, t.Composer,
 				t.ISRC, t.Comments, t.FilePath, t.FileSize, t.Format, t.Bitrate, t.SampleRate,
-				t.Channels, t.BitDepth,
+				t.Channels, t.BitDepth, t.fileTagsMeta(),
 			); err != nil {
 				return uuid.Nil, false, "", err
 			}
@@ -532,16 +535,16 @@ func InsertTrack(ctx context.Context, q pgx.Tx, t TrackInsert) (id uuid.UUID, in
 		INSERT INTO tracks (
 			owner_id, album_id, title, track_no, disc_no, duration_ms, genre, year, composer,
 			isrc, comments, file_path, file_size, format, bitrate, sample_rate,
-			channels, bit_depth, audio_sha256
+			channels, bit_depth, audio_sha256, external_meta
 		) VALUES (
 			$1,$2,$3,NULLIF($4,0),NULLIF($5,0),$6,NULLIF($7,''),NULLIF($8,0),NULLIF($9,''),
 			NULLIF($10,''),NULLIF($11,''),$12,$13,$14,NULLIF($15,0),NULLIF($16,0),
-			NULLIF($17,0)::smallint,$18,$19
+			NULLIF($17,0)::smallint,$18,$19,$20
 		)
 		RETURNING id`,
 		t.OwnerID, t.AlbumID, t.Title, t.TrackNo, t.DiscNo, t.DurationMS, t.Genre, t.Year, t.Composer,
 		t.ISRC, t.Comments, t.FilePath, t.FileSize, t.Format, t.Bitrate, t.SampleRate,
-		t.Channels, t.BitDepth, t.AudioSHA256,
+		t.Channels, t.BitDepth, t.AudioSHA256, t.fileTagsMeta(),
 	).Scan(&id)
 	if err != nil {
 		return uuid.Nil, false, "", err

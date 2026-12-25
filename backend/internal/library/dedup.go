@@ -99,9 +99,9 @@ func trackMetadata(ctx context.Context, q pgx.Tx, trackID uuid.UUID) (trackState
 // root): the copy stays an alias, holding the old tags and marked
 // tags_swapped. adopted is false when nothing changed.
 //
-// MoveTrack also corrects a track by its own file this way, once that is
-// rewritten (t.retagged). Such tags need only be as full as the track's, and
-// what they lack is gone from the track too.
+// A track also takes corrections made in its own file this way, or in the
+// duplicate whose tags it shows (t.retagged, see follow). Such tags need only
+// be as full as the track's, and what they lack is gone from the track too.
 func AdoptDuplicate(ctx context.Context, q pgx.Tx, trackID uuid.UUID, full Fullness, t TrackInsert,
 	artistIDs []uuid.UUID, roles []string, keepFile bool) (oldPath string, adopted bool, err error) {
 	if !full.Fuller(Fullness{}) && !t.retagged {
@@ -156,6 +156,15 @@ func AdoptDuplicate(ctx context.Context, q pgx.Tx, trackID uuid.UUID, full Fulln
 	}
 	if err := relinkArtists(ctx, q, trackID, artistIDs, roles, t.Composer != "" || t.retagged); err != nil {
 		return "", false, err
+	}
+	if !t.retagged {
+		key := ownTagsKey
+		if keepFile {
+			key = copyTagsKey
+		}
+		if err := storeFileTags(ctx, q, trackID, key, t.tags().encode(t.FilePath)); err != nil {
+			return "", false, err
+		}
 	}
 	if keepFile {
 		if _, err := q.Exec(ctx, `
