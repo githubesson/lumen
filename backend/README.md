@@ -111,6 +111,12 @@ unless the track was edited in the app or already shows fuller ones. A track
 whose file is gone leaves the library about four seconds after the file did. It
 is only hidden and comes back, with everything, whenever the file turns up.
 
+Several files with the same audio are one track. It plays one of them, and
+another one if that is deleted. The server only deletes such a duplicate if it
+has just written the file itself, for an upload or a download: any other may be
+what is left once files are moved to another drive. Duplicates that stay are
+read again at every rescan.
+
 Missing files stay in the library while their drive may be away: when a music
 root, or a drive mounted below one, isn't there, can't be read or isn't the
 one the last rescan saw, when a folder is still there with none of its songs

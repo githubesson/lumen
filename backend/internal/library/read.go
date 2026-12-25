@@ -135,8 +135,9 @@ type TrackVersionSet struct {
 	Edited  bool         // the track's metadata was set on purpose, not read from a file
 }
 
-// TrackVersions lists a track's other metadata versions. Callers check the
-// viewer can see the track.
+// TrackVersions lists a track's other metadata versions. An alias without any
+// metadata is only a file, one a user uploaded for themselves. Callers check
+// the viewer can see the track.
 func (s *Store) TrackVersions(ctx context.Context, trackID uuid.UUID) (TrackVersionSet, error) {
 	var vs TrackVersionSet
 	if err := s.db.QueryRow(ctx, `SELECT metadata_edited_at IS NOT NULL FROM tracks WHERE id = $1`, trackID).
@@ -146,7 +147,7 @@ func (s *Store) TrackVersions(ctx context.Context, trackID uuid.UUID) (TrackVers
 	rows, err := s.db.Query(ctx, `
 		SELECT file_path, COALESCE(title, ''), COALESCE(artist_names, ''), COALESCE(album_title, ''),
 		       tags_swapped, COUNT(*) OVER ()
-		FROM track_aliases WHERE track_id = $1
+		FROM track_aliases WHERE track_id = $1 AND COALESCE(title, artist_names, album_title) IS NOT NULL
 		ORDER BY tags_swapped DESC, created_at, id
 		LIMIT $2`, trackID, MaxTrackAliases)
 	if err != nil {

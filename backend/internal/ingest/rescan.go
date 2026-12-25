@@ -251,7 +251,7 @@ func (s *Service) findUploads(ctx context.Context, roots []string) error {
 			return err
 		}
 		if _, err := os.Stat(u.Path); err == nil && pathsafe.WithinAnyRoot(roots, u.Path) {
-			s.IngestFileAs(ctx, u.Path, &u.OwnerID)
+			s.IngestFileAs(ctx, u.Path, &u.OwnerID, false)
 		}
 	}
 	return nil

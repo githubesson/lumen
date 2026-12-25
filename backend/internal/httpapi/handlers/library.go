@@ -244,7 +244,7 @@ func (h *Library) uploadFiles(ctx context.Context, u *models.User, scope string,
 		if ownerID == nil {
 			ingestCtx, stop = context.WithTimeout(context.WithoutCancel(ctx), sharedIngestTimeout)
 		}
-		res := h.Ingest.IngestFileAs(ingestCtx, dst, ownerID)
+		res := h.Ingest.IngestFileAs(ingestCtx, dst, ownerID, true)
 		stop()
 		// res.Skipped must be honoured: a file that vanished between write and
 		// stat comes back Inserted=false, Err=nil, and was reported as
