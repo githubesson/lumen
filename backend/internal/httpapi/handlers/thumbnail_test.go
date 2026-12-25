@@ -85,7 +85,7 @@ func (s *openCounter) Get(ctx context.Context, key string) (io.ReadSeekCloser, s
 
 // A client that still holds a cover gets a 304 without the image being
 // opened, at the lifetime a full response has. Every size, and a cover that
-// replaced another, has its own tag.
+// replaced another, has its own tag. A cover that is gone is held by nobody.
 func TestHeldCoversAreNotSentAgain(t *testing.T) {
 	store := &openCounter{Storage: storage.NewLocal(t.TempDir())}
 	for i, key := range []string{"covers/one.jpg", "covers/two.jpg"} {
@@ -110,30 +110,31 @@ func TestHeldCoversAreNotSentAgain(t *testing.T) {
 	for name, serve := range map[string]func(http.ResponseWriter, *http.Request, string){
 		"thumbnail": private(64), "bigger thumbnail": private(128), "original": private(1024), "signed": signed,
 	} {
-		get := func(key, held string) *httptest.ResponseRecorder {
+		// held is the If-None-Match header, once per value.
+		get := func(key string, held ...string) *httptest.ResponseRecorder {
 			r := httptest.NewRequest(http.MethodGet, "/cover", nil)
-			r.Header.Set("If-None-Match", held)
+			r.Header["If-None-Match"] = held
 			w := httptest.NewRecorder()
 			serve(w, r, key)
 			return w
 		}
-		full := get("covers/one.jpg", "")
+		full := get("covers/one.jpg")
 		tag := full.Header().Get("ETag")
-		if full.Code != http.StatusOK || !strings.HasPrefix(tag, `"`) {
+		if full.Code != http.StatusOK || !strings.HasPrefix(tag, `W/"`) {
 			t.Fatalf("%s: status %d, tag %q", name, full.Code, tag)
 		}
 		if other, taken := tags[tag]; taken {
 			t.Fatalf("%s and %s share a tag", name, other)
 		}
 		tags[tag] = name
-		if again := get("covers/one.jpg", ""); again.Header().Get("ETag") != tag || !bytes.Equal(again.Body.Bytes(), full.Body.Bytes()) {
+		if again := get("covers/one.jpg"); again.Header().Get("ETag") != tag || !bytes.Equal(again.Body.Bytes(), full.Body.Bytes()) {
 			t.Fatalf("%s: a tag must name one image", name)
 		}
 
-		// As sent, and as a proxy that compressed the response would return it.
+		// As sent, without the W/, in a list, and in a second header.
 		store.opened = 0
-		for _, held := range []string{tag, `"older", W/` + tag} {
-			w := get("covers/one.jpg", held)
+		for _, held := range [][]string{{tag}, {strings.TrimPrefix(tag, "W/")}, {`"older", ` + tag}, {`"older"`, tag}} {
+			w := get("covers/one.jpg", held...)
 			if w.Code != http.StatusNotModified || w.Body.Len() != 0 || w.Header().Get("ETag") != tag {
 				t.Fatalf("%s holding %s: status %d, %d bytes, tag %q", name, held, w.Code, w.Body.Len(), w.Header().Get("ETag"))
 			}
@@ -149,8 +150,76 @@ func TestHeldCoversAreNotSentAgain(t *testing.T) {
 		if replaced.Code != http.StatusOK || replaced.Header().Get("ETag") == tag || bytes.Equal(replaced.Body.Bytes(), full.Body.Bytes()) {
 			t.Fatalf("%s: holding the old cover got status %d", name, replaced.Code)
 		}
-		if missing := get("covers/none.jpg", tag); missing.Code != http.StatusNotFound || missing.Header().Get("ETag") != "" || missing.Header().Get("Cache-Control") != "" {
-			t.Fatalf("%s: missing cover: %d %v", name, missing.Code, missing.Header())
+
+		// If-Match comes before If-None-Match, whatever that says.
+		r := httptest.NewRequest(http.MethodGet, "/cover", nil)
+		r.Header.Set("If-Match", `"wrong"`)
+		r.Header.Set("If-None-Match", tag)
+		w := httptest.NewRecorder()
+		serve(w, r, "covers/one.jpg")
+		if w.Code != http.StatusPreconditionFailed {
+			t.Fatalf("%s: failed If-Match: status %d, want 412", name, w.Code)
+		}
+
+		if _, err := store.Put(t.Context(), "covers/gone.jpg", bytes.NewReader(full.Body.Bytes()), int64(full.Body.Len()), "image/jpeg"); err != nil {
+			t.Fatal(err)
+		}
+		goneTag := get("covers/gone.jpg").Header().Get("ETag")
+		if err := store.Delete(t.Context(), "covers/gone.jpg"); err != nil {
+			t.Fatal(err)
+		}
+		if gone := get("covers/gone.jpg", goneTag); goneTag == "" || gone.Code != http.StatusNotFound || gone.Header().Get("ETag") != "" || gone.Header().Get("Cache-Control") != "" {
+			t.Fatalf("%s: cover that is gone (tag %s): %d %v", name, goneTag, gone.Code, gone.Header())
+		}
+	}
+}
+
+// Older versions made other bytes for the same thumbnail, and thumbnails of
+// covers that already fit. When such a file goes, the tag stays, so a client
+// resuming a download that broke off must get the whole image: the start of
+// one file and the end of the other are no JPEG.
+func TestResumedCoverIsNeverJoinedFromTwoFiles(t *testing.T) {
+	store := storage.NewLocal(t.TempDir())
+	encode := func(quality int) []byte {
+		img := image.NewRGBA(image.Rect(0, 0, 96, 96))
+		for i := range img.Pix {
+			img.Pix[i] = uint8(i * i / 7)
+		}
+		var data bytes.Buffer
+		if err := jpeg.Encode(&data, img, &jpeg.Options{Quality: quality}); err != nil {
+			t.Fatal(err)
+		}
+		return data.Bytes()
+	}
+	put := func(key string, data []byte) {
+		if _, err := store.Put(t.Context(), key, bytes.NewReader(data), int64(len(data)), "image/jpeg"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const key = "covers/legacy.jpg"
+	put(key, encode(90))
+	h := &Tracks{Storage: store}
+	for _, size := range []int{64, 1024} {
+		thumbKey, _ := thumbnailCacheKey(key, size)
+		put(thumbKey, encode(60))
+		first := httptest.NewRecorder()
+		h.serveStorageObject(first, httptest.NewRequest(http.MethodGet, "/cover", nil), key, size)
+		if !bytes.Equal(first.Body.Bytes(), encode(60)) {
+			t.Fatalf("size %d: the older thumbnail wasn't served", size)
+		}
+		if err := store.Delete(t.Context(), thumbKey); err != nil {
+			t.Fatal(err)
+		}
+		r := httptest.NewRequest(http.MethodGet, "/cover", nil)
+		r.Header.Set("Range", "bytes=500-")
+		r.Header.Set("If-Range", first.Header().Get("ETag"))
+		resumed := httptest.NewRecorder()
+		h.serveStorageObject(resumed, r, key, size)
+		if resumed.Code != http.StatusOK {
+			t.Fatalf("size %d: resumed with status %d, want the whole image", size, resumed.Code)
+		}
+		if _, err := jpeg.Decode(resumed.Body); err != nil {
+			t.Fatalf("size %d: %v", size, err)
 		}
 	}
 }

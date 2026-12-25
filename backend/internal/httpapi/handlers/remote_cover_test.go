@@ -255,6 +255,28 @@ func TestServeRemoteCoverRevalidatesWithoutFetching(t *testing.T) {
 			t.Fatalf("304 has %s %q, a full response %q", name, got, want)
 		}
 	}
+
+	// What only the whole image can answer: any version will do, and failed or
+	// partial requests. A URL's bytes aren't ours to promise, so a client never
+	// gets the rest of a download that broke off.
+	for _, tc := range []struct {
+		header map[string]string
+		status int
+	}{
+		{map[string]string{"If-None-Match": "*"}, http.StatusNotModified},
+		{map[string]string{"If-None-Match": tag, "If-Match": `"wrong"`}, http.StatusPreconditionFailed},
+		{map[string]string{"Range": "bytes=1-", "If-Range": tag}, http.StatusOK},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/api/covers/remote?size=64", nil)
+		for name, value := range tc.header {
+			req.Header.Set(name, value)
+		}
+		rec := httptest.NewRecorder()
+		(&Tracks{}).serveRemoteCover(rec, req, target)
+		if rec.Code != tc.status || (tc.status == http.StatusOK) != (rec.Body.String() == "jpg") {
+			t.Fatalf("%v: status %d, body %q, want %d", tc.header, rec.Code, rec.Body, tc.status)
+		}
+	}
 	for _, rec := range []*httptest.ResponseRecorder{
 		get(target, "1024", tag),
 		get("https://resources.tidal.com/images/cc/dd/1280x1280.jpg", "64", tag),
