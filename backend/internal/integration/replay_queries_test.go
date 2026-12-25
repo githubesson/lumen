@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -22,6 +23,14 @@ import (
 // tie on everything shown must keep one order.
 func TestReplayBreakdownsShareOneCount(t *testing.T) {
 	ctx, pool := openRedteamDB(t)
+	// Activity is counted by the day of the database's time zone.
+	cfg := pool.Config().Copy()
+	cfg.ConnConfig.RuntimeParams["timezone"] = "UTC"
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
 	lib := library.NewStore(pool)
 	viewer, other := redteamUser(t, ctx, pool), redteamUser(t, ctx, pool)
 	first, second := pageArtist(t, ctx, pool, "First"), pageArtist(t, ctx, pool, "Second")
@@ -149,6 +158,30 @@ func TestReplayBreakdownsShareOneCount(t *testing.T) {
 	}
 }
 
+// The listening time is added up in millionths where it can be. It must equal
+// the plain sum over the plays, whatever their completion.
+func TestReplayListeningTimeIsExact(t *testing.T) {
+	ctx, pool := openRedteamDB(t)
+	viewer := redteamUser(t, ctx, pool)
+	for range 2 {
+		track := redteamTrack(t, ctx, pool, nil, nil)
+		mustExec(t, pool, `UPDATE tracks SET duration_ms=2147483647 WHERE id=$1`, track)
+		mustExec(t, pool, `INSERT INTO play_history(user_id,track_id,completion)
+			SELECT $1::uuid, $2::uuid, c FROM UNNEST('{NULL,0,0.0000001234567,0.01234567,0.09999999,0.1,0.1234565,0.33333334,0.7654321,0.99999997,1,1.5}'::real[]) c
+			UNION ALL
+			SELECT $1, $2, random() FROM generate_series(1, 500)`, viewer, track)
+	}
+	var want int64
+	if err := pool.QueryRow(ctx, `SELECT SUM(t.duration_ms::bigint * COALESCE(ph.completion, 1.0)::numeric)::bigint
+		FROM play_history ph JOIN tracks t ON t.id = ph.track_id WHERE ph.user_id = $1`, viewer).Scan(&want); err != nil {
+		t.Fatal(err)
+	}
+	card, err := library.NewStore(pool).ReplayTrackStats(ctx, library.ReplayStatsParams{ViewerID: viewer})
+	if err != nil || card.Summary.TotalMs != want {
+		t.Fatalf("listening time = %d, %v, want %d", card.Summary.TotalMs, err, want)
+	}
+}
+
 type sqlRecorder struct{ queries []pgx.TraceQueryStartData }
 
 func (r *sqlRecorder) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
@@ -158,9 +191,54 @@ func (r *sqlRecorder) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx
 
 func (*sqlRecorder) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 
+// A deleted track hands its plays to a linked copy. When that happens between
+// two queries of one Replay, the top tracks must still match the totals.
+func TestReplayDuringDeletion(t *testing.T) {
+	ctx, pool := openRedteamDB(t)
+	loads := map[string]func(*library.Store, context.Context, library.ReplayStatsParams) (*library.ReplayData, error){
+		"page": (*library.Store).ReplayStats, "card": (*library.Store).ReplayTrackStats,
+	}
+	for name, load := range loads {
+		for _, how := range []string{`DELETE FROM tracks WHERE id=$1`, `UPDATE tracks SET deleted_at=NOW() WHERE id=$1`} {
+			viewer, shown, copied := redteamUser(t, ctx, pool), redteamTrack(t, ctx, pool, nil, nil), redteamTrack(t, ctx, pool, nil, nil)
+			mustExec(t, pool, `UPDATE tracks SET linked_to=$2, library_visible=FALSE WHERE id=$1`, copied, shown)
+			mustExec(t, pool, `INSERT INTO play_history(user_id,track_id) VALUES($1,$2)`, viewer, shown)
+			cfg := pool.Config().Copy()
+			cfg.ConnConfig.Tracer = &afterFirstQuery{do: func() { mustExec(t, pool, how, shown) }}
+			traced, err := pgxpool.NewWithConfig(ctx, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := load(library.NewStore(traced), ctx, library.ReplayStatsParams{ViewerID: viewer})
+			traced.Close()
+			if err != nil || data.Summary.TotalPlays != 1 || len(data.TopTracks) != 1 || data.TopTracks[0].ID != shown {
+				t.Errorf("%s during %q = %+v, %v", name, how, data, err)
+			}
+			var plays int
+			if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM play_history WHERE track_id=$1`, copied).Scan(&plays); err != nil || plays != 1 {
+				t.Fatalf("the copy got %d plays, %v", plays, err)
+			}
+		}
+	}
+}
+
+type afterFirstQuery struct {
+	do   func()
+	once sync.Once
+}
+
+func (*afterFirstQuery) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryStartData) context.Context {
+	return ctx
+}
+
+func (a *afterFirstQuery) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {
+	a.once.Do(a.do)
+}
+
 // Postgres may swap a prepared statement's plan for a generic one after five
 // runs. Replay must read the history the same way under both: twice (per
-// track, per bucket), as a range of the (user_id, played_at) index.
+// track, per bucket), as a range of the (user_id, played_at) index. It must
+// look up a few played tracks one by one, and read the library once for many.
 func TestReplayReadsHistoryTwiceUnderEveryPlan(t *testing.T) {
 	ctx, pool := openRedteamDB(t)
 	viewer, other := redteamUser(t, ctx, pool), redteamUser(t, ctx, pool)
@@ -179,7 +257,13 @@ func TestReplayReadsHistoryTwiceUnderEveryPlan(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for _, mode := range []string{"force_custom_plan", "force_generic_plan"} {
+	const songs = 400
+	for i, plan := range []string{"force_custom_plan", "force_generic_plan", "force_custom_plan", "force_generic_plan"} {
+		played := 5
+		if i >= 2 {
+			played = songs / 2
+		}
+		mode := fmt.Sprintf("%d tracks, %s", played, plan)
 		tx, err := pool.Begin(ctx)
 		if err != nil {
 			t.Fatal(err)
@@ -191,10 +275,17 @@ func TestReplayReadsHistoryTwiceUnderEveryPlan(t *testing.T) {
 			SELECT $1,$2,NOW()-n*INTERVAL '1 hour' FROM generate_series(1,5000) n`, other, track); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := tx.Exec(ctx, `ANALYZE play_history`); err != nil {
+		if _, err := tx.Exec(ctx, `
+			WITH song AS (
+			  INSERT INTO tracks(title,duration_ms,file_path,file_size,format,audio_sha256)
+			  SELECT 'Song',1000,'/music/'||n||'.mp3',1,'mp3',uuid_send(gen_random_uuid()) FROM generate_series(1,$2) n RETURNING id)
+			INSERT INTO play_history(user_id,track_id) SELECT $1,id FROM song LIMIT $3`, viewer, songs, played); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := tx.Exec(ctx, `SELECT set_config('plan_cache_mode',$1,TRUE), set_config('enable_seqscan','off',TRUE)`, mode); err != nil {
+		if _, err := tx.Exec(ctx, `ANALYZE play_history, tracks`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(ctx, `SELECT set_config('plan_cache_mode',$1,TRUE), set_config('enable_seqscan','off',TRUE)`, plan); err != nil {
 			t.Fatal(err)
 		}
 		windowReads, yearProbes := 0, 0
@@ -234,6 +325,12 @@ func TestReplayReadsHistoryTwiceUnderEveryPlan(t *testing.T) {
 				} else if node["Relation Name"] == "play_history" && node["Node Type"] != "Bitmap Heap Scan" {
 					out, _ := json.Marshal(node)
 					t.Errorf("%s reads play_history without the window: %s", mode, out)
+				}
+				if table := node["Relation Name"]; table == "tracks" || table == "track_artists" {
+					loops, rows := node["Actual Loops"].(float64), node["Actual Rows"].(float64)
+					if played < 50 && loops*rows > 50 || played >= 50 && loops > 50 {
+						t.Errorf("%s: %s read %v times for %v rows", mode, table, loops, rows)
+					}
 				}
 				children, _ := node["Plans"].([]any)
 				for _, child := range children {
