@@ -37,6 +37,17 @@ const FONT_FILE_ORIGIN = "https://fonts.gstatic.com";
 // this side normally closes first.
 const UPSTREAM_IDLE_MS = 55_000;
 
+// Reads that change something on the server too (a radio station is saved, a
+// TIDAL sign-in completed), so they are never sent twice.
+const READ_WITH_EFFECT = /^\/api\/(discovery\/radio|admin\/tidal\/auth\/)/;
+
+// Node's default agent with some options changed. The others carry the forward
+// proxy that NODE_USE_ENV_PROXY turns on.
+function createAgent(transport: typeof http | typeof https, options: http.AgentOptions): http.Agent {
+  const defaults = (transport.globalAgent as https.Agent).options;
+  return new transport.Agent({ ...defaults, ...options });
+}
+
 export interface LocalProxy {
   readonly port: number;
   start(preferredPort?: number): Promise<number>;
@@ -50,9 +61,8 @@ export function createLocalProxy(options: {
   let port = 0;
   let server: http.Server | null = null;
   let inlineScriptHashes: string[] | null = null;
-  const agentOptions = { keepAlive: true, timeout: UPSTREAM_IDLE_MS };
-  const httpAgent = new http.Agent(agentOptions);
-  const httpsAgent = new https.Agent(agentOptions);
+  const httpAgent = createAgent(http, { timeout: UPSTREAM_IDLE_MS });
+  const httpsAgent = createAgent(https, { timeout: UPSTREAM_IDLE_MS });
 
   function mimeFor(filePath: string): string {
     return MIME[path.extname(filePath).toLowerCase()] ?? "application/octet-stream";
@@ -85,7 +95,9 @@ export function createLocalProxy(options: {
     const transport = target.protocol === "https:" ? https : http;
     const headers = { ...req.headers, host: target.host };
     delete headers["content-length"];
-    const send = (): void => {
+    const canRepeat =
+      (req.method === "GET" || req.method === "HEAD") && !READ_WITH_EFFECT.test(target.pathname);
+    const send = (agent: http.Agent): void => {
       const upstream = transport.request(
         {
           protocol: target.protocol,
@@ -94,7 +106,7 @@ export function createLocalProxy(options: {
           path: target.pathname + target.search,
           method: req.method,
           headers,
-          agent: target.protocol === "https:" ? httpsAgent : httpAgent,
+          agent,
         },
         (response) => {
           res.writeHead(response.statusCode ?? 502, response.headers);
@@ -104,16 +116,18 @@ export function createLocalProxy(options: {
           pipeline(response, res, () => {});
         },
       );
-      // The renderer gave up (a skipped song, a cancelled upload): stop too.
+      // The renderer gave up (a skipped song, a cancelled upload), or the server
+      // answered without waiting for the rest of an upload: stop there too.
       res.on("close", () => {
-        if (!res.writableFinished) upstream.destroy();
+        if (!res.writableFinished || !req.complete) upstream.destroy();
       });
       upstream.on("error", (error) => {
         // A response under way is settled by the pipeline above.
         if (res.headersSent || res.destroyed) return;
-        // The server may close a kept connection just as it is used again.
-        if (upstream.reusedSocket && (req.method === "GET" || req.method === "HEAD")) {
-          send();
+        // The server may close a kept connection just as it is used again. The
+        // second and last try gets a new one: the others may be closed as well.
+        if (upstream.reusedSocket && canRepeat) {
+          send(createAgent(transport, { keepAlive: false }));
           return;
         }
         // In mid-song an <audio> element retries a broken connection for half a
@@ -127,7 +141,7 @@ export function createLocalProxy(options: {
       });
       req.pipe(upstream);
     };
-    send();
+    send(target.protocol === "https:" ? httpsAgent : httpAgent);
   }
 
   function writeRawResponseHead(socket: Duplex, response: IncomingMessage): void {

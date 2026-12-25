@@ -221,6 +221,31 @@ it("releases the backend when an upload is cancelled", async () => {
   });
 });
 
+it("releases the backend when it answers before an upload is through", async () => {
+  let connection = "open";
+  await withBackend((req, res) => {
+    req.socket.on("close", () => { connection = "closed"; });
+    req.once("data", () => {
+      res.statusCode = 401;
+      res.end("unauthorized");
+    });
+  }, async ({ port }) => {
+    const answer = await new Promise<string>((resolve, reject) => {
+      const req = http.request({
+        hostname: "127.0.0.1", port, path: "/api/library/upload", method: "POST", agent: false,
+        headers: { connection: "keep-alive", "content-length": 30_000_000 },
+      }, (res) => {
+        let body = "";
+        res.on("data", (chunk: Buffer) => { body += chunk.toString(); });
+        res.on("end", () => { req.destroy(); resolve(`${res.statusCode} ${body}`); });
+      }).on("error", reject);
+      req.write("part of a file");
+    });
+    expect(answer).toBe("401 unauthorized");
+    await vi.waitFor(() => expect(connection).toBe("closed"), 4_000);
+  });
+});
+
 it.each([
   ["closed", (socket: net.Socket) => socket.destroy()],
   ["reset", (socket: net.Socket) => socket.resetAndDestroy()],
@@ -253,22 +278,85 @@ it("keeps the backend connection through a pause longer than Node's default 5 s"
   });
 }, 15_000);
 
-it("repeats a read, but not a write, when the backend had closed the kept connection", async () => {
-  const served = new WeakSet<net.Socket>();
+// Answers only a connection's first requests, those of warmUp(), and closes it on
+// the next one, as a server does whose idle limit runs out just then.
+function closesKeptConnections(seen: string[]): http.RequestListener {
+  const kept = new WeakSet<net.Socket>();
+  const warming: http.ServerResponse[] = [];
+  return (req, res) => {
+    if (req.url === "/api/warm") {
+      kept.add(req.socket);
+      // Together, so that each takes a connection of its own.
+      if (warming.push(res) === 5) warming.forEach((waiting) => waiting.end("ok"));
+      return;
+    }
+    seen.push(`${req.method} ${req.url}`);
+    if (kept.has(req.socket) || req.url === "/api/broken") req.socket.destroy();
+    else res.end("ok");
+  };
+}
+
+async function warmUp(port: number): Promise<void> {
+  await Promise.all(Array.from({ length: 5 }, () => request(port, "/api/warm")));
+}
+
+it("repeats a read once, on a new connection, when the backend had closed the kept one", async () => {
   const seen: string[] = [];
-  await withBackend((req, res) => {
-    seen.push(req.method!);
-    if (served.has(req.socket)) {
+  await withBackend(closesKeptConnections(seen), async ({ port, connections }) => {
+    await warmUp(port);
+    expect(connections()).toBe(5);
+    expect(await request(port, "/api/tracks")).toEqual({ status: 200, body: "ok" });
+    expect(seen).toEqual(["GET /api/tracks", "GET /api/tracks"]);
+    expect(connections()).toBe(6);
+    seen.length = 0;
+    expect(await request(port, "/api/broken")).toMatchObject({ status: 502 });
+    expect(seen).toEqual(["GET /api/broken", "GET /api/broken"]);
+  });
+});
+
+it.each([
+  ["POST", "/api/favorites"],
+  ["PUT", "/api/playlists/1"],
+  ["DELETE", "/api/favorites/1"],
+  ["GET", "/api/discovery/radio?seed=1&page=0"],
+  ["GET", "/api/admin/tidal/auth/flow"],
+])("never repeats %s %s, which can change something on the server", async (method, path) => {
+  const seen: string[] = [];
+  await withBackend(closesKeptConnections(seen), async ({ port }) => {
+    await warmUp(port);
+    expect(await request(port, path, { method })).toMatchObject({ status: 502 });
+    expect(seen).toEqual([`${method} ${path}`]);
+  });
+});
+
+it("uses the forward proxy Node is configured with, for the repeated request too", async () => {
+  const seen: string[] = [];
+  const kept = new WeakSet<net.Socket>();
+  const forward = http.createServer((req, res) => {
+    seen.push(req.url!);
+    if (kept.has(req.socket)) {
       req.socket.destroy();
       return;
     }
-    served.add(req.socket);
-    res.end("ok");
-  }, async ({ port }) => {
-    await request(port, "/api/ping");
-    expect(await request(port, "/api/ping")).toEqual({ status: 200, body: "ok" });
-    expect(seen).toEqual(["GET", "GET", "GET"]);
-    expect(await request(port, "/api/favorites", { method: "POST" })).toMatchObject({ status: 502 });
-    expect(seen).toEqual(["GET", "GET", "GET", "POST"]);
+    kept.add(req.socket);
+    res.end("forwarded");
   });
+  await new Promise<void>((resolve) => forward.listen(0, "127.0.0.1", resolve));
+  // What NODE_USE_ENV_PROXY=1 and HTTP_PROXY do when Node starts.
+  const { options } = http.globalAgent as unknown as { options: { proxyEnv?: Record<string, string> } };
+  const before = options.proxyEnv;
+  options.proxyEnv = { HTTP_PROXY: `http://127.0.0.1:${(forward.address() as net.AddressInfo).port}` };
+  // Nothing listens there, so a direct request fails.
+  const proxy = createLocalProxy({ distDir: "", getBackendUrl: () => "http://127.0.0.1:1" });
+  try {
+    const port = await proxy.start(0);
+    expect(await request(port, "/api/first")).toEqual({ status: 200, body: "forwarded" });
+    expect(await request(port, "/api/second")).toEqual({ status: 200, body: "forwarded" });
+    expect(seen).toEqual(["first", "second", "second"].map((name) => `http://127.0.0.1:1/api/${name}`));
+  } finally {
+    options.proxyEnv = before;
+    proxy.close();
+    forward.closeAllConnections();
+    forward.close();
+  }
 });
