@@ -564,6 +564,8 @@ func (h *Playlists) CheckTIDALQuality(w http.ResponseWriter, r *http.Request) {
 // RemoveTrack answers 204, or for a client that names the list it removed the
 // entry from (`base`, the ETag it was sent with) and still has the current
 // one, with the ETag of what's left: the client's own copy, less that entry.
+// It refuses to remove any other track than the one the client says is there
+// (`track`, its db_track_id): the entries may have moved since it looked.
 func (h *Playlists) RemoveTrack(w http.ResponseWriter, r *http.Request) {
 	u, pid, ok := h.requireRole(w, r, "owner", "editor")
 	if !ok {
@@ -574,18 +576,36 @@ func (h *Playlists) RemoveTrack(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad position", http.StatusBadRequest)
 		return
 	}
-	base := strongTag(r.URL.Query().Get("base"))
-	if base == "" {
-		if err := h.Store.RemoveTrackAt(r.Context(), pid, pos); err != nil {
-			writeStoreError(w, err)
+	var track *uuid.UUID
+	if value := r.URL.Query().Get("track"); value != "" {
+		id, err := uuid.Parse(value)
+		if err != nil {
+			http.Error(w, "bad track", http.StatusBadRequest)
 			return
 		}
-		w.WriteHeader(http.StatusNoContent)
+		track = &id
+	}
+	base := strongTag(r.URL.Query().Get("base"))
+	var tracks []playlists.TrackDetail
+	var queue, left playlists.TIDALQueue
+	switch {
+	case base != "":
+		tracks, queue, left, err = h.Store.RemoveTrackFrom(r.Context(), pid, u.ID, pos, track)
+	case track != nil:
+		err = h.Store.RemoveMatchingTrack(r.Context(), pid, pos, *track)
+	default:
+		err = h.Store.RemoveTrackAt(r.Context(), pid, pos)
+	}
+	if track != nil && errors.Is(err, playlists.ErrNotFound) {
+		http.Error(w, "This playlist has changed. Check it and try again.", http.StatusConflict)
 		return
 	}
-	tracks, queue, left, err := h.Store.RemoveTrackFrom(r.Context(), pid, u.ID, pos)
 	if err != nil {
 		writeStoreError(w, err)
+		return
+	}
+	if base == "" {
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	list := makeTracksResp(tracks, queue)

@@ -134,20 +134,27 @@ describe("complete favorites", () => {
     expect(await api.listFavoritesIfChanged()).toMatchObject({ data: { length: 199 } });
     expect(fetchMock).toHaveBeenCalledTimes(6);
   });
-  it("reads favorites by pages when one answer can't beat the deadline", async () => {
+  it.each([
+    ["browsers", (signal: AbortSignal) => signal.reason],
+    // Expo's says nothing of an abort but in words, and not at once.
+    ["Expo", () => new Error("fetch failed: Fetch request has been canceled")],
+  ])("reads favorites by pages when one answer can't beat the deadline, with the fetch of %s", async (_, cancelled) => {
     vi.useFakeTimers();
     try {
       const fetchMock = vi.fn((path: string, init?: RequestInit) => path.includes("limit=all")
-        ? new Promise<Response>((_, reject) => init!.signal!.addEventListener("abort", () => reject(init!.signal!.reason)))
+        ? new Promise<Response>((_, reject) => init!.signal!.addEventListener("abort", () =>
+          setTimeout(() => reject(cancelled(init!.signal!)))))
         : Promise.resolve(Response.json([{ id: "a" }])));
       vi.stubGlobal("fetch", fetchMock);
       const slow = api.listFavoritesIfChanged('"old"');
-      await vi.advanceTimersByTimeAsync(30_000);
+      await vi.advanceTimersByTimeAsync(31_000);
       expect(await slow).toEqual({ data: [{ id: "a" }] });
       // Someone who left isn't sent the pages.
       const caller = new AbortController();
-      const left = expect(api.listFavoritesIfChanged('"old"', { signal: caller.signal })).rejects.toThrow();
+      const left = expect(api.listFavoritesIfChanged('"old"', { signal: caller.signal }))
+        .rejects.toMatchObject({ name: "AbortError" });
       caller.abort();
+      await vi.advanceTimersByTimeAsync(1000);
       await left;
       expect(fetchMock).toHaveBeenCalledTimes(3);
     } finally {
@@ -162,7 +169,7 @@ describe("complete favorites", () => {
     expect(await api.removePlaylistTrack("p", 3)).toBeUndefined();
     fetchMock.mockImplementation(async () => Response.json({ etag: '"new"' }));
     expect(await api.unfavorite("local:a", { base: '"old"', seed: "today", at: 0 })).toEqual({ etag: '"new"' });
-    expect(await api.removePlaylistTrack("p", 3, '"old"')).toEqual({ etag: '"new"' });
+    expect(await api.removePlaylistTrack("p", 3, { base: '"old"', track: "a" })).toEqual({ etag: '"new"' });
     // The edit is made, whatever becomes of the rest of the answer.
     fetchMock.mockImplementation(async () => new Response('{"etag', { headers: { "Content-Type": "application/json" } }));
     expect(await api.favorite("local:a", { base: '"old"', seed: "today" })).toBeUndefined();
@@ -170,7 +177,7 @@ describe("complete favorites", () => {
       "POST /api/tracks/local%3Aa/favorite",
       "DELETE /api/playlists/p/tracks/3",
       "DELETE /api/tracks/local%3Aa/favorite?base=%22old%22&seed=today&at=0",
-      "DELETE /api/playlists/p/tracks/3?base=%22old%22",
+      "DELETE /api/playlists/p/tracks/3?base=%22old%22&track=a",
       "POST /api/tracks/local%3Aa/favorite?base=%22old%22&seed=today",
     ]);
   });
@@ -181,7 +188,7 @@ describe("complete favorites", () => {
         start: (body) => body.enqueue(new TextEncoder().encode('{"etag":')),
       }), { status, headers: { "Content-Type": "application/json" } });
       const settle = async () => {
-        const outcome = Promise.allSettled([api.removePlaylistTrack("p", 0, '"old"'), api.favorite("local:a")]);
+        const outcome = Promise.allSettled([api.removePlaylistTrack("p", 0, { base: '"old"' }), api.favorite("local:a")]);
         await vi.advanceTimersByTimeAsync(30_000);
         return (await outcome).map(({ status }) => status);
       };

@@ -68,6 +68,7 @@ import { qk } from "../../../lib/query-keys";
 import {
   playlistTracksOptions,
   removeFromPlaylist,
+  reorderPlaylist,
   type PlaylistSnapshot,
 } from "../../../lib/playlist-tracks-query";
 import { useScreenPoll } from "../../../lib/use-screen-poll";
@@ -202,7 +203,7 @@ export default function PlaylistDetailScreen() {
   }, [queryClient, userId, playlistTracksQueryKey]);
 
   const reorderMutation = useMutation({
-    mutationFn: (trackIds: string[]) => api.reorderPlaylist(id!, trackIds),
+    mutationFn: (trackIds: string[]) => reorderPlaylist(queryClient, userId, id!, trackIds),
     onSuccess: onTracksEdited,
   });
 
@@ -382,9 +383,9 @@ export default function PlaylistDetailScreen() {
         next.map((t) => t.track_id),
         {
           onSuccess: () => retireOverride(edit),
-          // Restore the pre-drag order on failure. Nothing refetches after a
-          // failed reorder, so without this the UI would keep an order the
-          // server never saved.
+          // Restore the pre-drag order on failure. Only a refused reorder
+          // refetches, so without this the UI could keep an order the server
+          // never saved.
           onError: (error) => {
             setOverride(activeOverride);
             Alert.alert(

@@ -705,10 +705,12 @@ export const api = {
     }),
   /**
    * With `base`, the ETag of the list as shown, resolves to a receipt if that
-   * list without the entry is now the server's.
+   * list without the entry is now the server's. With `track`, the entry's
+   * `db_track_id`, the server answers 409 if another track is there by now;
+   * older servers remove that one.
    */
-  removePlaylistTrack: (id: string, position: number, base?: string) =>
-    sendEdit(`/api/playlists/${pathID(id)}/tracks/${pathID(position)}${buildQuery({ base })}`, "DELETE"),
+  removePlaylistTrack: (id: string, position: number, shown?: { base?: string; track?: string }) =>
+    sendEdit(`/api/playlists/${pathID(id)}/tracks/${pathID(position)}${buildQuery({ ...shown })}`, "DELETE"),
   reorderPlaylist: (id: string, trackIds: string[]) =>
     requestVoid(`/api/playlists/${pathID(id)}/order`, {
       method: "PUT",

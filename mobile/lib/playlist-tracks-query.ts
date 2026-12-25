@@ -1,4 +1,4 @@
-import { api, removePlaylistEntry, type PlaylistTracks } from "@music-library/core";
+import { api, ApiError, removePlaylistEntry, type PlaylistTracks } from "@music-library/core";
 import { queryOptions, type QueryClient } from "@tanstack/react-query";
 import { qk } from "./query-keys";
 
@@ -24,6 +24,26 @@ export function playlistTracksOptions(userId: string | undefined, id: string | u
   });
 }
 
+/** The server refuses an edit to entries it no longer has: an order without
+ * all of them (400), a removal where there's none (404) or another one (409).
+ * Reads the list again before that's reported, or trying again would fail too. */
+async function editEntries<T>(
+  client: QueryClient, userId: string | undefined, id: string, edit: Promise<T>,
+): Promise<T> {
+  try {
+    return await edit;
+  } catch (error) {
+    if (error instanceof ApiError && [400, 404, 409].includes(error.status)) {
+      await client.invalidateQueries({ queryKey: qk.playlistTracks(userId, id) });
+    }
+    throw error;
+  }
+}
+
+export function reorderPlaylist(client: QueryClient, userId: string | undefined, id: string, trackIds: string[]) {
+  return editEntries(client, userId, id, api.reorderPlaylist(id, trackIds));
+}
+
 /** Removes the entry at `position` of `shown`. The same edit to the cached
  * copy is enough if the server confirms it; otherwise the list is read again. */
 export async function removeFromPlaylist(
@@ -33,7 +53,11 @@ export async function removeFromPlaylist(
   shown: PlaylistSnapshot,
   position: number,
 ) {
-  const receipt = await api.removePlaylistTrack(id, position, shown.etag);
+  // Someone else's edit may have moved the entries since: say which is meant.
+  const track = shown.tracks.find((entry) => entry.position === position)?.db_track_id;
+  const receipt = await editEntries(
+    client, userId, id, api.removePlaylistTrack(id, position, { base: shown.etag, track }),
+  );
   const queryKey = qk.playlistTracks(userId, id);
   const cached = client.getQueryState<PlaylistSnapshot>(queryKey);
   if (!receipt || cached?.data !== shown || cached.fetchStatus !== "idle") {

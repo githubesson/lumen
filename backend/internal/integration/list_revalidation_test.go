@@ -191,11 +191,18 @@ func (c *listClient) toggle(id string, lost bool) {
 	}
 }
 
-func (c *listClient) remove(position int, lost bool) {
+// remove takes the entry shown at position out of the playlist, and returns
+// the server's answer to that.
+func (c *listClient) remove(position int, lost bool) (status int) {
 	query := url.Values{"base": {"W/" + c.entries.etag}}
+	for _, row := range c.entries.rows() {
+		if row := row.(map[string]any); row["position"] == float64(position) {
+			query.Set("track", row["db_track_id"].(string))
+		}
+	}
 	rec := c.s.send(c.user, "DELETE", fmt.Sprintf("%s/%d?%s", c.entries.path, position, query.Encode()), "", nil)
 	if lost {
-		return
+		return rec.Code
 	}
 	if receipt, ok := c.receipt(rec); ok {
 		c.removals++
@@ -213,6 +220,7 @@ func (c *listClient) remove(position int, lost bool) {
 		data["tracks"] = kept
 		c.entries.etag, c.entries.data = receipt.ETag, data
 	}
+	return rec.Code
 }
 
 // listWorld is everything the lists are made of, and random changes to it.
@@ -654,6 +662,85 @@ func TestRemovalReceiptQueue(t *testing.T) {
 	w.check(c, "removing the last queued entry")
 	if queued() != float64(0) {
 		t.Errorf("%v entries queued, want none", queued())
+	}
+}
+
+// Someone else's edit can land right after one that's confirmed, and move
+// entries the phone still shows where they were. What it removes next must be
+// the track it showed, or nothing.
+func TestRemovalNamesItsTrack(t *testing.T) {
+	w := newListWorld(t, 1)
+	store := playlists.NewStore(w.pool)
+	tracks := func() (ids []uuid.UUID) {
+		t.Helper()
+		if err := w.pool.QueryRow(t.Context(), `SELECT array_agg(track_id ORDER BY position)
+			FROM playlist_tracks WHERE playlist_id=$1`, w.playlist).Scan(&ids); err != nil {
+			t.Fatal(err)
+		}
+		return ids
+	}
+	expect := func(after string, want []uuid.UUID) {
+		t.Helper()
+		if got := tracks(); !slices.Equal(got, want) {
+			t.Fatalf("after %s\n got %v\nwant %v", after, got, want)
+		}
+	}
+	c := newListClient(w.listServer, w.viewer, w.playlist, "today")
+	w.check(c, "the first read")
+	if c.remove(0, false); c.removals != 1 {
+		t.Fatal("the first removal wasn't confirmed")
+	}
+	if err := store.RemoveTrackAt(t.Context(), w.playlist, 0); err != nil {
+		t.Fatal(err)
+	}
+	if status := c.remove(0, false); status != http.StatusConflict {
+		t.Errorf("removing an entry that's gone: %d, want 409", status)
+	}
+	expect("removing an entry that's gone", w.tracks[2:])
+	last := len(w.tracks) - 2
+	if status := c.remove(last, false); status != http.StatusConflict {
+		t.Errorf("removing the last entry shown, past the end by now: %d, want 409", status)
+	}
+	w.check(c, "refused removals")
+	if status := c.remove(0, false); status != http.StatusOK {
+		t.Errorf("removing it from the current list: %d, want 200", status)
+	}
+	expect("removing it from the current list", w.tracks[3:])
+
+	// The same without a list to compare: for the track, and for old apps,
+	// which send only the position.
+	path := c.entries.path + "/0"
+	for _, step := range []struct {
+		query string
+		want  int
+		left  []uuid.UUID
+	}{
+		{"?track=" + w.tracks[5].String(), http.StatusConflict, w.tracks[3:]},
+		{"?track=nonsense", http.StatusBadRequest, w.tracks[3:]},
+		{"?track=" + w.tracks[3].String(), http.StatusNoContent, w.tracks[4:]},
+		{"?base=" + url.QueryEscape(c.entries.etag), http.StatusNoContent, w.tracks[5:]},
+		{"", http.StatusNoContent, w.tracks[6:]},
+	} {
+		if rec := w.send(w.viewer, "DELETE", path+step.query, "", nil); rec.Code != step.want {
+			t.Errorf("DELETE %s: %d %s, want %d", step.query, rec.Code, rec.Body, step.want)
+		}
+		expect("DELETE "+step.query, step.left)
+	}
+}
+
+// The playlist is read up to a limit. Past it, an entry removed lets in the
+// next, which a phone that only edits its own copy would never hear of.
+func TestRemovalReceiptPastLimit(t *testing.T) {
+	w := newListWorld(t, 1)
+	mustExec(t, w.pool, `INSERT INTO playlist_tracks(playlist_id, position, track_id)
+		SELECT $1, n, $2 FROM generate_series($3::int, 100000) n`, w.playlist, w.tracks[1], len(w.tracks))
+	c := newListClient(w.listServer, w.viewer, w.playlist, "today")
+	c.entries.revalidate(w.listServer, w.viewer)
+	if n := len(c.entries.rows()); n != 100000 {
+		t.Fatalf("%d entries sent, want 100000", n)
+	}
+	if status := c.remove(99999, false); status != http.StatusNoContent {
+		t.Errorf("removing the last entry sent of a longer list: %d, want 204", status)
 	}
 }
 

@@ -3,7 +3,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PlaylistTracks, TrackListItem } from "@music-library/core";
 import { favoriteSummaryOptions, favoritesQueryOptions, useFavoriteActions } from "../context/favorites";
 import type { FavoriteSummary } from "../lib/favorite-data";
-import { playlistTracksOptions, removeFromPlaylist, type PlaylistSnapshot } from "../lib/playlist-tracks-query";
+import {
+  playlistTracksOptions, removeFromPlaylist, reorderPlaylist, type PlaylistSnapshot,
+} from "../lib/playlist-tracks-query";
 import { qk } from "../lib/query-keys";
 
 // How often the app downloads its long lists: against a server that sends
@@ -85,8 +87,22 @@ async function answer(path: string, init: RequestInit): Promise<Response> {
   if (route === "playlists/p/tracks") return read(server.playlist, listTag(server.playlist));
   if (route.startsWith("playlists/p/tracks/")) {
     const known = query.get("base") === listTag(server.playlist);
-    server.playlist = without(server.playlist, Number(route.split("/").at(-1)));
+    const position = Number(route.split("/").at(-1));
+    const entry = server.playlist.tracks.find((row) => row.position === position);
+    const track = server.old ? null : query.get("track");
+    if (track && entry?.db_track_id !== track) return new Response("changed", { status: 409 });
+    if (!entry) return new Response("not found", { status: 404 });
+    server.playlist = without(server.playlist, position);
     return edited(known ? { etag: listTag(server.playlist) } : null);
+  }
+  if (route === "playlists/p/order") {
+    const { track_ids: order } = JSON.parse(String(init.body)) as { track_ids: string[] };
+    const rows = order.flatMap((id) => server.playlist.tracks.filter((row) => row.track_id === id));
+    if (rows.length !== order.length || rows.length !== server.playlist.tracks.length) {
+      return new Response("not a permutation", { status: 400 });
+    }
+    server.playlist = { tracks: rows.map((row, position) => ({ ...row, position })) };
+    return edited(null);
   }
   const id = route.split("/")[1];
   const ids = server.favorites.map((row) => row.id);
@@ -138,7 +154,9 @@ beforeEach(() => {
   state.client.mount();
   Object.assign(server, {
     favorites: [a, b, c], old: false, loseAnswers: false, loseReceipts: false, held: new Map(), log: [],
-    playlist: { tracks: [a, b, c].map((row, position) => ({ ...row, track_id: row.id, position })) },
+    playlist: {
+      tracks: [a, b, c].map((row, position) => ({ ...row, track_id: row.id, db_track_id: `db-${row.id}`, position })),
+    },
   });
   vi.stubGlobal("fetch", vi.fn(async (path: string, init: RequestInit) => {
     const response = answer(path, init);
@@ -318,9 +336,10 @@ describe("playlist tracks", () => {
   });
 
   it("has the server's list by the time a removal resolves when someone else edited it", async () => {
-    server.playlist = without(server.playlist, 0);
+    server.playlist = without(server.playlist, 2);
     await remove(1);
     expect(server.log).toEqual(["DELETE playlists/p/tracks/1 204", "GET playlists/p/tracks 200"]);
+    expect(server.playlist.tracks.map((row) => row.track_id)).toEqual(["a"]);
     expect(shown().tracks).toEqual(server.playlist.tracks);
   });
 
@@ -354,6 +373,49 @@ describe("playlist tracks", () => {
     await vi.advanceTimersByTimeAsync(30_000);
     await removal;
     // Trying again from here removes the row that is shown, not its neighbor.
+    expect(shown().tracks.map((row) => row.track_id)).toEqual(["b", "c"]);
+    expect(shown().tracks).toEqual(server.playlist.tracks);
+  });
+
+  /** The first entry is gone, and by the time that's confirmed someone else removed the next. */
+  const removeBehind = async () => {
+    const arrive = hold("DELETE playlists/p/tracks/0");
+    const removal = remove(0);
+    await vi.advanceTimersByTimeAsync(10);
+    server.playlist = without(server.playlist, 0);
+    arrive();
+    await removal;
+    expect(shown().tracks.map((row) => row.track_id)).toEqual(["b", "c"]);
+    expect(server.playlist.tracks.map((row) => row.track_id)).toEqual(["c"]);
+    server.log = [];
+  };
+
+  it("doesn't remove the entry that moved to where the shown one was", async () => {
+    await removeBehind();
+    await expect(remove(0)).rejects.toMatchObject({ status: 409 });
+    expect(server.playlist.tracks.map((row) => row.track_id)).toEqual(["c"]);
+    // What's there now is on screen before the failure is.
+    expect(server.log).toEqual(["DELETE playlists/p/tracks/0 409", "GET playlists/p/tracks 200"]);
+    expect(shown().tracks).toEqual(server.playlist.tracks);
+    await remove(0);
+    expect(server.playlist.tracks).toEqual([]);
+  });
+
+  it("shows the server's list after a removal or an order it refuses", async () => {
+    await removeBehind();
+    await expect(remove(1)).rejects.toMatchObject({ status: 409 });
+    expect(shown().tracks).toEqual(server.playlist.tracks);
+    server.playlist = { tracks: [] };
+    await expect(reorderPlaylist(state.client, "user", "p", ["c"])).rejects.toMatchObject({ status: 400 });
+    expect(shown().tracks).toEqual([]);
+    expect(server.log.slice(2)).toEqual(["PUT playlists/p/order 400", "GET playlists/p/tracks 200"]);
+  });
+
+  it("removes the shown entry again after an answer was lost, and no other", async () => {
+    server.loseAnswers = true;
+    await expect(remove(0)).rejects.toThrow();
+    server.loseAnswers = false;
+    await expect(remove(0)).rejects.toMatchObject({ status: 409 });
     expect(shown().tracks.map((row) => row.track_id)).toEqual(["b", "c"]);
     expect(shown().tracks).toEqual(server.playlist.tracks);
   });

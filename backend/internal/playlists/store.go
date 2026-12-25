@@ -576,10 +576,12 @@ func (s *Store) RemoveTrackAt(ctx context.Context, id uuid.UUID, position int) e
 	})
 }
 
-// RemoveTrackFrom is RemoveTrackAt that also returns the list the entry was
-// removed from, as TracksWithQueue has it for viewerID, and the queue that's
-// left. The playlist's lock keeps other edits from coming between them.
-func (s *Store) RemoveTrackFrom(ctx context.Context, id, viewerID uuid.UUID, position int) (tracks []TrackDetail, queue, left TIDALQueue, err error) {
+// RemoveTrackFrom is RemoveTrackAt, or RemoveMatchingTrack if a track is
+// expected, that also returns the list the entry was removed from, as
+// TracksWithQueue has it for viewerID, and the queue that's left. The
+// playlist's lock keeps other edits from coming between them. There are no
+// tracks if the list was cut short: removing one lets in another.
+func (s *Store) RemoveTrackFrom(ctx context.Context, id, viewerID uuid.UUID, position int, expected *uuid.UUID) (tracks []TrackDetail, queue, left TIDALQueue, err error) {
 	err = dbutil.WithTx(ctx, s.db, func(tx pgx.Tx) (err error) {
 		if err = lockPlaylist(ctx, tx, id); err != nil {
 			return err
@@ -587,7 +589,10 @@ func (s *Store) RemoveTrackFrom(ctx context.Context, id, viewerID uuid.UUID, pos
 		if tracks, queue, err = tracksWithQueue(ctx, tx, id, viewerID); err != nil {
 			return err
 		}
-		if err = removeTrackAt(ctx, tx, id, position, nil); err != nil {
+		if len(tracks) >= maxPlaylistTrackRows {
+			tracks = nil
+		}
+		if err = removeTrackAt(ctx, tx, id, position, expected); err != nil {
 			return err
 		}
 		left, err = tidalQueue(ctx, tx, id)
