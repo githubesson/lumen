@@ -100,6 +100,10 @@ export function useRoutedPlayerControls({
   const remotePlaying = targetDevice?.activity?.is_playing;
   const remoteQueue = targetDevice?.queue;
   const localPlay = controls.play;
+  // The last pick for the selected device: one still waiting for its list
+  // when another is made, or another device selected, isn't sent.
+  const latestPick = useRef<object>(undefined);
+  useEffect(() => () => { latestPick.current = undefined; }, [sendCommand]);
   const play = useCallback<PlayerControls["play"]>(
     (track, queue, options) => {
       // No device can play these, and checking first keeps a platform's
@@ -111,18 +115,32 @@ export function useRoutedPlayerControls({
       }
       // The device gets a window of the queue, so shuffle the whole list
       // first; the mode follows once the device has accepted the start.
-      const { shuffle, radio } = options ?? {};
-      const source = shuffle && queue ? fisherYatesWithAnchor(queue, track.id) : queue;
-      const nextQueue = buildRemoteQueue(track, source);
-      void sendCommand("play_track", {
-        track: compactRemoteTrack(track),
-        queue: nextQueue.map(compactRemoteTrack),
-        ...(radio && { radio: { seed: radio.seed, next_page: radio.nextPage, station: radio.station } }),
-      }).then((result) => {
-        if (result.status === "applied" && shuffle !== undefined) {
-          void sendCommand("set_shuffle", { shuffle });
-        }
-      });
+      const { shuffle, radio, rest } = options ?? {};
+      const send = (list: TrackListItem[] | undefined) => {
+        const source = shuffle && list ? fisherYatesWithAnchor(list, track.id) : list;
+        const nextQueue = buildRemoteQueue(track, source);
+        void sendCommand("play_track", {
+          track: compactRemoteTrack(track),
+          queue: nextQueue.map(compactRemoteTrack),
+          ...(radio && { radio: { seed: radio.seed, next_page: radio.nextPage, station: radio.station } }),
+        }).then((result) => {
+          if (result.status === "applied" && shuffle !== undefined) {
+            void sendCommand("set_shuffle", { shuffle });
+          }
+        });
+      };
+      const pick = (latestPick.current = {});
+      // Nothing can join the device's queue later: when its window would reach
+      // past the tracks at hand, the list has to be complete first.
+      const loaded = queue?.at(-1)?.id;
+      if (rest && (shuffle || !loaded || buildRemoteQueue(track, queue).some((item) => item.id === loaded))) {
+        const sendLatest = (list: TrackListItem[] | undefined) => {
+          if (latestPick.current === pick) send(list);
+        };
+        void rest().then(sendLatest, () => sendLatest(queue));
+      } else {
+        send(queue);
+      }
     },
     [canPlayLocally, localPlay, sendCommand, remoteTarget],
   );

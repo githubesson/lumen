@@ -376,3 +376,35 @@ it("keeps routed controls stable when only remote playback position changes", ()
   rerender({ ...options, targetDevice: { ...device, activity: { ...device.activity!, position_sec: 42 } } });
   expect(result.current).toBe(first);
 });
+
+describe("routed player controls: a list still loading", () => {
+  const list = Array.from({ length: 200 }, (_, i): TrackListItem => ({ ...track, id: `n${i}` }));
+  const sentIds = (options: ReturnType<typeof setup>["options"]) =>
+    vi.mocked(options.sendCommand).mock.calls.map(([, args]) => (args as { queue: { id: string }[] }).queue.map((item) => item.id));
+
+  it("sends a device its window at once when the loaded tracks fill it", async () => {
+    const { result, options } = setup(device);
+    const rest = vi.fn(async () => list);
+    await act(async () => result.current.play(list[10], list.slice(0, 100), { rest }));
+    expect(sentIds(options)).toEqual([list.slice(0, 50).map((item) => item.id)]);
+    expect(rest).not.toHaveBeenCalled();
+  });
+
+  it("waits for the list when the window reaches its end, then sends only the latest pick", async () => {
+    const { result, options } = setup(device);
+    let finish!: (tracks: TrackListItem[]) => void;
+    const rest = () => new Promise<TrackListItem[]>((resolve) => { finish = resolve; });
+    result.current.play(list[95], list.slice(0, 100), { rest });
+    const finishFirst = finish;
+    result.current.play(list[96], list.slice(0, 100), { rest });
+    expect(options.sendCommand).not.toHaveBeenCalled();
+    await act(async () => { finishFirst(list); finish(list); });
+    expect(sentIds(options)).toEqual([list.slice(72, 122).map((item) => item.id)]);
+  });
+
+  it("sends what's there when the list can't be had", async () => {
+    const { result, options } = setup(device);
+    await act(async () => result.current.play(list[99], list.slice(0, 100), { rest: () => Promise.reject(new Error("offline")) }));
+    expect(sentIds(options)).toEqual([list.slice(50, 100).map((item) => item.id)]);
+  });
+});

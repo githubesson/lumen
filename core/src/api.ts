@@ -504,12 +504,15 @@ export const api = {
     request<{ ids: string[]; tracks: TrackListItem[] }>(
       `/api/favorites/summary${buildQuery({ seed })}`, options,
     ),
+  /** One page of favorites, most recent first. The server sends at most 500. */
+  listFavoritesPage: (limit: number, offset: number, options: RequestOptions = {}) =>
+    request<TrackListItem[]>(`/api/favorites${buildQuery({ limit, offset })}`, options),
   listFavorites: async (options: RequestOptions = {}) => {
     const tracks: TrackListItem[] = [];
     // The server's largest page; fewer round trips for long lists.
     const limit = 500;
     for (let offset = 0; ; offset += limit) {
-      const page = await request<TrackListItem[]>(`/api/favorites?limit=${limit}&offset=${offset}`, options);
+      const page = await api.listFavoritesPage(limit, offset, options);
       tracks.push(...page);
       if (page.length < limit) return tracks;
     }

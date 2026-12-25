@@ -576,6 +576,79 @@ describe("usePlayerCore", () => {
     expect(result.current.state.index).toBe(1);
   });
 
+  describe("a queue whose list is still loading", () => {
+    /** Plays "a" from the first two tracks; `finish` brings the whole list. */
+    async function playStart() {
+      const fake = await setup();
+      let finish!: (list: TrackListItem[]) => void;
+      let fail!: (reason: Error) => void;
+      const list = new Promise<TrackListItem[]>((yes, no) => { finish = yes; fail = no; });
+      return {
+        ...fake,
+        play: () => act(() => { fake.result.current.controls.play(t("a"), [t("a"), t("b")], { rest: () => list }); }),
+        finish: (tracks: TrackListItem[]) => act(async () => finish(tracks)),
+        fail: () => act(async () => fail(new Error("offline"))),
+      };
+    }
+
+    it("plays at once and adds the rest behind it, once each", async () => {
+      const { result, adapter, play, finish } = await playStart();
+      play();
+      expect(result.current.state).toMatchObject({ isPlaying: true, current: { id: "a" } });
+      expect(adapter.play).toHaveBeenCalledOnce();
+      act(() => { result.current.controls.playNext([t("x")]); });
+      await finish([...queue4(), { ...t("gone"), unavailable: true }]);
+      expect(ids(result.current.state.queue)).toEqual(["a", "x", "b", "c", "d"]);
+      expect(result.current.state).toMatchObject({ index: 0, current: { id: "a" }, isPlaying: true });
+      // Playback wasn't touched.
+      expect(adapter.play).toHaveBeenCalledOnce();
+      expect(adapter.load).toHaveBeenCalledOnce();
+    });
+
+    it("mixes it into what's still to play when shuffled, behind Play Next", async () => {
+      const { result, play, finish } = await playStart();
+      act(() => result.current.controls.setShuffle(true));
+      play();
+      act(() => { result.current.controls.playNext([t("x")]); });
+      // Draws that move "b" from the front of what's left, where it would
+      // stay if the rest were only added behind it.
+      const random = vi.spyOn(Math, "random").mockReturnValue(0);
+      await finish(queue4());
+      random.mockRestore();
+      const queue = ids(result.current.state.queue);
+      expect(queue.slice(0, 2)).toEqual(["a", "x"]);
+      expect(queue[2]).not.toBe("b");
+      expect([...queue].sort()).toEqual(["a", "b", "c", "d", "x"]);
+      act(() => result.current.controls.setShuffle(false));
+      expect(ids(result.current.state.queue)).toEqual(["a", "x", "b", "c", "d"]);
+    });
+
+    it("leaves a queue started since alone, and stays as it is when the list can't be had", async () => {
+      const first = await playStart();
+      first.play();
+      act(() => { first.result.current.controls.play(t("z"), [t("z")]); });
+      await first.finish(queue4());
+      expect(ids(first.result.current.state.queue)).toEqual(["z"]);
+
+      const second = await playStart();
+      second.play();
+      await second.fail();
+      expect(ids(second.result.current.state.queue)).toEqual(["a", "b"]);
+      expect(second.result.current.state.isPlaying).toBe(true);
+    });
+
+    it("prepares the first added track when the last loaded one was playing", async () => {
+      const { result, adapter, state, emit, play, finish } = await playStart();
+      play();
+      act(() => result.current.controls.next());
+      await finish(queue4());
+      state.dur = 100;
+      state.time = 90;
+      act(() => emit("timeupdate"));
+      expect(adapter.prepareNext).toHaveBeenLastCalledWith("test://stream/c");
+    });
+  });
+
   it("jumpTo() ignores taps on gated tracks", async () => {
     const { result } = await setup({
       isTrackPlayable: (id) => id !== "b",

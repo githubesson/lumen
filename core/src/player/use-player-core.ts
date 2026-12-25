@@ -8,7 +8,7 @@ import {
 import { api, streamUrl, type TrackListItem } from "../api";
 import { ApiError, rawFetch } from "../api-transport";
 import type { Storage } from "../storage";
-import { isTidalTrack } from "../track";
+import { isTidalTrack, playableTracks } from "../track";
 import type { AudioAdapter } from "./audio-adapter";
 import {
   VOLUME_STORAGE_KEY,
@@ -497,11 +497,41 @@ export function usePlayerCore({
     return () => controller.abort();
   }, [radio, low, isPlaying, index, offline, isOffline]);
 
+  const restRef = useRef<Promise<TrackListItem[]>>(undefined);
+  // Adds what `play`'s queue was missing of its list: at the end, or when
+  // shuffled among the tracks still to come, behind any Play Next picks.
+  const addRest = useCallback((list: TrackListItem[]) => {
+    const state = queueStateRef.current;
+    const queued = new Set(state.queue.map((track) => track.id));
+    const extra = playableTracks(list).filter((track) => !queued.has(track.id));
+    if (!extra.length) return;
+    let nextQueue = state.queue.concat(extra);
+    if (state.shuffle) {
+      const run = playNextRunRef.current?.ids;
+      let upcoming = state.index + 1;
+      while (upcoming < state.queue.length && run?.has(state.queue[upcoming].id)) upcoming += 1;
+      nextQueue = [
+        ...nextQueue.slice(0, upcoming),
+        ...fisherYatesWithAnchor(nextQueue.slice(upcoming), null),
+      ];
+    }
+    // The next track may be another one now.
+    notePick();
+    const sourceQueue = state.sourceQueue.concat(extra);
+    setQueue(nextQueue);
+    setSourceQueue(sourceQueue);
+    queueStateRef.current = { ...state, queue: nextQueue, sourceQueue };
+  }, [notePick]);
+
   const play = useCallback<PlayerControls["play"]>(
     (track, q, options) => {
       if (!canStartTrack(track, isTrackPlayable)) return false;
       notePick();
       playNextRunRef.current = null;
+      const rest = options?.rest?.();
+      restRef.current = rest;
+      // Failed: the queue stays what it is.
+      rest?.then((list) => { if (restRef.current === rest) addRest(list); }, () => {});
       station.current = options?.radio;
       setRadio(options?.radio);
       const base = q && q.length ? q : [track];
@@ -537,7 +567,7 @@ export function usePlayerCore({
       resetClockForTrackChange(track.id);
       playbackReportedRef.current = null;
     },
-    [clearPlaybackError, isTrackPlayable, notePick, resetClockForTrackChange, retryFailedTrack, shuffle, startTrack],
+    [addRest, clearPlaybackError, isTrackPlayable, notePick, resetClockForTrackChange, retryFailedTrack, shuffle, startTrack],
   );
 
   const playRef = useRef(play);

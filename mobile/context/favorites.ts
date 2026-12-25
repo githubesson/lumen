@@ -10,6 +10,7 @@ import {
 import {
   api,
   ApiError,
+  canonicalTrackId,
   createToggleGuard,
   useAuth,
   withFavorite,
@@ -259,8 +260,9 @@ export async function flushPendingFavoriteRemovals(): Promise<void> {
   clearTimeout(timer);
 }
 
+// Library rows leave out the source that favorites' ids start with.
 function favoriteKey(userId: string | undefined, trackId: string | null) {
-  return userId && trackId ? `${userId}:${trackId}` : null;
+  return userId && trackId ? `${userId}:${canonicalTrackId(trackId)}` : null;
 }
 
 /** Full metadata, loaded by the Favorites tab, Shuffle and CarPlay. */
@@ -331,7 +333,7 @@ export function useFavorite(id: string): boolean {
   const { status, me } = useAuth();
   const client = useQueryClient();
   const selectFavorite = useCallback(
-    (summary: FavoriteSummary) => favoriteIds(summary).has(id),
+    (summary: FavoriteSummary) => favoriteIds(summary).has(canonicalTrackId(id)),
     [id],
   );
   const query = useQuery({
@@ -388,10 +390,11 @@ function reconcileFavorites(client: QueryClient, userId: string) {
 async function changeFavorite(
   client: QueryClient,
   userId: string,
-  track: TrackListItem,
+  pressed: TrackListItem,
   removeOnly = false,
 ) {
   if (!onlineManager.isOnline()) return;
+  const track = { ...pressed, id: canonicalTrackId(pressed.id) };
   const fullKey = qk.favorites(userId);
   const summaryKey = qk.favoriteSummary(userId);
   await Promise.all([
@@ -502,14 +505,15 @@ export function useFavoriteActions() {
    */
   const toggle = useCallback(
     async (track: TrackListItem): Promise<boolean> => {
-      if (!userId) return false;
+      const key = favoriteKey(userId, track.id);
+      if (!userId || !key) return false;
       // A removal still waiting on Undo reads as not a favorite, so this
       // toggle means "keep it": cancel the removal, and it stays in place.
-      if (cancelPendingRemoval(favoriteKey(userId, track.id))) return true;
+      if (cancelPendingRemoval(key)) return true;
       if (!onlineManager.isOnline()) return false;
       let started = false;
       try {
-        return await runGuarded(`${userId}:${track.id}`, async () => {
+        return await runGuarded(key, async () => {
           started = true;
           await changeFavorite(queryClient, userId, track);
         });

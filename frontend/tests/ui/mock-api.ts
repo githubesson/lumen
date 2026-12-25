@@ -273,6 +273,7 @@ export function apiRoutes(signedIn: boolean): [string, RegExp, Handler][] {
     }],
 
     // Listening
+    ["GET", /^\/api\/favorites\/summary$/, () => ({ json: { ids: data.favorites.map((t) => t.id), tracks: data.favorites.slice(0, 12) } })],
     ["GET", /^\/api\/favorites$/, (_m, url) => ({ json: Number(url.searchParams.get("offset") ?? 0) > 0 ? [] : data.favorites })],
     ["GET", /^\/api\/recent$/, (_m, url) => ({ json: data.recent.slice(0, Number(url.searchParams.get("limit") ?? 100)) })],
     ["GET", /^\/api\/stats\/replay$/, (_m, url) => ({

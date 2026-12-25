@@ -55,6 +55,12 @@ export interface PlayOptions {
    * leaves it and the queue playing now alone.
    */
   shuffle?: boolean;
+  /**
+   * Fetches the complete list, for a queue that only has the start of it.
+   * Playback doesn't wait: the missing tracks join the queue when they
+   * arrive, unless something else was played by then.
+   */
+  rest?: () => Promise<TrackListItem[]>;
 }
 
 export interface PlayerControls {

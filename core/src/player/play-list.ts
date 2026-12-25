@@ -14,23 +14,29 @@ export interface PlayFromList {
  * Press handling for a track list. Unavailable rows (dropped from TIDAL, no
  * library copy) are listed but never queued. The queue is read through a ref
  * so both functions keep their identity across data refreshes and memoized
- * rows don't re-render.
+ * rows don't re-render. While `tracks` is only the start of its list, `rest`
+ * fetches all of it (see `PlayOptions.rest`).
  */
 export function usePlayFromList(
   play: PlayerControls["play"],
   tracks: readonly TrackListItem[],
+  rest?: () => Promise<TrackListItem[]>,
 ): PlayFromList {
   const queue = useMemo(() => playableTracks(tracks), [tracks]);
   const queueRef = useRef(queue);
+  const restRef = useRef(rest);
   // Refreshed from an effect rather than during render: a discarded render
   // must not mutate a ref. Every reader is an event handler, so a tick of lag
   // is harmless.
   useEffect(() => {
     queueRef.current = queue;
-  }, [queue]);
+    restRef.current = rest;
+  }, [queue, rest]);
   const playTrack = useCallback(
     (track: TrackListItem) => {
-      if (!track.unavailable) play(track, queueRef.current);
+      if (track.unavailable) return;
+      if (restRef.current) play(track, queueRef.current, { rest: restRef.current });
+      else play(track, queueRef.current);
     },
     [play],
   );
