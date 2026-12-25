@@ -182,6 +182,7 @@ func TestDeletesLockTheWholeLinkedGroup(t *testing.T) {
 				t.Fatal(err)
 			}
 			if _, err := tx.Exec(ctx, `SELECT 1 FROM tracks WHERE id = $1 FOR NO KEY UPDATE`, ids[held]); err != nil {
+				tx.Rollback(ctx) // or closing the pool waits for it
 				t.Fatal(err)
 			}
 			err = waiting.HardDeleteByPath(ctx, paths[target])
