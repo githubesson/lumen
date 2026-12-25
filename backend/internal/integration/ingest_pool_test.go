@@ -4,7 +4,6 @@ import (
 	"context"
 	"io"
 	"log/slog"
-	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"strings"
@@ -63,20 +62,15 @@ func TestFailingIngestsLeaveThePoolUsable(t *testing.T) {
 	ctx, db := openRedteamDB(t)
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	pool := smallPool(t, ctx, db, 2, nil)
+	pool := smallPool(t, ctx, db, 2, failAlbums{})
 	tag := "Pool " + uuid.NewString()[:8]
 	svc, root := poolIngest(t, db, pool, tag)
 
-	// Too long for the unique index on album titles, even compressed.
-	long := make([]byte, 6000)
-	for i := range long {
-		long[i] = byte('a' + rand.IntN(26))
-	}
 	const files, workers = 24, 6
 	paths := make(chan string, files)
 	for range files {
 		path := filepath.Join(root, uuid.NewString()+".flac")
-		writeFLAC(t, path, path, "TITLE=T", "ARTIST="+tag, "ALBUM="+tag+string(long))
+		writeFLAC(t, path, path, "TITLE=T", "ARTIST="+tag, "ALBUM="+tag)
 		paths <- path
 	}
 	close(paths)
@@ -106,6 +100,20 @@ func TestFailingIngestsLeaveThePoolUsable(t *testing.T) {
 		t.Errorf("%d connections still held", n)
 	}
 }
+
+// failAlbums fails every insert of an album.
+type failAlbums struct{}
+
+func (failAlbums) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	if !strings.Contains(data.SQL, "INSERT INTO albums") {
+		return ctx
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	cancel()
+	return ctx
+}
+
+func (failAlbums) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 
 // failNth fails the nth statement sent after it is set, once.
 type failNth struct{ n int }
