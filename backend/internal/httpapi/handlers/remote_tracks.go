@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -87,15 +88,34 @@ func materializeTIDALTrack(ctx context.Context, lib *library.Store, tidalClient 
 	} else if !errors.Is(err, library.ErrNotFound) {
 		return uuid.Nil, err
 	}
-	return fetchTIDALTrack(ctx, lib, tidalClient, tidalID)
+	ids, err := createTIDALTracks(ctx, lib, tidalClient, []string{tidalID})
+	if err != nil {
+		return uuid.Nil, err
+	}
+	return ids[0], nil
 }
 
-func fetchTIDALTrack(ctx context.Context, lib *library.Store, tidalClient *tidal.Client, tidalID string) (uuid.UUID, error) {
-	t, err := tidalClient.Track(ctx, tidalID)
-	if err != nil {
-		return uuid.Nil, fmt.Errorf("%w: %w", errTIDALLookup, err)
+// createTIDALTracks adds rows for TIDAL tracks that have none and returns the
+// row ids in order. Metadata comes from TIDAL's own answers, never from the
+// caller. The tracks before a failed one stay added, so a retry of a large
+// add carries on from there.
+func createTIDALTracks(ctx context.Context, lib *library.Store, tidalClient *tidal.Client, tidalIDs []string) ([]uuid.UUID, error) {
+	tracks, lookupErr := tidalClient.Tracks(ctx, tidalIDs)
+	inputs := make([]library.RemoteTrackInput, len(tracks))
+	for i, t := range tracks {
+		inputs[i] = tidalTrackInput(t)
 	}
-	return lib.UpsertRemoteTrack(ctx, tidalTrackInput(t))
+	if ctx.Err() != nil {
+		// Out of time or dropped mid-lookup: still save what TIDAL answered.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+	}
+	ids, err := lib.InsertRemoteTracks(ctx, inputs)
+	if err == nil && lookupErr != nil {
+		err = fmt.Errorf("%w: %w", errTIDALLookup, lookupErr)
+	}
+	return ids, err
 }
 
 func tidalTrackInput(t tidal.Track) library.RemoteTrackInput {
@@ -153,17 +173,52 @@ func lookupTrackBatch(ctx context.Context, lib *library.Store, viewer uuid.UUID,
 	return trackBatch{local: local, remote: remote}, err
 }
 
-// After a network fetch, refresh through the next likely miss. This avoids
-// repeatedly querying the entire suffix when importing many new tracks.
+// tidalCreateBatch is how many new TIDAL tracks an add looks up and saves
+// before it moves on to the next ones. Whatever was saved outlives a request
+// that runs out of time.
+const tidalCreateBatch = 50
+
+// missingTIDALTracks lists the first ref's track and the next ones without a
+// row either. It stops at a local track the viewer can't use, which fails the
+// request before any track after it is needed.
+func missingTIDALTracks(refs []trackref.Ref, batch trackBatch, created map[string]uuid.UUID) []string {
+	var ids []string
+	listed := map[string]bool{}
+	for _, ref := range refs {
+		if ref.Source == trackref.SourceLocal {
+			if _, ok := batch.local[ref.LocalID]; !ok {
+				break
+			}
+			continue
+		}
+		key := dbtext.Clean(ref.ID)
+		_, known := batch.remote[key]
+		_, made := created[key]
+		if known || made || listed[key] {
+			continue
+		}
+		listed[key] = true
+		if ids = append(ids, ref.ID); len(ids) == tidalCreateBatch {
+			break
+		}
+	}
+	return ids
+}
+
+// After a network fetch, refresh through the next batch of likely misses. This
+// avoids repeatedly querying the entire suffix when importing many new tracks.
 // The old rows are only a sizing hint, never used to resolve the next batch.
 func refreshBatchSize(refs []trackref.Ref, known map[string]library.TrackRow) int {
 	if known == nil {
 		return 1 // A failed batch forced single-item lookups.
 	}
+	misses := 0
 	for i, ref := range refs {
 		if ref.Source == trackref.SourceTIDAL {
 			if _, ok := known[dbtext.Clean(ref.ID)]; !ok {
-				return i + 1
+				if misses++; misses == tidalCreateBatch {
+					return i + 1
+				}
 			}
 		}
 	}
@@ -172,7 +227,7 @@ func refreshBatchSize(refs []trackref.Ref, known map[string]library.TrackRow) in
 
 // resolveTrackEntries batches existing rows and then walks the request in
 // order. This preserves duplicates and the first error, and only materializes
-// a missing TIDAL track when an add actually reaches it.
+// missing TIDAL tracks when an add actually reaches them, a batch at a time.
 func resolveTrackEntries(ctx context.Context, lib *library.Store, client *tidal.Client, viewer uuid.UUID, raw []string, createRemote bool) ([]library.TrackRow, error) {
 	refs := make([]trackref.Ref, 0, min(len(raw), maxPlaylistTrackAddBatch))
 	var parseErr error
@@ -191,6 +246,7 @@ func resolveTrackEntries(ctx context.Context, lib *library.Store, client *tidal.
 	out := make([]library.TrackRow, 0, len(refs))
 	batch, err := lookupTrackBatch(ctx, lib, viewer, refs)
 	known := batch.remote
+	created := map[string]uuid.UUID{}
 	end := len(refs)
 	for i, ref := range refs {
 		if i == end {
@@ -229,20 +285,29 @@ func resolveTrackEntries(ctx context.Context, lib *library.Store, client *tidal.
 			if !createRemote {
 				return nil, library.ErrNotFound
 			}
-			id, err := fetchTIDALTrack(ctx, lib, client, ref.ID)
-			if err != nil {
-				return nil, err
+			id, made := created[key]
+			if !made {
+				missing := missingTIDALTracks(refs[i:end], batch, created)
+				ids, err := createTIDALTracks(ctx, lib, client, missing)
+				if err != nil {
+					return nil, err
+				}
+				for j, tidalID := range missing {
+					newKey := dbtext.Clean(tidalID)
+					created[newKey] = ids[j]
+					if known != nil {
+						known[newKey] = library.TrackRow{ID: ids[j]}
+					}
+				}
+				id = created[key]
+				// Visibility and saved copies may have changed during the fetch.
+				end = i + 1
 			}
 			shown, err := lib.ShownTrack(ctx, id)
 			if err != nil {
 				return nil, err
 			}
 			row = library.TrackRow{ID: id, ShownID: shown}
-			if known != nil {
-				known[key] = row
-			}
-			// Visibility and saved copies may have changed during the fetch.
-			end = i + 1
 		}
 		row.TIDALID = ref.ID
 		out = append(out, row)

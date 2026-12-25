@@ -192,18 +192,70 @@ type RemoteTrackInput struct {
 // UpsertRemoteTrack materializes a streamed catalog item as a hidden track row.
 // The row is not shown in the local library, but it gives playlists, favorites,
 // and play history the same stable FK target that local files already use.
-func (s *Store) UpsertRemoteTrack(ctx context.Context, in RemoteTrackInput) (uuid.UUID, error) {
-	return s.writeRemoteTrack(ctx, in, true)
+func (s *Store) UpsertRemoteTrack(ctx context.Context, in RemoteTrackInput) (id uuid.UUID, err error) {
+	err = dbutil.WithTx(ctx, s.db, func(tx pgx.Tx) error {
+		id, err = writeRemoteTrack(ctx, tx, in, true)
+		return err
+	})
+	if err != nil {
+		return uuid.Nil, err
+	}
+	return id, nil
 }
 
-// InsertRemoteTrack uses search metadata only for new rows. Another request
-// may have populated the full recording during a playlist preview or save.
-func (s *Store) InsertRemoteTrack(ctx context.Context, in RemoteTrackInput) error {
-	_, err := s.writeRemoteTrack(ctx, in, false)
-	return err
+// remoteTrackBatch bounds how many rows one transaction adds, and so how long
+// it keeps a library scan waiting for the artists and albums they share.
+const remoteTrackBatch = 50
+
+// errRemoteTrackExists rolls back an insert that another request won, along
+// with its album and artist changes.
+var errRemoteTrackExists = errors.New("remote track already exists")
+
+// InsertRemoteTracks adds rows for catalog items and returns their ids in
+// order. An item that already has a row keeps it as it is: another request
+// may have saved more about the recording than a listing says. On an error,
+// the items before the one that failed are saved, and theirs are the ids
+// returned.
+func (s *Store) InsertRemoteTracks(ctx context.Context, in []RemoteTrackInput) ([]uuid.UUID, error) {
+	ids := make([]uuid.UUID, 0, len(in))
+	for batch := range slices.Chunk(in, remoteTrackBatch) {
+		added, err := s.insertRemoteTracks(ctx, batch)
+		if err == nil {
+			ids = append(ids, added...)
+			continue
+		}
+		// One bad item, one that got a row meanwhile or a deadlock with a
+		// scan undid the whole batch. Go one by one, so it costs only itself.
+		for i := range batch {
+			added, err := s.insertRemoteTracks(ctx, batch[i:i+1])
+			if errors.Is(err, errRemoteTrackExists) {
+				var id uuid.UUID
+				id, err = s.TrackIDForExternal(ctx, batch[i].Source, batch[i].ExternalID)
+				added = []uuid.UUID{id}
+			}
+			if err != nil {
+				return ids, err
+			}
+			ids = append(ids, added...)
+		}
+	}
+	return ids, nil
 }
 
-func (s *Store) writeRemoteTrack(ctx context.Context, in RemoteTrackInput, update bool) (uuid.UUID, error) {
+func (s *Store) insertRemoteTracks(ctx context.Context, in []RemoteTrackInput) ([]uuid.UUID, error) {
+	ids := make([]uuid.UUID, len(in))
+	err := dbutil.WithTx(ctx, s.db, func(tx pgx.Tx) (err error) {
+		for i, t := range in {
+			if ids[i], err = writeRemoteTrack(ctx, tx, t, false); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return ids, err
+}
+
+func writeRemoteTrack(ctx context.Context, tx pgx.Tx, in RemoteTrackInput, update bool) (uuid.UUID, error) {
 	source := strings.ToLower(dbtext.Clean(in.Source))
 	externalID := dbtext.Clean(strings.TrimSpace(in.ExternalID))
 	if source == "" || source == "local" || externalID == "" {
@@ -233,12 +285,6 @@ func (s *Store) writeRemoteTrack(ctx context.Context, in RemoteTrackInput, updat
 		return uuid.Nil, fmt.Errorf("marshal remote metadata: %w", err)
 	}
 	sum := sha256.Sum256([]byte(source + ":" + externalID))
-
-	tx, err := s.db.BeginTx(ctx, pgx.TxOptions{})
-	if err != nil {
-		return uuid.Nil, err
-	}
-	defer tx.Rollback(ctx)
 
 	var albumID *uuid.UUID
 	if albumTitle != "" {
@@ -289,8 +335,7 @@ func (s *Store) writeRemoteTrack(ctx context.Context, in RemoteTrackInput, updat
 		source, externalID, string(metaJSON), update,
 	).Scan(&id)
 	if !update && errors.Is(err, pgx.ErrNoRows) {
-		// Roll back album and artist changes for the losing insert too.
-		return uuid.Nil, nil
+		return uuid.Nil, errRemoteTrackExists
 	}
 	if err != nil {
 		return uuid.Nil, err
@@ -299,9 +344,6 @@ func (s *Store) writeRemoteTrack(ctx context.Context, in RemoteTrackInput, updat
 		if err := ReplaceTrackArtists(ctx, tx, id, in.ArtistNames); err != nil {
 			return uuid.Nil, fmt.Errorf("replace remote artists: %w", err)
 		}
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return uuid.Nil, err
 	}
 	return id, nil
 }
