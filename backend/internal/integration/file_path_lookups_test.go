@@ -52,10 +52,12 @@ func TestFilePathLookupsNeverScanTheLibrary(t *testing.T) {
 		SELECT $1, file_path, 'downloaded', id FROM tracks WHERE starts_with(file_path, $2)`, gridPin, root)
 	exec(`ANALYZE tracks, track_aliases, ingest_errors, filen_downloads, artistgrid_downloads`)
 
-	// One connection, so its statistics can be flushed and every statement
-	// passes the five runs after which Postgres may settle on a generic plan.
+	// One connection, so its statistics can be flushed. Generic plans, which
+	// Postgres may settle on for a statement it has run a few times: they
+	// can't look at the path, so a lookup they index is indexed always.
 	cfg := pool.Config().Copy()
 	cfg.MaxConns = 1
+	cfg.ConnConfig.RuntimeParams["plan_cache_mode"] = "force_generic_plan"
 	own, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		t.Fatal(err)

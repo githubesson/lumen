@@ -1267,14 +1267,11 @@ func (s *Store) DistinctPathsUnder(ctx context.Context, prefixes []string) ([]st
 		cleaned[i] = dbtext.Clean(pfx)
 	}
 	rows, err := s.db.Query(ctx, `
-		SELECT DISTINCT file_path FROM (
-			SELECT file_path FROM tracks
-			UNION ALL
-			SELECT file_path FROM ingest_errors
-		) p
-		WHERE EXISTS (
-			SELECT 1 FROM unnest($1::text[]) pfx WHERE starts_with(file_path, pfx)
-		)`, cleaned)
+		SELECT file_path FROM tracks
+		WHERE EXISTS (SELECT 1 FROM unnest($1::text[]) pfx WHERE starts_with(file_path, pfx))
+		UNION
+		SELECT file_path FROM ingest_errors
+		WHERE EXISTS (SELECT 1 FROM unnest($1::text[]) pfx WHERE starts_with(file_path, pfx))`, cleaned)
 	if err != nil {
 		return nil, err
 	}
@@ -1292,11 +1289,13 @@ func (s *Store) DistinctPathsUnder(ctx context.Context, prefixes []string) ([]st
 
 // SoftDeleteTracksUnderPath marks every live track whose file_path starts with
 // `prefix` as deleted. Used when a watched directory disappears from disk.
+// ^@ is starts_with as an operator, which can use tracks_file_path_idx
+// whatever plan Postgres caches.
 func (s *Store) SoftDeleteTracksUnderPath(ctx context.Context, prefix string) (int64, error) {
 	prefix = dbtext.Clean(prefix)
 	tag, err := s.db.Exec(ctx, `
 		UPDATE tracks SET deleted_at = NOW()
-		WHERE deleted_at IS NULL AND source = 'local' AND starts_with(file_path, $1)`, prefix)
+		WHERE deleted_at IS NULL AND source = 'local' AND file_path ^@ $1`, prefix)
 	if err != nil {
 		return 0, err
 	}
