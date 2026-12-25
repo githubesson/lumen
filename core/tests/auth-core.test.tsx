@@ -314,7 +314,7 @@ describe("showing the cached user at launch", () => {
   let storage: Storage;
   let check: ReturnType<typeof deferred<Me>>;
   const onCachedSession = vi.fn();
-  const send = vi.fn(async () => new Response(null, { status: 204 }));
+  const send = vi.fn(async () => Response.json({}));
 
   beforeEach(() => {
     kv = new Map([["auth.me.v1", JSON.stringify(cached)]]);
@@ -394,11 +394,15 @@ describe("showing the cached user at launch", () => {
   it.each([new ApiError(502, "bad gateway"), new TypeError("offline")])(
     "carries on as the cached user when the server can't answer (%s)", async (error) => {
       const { result } = await launch();
-      const read = api.favorite("track");
+      const read = api.getTrack("track");
+      // Whose session this would write to isn't known: the user gets to retry.
+      const write = expect(api.favorite("track")).rejects.toMatchObject({ status: 0 });
       await act(async () => check.reject(error));
-      await read;
+      await Promise.all([read, write]);
       expect(result.current).toMatchObject({ status: "authed", me: cached, confirmed: true });
       expect(send).toHaveBeenCalledOnce();
+      await api.favorite("track");
+      expect(send).toHaveBeenCalledTimes(2);
     });
 
   it("applies a password reset the server now requires", async () => {

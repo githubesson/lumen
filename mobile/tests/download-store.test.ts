@@ -488,6 +488,43 @@ describe("account isolation", () => {
     expect(alice.uriFor("private")).toBeUndefined();
   });
 
+  it("leaves another account's transfers running until its own account is confirmed", async () => {
+    const transfer = (accountKey?: string) =>
+      ({ id: "x", metadata: { accountKey, track: t("x") }, stop: vi.fn(async () => {}) });
+    const bobs = transfer(JSON.stringify([h.baseUrl, "bob"]));
+    const legacy = transfer();
+    vi.mocked(getExistingDownloadTasks).mockResolvedValue([bobs, legacy] as never);
+    const { setDownloadAccount } = await import("../lib/downloads/download-store");
+    h.suspended = true;
+    const alice = setDownloadAccount("alice", () => h.suspended);
+    await alice.hydrate();
+    expect(bobs.stop).not.toHaveBeenCalled();
+    expect(legacy.stop).not.toHaveBeenCalled();
+
+    // The server answers with Alice after all, as DownloadsProvider hears.
+    h.suspended = false;
+    await alice.resumePending();
+    expect(bobs.stop).toHaveBeenCalledOnce();
+    expect(legacy.stop).toHaveBeenCalledOnce();
+  });
+
+  it("hands another account its own transfer when the server answers with that one", async () => {
+    const { setDownloadAccount } = await import("../lib/downloads/download-store");
+    const bobs = {
+      id: "x", metadata: { accountKey: JSON.stringify([h.baseUrl, "bob"]), track: t("x") },
+      stop: vi.fn(async () => {}), begin() { return this; }, progress() { return this; },
+      done() { return this; }, error() { return this; },
+    };
+    vi.mocked(getExistingDownloadTasks).mockResolvedValue([bobs] as never);
+    h.suspended = true;
+    await setDownloadAccount("alice", () => h.suspended).hydrate();
+    h.suspended = false;
+    const bob = setDownloadAccount("bob", () => h.suspended);
+    await bob.hydrate();
+    expect(bobs.stop).not.toHaveBeenCalled();
+    expect(bob.isActive("x")).toBe(true);
+  });
+
   it("does not adopt legacy downloads without a known account owner", async () => {
     h.kv.set("offline-downloads.v1", JSON.stringify({ records: [{ trackId: "private", filename: "private.mp3", owners: ["playlist:shared"], track: t("private") }] }));
     h.files.set(`${h.DOC}/offline-audio/private.mp3`, MP3_HEAD);

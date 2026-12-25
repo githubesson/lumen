@@ -299,6 +299,27 @@ describe("cachedSiriCatalog", () => {
       expect(queryClient.getQueryData(key)).toBeUndefined();
     });
 
+    it("waits for the server when another read finds the cached copy gone", async () => {
+      const playing = read();
+      const { reject } = answer;
+      const settled = vi.fn();
+      const gone = expect(playing.finally(settled)).rejects.toThrow("Network request failed");
+      const again = expect(read()).rejects.toMatchObject({ status: 404 });
+      answer.reject(new ApiError(404, "not found"));
+      await again;
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(settled).not.toHaveBeenCalled();
+      reject(new Error("Network request failed"));
+      await gone;
+    });
+
+    it("plays what another read has since refreshed", async () => {
+      const playing = read();
+      queryClient.setQueryData(key, refreshed);
+      await vi.advanceTimersByTimeAsync(1_000);
+      await expect(playing).resolves.toEqual(refreshed);
+    });
+
     it("doesn't put a late answer into the next account's cache", async () => {
       const playing = read();
       await vi.advanceTimersByTimeAsync(1_000);

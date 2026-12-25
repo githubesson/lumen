@@ -70,6 +70,16 @@ type UnauthorizedHandler = () => void;
 let authGeneration = 0;
 export function advanceAuthGeneration(): void { authGeneration += 1; }
 
+/**
+ * For work that spans several requests: tells whether the session it began in
+ * has ended since (a sign-out, or the server rejecting or replacing the user),
+ * after which its next request would go out as someone else.
+ */
+export function watchSession(): () => boolean {
+  const generation = authGeneration;
+  return () => generation !== authGeneration;
+}
+
 let onUnauthorized: UnauthorizedHandler | null = null;
 
 /** Register the central handler invoked when an authenticated request is rejected. */
@@ -84,21 +94,23 @@ export function setOfflineCheck(check: (() => boolean) | null): void {
   isOffline = check;
 }
 
-let held: Promise<void> | null = null;
+let held: Promise<boolean> | null = null;
 
 /**
  * Hold every request but auth's own until the returned release is called: the
  * user on screen was saved by an earlier launch, and the server hasn't
  * confirmed them yet. A request still held when the user changes is dropped
- * rather than sent as the next one.
+ * rather than sent as the next one. Released without the server's answer,
+ * reads go out but writes fail: whose session they'd change isn't known, and
+ * the user can repeat them.
  */
-export function holdRequests(): () => void {
-  let release = () => {};
-  const hold = new Promise<void>((resolve) => { release = resolve; });
+export function holdRequests(): (confirmed: boolean) => void {
+  let settle = (_confirmed: boolean) => {};
+  const hold = new Promise<boolean>((resolve) => { settle = resolve; });
   held = hold;
-  return () => {
+  return (confirmed) => {
     if (held === hold) held = null;
-    release();
+    settle(confirmed);
   };
 }
 
@@ -171,8 +183,11 @@ export async function fetchAndRead<T>(
   const generation = authGeneration;
   if (!path.startsWith("/api/auth/")) {
     if (held && !isOffline?.()) {
-      await (init.signal ? untilAborted(init.signal, held) : held);
+      const confirmed = await (init.signal ? untilAborted(init.signal, held) : held);
       if (generation !== authGeneration) throw abortError();
+      if (!confirmed && (init.method ?? "GET") !== "GET") {
+        throw new ApiError(0, "Couldn't reach the server. Try again.");
+      }
     }
     if (isOffline?.()) throw new ApiError(0, "Offline mode is on.");
   }

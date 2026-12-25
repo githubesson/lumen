@@ -89,11 +89,12 @@ export function AuthProvider({
   const pendingLogout = useRef<Promise<void> | null>(null);
   const mutations = useRef(Promise.resolve());
   const launching = useRef(true);
-  const releaseRequests = useRef<(() => void) | null>(null);
+  const releaseRequests = useRef<((confirmed: boolean) => void) | null>(null);
 
-  // The cached user on screen was confirmed, rejected or replaced.
-  const settle = useCallback(() => {
-    releaseRequests.current?.();
+  // The cached user on screen was confirmed (`answered`), rejected or
+  // replaced, or stays because the server couldn't be asked.
+  const settle = useCallback((answered = false) => {
+    releaseRequests.current?.(answered);
     releaseRequests.current = null;
     setConfirmed(true);
   }, []);
@@ -142,6 +143,7 @@ export function AuthProvider({
     const token = ++refreshTokenRef.current;
     const isCurrent = () => mountedRef.current && token === refreshTokenRef.current;
     let shown: Me | null = null;
+    let answered = false;
     let intent: string | null | undefined;
     try {
       await writes.current;
@@ -192,6 +194,7 @@ export function AuthProvider({
       if (!isCurrent()) return;
       // Requests held for the cached user must not go out as this one.
       if (shown && shown.id !== m.id) advanceAuthGeneration();
+      answered = true;
       setMeState(m);
       setStatus("authed");
       persistMe(m);
@@ -222,7 +225,7 @@ export function AuthProvider({
       }
     } finally {
       // A login or logout that overtook this check settles it instead.
-      if (token === refreshTokenRef.current) settle();
+      if (token === refreshTokenRef.current) settle(answered);
     }
   }, [persistMe, readCachedMe, intentStorage, isOffline, onCachedSession, settle]);
 

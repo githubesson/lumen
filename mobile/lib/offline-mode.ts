@@ -47,7 +47,9 @@ class OfflineStore {
    * Hold playback writes, sockets and downloads until the app has checked the
    * cached account's cookie. Queries don't pause for the check at launch: core
    * holds their requests, so a list with nothing cached reads as loading, not
-   * as empty.
+   * as empty. Native covers and a stream the user starts aren't held at launch:
+   * reads that the server checks the cookie for, and holding them would hide
+   * the covers this phone already has.
    */
   playbackSyncSuspended = (): boolean => this.queriesPaused() || this.unconfirmed;
 

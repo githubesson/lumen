@@ -3,6 +3,7 @@ import {
   displayArtists,
   displayText,
   toQueueItem,
+  watchSession,
   type Album,
   type Artist,
   type Playlist,
@@ -42,7 +43,8 @@ const CACHED_AFTER_MS = 1_000;
  * fill (and persist to disk) under the same keys when the server can't be
  * reached or is slow to answer, and from that cache alone when offline.
  * Successful reads go into that cache, late ones included; a refusal (see
- * `isRefusal`) drops the cached copy instead.
+ * `isRefusal`) drops the cached copy instead. When the session ends, reads
+ * fail: the cache isn't the next account's.
  * That's what lets "play <playlist>" reach its downloaded tracks with no
  * network. Name searches have nothing cached to read and still fail.
  */
@@ -52,7 +54,9 @@ export function cachedSiriCatalog(
   isOffline: () => boolean,
   client: SiriCatalogApi = api,
 ): SiriCatalogApi {
+  const sessionEnded = watchSession();
   const read = async <T>(queryKey: QueryKey, fetch: () => Promise<T>): Promise<T> => {
+    if (sessionEnded()) throw new Error("The session has ended");
     const cached = queryClient.getQueryData<T>(queryKey);
     if (isOffline()) {
       if (cached === undefined) throw new Error("Not available offline");
@@ -71,6 +75,7 @@ export function cachedSiriCatalog(
           if (unchanged()) queryClient.removeQueries({ queryKey, exact: true });
           throw error;
         }
+        if (sessionEnded()) throw error;
         const fallback = queryClient.getQueryData<T>(queryKey);
         if (fallback === undefined) throw error;
         return fallback;
@@ -79,7 +84,11 @@ export function cachedSiriCatalog(
     if (cached === undefined) return answer;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const standIn = new Promise<T>((resolve) => {
-      timer = setTimeout(() => resolve(cached), CACHED_AFTER_MS);
+      timer = setTimeout(() => {
+        // Gone if another read has since been refused: wait for the server.
+        const latest = queryClient.getQueryData<T>(queryKey);
+        if (latest !== undefined) resolve(latest);
+      }, CACHED_AFTER_MS);
     });
     return Promise.race([answer, standIn]).finally(() => clearTimeout(timer));
   };
