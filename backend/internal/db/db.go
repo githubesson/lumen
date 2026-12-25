@@ -5,8 +5,8 @@ import (
 	"embed"
 	"errors"
 	"fmt"
-	"maps"
 	neturl "net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -38,20 +38,23 @@ func Open(ctx context.Context, url string) (*pgxpool.Pool, error) {
 
 // withoutPoolParams drops pgxpool's own settings (pool_max_conns and the like)
 // from a database URL. Only a pool reads them; a plain connection passes them
-// on to Postgres, which refuses to start the session.
+// on to Postgres, which refuses to start the session. The rest of the URL stays
+// as written, so that migrations reach the database the app opens, or fail on
+// the same mistake.
 func withoutPoolParams(url string) string {
-	u, err := neturl.Parse(url)
-	if err != nil {
+	base, query, ok := strings.Cut(url, "?")
+	if !ok {
 		return url
 	}
-	q := u.Query()
-	all := len(q)
-	maps.DeleteFunc(q, func(k string, _ []string) bool { return strings.HasPrefix(k, "pool_") })
-	if len(q) == all {
-		return url
+	params := slices.DeleteFunc(strings.Split(query, "&"), func(param string) bool {
+		name, _, _ := strings.Cut(param, "=")
+		name, err := neturl.QueryUnescape(name)
+		return err == nil && strings.HasPrefix(name, "pool_")
+	})
+	if len(params) == 0 {
+		return base
 	}
-	u.RawQuery = q.Encode()
-	return u.String()
+	return base + "?" + strings.Join(params, "&")
 }
 
 func Migrate(url string) error {

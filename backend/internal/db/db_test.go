@@ -85,6 +85,16 @@ func TestPoolSettingsInURL(t *testing.T) {
 	if got := withoutPoolParams("postgres://u:p%40ss@h:5432/d?pool_max_conns=9&sslmode=disable&pool_min_conns=1"); got != plain {
 		t.Errorf("without pool settings = %q, want %q", got, plain)
 	}
+	if got := withoutPoolParams("postgres://h/d?pool_max_conns=9"); got != "postgres://h/d" {
+		t.Errorf("with only a pool setting = %q", got)
+	}
+	// Dropping a parameter that can't be read would migrate a database other
+	// than the one the app then fails to open.
+	for _, odd := range []string{"postgres://h/d?dbname=music%zz", "postgres://h/d?dbname=a;b"} {
+		if got := withoutPoolParams(odd + "&pool_max_conns=9"); got != odd {
+			t.Errorf("without pool settings = %q, want %q", got, odd)
+		}
+	}
 
 	base := os.Getenv("LUMEN_REVIEW_TEST_DATABASE_URL")
 	if base == "" {
@@ -93,6 +103,11 @@ func TestPoolSettingsInURL(t *testing.T) {
 	target, err := url.Parse(base)
 	if err != nil {
 		t.Fatal(err)
+	}
+	malformed := *target
+	malformed.RawQuery += "&dbname=music%zz&pool_max_conns=7"
+	if err := Migrate(malformed.String()); err == nil {
+		t.Error("migrated with a malformed URL")
 	}
 	q := target.Query()
 	q.Set("pool_max_conns", "7")
