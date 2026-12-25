@@ -1254,14 +1254,17 @@ func (s *Store) DeleteGlobalTrack(ctx context.Context, trackID uuid.UUID) ([]str
 		}
 
 		// Collect alias paths before the cascade drops the track_aliases rows,
-		// for this track and the live tracks linked to it.
+		// for this track and the live tracks linked to it. A duplicate that
+		// was removed or replaced left its path to be taken, by now maybe by
+		// another track's file, which stays.
 		paths = []string{filePath}
 		rows, err := tx.Query(ctx, `
 			SELECT file_path FROM tracks WHERE linked_to = $1 AND deleted_at IS NULL
 			UNION ALL
 			SELECT al.file_path FROM track_aliases al
-			WHERE al.track_id = $1
-			   OR al.track_id IN (SELECT id FROM tracks WHERE linked_to = $1 AND deleted_at IS NULL)`, trackID)
+			WHERE (al.track_id = $1
+			       OR al.track_id IN (SELECT id FROM tracks WHERE linked_to = $1 AND deleted_at IS NULL))
+			  AND NOT EXISTS (SELECT 1 FROM tracks t WHERE t.file_path = al.file_path AND t.deleted_at IS NULL)`, trackID)
 		if err != nil {
 			return err
 		}

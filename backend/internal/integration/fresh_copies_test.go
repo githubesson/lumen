@@ -367,3 +367,26 @@ func TestAnUploadIsReplacedByWhatTheServerWrote(t *testing.T) {
 	m.wantNoFile(better)
 	m.wantFiles(saved)
 }
+
+// A duplicate that was removed leaves its name to the next upload. Deleting
+// the song it was a copy of leaves that one's file alone.
+func TestDeletingASongLeavesFilesOfOthers(t *testing.T) {
+	m := newMovedLibrary(t)
+	song := m.write(m.primary, "song.flac", "Song")
+	id := m.ingest(song)
+	saved := m.write(m.primary, "uploads/song.flac", "Song")
+	copied := m.write(m.primary, "copy/song.flac", "Song")
+	m.ingest(copied)
+	if out := m.svc.IngestFileAs(m.ctx, saved, nil, true); out.Err != nil || out.TrackID != id {
+		t.Fatalf("ingest = %+v", out)
+	}
+	m.wantNoFile(saved)
+	next := m.svc.IngestFileAs(m.ctx, m.write(m.primary, "uploads/song.flac", "Another"), nil, true)
+	if next.Err != nil || !next.Inserted {
+		t.Fatalf("ingest = %+v", next)
+	}
+	paths, err := m.lib.DeleteGlobalTrack(m.ctx, id)
+	if err != nil || !slices.Equal(paths, []string{song, copied}) {
+		t.Fatalf("files to delete: %v, %v; want %s and %s", paths, err, song, copied)
+	}
+}
