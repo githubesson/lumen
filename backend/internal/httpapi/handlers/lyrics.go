@@ -301,7 +301,7 @@ func writeLyricsResponse(w http.ResponseWriter, result lyricsResponse) {
 
 func (h *Lyrics) fetchLRCLib(ctx context.Context, query url.Values) lyricsResponse {
 	result := lyricsResponse{provider: "lrclib"}
-	if body, ok := h.cache.get(lyricsCacheKey("lrclib", query)); ok {
+	if body, ok := h.cache.get(lyricsCacheKey("lrclib", query)); ok && !h.isSearch(query) {
 		return cachedLyrics(result, body)
 	}
 

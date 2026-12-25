@@ -191,5 +191,11 @@ func TestLyricsWaitForLRCLibUnlessAskedNotTo(t *testing.T) {
 				t.Errorf("%s got %+v, want %+v", query, got, want)
 			}
 		}
+		// Nor may a text search be answered with the one song kept for this.
+		askLyrics(t.Context(), h, "q=Song&duration=&provisional=1")
+		time.Sleep(10 * time.Second)
+		if got := askLyrics(t.Context(), h, "q=Song"); got.took != 5*time.Second {
+			t.Errorf("a text search was answered from the cache: %+v", got)
+		}
 	})
 }
