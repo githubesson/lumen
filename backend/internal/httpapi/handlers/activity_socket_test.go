@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -369,6 +370,143 @@ func TestActivitySocketSendsEachQueueOnce(t *testing.T) {
 	if queues, unchanged := count(received); queues != 1 || unchanged == 0 || len(received[0].Queue) == 0 {
 		t.Fatalf("reconnect got the queue %d times and %d unchanged, want it once and first", queues, unchanged)
 	}
+}
+
+// Every step looks at the whole list, so a row that swaps or drops out in
+// between fails here.
+func TestDeviceListHasOneRowPerBrowser(t *testing.T) {
+	hub, user := activity.NewHub(), uuid.New()
+	track := json.RawMessage(`{"tracks":[{"id":"a"}]}`)
+	tabs := map[string]*activity.Subscription{}
+	closers := map[string]func(){}
+	open := func(id, browser string) {
+		tabs[id], closers[id] = hub.Register(user, id)
+		hub.Announce(tabs[id], "Device", nil, true, browser)
+	}
+	playing := map[string]*playbackActivityResp{}
+	step := func(name, receiver string, want ...string) {
+		t.Helper()
+		var got []string
+		for _, device := range foldBrowserTabs(hub.Devices(user), receiver, playing) {
+			got = append(got, device.DeviceID)
+		}
+		slices.Sort(want)
+		if !slices.Equal(got, want) {
+			t.Fatalf("%s: %s sees %v, want %v", name, receiver, got, want)
+		}
+	}
+
+	open("phone", "")
+	open("desktop", "")
+	// IDs sort against the order the tabs open in, so only that order can keep
+	// the row in place.
+	open("tab5", "chrome")
+	open("tab4", "chrome")
+	open("tab3", "chrome")
+	open("other", "firefox")
+	step("idle tabs", "phone", "phone", "desktop", "tab5", "other")
+	step("idle tabs", "tab4", "phone", "desktop", "tab4", "other")
+	open("tab2", "chrome")
+	step("another idle tab opened", "phone", "phone", "desktop", "tab5", "other")
+	closers["tab3"]()
+	step("another idle tab closed", "phone", "phone", "desktop", "tab5", "other")
+	closers["tab5"]()
+	step("the row's own tab closed", "phone", "phone", "desktop", "tab4", "other")
+
+	hub.UpdateQueue(tabs["tab2"], track)
+	step("one tab playing", "phone", "phone", "desktop", "tab2", "other")
+	step("one tab playing", "tab4", "phone", "desktop", "tab2", "tab4", "other")
+	step("one tab playing", "tab2", "phone", "desktop", "tab2", "other")
+	hub.UpdateQueue(tabs["tab4"], track)
+	step("two tabs playing", "phone", "phone", "desktop", "tab2", "tab4", "other")
+	open("tab1", "chrome")
+	step("an idle tab beside them", "phone", "phone", "desktop", "tab2", "tab4", "other")
+	step("an idle tab beside them", "tab1", "phone", "desktop", "tab1", "tab2", "tab4", "other")
+	hub.UpdateQueue(tabs["tab4"], nil)
+	hub.UpdateQueue(tabs["tab2"], nil)
+	step("a controlled tab ran out of tracks beside an older idle one", "phone", "phone", "desktop", "tab2", "other")
+
+	// Published over REST, which has no queue.
+	playing["tab1"] = &playbackActivityResp{}
+	step("a track without a queue", "phone", "phone", "desktop", "tab1", "other")
+	delete(playing, "tab1")
+
+	// A page from before browser_id uses the shared ID as its device ID.
+	open("chrome", "")
+	step("an older idle tab", "phone", "phone", "desktop", "tab2", "other")
+	hub.UpdateQueue(tabs["chrome"], track)
+	step("an older tab playing", "phone", "phone", "desktop", "chrome", "other")
+}
+
+func TestActivitySocketFoldsBrowserTabs(t *testing.T) {
+	sessions := &activitySocketSessions{
+		cookieName: "test_session",
+		user:       &models.User{ID: uuid.New(), Username: "listener"},
+	}
+	background, stop := context.WithCancel(context.Background())
+	defer stop()
+	h := &Activity{
+		Store:      &activitySocketStore{rows: make(map[string]activity.Activity)},
+		Hub:        activity.NewHub(),
+		Sessions:   sessions,
+		Background: background,
+	}
+	server := httptest.NewServer(middleware.Authenticate(sessions)(
+		middleware.RequireUser(http.HandlerFunc(h.Socket)),
+	))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	connect := func(id, browser string) *websocket.Conn {
+		conn := dialActivitySocket(t, ctx, server.URL, sessions.cookieName, id)
+		writeSocketMessage(t, ctx, conn, playbackSocketClientMessage{
+			Type: "device.hello", Protocol: playbackSocketProtocolVersion, Revision: 1,
+			DeviceName: id, BrowserID: browser, Capabilities: []string{"playback"}, ControlEnabled: true,
+		})
+		return conn
+	}
+	sees := func(conn *websocket.Conn, want ...string) {
+		t.Helper()
+		for {
+			var got []string
+			for _, device := range readSocketMessageType(t, ctx, conn, "devices.snapshot").Devices {
+				got = append(got, device.DeviceID)
+			}
+			if slices.Equal(got, want) {
+				return
+			}
+		}
+	}
+
+	phone := connect("phone", "")
+	defer phone.CloseNow()
+	first := connect("tab1", "browser")
+	defer first.CloseNow()
+	sees(phone, "phone", "tab1")
+	second := connect("tab2", "browser")
+	defer second.CloseNow()
+	sees(second, "phone", "tab2")
+
+	// A tab without a row still controls others, and answers commands.
+	for _, route := range []struct {
+		from, to *websocket.Conn
+		target   string
+	}{{second, phone, "phone"}, {phone, second, "tab2"}} {
+		writeSocketMessage(t, ctx, route.from, playbackSocketClientMessage{
+			Type: "playback.command", Protocol: playbackSocketProtocolVersion, Revision: 2,
+			CommandID: uuid.NewString(), TargetDeviceID: route.target, Action: "next",
+		})
+		if got := readSocketMessageType(t, ctx, route.to, "playback.command"); got.TargetDeviceID != route.target {
+			t.Fatalf("command reached %q, want %q", got.TargetDeviceID, route.target)
+		}
+	}
+
+	writeSocketMessage(t, ctx, second, playbackSocketClientMessage{
+		Type: "activity.update", Protocol: playbackSocketProtocolVersion, Revision: 3,
+		Activity: &playbackActivityReq{DeviceID: "tab2", DeviceName: "tab2", TrackID: "a", Title: "A", IsPlaying: true},
+	})
+	sees(phone, "phone", "tab2")
+	sees(first, "phone", "tab1", "tab2")
 }
 
 func dialActivitySocket(

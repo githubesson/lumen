@@ -82,7 +82,8 @@ Supported capabilities are:
 - `volume`: `set_volume` and `set_muted`
 - `queue`: `set_shuffle` and `set_repeat`
 
-Only connections that sent `device.hello` appear in `devices.snapshot`.
+Only connections that sent `device.hello` appear in `devices.snapshot`, and
+[tabs of one browser](#browser-tabs) share a row.
 Activity-only clients continue to work but are not remotely controllable.
 
 ```json
@@ -102,6 +103,27 @@ Activity-only clients continue to work but are not remotely controllable.
   ]
 }
 ```
+
+### Browser tabs
+
+A tab adds `browser_id` to its `device.hello`: an ID that all tabs of that
+browser share. The server then lists the browser once instead of once per tab:
+
+- A tab with a track, playing or paused, always has its own entry, because
+  someone may be controlling it.
+- The other tabs share one entry, and only while no tab of that browser has a
+  track. It is the tab that last had a track, or else the one connected longest,
+  so opening or closing another tab does not change it.
+- A client's own entry is always there and stands for its browser, so a tab only
+  sees the tabs next to it that have a track.
+
+This only changes the list. A tab without an entry still receives snapshots, and
+commands from and to it work. `device_name` is the browser and the system it runs
+on, such as `Chrome on Windows`.
+
+A device without `browser_id` is a browser of its own under its `device_id`. Older
+web builds use the shared ID as their `device_id`, so their tabs are listed
+together with newer ones.
 
 ### Queues
 

@@ -124,6 +124,8 @@ interface PlaybackSyncHelloMessage {
   protocol: number;
   revision: number;
   device_name: string;
+  /** Shared by the tabs of one browser, which the server lists as one device. */
+  browser_id?: string;
   capabilities: PlaybackCapability[];
   control_enabled: boolean;
 }
@@ -226,7 +228,13 @@ const pendingCommandResults = new Map<
 export interface PlaybackActivityPublisherOptions {
   state: PlayerState;
   time: TimeState;
+  /** Keeps this player's device ID. */
   storage: Storage;
+  /**
+   * Storage that all tabs of this browser share, when `storage` is one tab's.
+   * Its ID lets the server list idle tabs as one device.
+   */
+  browserStorage?: Storage;
   deviceName: string;
   adapter?: Pick<AudioAdapter, "on" | "currentTime" | "duration">;
   controls?: PlayerControls;
@@ -338,6 +346,7 @@ export function usePlaybackActivityPublisher({
   state,
   time,
   storage,
+  browserStorage,
   deviceName,
   adapter,
   controls,
@@ -347,6 +356,7 @@ export function usePlaybackActivityPublisher({
   isOffline,
 }: PlaybackActivityPublisherOptions): string | null {
   const [deviceId, setDeviceId] = useState<string | null>(null);
+  const browserIdRef = useRef<string | undefined>(undefined);
   // Stable identity for the capability list, so the socket effect below can
   // depend on the *contents* rather than the array reference.
   const capabilitiesKey = capabilities.join(",");
@@ -383,8 +393,12 @@ export function usePlaybackActivityPublisher({
   useEffect(() => {
     if (!enabled) return;
     let cancelled = false;
-    void getOrCreateActivityDeviceId(storage).then((id) => {
+    void Promise.all([
+      getOrCreateActivityDeviceId(storage),
+      browserStorage && getOrCreateActivityDeviceId(browserStorage),
+    ]).then(([id, browserId]) => {
       if (!cancelled) {
+        browserIdRef.current = browserId;
         setDeviceId(id);
         updateRemoteSession({ deviceId: id });
       }
@@ -392,7 +406,7 @@ export function usePlaybackActivityPublisher({
     return () => {
       cancelled = true;
     };
-  }, [enabled, storage]);
+  }, [browserStorage, enabled, storage]);
 
   const publish = useCallback(() => {
     if (!enabled || !deviceId || isOffline?.()) return;
@@ -501,6 +515,7 @@ export function usePlaybackActivityPublisher({
             protocol: PLAYBACK_SYNC_PROTOCOL,
             revision: ++revisionRef.current,
             device_name: deviceName,
+            browser_id: browserIdRef.current,
             capabilities: capabilitiesRef.current,
             control_enabled: controlEnabled,
           });

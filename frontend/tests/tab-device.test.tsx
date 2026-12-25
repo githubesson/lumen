@@ -4,6 +4,10 @@ import { getOrCreateActivityDeviceId } from "@music-library/core/player/activity
 import { PlayerProvider } from "../src/context/Player";
 import { tabDeviceStorage } from "../src/lib/tabDeviceStorage";
 
+vi.hoisted(() => {
+  const userAgent = "Mozilla/5.0 (Windows NT 10.0) Chrome/149.0.0.0 Safari/537.36";
+  Object.defineProperty(navigator, "userAgent", { value: userAgent, configurable: true });
+});
 vi.mock("../src/context/Auth", () => ({ useAuth: () => ({ status: "authed", me: {} }) }));
 vi.mock("../src/context/Theme", () => ({ useTheme: () => ({ smoothMix: null }) }));
 
@@ -65,16 +69,29 @@ it("still has a device ID when the browser blocks storage", async () => {
 });
 
 it.each([
-  ["a browser tab by the tab", undefined],
+  ["a browser tab by the tab, and the browser by the installation", undefined],
   ["the desktop app by the installation", {}],
 ])("identifies %s", async (_name, electron) => {
-  const urls: string[] = [];
-  vi.stubGlobal("WebSocket", class { constructor(url: string) { urls.push(url); } close() {} });
+  const sockets: { url: string; hello?: Record<string, unknown>; onopen: () => void }[] = [];
+  vi.stubGlobal("WebSocket", class {
+    static OPEN = 1;
+    readyState = 1;
+    hello?: Record<string, unknown>;
+    onopen = () => {};
+    constructor(readonly url: string) { sockets.push(this); }
+    send(data: string) { this.hello ??= JSON.parse(data); }
+    close() {}
+  });
   vi.stubGlobal("electron", electron);
   localStorage.setItem("mlib-activity-device-id", "stored");
   render(<PlayerProvider><div /></PlayerProvider>);
   await act(async () => {});
-  const ids = urls.filter((url) => url.includes("/api/activity/ws")).map((url) => new URL(url).searchParams.get("device_id"));
-  expect(ids).toEqual([electron ? "stored" : await tabDeviceStorage.getItem("")]);
-  expect(ids[0]).toBeTruthy();
+  const [socket, ...others] = sockets.filter(({ url }) => url.includes("/api/activity/ws"));
+  expect(others).toEqual([]);
+  act(() => socket.onopen());
+  const id = new URL(socket.url).searchParams.get("device_id");
+  expect(id).toBeTruthy();
+  expect(id).toBe(electron ? "stored" : await tabDeviceStorage.getItem(""));
+  expect(socket.hello).toMatchObject({ type: "device.hello", device_name: electron ? "Desktop" : "Chrome on Windows" });
+  expect(socket.hello?.browser_id).toBe(electron ? undefined : "stored");
 });
