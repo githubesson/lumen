@@ -15,6 +15,7 @@ import (
 	"github.com/githubesson/lumen/internal/analysis"
 	"github.com/githubesson/lumen/internal/apitracker"
 	"github.com/githubesson/lumen/internal/artistgrid"
+	"github.com/githubesson/lumen/internal/audiocache"
 	"github.com/githubesson/lumen/internal/auth"
 	"github.com/githubesson/lumen/internal/config"
 	"github.com/githubesson/lumen/internal/db"
@@ -169,6 +170,18 @@ func main() {
 		}
 	})
 
+	tidalAudio := audiocache.New(audiocache.Config{
+		Dir:          cfg.TIDALCacheDir,
+		MaxBytes:     cfg.TIDALCacheMaxBytes,
+		MusicRoots:   ingestSvc.AllRoots(ctx),
+		MinFreeBytes: cfg.TIDALDownloadMinFreeBytes,
+		Secret:       cfg.CoverSignKey,
+		Logger:       logger,
+	})
+	if tidalAudio != nil {
+		startWorker(func() { tidalAudio.Run(ctx) })
+	}
+
 	previewBuilder := &preview.Builder{CacheDir: cfg.PreviewCacheDir}
 	startWorker(func() { runPreviewCachePrune(ctx, logger, previewBuilder) })
 	if cfg.APITrackerBaseURL != "" {
@@ -250,6 +263,7 @@ func main() {
 		Playlists:        playlistsStore,
 		Activity:         activityStore,
 		TIDAL:            tidalClient,
+		TIDALAudio:       tidalAudio,
 		LastFM:           lastFMService,
 		Storage:          store,
 		MusicRoots:       musicRootsStore,

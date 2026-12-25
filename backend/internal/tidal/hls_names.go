@@ -1,0 +1,331 @@
+package tidal
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/githubesson/lumen/internal/safego"
+	"golang.org/x/sync/singleflight"
+)
+
+// A playlist can point at its entries by name instead of by address: the
+// server looks the address up in what it got from TIDAL itself. A name stands
+// for the same audio every time a track is played, unlike an address, which
+// TIDAL signs anew. That's what makes an entry recognizable to a cache, and
+// it leaves a client no say in what is fetched under it.
+
+// ErrUnknownHLSEntry reports a name that isn't in any of a track's playlists.
+var ErrUnknownHLSEntry = errors.New("tidal playlist has no such entry")
+
+const (
+	// hlsNameTTL is how long the server goes by a playlist before it asks
+	// TIDAL again, as long as for a stream URL.
+	hlsNameTTL = streamCacheTTL
+	// maxNamedEntries is about an hour of audio. Longer playlists, and ones
+	// whose entries can't be told apart by path, keep addresses.
+	maxNamedEntries = 1000
+	// maxHLSNameBytes is some 400 tracks of 60 segments. A track whose names
+	// had to go costs its next request another look at its playlists.
+	maxHLSNameBytes      = 16 << 20
+	maxHLSNameTrackBytes = 2 << 20
+	// hlsLookupInterval is how often one track's playlists are gone through to
+	// find an entry again.
+	hlsLookupInterval = 10 * time.Second
+	// maxHLSVariants is how many variant playlists that includes.
+	maxHLSVariants = 4
+)
+
+// HLSLinks builds the URLs a rewritten playlist points at.
+type HLSLinks struct {
+	Named func(name string) string
+	// Raw is for a playlist whose entries can't have names.
+	Raw func(rawURL string) string
+}
+
+// HLSEntry is what a name in one of a track's playlists stands for.
+type HLSEntry struct {
+	Track, Name string
+	// Fresh means that the server got the entry from TIDAL within the last
+	// minutes. Without it, it's an old address, for TIDAL's media host to
+	// judge.
+	Fresh bool
+
+	url string
+	// variant tells a playlist's quality: what the master playlist says about
+	// it. parent is the name of the playlist that this entry is in.
+	variant, parent string
+	at              time.Time
+}
+
+type hlsNames struct {
+	mu     sync.Mutex
+	bytes  int
+	tracks map[string]*namedTrack
+}
+
+type namedTrack struct {
+	entries   map[string]HLSEntry
+	bytes     int
+	used      time.Time
+	refreshed time.Time
+	// searched is when all playlists were last gone through, so a made-up
+	// name can't have that done over and over.
+	searched time.Time
+}
+
+// NamedHLSResponse is HLSResponse with entries that go by name.
+func (c *Client) NamedHLSResponse(ctx context.Context, id string, incoming *http.Request, links HLSLinks) (*http.Response, error) {
+	resp, err := c.trackPlaylist(ctx, id, func(streamURL string) (*http.Response, error) {
+		return c.HLSEntryResponse(ctx, HLSEntry{Track: id, url: streamURL, variant: c.streamedQuality(id)}, incoming, links)
+	})
+	if errors.Is(err, ErrRefused) {
+		c.names.distrust(id)
+	}
+	return resp, err
+}
+
+// HLSEntry finds an entry of one of a track's playlists by its name. When the
+// server has forgotten it, or was restarted, it goes through the playlists
+// again. One it only hasn't had confirmed lately comes back as it is, so that
+// playing on never waits for TIDAL's API.
+func (c *Client) HLSEntry(ctx context.Context, id, name string) (HLSEntry, error) {
+	entry, known := c.names.entry(id, name)
+	switch {
+	case entry.Fresh:
+		return entry, nil
+	case known:
+		if c.names.refresh(id) {
+			c.lookUpHLSNames(id, entry.parent)
+		}
+		return entry, nil
+	case c.names.justSearched(id):
+		return HLSEntry{}, ErrUnknownHLSEntry
+	}
+	select {
+	case <-ctx.Done():
+		return HLSEntry{}, ctx.Err()
+	case res := <-c.lookUpHLSNames(id, ""):
+		if entry, known = c.names.entry(id, name); known {
+			return entry, nil
+		}
+		if res.Err != nil {
+			return HLSEntry{}, res.Err
+		}
+		return HLSEntry{}, ErrUnknownHLSEntry
+	}
+}
+
+// lookUpHLSNames goes through a track's playlists, and of its variants only
+// through the one named variant if that's given.
+func (c *Client) lookUpHLSNames(id, variant string) <-chan singleflight.Result {
+	links := HLSLinks{
+		Named: func(string) string { return "" },
+		Raw:   func(string) string { return "" },
+	}
+	return c.streamGroup.DoChan("names:"+id+":"+variant, func() (any, error) {
+		return safego.Call("tidal playlist lookup", func() (any, error) {
+			ctx, cancel := context.WithTimeout(c.ctx, streamResolveTimeout)
+			defer cancel()
+			resp, err := c.NamedHLSResponse(ctx, id, nil, links)
+			if err != nil {
+				return nil, err
+			}
+			resp.Body.Close()
+			for _, entry := range c.names.variants(id) {
+				if variant != "" && entry.Name != variant {
+					continue
+				}
+				resp, err := c.HLSEntryResponse(ctx, entry, nil, links)
+				if err != nil {
+					return nil, err
+				}
+				resp.Body.Close()
+			}
+			if variant == "" {
+				c.names.searched(id)
+			}
+			return nil, nil
+		})
+	})
+}
+
+// HLSEntryResponse fetches an entry. If that's a playlist, its entries go by
+// name too.
+func (c *Client) HLSEntryResponse(ctx context.Context, from HLSEntry, incoming *http.Request, links HLSLinks) (*http.Response, error) {
+	return c.hlsResponse(ctx, from.url, incoming, func(playlist string) string {
+		entries, ok := c.nameHLSEntries(playlist, from)
+		if !ok {
+			return rewriteHLSPlaylist(playlist, from.url, links.Raw)
+		}
+		c.names.add(from.Track, entries)
+		return rewriteHLSPlaylist(playlist, from.url, func(rawURL string) string {
+			return links.Named(c.hlsName(from, rawURL))
+		})
+	})
+}
+
+// hlsName is what a playlist's entry goes by. It's made of the track, the
+// quality and the address without its host and signature.
+func (c *Client) hlsName(playlist HLSEntry, rawURL string) string {
+	path := rawURL
+	if u, err := url.Parse(rawURL); err == nil {
+		path = u.EscapedPath()
+	}
+	sum := sha256.Sum256([]byte(strings.Join([]string{c.cacheKey(playlist.Track), playlist.variant, path}, "\x00")))
+	return hex.EncodeToString(sum[:16])
+}
+
+// nameHLSEntries lists a playlist's entries by name. ok is false when they
+// can't be named: there are too many, some differ only in what the name leaves
+// out, or the playlist has a form that TIDAL's don't.
+func (c *Client) nameHLSEntries(playlist string, from HLSEntry) (entries map[string]HLSEntry, ok bool) {
+	parsed, err := parseHLSPlaylist(playlist)
+	if err != nil || strings.Contains(playlist, "BYTERANGE") || strings.Contains(playlist, "#EXT-X-MEDIA:") {
+		return nil, false
+	}
+	base, _ := url.Parse(from.url)
+	variants := map[string]string{}
+	for _, v := range parsed.variants {
+		variants[resolveHLSURI(base, v.uri)] = v.attrs
+	}
+	entries, ok = map[string]HLSEntry{}, true
+	rewriteHLSPlaylist(playlist, from.url, func(rawURL string) string {
+		name := c.hlsName(from, rawURL)
+		if other, taken := entries[name]; (taken && other.url != rawURL) || len(entries) >= maxNamedEntries {
+			ok = false
+		}
+		if !ok {
+			return ""
+		}
+		entries[name] = HLSEntry{Track: from.Track, Name: name, url: rawURL, variant: variants[rawURL], parent: from.Name}
+		return ""
+	})
+	return entries, ok
+}
+
+func (n *hlsNames) entry(id, name string) (HLSEntry, bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	t := n.tracks[id]
+	if t == nil {
+		return HLSEntry{}, false
+	}
+	t.used = time.Now()
+	entry, ok := t.entries[name]
+	entry.Fresh = ok && time.Since(entry.at) < hlsNameTTL
+	return entry, ok
+}
+
+// variants lists the variant playlists that TIDAL has listed for a track
+// lately.
+func (n *hlsNames) variants(id string) (out []HLSEntry) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	t := n.tracks[id]
+	if t == nil {
+		return nil
+	}
+	for _, entry := range t.entries {
+		if entry.variant != "" && time.Since(entry.at) < hlsNameTTL && len(out) < maxHLSVariants {
+			out = append(out, entry)
+		}
+	}
+	return out
+}
+
+func (n *hlsNames) add(id string, entries map[string]HLSEntry) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.tracks == nil {
+		n.tracks = map[string]*namedTrack{}
+	}
+	now, size := time.Now(), 0
+	for _, entry := range entries {
+		size += entry.bytes()
+	}
+	t := n.tracks[id]
+	if t == nil || t.bytes+size > maxHLSNameTrackBytes {
+		n.remove(id)
+		t = &namedTrack{entries: map[string]HLSEntry{}}
+		n.tracks[id] = t
+	}
+	t.used = now
+	for name, entry := range entries {
+		entry.at = now
+		added := entry.bytes()
+		if old, ok := t.entries[name]; ok {
+			added -= old.bytes()
+		}
+		t.entries[name] = entry
+		t.bytes += added
+		n.bytes += added
+	}
+	for n.bytes > maxHLSNameBytes && len(n.tracks) > 1 {
+		oldest := ""
+		for other, o := range n.tracks {
+			if other != id && (oldest == "" || o.used.Before(n.tracks[oldest].used)) {
+				oldest = other
+			}
+		}
+		n.remove(oldest)
+	}
+}
+
+// bytes is about what an entry takes in memory, with its place in the map.
+func (e HLSEntry) bytes() int { return len(e.url) + len(e.variant) + 300 }
+
+func (n *hlsNames) remove(id string) {
+	if t := n.tracks[id]; t != nil {
+		n.bytes -= t.bytes
+		delete(n.tracks, id)
+	}
+}
+
+// refresh reports whether to ask TIDAL for a track's playlists again, which it
+// doesn't until some time after the last time.
+func (n *hlsNames) refresh(id string) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	t := n.tracks[id]
+	if t == nil || time.Since(t.refreshed) < hlsLookupInterval {
+		return false
+	}
+	t.refreshed = time.Now()
+	return true
+}
+
+func (n *hlsNames) justSearched(id string) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	t := n.tracks[id]
+	return t != nil && time.Since(t.searched) < hlsLookupInterval
+}
+
+func (n *hlsNames) searched(id string) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if t := n.tracks[id]; t != nil {
+		t.searched = time.Now()
+	}
+}
+
+// distrust has the next request for any of a track's entries ask TIDAL again.
+func (n *hlsNames) distrust(id string) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	t := n.tracks[id]
+	if t == nil {
+		return
+	}
+	for name, entry := range t.entries {
+		entry.at = time.Time{}
+		t.entries[name] = entry
+	}
+}

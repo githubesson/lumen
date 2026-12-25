@@ -319,6 +319,8 @@ func resolveHLSURI(base *url.URL, rawURI string) string {
 type hlsVariant struct {
 	uri       string
 	bandwidth int64
+	// attrs is the #EXT-X-STREAM-INF line that describes it.
+	attrs string
 }
 
 type hlsKeyRef struct {
@@ -383,7 +385,7 @@ func parseHLSPlaylist(body string) (parsedPlaylist, error) {
 			case strings.HasPrefix(line, "#EXT-X-STREAM-INF:"):
 				bw := bandwidthFromAttrs(line)
 				p.isMaster = true
-				pendingVariant = &hlsVariant{bandwidth: bw}
+				pendingVariant = &hlsVariant{bandwidth: bw, attrs: line}
 			case strings.HasPrefix(line, "#EXT-X-KEY:"):
 				k, err := parseKeyAttrs(line)
 				if err != nil {

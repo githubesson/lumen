@@ -14,6 +14,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 
+	"github.com/githubesson/lumen/internal/audiocache"
 	"github.com/githubesson/lumen/internal/ingest"
 	"github.com/githubesson/lumen/internal/lastfm"
 	"github.com/githubesson/lumen/internal/library"
@@ -30,6 +31,7 @@ type Tracks struct {
 	Storage      storage.Storage
 	Ingest       *ingest.Service
 	TIDAL        *tidal.Client
+	AudioCache   *audiocache.Cache // of TIDAL's audio; nil keeps none
 	CoverSignKey []byte
 	LastFM       *lastfm.Service
 	Background   context.Context

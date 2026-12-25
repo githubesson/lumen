@@ -86,6 +86,9 @@ type Config struct {
 	Quality     string
 	HifiAPIURL  string
 	Background  context.Context
+	// MediaClient fetches playlists and audio. Without one it's the shared
+	// client that only reaches public addresses.
+	MediaClient *http.Client
 }
 
 type Status struct {
@@ -103,6 +106,7 @@ type Client struct {
 	api    *http.Client
 	stream *http.Client
 	ctx    context.Context
+	names  hlsNames
 
 	mu          sync.Mutex
 	streamCache map[string]cachedStream
@@ -130,10 +134,13 @@ func NewClient(cfg Config) *Client {
 	cfg.CountryCode = defaultCountry(cfg.CountryCode)
 	cfg.Quality = defaultQuality(cfg.Quality)
 	cfg.HifiAPIURL = strings.TrimRight(strings.TrimSpace(cfg.HifiAPIURL), "/")
+	if cfg.MediaClient == nil {
+		cfg.MediaClient = httpx.DefaultDownloadClient()
+	}
 	return &Client{
 		cfg:         cfg,
 		api:         &http.Client{Timeout: 30 * time.Second},
-		stream:      httpx.DefaultDownloadClient(),
+		stream:      cfg.MediaClient,
 		ctx:         backgroundContext(cfg.Background),
 		streamCache: map[string]cachedStream{},
 	}
@@ -453,10 +460,17 @@ func (c *Client) Track(ctx context.Context, id string) (Track, error) {
 }
 
 func (c *Client) HLSResponse(ctx context.Context, id string, incoming *http.Request, proxyURL func(string) string) (*http.Response, error) {
+	return c.trackPlaylist(ctx, id, func(streamURL string) (*http.Response, error) {
+		return c.HLSProxyResponse(ctx, streamURL, incoming, proxyURL)
+	})
+}
+
+// trackPlaylist opens a track's stream URL with open.
+func (c *Client) trackPlaylist(ctx context.Context, id string, open func(streamURL string) (*http.Response, error)) (*http.Response, error) {
 	slog.Debug("tidal hifi stream resolve start", "track", id)
 	resp, err := c.withStreamURL(ctx, id, func(streamURL string) (*http.Response, error) {
 		slog.Debug("tidal hifi stream resolved", "track", id, "url", logSafeURL(streamURL))
-		resp, err := c.HLSProxyResponse(ctx, streamURL, incoming, proxyURL)
+		resp, err := open(streamURL)
 		if err == nil && resp.StatusCode == http.StatusForbidden {
 			resp.Body.Close()
 			return nil, mediaRefusal(streamURL, resp.Status)
@@ -471,6 +485,14 @@ func (c *Client) HLSResponse(ctx context.Context, id string, incoming *http.Requ
 }
 
 func (c *Client) HLSProxyResponse(ctx context.Context, rawURL string, incoming *http.Request, proxyURL func(string) string) (*http.Response, error) {
+	return c.hlsResponse(ctx, rawURL, incoming, func(playlist string) string {
+		return rewriteHLSPlaylist(playlist, rawURL, proxyURL)
+	})
+}
+
+// hlsResponse fetches rawURL, a playlist or something a playlist points at,
+// and rewrites the first.
+func (c *Client) hlsResponse(ctx context.Context, rawURL string, incoming *http.Request, rewrite func(playlist string) string) (*http.Response, error) {
 	start := time.Now()
 	if err := validateTIDALMediaURL(rawURL); err != nil {
 		slog.Warn("tidal hls proxy url rejected", "url", logSafeURL(rawURL), "err", err)
@@ -501,7 +523,7 @@ func (c *Client) HLSProxyResponse(ctx context.Context, rawURL string, incoming *
 		slog.Warn("tidal hls playlist read failed", "url", logSafeURL(rawURL), "err", err)
 		return nil, err
 	}
-	rewritten := rewriteHLSPlaylist(string(body), rawURL, proxyURL)
+	rewritten := rewrite(string(body))
 	slog.Debug("tidal hls playlist rewritten",
 		"url", logSafeURL(rawURL),
 		"bytes_in", len(body),
@@ -737,6 +759,7 @@ func (c *Client) withStreamURL(ctx context.Context, id string, open func(streamU
 // inside its playlist (a variant or segment) means the signed URLs have most
 // likely expired. A remembered refusal stays.
 func (c *Client) ForgetStreamURL(id string) {
+	c.names.distrust(id)
 	key := c.cacheKey(id)
 	c.mu.Lock()
 	defer c.mu.Unlock()

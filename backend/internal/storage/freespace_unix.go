@@ -1,12 +1,12 @@
 //go:build linux || darwin
 
-package tidaldl
+package storage
 
 import "syscall"
 
-// freeBytes reports the space available to unprivileged writers on the
+// FreeBytes reports the space available to unprivileged writers on the
 // filesystem holding path.
-func freeBytes(path string) (uint64, bool) {
+func FreeBytes(path string) (uint64, bool) {
 	var st syscall.Statfs_t
 	if err := syscall.Statfs(path, &st); err != nil {
 		return 0, false

@@ -108,6 +108,10 @@ services:
       TIDAL_COUNTRY_CODE: ${TIDAL_COUNTRY_CODE:-US}
       TIDAL_QUALITY: ${TIDAL_QUALITY:-LOSSLESS}
       TIDAL_HIFI_API_URL: http://hifi-api:${HIFI_API_PORT:-8000}
+      # Copies of recently played TIDAL audio, in MiB (0 keeps none).
+      TIDAL_CACHE_MAX_MB: ${TIDAL_CACHE_MAX_MB:-5120}
+      # Free space, in MiB, to leave on the volume (0 disables).
+      TIDAL_DOWNLOAD_MIN_FREE_MB: ${TIDAL_DOWNLOAD_MIN_FREE_MB:-5120}
       LASTFM_API_KEY: ${LASTFM_API_KEY:-}
       LASTFM_SHARED_SECRET: ${LASTFM_SHARED_SECRET:-}
       TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
