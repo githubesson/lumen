@@ -402,6 +402,65 @@ describe("routed player controls: a list still loading", () => {
     expect(sentIds(options)).toEqual([list.slice(72, 122).map((item) => item.id)]);
   });
 
+  /** A device playing near the end of the loaded tracks; `finish` and `fail` settle the list. */
+  function playNearEnd() {
+    const queue = { tracks: [track, second], index: 0, offset: 0, total: 2, revision: "r1", shuffle: false, repeat: "off" as const };
+    const view = setup({ ...device, queue });
+    let finish!: () => Promise<void>;
+    let fail!: () => Promise<void>;
+    const rest = () => new Promise<TrackListItem[]>((resolve, reject) => {
+      finish = () => act(async () => resolve(list));
+      fail = () => act(async () => reject(new Error("offline")));
+    });
+    view.result.current.play(list[95], list.slice(0, 100), { rest });
+    return { ...view, finish, fail, sent: () => vi.mocked(view.options.sendCommand).mock.calls.map(([action]) => action) };
+  }
+
+  it.each<[string, (controls: PlayerControls) => void, string]>([
+    ["pause", (controls) => controls.pause(), "set_playing"],
+    ["resume", (controls) => controls.resume(), "set_playing"],
+    ["toggle", (controls) => controls.toggle(), "set_playing"],
+    ["next", (controls) => controls.next(), "next"],
+    ["prev", (controls) => controls.prev(), "previous"],
+    ["jumpTo", (controls) => controls.jumpTo(1), "jump_to"],
+    ["seek", (controls) => controls.seek(5), "seek"],
+    ["another play", (controls) => { controls.play(second, [second]); }, "play_track"],
+  ])("drops a pick still waiting for its list on %s", async (_name, command, action) => {
+    const loaded = playNearEnd();
+    command(loaded.result.current);
+    await loaded.finish();
+    expect(loaded.sent()).toEqual([action]);
+
+    const failed = playNearEnd();
+    command(failed.result.current);
+    await failed.fail();
+    expect(failed.sent()).toEqual([action]);
+  });
+
+  it("still sends the pick after commands that leave playback alone", async () => {
+    const { result, finish, sent } = playNearEnd();
+    result.current.setVolume(0.5);
+    result.current.setRepeat("all");
+    result.current.setShuffle(true);
+    // The device has no such row, so this isn't sent and replaces nothing.
+    result.current.jumpTo(9);
+    await finish();
+    expect(sent()).toEqual(["set_volume", "set_repeat", "set_shuffle", "play_track"]);
+  });
+
+  it.each([["another device", { ...device, deviceId: "other" }], ["this device", null]])(
+    "drops a pick still waiting for its list when %s is selected",
+    async (_name, targetDevice) => {
+      const { rerender, options, finish, sent } = playNearEnd();
+      // Commands go to the selected device, so the sender changes with it.
+      const sendCommand = vi.fn().mockResolvedValue(applied);
+      rerender({ ...options, targetDevice, sendCommand });
+      await finish();
+      expect(sent()).toEqual([]);
+      expect(sendCommand).not.toHaveBeenCalled();
+    },
+  );
+
   it("sends what's there when the list can't be had", async () => {
     const { result, options } = setup(device);
     await act(async () => result.current.play(list[99], list.slice(0, 100), { rest: () => Promise.reject(new Error("offline")) }));

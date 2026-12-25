@@ -637,6 +637,20 @@ describe("usePlayerCore", () => {
       expect(second.result.current.state.isPlaying).toBe(true);
     });
 
+    it("doesn't undo a pause or a skip made while the list was loading", async () => {
+      const { result, adapter, play, finish } = await playStart();
+      play();
+      act(() => result.current.controls.next());
+      act(() => result.current.controls.pause());
+      vi.mocked(adapter.play).mockClear();
+      vi.mocked(adapter.load).mockClear();
+      await finish(queue4());
+      expect(ids(result.current.state.queue)).toEqual(["a", "b", "c", "d"]);
+      expect(result.current.state).toMatchObject({ index: 1, current: { id: "b" }, isPlaying: false });
+      expect(adapter.play).not.toHaveBeenCalled();
+      expect(adapter.load).not.toHaveBeenCalled();
+    });
+
     it("prepares the first added track when the last loaded one was playing", async () => {
       const { result, adapter, state, emit, play, finish } = await playStart();
       play();

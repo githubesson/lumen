@@ -100,10 +100,18 @@ export function useRoutedPlayerControls({
   const remotePlaying = targetDevice?.activity?.is_playing;
   const remoteQueue = targetDevice?.queue;
   const localPlay = controls.play;
-  // The last pick for the selected device: one still waiting for its list
-  // when another is made, or another device selected, isn't sent.
+  // The last pick for the selected device. One still waiting for its list is
+  // dropped by whatever comes next: another pick, a transport command (it
+  // would undo a pause), or selecting another device.
   const latestPick = useRef<object>(undefined);
   useEffect(() => () => { latestPick.current = undefined; }, [sendCommand]);
+  const sendTransport = useCallback<SendRemoteCommand>(
+    (...command) => {
+      latestPick.current = undefined;
+      return sendCommand(...command);
+    },
+    [sendCommand],
+  );
   const play = useCallback<PlayerControls["play"]>(
     (track, queue, options) => {
       // No device can play these, and checking first keeps a platform's
@@ -159,26 +167,26 @@ export function useRoutedPlayerControls({
       play,
       playNext,
       resume: () => {
-        if (remoteTarget) void sendCommand("set_playing", { playing: true });
+        if (remoteTarget) void sendTransport("set_playing", { playing: true });
         else controls.resume();
       },
       pause: () => {
-        if (remoteTarget) void sendCommand("set_playing", { playing: false });
+        if (remoteTarget) void sendTransport("set_playing", { playing: false });
         else controls.pause();
       },
       toggle: () => {
         if (remoteTarget)
-          void sendCommand("set_playing", {
+          void sendTransport("set_playing", {
             playing: !remotePlaying,
           });
         else controls.toggle();
       },
       next: () => {
-        if (remoteTarget) void sendCommand("next");
+        if (remoteTarget) void sendTransport("next");
         else controls.next();
       },
       prev: () => {
-        if (remoteTarget) void sendCommand("previous");
+        if (remoteTarget) void sendTransport("previous");
         else controls.prev();
       },
       jumpTo: (index) => {
@@ -186,7 +194,7 @@ export function useRoutedPlayerControls({
         // Jumps index the device's own queue snapshot. One without a snapshot
         // ignores them rather than have its queue replaced by what's shown.
         else if (remoteQueue?.tracks[index]) {
-          void sendCommand("jump_to", {
+          void sendTransport("jump_to", {
             index: remoteQueue.offset + index,
             track_id: remoteQueue.tracks[index].id,
             queue_revision: remoteQueue.revision,
@@ -194,7 +202,7 @@ export function useRoutedPlayerControls({
         }
       },
       seek: (seconds) => {
-        if (remoteTarget) void sendCommand("seek", { position_sec: seconds });
+        if (remoteTarget) void sendTransport("seek", { position_sec: seconds });
         else controls.seek(seconds);
       },
       setVolume: (volume) => {
@@ -239,6 +247,7 @@ export function useRoutedPlayerControls({
       play,
       playNext,
       sendCommand,
+      sendTransport,
       sendVolume,
       remoteTarget,
       remotePlaying,
