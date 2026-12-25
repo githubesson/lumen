@@ -105,13 +105,10 @@ func createTIDALTracks(ctx context.Context, lib *library.Store, tidalClient *tid
 	for i, t := range tracks {
 		inputs[i] = tidalTrackInput(t)
 	}
-	if ctx.Err() != nil {
-		// Out of time or dropped mid-lookup: still save what TIDAL answered.
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer cancel()
-	}
-	ids, err := lib.InsertRemoteTracks(ctx, inputs)
+	// Save what TIDAL answered even if the request is over or ends meanwhile.
+	save, cancel := context.WithTimeout(context.WithoutCancel(ctx), tidalSaveTimeout)
+	defer cancel()
+	ids, err := lib.InsertRemoteTracks(save, inputs)
 	if err == nil && lookupErr != nil {
 		err = fmt.Errorf("%w: %w", errTIDALLookup, lookupErr)
 	}
@@ -177,6 +174,10 @@ func lookupTrackBatch(ctx context.Context, lib *library.Store, viewer uuid.UUID,
 // before it moves on to the next ones. Whatever was saved outlives a request
 // that runs out of time.
 const tidalCreateBatch = 50
+
+// tidalSaveTimeout bounds saving one of those batches, which takes well under
+// a second unless something holds the tables.
+const tidalSaveTimeout = 10 * time.Second
 
 // missingTIDALTracks lists the first ref's track and the next ones without a
 // row either. It stops at a local track the viewer can't use, which fails the
