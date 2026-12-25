@@ -210,6 +210,41 @@ func TestRefusedVariantLeavesNoFreshHLSEntries(t *testing.T) {
 	}
 }
 
+// A playlist's old address may still work after TIDAL refused the track. What
+// it lists isn't confirmed by that.
+func TestOldPlaylistConfirmsNothing(t *testing.T) {
+	h := newPlaylistHost(t, "0.mp4")
+	c := h.client()
+	name := h.names(t, c, "1")[0]
+	segment, _ := c.names.entry("1", name)
+	c.ForgetPlaylists("1")
+	variant, known := c.names.entry("1", segment.parent)
+	if !known || variant.Fresh {
+		t.Fatalf("variant %+v, known: %v", variant, known)
+	}
+	links := HLSLinks{Named: func(name string) string { return name }}
+	reload := func() {
+		t.Helper()
+		resp, err := c.HLSEntryResponse(context.Background(), variant, nil, links)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+	}
+	reload()
+	if entry, known := c.names.entry("1", name); !known || entry.Fresh {
+		t.Errorf("entry %+v, known: %v; want an unconfirmed one", entry, known)
+	}
+
+	// Nor does it replace what TIDAL gave out since.
+	age(c, time.Hour)
+	h.names(t, c, "1")
+	reload()
+	if entry, _ := c.names.entry("1", name); !entry.Fresh || strings.HasSuffix(entry.url, "?t=1") {
+		t.Errorf("entry %+v, want the new address", entry)
+	}
+}
+
 func TestMadeUpHLSNamesAreLookedUpOnce(t *testing.T) {
 	for _, form := range []string{"names", "addresses"} {
 		h := newPlaylistHost(t, "0.mp4")

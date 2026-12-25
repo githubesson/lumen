@@ -364,7 +364,9 @@ func (h *Tracks) TIDALHLS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp, err := h.TIDAL.HLSProxyResponse(r.Context(), rawURL, r, tidalHLSLinks(ref.ID).Raw)
-	h.relayTIDALHLS(w, ref.ID, true, resp, err)
+	// Any client can send any address, so a refusal only costs the track its
+	// stream URL, not what the server knows of its playlists.
+	h.relayTIDALHLS(w, ref.ID, h.TIDAL.ForgetStreamURL, resp, err)
 }
 
 // tidalHLSEntry serves what a playlist from NamedHLSResponse points at, from
@@ -403,7 +405,13 @@ func (h *Tracks) tidalHLSEntry(w http.ResponseWriter, r *http.Request, tidalID, 
 		resp, err = h.TIDAL.HLSEntryResponse(ctx, entry, r, links)
 	}
 	if audio == nil {
-		h.relayTIDALHLS(w, tidalID, entry.Fresh, resp, err)
+		// Being refused an old address says nothing about the playlists the
+		// server has by now.
+		var forget func(string)
+		if entry.Fresh {
+			forget = h.TIDAL.ForgetPlaylists
+		}
+		h.relayTIDALHLS(w, tidalID, forget, resp, err)
 		return
 	}
 	defer audio.Close()
@@ -417,19 +425,18 @@ func (h *Tracks) tidalHLSEntry(w http.ResponseWriter, r *http.Request, tidalID, 
 }
 
 // relayTIDALHLS passes on TIDAL's answer to a request for something in a
-// playlist. current is false when that playlist is known to be old, so that a
-// refusal says nothing about the one the server has by now.
-func (h *Tracks) relayTIDALHLS(w http.ResponseWriter, tidalID string, current bool, resp *http.Response, err error) {
+// playlist. If that's a refusal it calls forget, unless that's nil.
+func (h *Tracks) relayTIDALHLS(w http.ResponseWriter, tidalID string, forget func(tidalID string), resp *http.Response, err error) {
 	if err != nil {
 		h.log().Warn("stream: tidal hls proxy failed", "tidal_track", tidalID, "err", err)
 		http.Error(w, tidalStreamErrorMessage(err), http.StatusBadGateway)
 		return
 	}
-	if resp.StatusCode == http.StatusForbidden && current {
+	if resp.StatusCode == http.StatusForbidden && forget != nil {
 		// The player can't recover with these URLs; make sure reloading the
 		// track gets fresh ones.
 		h.log().Info("stream: tidal media host refused a playlist url; dropping the cached stream", "tidal_track", tidalID)
-		h.TIDAL.ForgetStreamURL(tidalID)
+		forget(tidalID)
 	}
 	h.log().Debug("stream: tidal hls response ready",
 		"tidal_track", tidalID,

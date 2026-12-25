@@ -418,6 +418,23 @@ func TestApartFromMusic(t *testing.T) {
 			}
 		}
 	}
+	// Links don't hide it, whether or not the folder exists yet.
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(top, link); err != nil {
+		t.Fatal(err)
+	}
+	for dir, music := range map[string]string{
+		filepath.Join(link, "new", "tidal-audio"): top,
+		filepath.Join(top, "new", "tidal-audio"):  link,
+		top:                                       filepath.Join(link, "cache"),
+	} {
+		if New(Config{Dir: dir, MaxBytes: 1 << 30, MusicRoots: []string{music}}) != nil {
+			t.Errorf("there is a cache in %s, with music in %s", dir, music)
+		}
+	}
+	if New(Config{Dir: filepath.Join(link, "new", "tidal-audio"), MaxBytes: 1 << 30, MusicRoots: []string{library}}) == nil {
+		t.Error("no cache next to the music")
+	}
 	// Turning it off only deletes what it wrote, whatever else is there.
 	New(Config{Dir: dir})
 	if !exists(song) {
@@ -479,6 +496,44 @@ func TestBrokenTrackGoesAsAWhole(t *testing.T) {
 	defer c.writing.Unlock()
 	if _, files := diskUse(c.dir); files != 1 || c.index.files != 1 || !exists(bob) {
 		t.Errorf("%d files on disk and %d in the index, want bob's 1", files, c.index.files)
+	}
+}
+
+// A bad sector, say, only costs one play.
+func TestFileThatCannotBeReadIsGivenUp(t *testing.T) {
+	for _, locked := range []bool{false, true} { // the second: it can't be deleted either
+		c, now := newCache(t, 100*segmentSpace)
+		playTrack(t, c, "ann", "1", 2)
+		k := Key{"bob", "1", "0"}
+		audio := c.Get(k)
+		if audio == nil {
+			t.Fatal("not on disk")
+		}
+		if locked {
+			if os.Geteuid() == 0 {
+				t.Skip("root can delete anything")
+			}
+			n := c.names(Key{"ann", "1", "0"})
+			readOnly(t, filepath.Join(c.dir, n.user, n.track), 0o500)
+		}
+		audio.close() // reading fails from here on
+		if _, err := io.ReadAll(audio); err == nil {
+			t.Fatal("no error")
+		}
+		if !play(t, c, k) {
+			t.Errorf("played from the same file again (locked: %v)", locked)
+		}
+		settle(t, c)
+		if locked {
+			if c.index.files != 3 {
+				t.Errorf("%d files count, want ann's 2 that are still there and bob's new one", c.index.files)
+			}
+			continue
+		}
+		now.advance(writeRetry)
+		if play(t, c, k) {
+			t.Error("wasn't kept again")
+		}
 	}
 }
 

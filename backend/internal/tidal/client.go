@@ -759,7 +759,6 @@ func (c *Client) withStreamURL(ctx context.Context, id string, open func(streamU
 // inside its playlist (a variant or segment) means the signed URLs have most
 // likely expired. A remembered refusal stays.
 func (c *Client) ForgetStreamURL(id string) {
-	c.names.distrust(id)
 	key := c.cacheKey(id)
 	c.mu.Lock()
 	defer c.mu.Unlock()

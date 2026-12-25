@@ -487,6 +487,27 @@ func TestRefusedSegmentStartsOver(t *testing.T) {
 	s.files(4)
 }
 
+// Anybody can have the server ask TIDAL for an address it will refuse. That
+// has no say in what others hear from disk.
+func TestAForeignAddressDoesntStopTheCache(t *testing.T) {
+	f := newFakeTIDAL(t)
+	s := newTIDALServer(t, f, cacheDir(t))
+	ann := uuid.New()
+	urls, _ := s.play(ann, "1")
+	s.files(4)
+	unsigned := base64.RawURLEncoding.EncodeToString([]byte("https://fake.audio.tidal.com/1/0.mp4"))
+	if w := s.get(uuid.New(), "/api/tracks/tidal:1/hls?u="+unsigned); w.Code != http.StatusForbidden {
+		t.Fatalf("status %d", w.Code)
+	}
+	f.took()
+	for _, u := range urls {
+		if w := s.get(ann, u); w.Code != http.StatusOK {
+			t.Errorf("status %d", w.Code)
+		}
+	}
+	f.expect(t, "playing after somebody else's 403", "0 manifest, 0 master, 0 variant, 0 segment")
+}
+
 func TestOnlyWholeAudioIsKept(t *testing.T) {
 	for name, change := range map[string]func(*fakeTIDAL){
 		"error": func(f *fakeTIDAL) { f.status = http.StatusInternalServerError },
@@ -555,6 +576,9 @@ func TestPlaylistsWithoutNames(t *testing.T) {
 		"cache off": {off: true},
 		"byte ranges": {variant: func(token string) string {
 			return "#EXTM3U\n#EXTINF:4,\n#EXT-X-BYTERANGE:100@0\nall.mp4?" + token + "\n#EXTINF:4,\n#EXT-X-BYTERANGE:100@100\nall.mp4?" + token + "\n"
+		}},
+		"encrypted": {variant: func(token string) string {
+			return "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key?" + token + "\"\n#EXTINF:4,\n0.mp4?" + token + "\n"
 		}},
 		"told apart by query": {variant: func(token string) string {
 			return "#EXTM3U\n#EXTINF:4,\nget.mp4?n=1&" + token + "\n#EXTINF:4,\nget.mp4?n=2&" + token + "\n"

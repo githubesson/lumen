@@ -16,10 +16,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"io"
 	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -121,7 +123,8 @@ func New(cfg Config) *Cache {
 		log = slog.Default()
 	}
 	for _, root := range cfg.MusicRoots {
-		if pathsafe.WithinAnyRoot([]string{root}, cfg.Dir) || pathsafe.WithinAnyRoot([]string{cfg.Dir}, root) {
+		music, dir := []string{root, followLinks(root)}, []string{cfg.Dir, followLinks(cfg.Dir)}
+		if withinAny(music, dir) || withinAny(dir, music) {
 			log.Warn("tidal audio cache is off: its folder and a music folder are in one another", "dir", cfg.Dir, "music", root)
 			return nil
 		}
@@ -142,6 +145,23 @@ func New(cfg Config) *Cache {
 		log.Warn("tidal audio cache is off, but its folder could not be deleted", "dir", c.dir, "err", err)
 	}
 	return nil
+}
+
+func withinAny(roots, paths []string) bool {
+	return slices.ContainsFunc(paths, func(path string) bool { return pathsafe.WithinAnyRoot(roots, path) })
+}
+
+// followLinks returns where path really is. What doesn't exist yet will be
+// where its parent is.
+func followLinks(path string) string {
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return path
+	}
+	if real, err := filepath.EvalSymlinks(path); err == nil || filepath.Dir(path) == path {
+		return cmp.Or(real, path)
+	}
+	return filepath.Join(followLinks(filepath.Dir(path)), filepath.Base(path))
 }
 
 // Run reads what is on disk and then keeps it within its age and space limits
@@ -228,15 +248,43 @@ func (c *Cache) open(n names) *Audio {
 			if save {
 				_ = os.Chtimes(c.path(e), now, now)
 			}
-			return &Audio{ReadSeeker: f, Type: kinds[s.kind], ETag: etag(n, s.size), close: func() { f.Close() }}
+			return &Audio{
+				ReadSeeker: &onDiskAudio{ReadSeeker: f, failed: func() { c.discard(e) }},
+				Type:       kinds[s.kind], ETag: etag(n, s.size), close: func() { f.Close() },
+			}
 		}
 		f.Close()
 	}
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil // too many open files, say
 	}
-	// Somebody removed or changed the file, so the rest of the track can't be
-	// trusted either.
+	// Somebody removed or changed the file.
+	c.discard(e)
+	return nil
+}
+
+// onDiskAudio is a segment's file. One that can't be read must not come from
+// there the next time too.
+type onDiskAudio struct {
+	io.ReadSeeker
+	failed func()
+}
+
+func (a *onDiskAudio) Read(p []byte) (int, error) {
+	n, err := a.ReadSeeker.Read(p)
+	if err != nil && err != io.EOF {
+		a.failed()
+	}
+	return n, err
+}
+
+// discard removes a track with a file that isn't what it should be: the rest
+// of it can't be trusted either. It isn't played from here anymore, even if
+// its files can't be deleted.
+func (c *Cache) discard(e *entry) {
+	c.mu.Lock()
+	e.broken = true
+	c.mu.Unlock()
 	cleanUp := func() {
 		defer c.writing.Unlock()
 		c.mu.Lock()
@@ -255,7 +303,6 @@ func (c *Cache) open(n names) *Audio {
 			cleanUp()
 		})
 	}
-	return nil
 }
 
 // store keeps a fetched segment if the limits allow it.

@@ -29,6 +29,7 @@ type entry struct {
 	played      time.Time
 	saved       time.Time // the played time that is on disk
 	segments    map[string]segment
+	broken      bool // a file isn't what it should be
 }
 
 type segment struct {
@@ -139,7 +140,7 @@ func (x *index) has(e *entry) bool {
 }
 
 func (e *entry) expired(now time.Time) bool {
-	return now.Sub(e.played) > maxIdle || now.Sub(e.created) > maxAge
+	return e.broken || now.Sub(e.played) > maxIdle || now.Sub(e.created) > maxAge
 }
 
 // oldest is the user's least recently played entry, or nil.

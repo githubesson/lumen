@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -148,7 +149,7 @@ func (c *Client) lookUpHLSNames(id, variant string) <-chan singleflight.Result {
 				}
 				resp.Body.Close()
 				if resp.StatusCode == http.StatusForbidden {
-					c.ForgetStreamURL(id)
+					c.ForgetPlaylists(id)
 					return nil, mediaRefusal(entry.url, resp.Status)
 				}
 			}
@@ -168,7 +169,13 @@ func (c *Client) HLSEntryResponse(ctx context.Context, from HLSEntry, incoming *
 		if !ok {
 			return rewriteHLSPlaylist(playlist, from.url, links.Raw)
 		}
-		c.names.add(from.Track, entries)
+		at := time.Now()
+		if from.Name != "" && time.Since(from.at) >= hlsNameTTL {
+			// TIDAL may have refused the track since it gave out this address,
+			// so what comes from it is as old as that.
+			at = from.at
+		}
+		c.names.add(from.Track, entries, at)
 		return rewriteHLSPlaylist(playlist, from.url, func(rawURL string) string {
 			return links.Named(c.hlsName(from, rawURL))
 		})
@@ -188,10 +195,11 @@ func (c *Client) hlsName(playlist HLSEntry, rawURL string) string {
 
 // nameHLSEntries lists a playlist's entries by name. ok is false when they
 // can't be named: they take too much memory, some differ only in what the name
-// leaves out, or the playlist has a form that TIDAL's don't.
+// leaves out, or the playlist has a form that TIDAL's don't. An encrypted one
+// is of no use to a cache, as its key can change while its addresses don't.
 func (c *Client) nameHLSEntries(playlist string, from HLSEntry) (entries map[string]HLSEntry, ok bool) {
 	parsed, err := parseHLSPlaylist(playlist)
-	if err != nil || strings.Contains(playlist, "BYTERANGE") || strings.Contains(playlist, "#EXT-X-MEDIA:") {
+	if err != nil || containsAny(playlist, "BYTERANGE", "#EXT-X-MEDIA:", "#EXT-X-KEY:") {
 		return nil, false
 	}
 	base, _ := url.Parse(from.url)
@@ -216,6 +224,10 @@ func (c *Client) nameHLSEntries(playlist string, from HLSEntry) (entries map[str
 		return ""
 	})
 	return entries, ok
+}
+
+func containsAny(s string, subs ...string) bool {
+	return slices.ContainsFunc(subs, func(sub string) bool { return strings.Contains(s, sub) })
 }
 
 func (n *hlsNames) entry(id, name string) (HLSEntry, bool) {
@@ -248,10 +260,11 @@ func (n *hlsNames) variants(id string) (out []HLSEntry) {
 	return out
 }
 
-func (n *hlsNames) add(id string, entries map[string]HLSEntry) {
+// add keeps what TIDAL gave out at some time, unless there's something newer.
+func (n *hlsNames) add(id string, entries map[string]HLSEntry, at time.Time) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	now, size := time.Now(), 0
+	size := 0
 	for _, entry := range entries {
 		size += entry.bytes()
 	}
@@ -261,9 +274,12 @@ func (n *hlsNames) add(id string, entries map[string]HLSEntry) {
 		t = n.track(id)
 	}
 	for name, entry := range entries {
-		entry.at = now
+		entry.at = at
 		added := entry.bytes()
 		if old, ok := t.entries[name]; ok {
+			if old.at.After(at) {
+				continue
+			}
 			added -= old.bytes()
 		}
 		t.entries[name] = entry
@@ -340,6 +356,14 @@ func (n *hlsNames) searched(id string) {
 	defer n.mu.Unlock()
 	n.track(id).searched = time.Now()
 	n.trim(id)
+}
+
+// ForgetPlaylists is ForgetStreamURL for when TIDAL refused an address that
+// the server had from one of the track's current playlists: the others don't
+// count as confirmed any longer either.
+func (c *Client) ForgetPlaylists(id string) {
+	c.names.distrust(id)
+	c.ForgetStreamURL(id)
 }
 
 // distrust has the next request for any of a track's entries ask TIDAL again.
