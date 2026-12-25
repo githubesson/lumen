@@ -179,7 +179,7 @@ func TestRecentTimestampRepairAndReplayQueries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if counter.queries.Load() != 7 || data.Summary.HeadlineArtist == nil || data.Summary.HeadlineArtist.ID != artist ||
+	if counter.queries.Load() != 3 || data.Summary.HeadlineArtist == nil || data.Summary.HeadlineArtist.ID != artist ||
 		data.Summary.HeadlineArtist.Plays != 3 || data.Summary.TotalPlays != 4 || data.Summary.TotalMs != 3500 {
 		t.Fatalf("Replay: summary=%+v, queries=%d", data.Summary, counter.queries.Load())
 	}
