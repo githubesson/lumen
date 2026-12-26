@@ -133,22 +133,23 @@ pub fn refresh(app: &mut App) {
             if !session.session_active() || s.refresh_after_writes { return; }
             s.paged = tag.is_none();
             s.validation = None;
-            let validated = if let Some((rows, mut ids)) = rows {
-                if s.pending.is_empty() {
-                    s.tracks = Arc::new(rows);
-                    s.revision = crate::resource::ticket();
-                    s.removed.clear();
-                } else {
-                    for (id, &(_, had)) in &s.pending {
-                        if had { ids.remove(id); } else { ids.insert(id.clone()); }
+            let validated = match rows {
+                None => snapshot,
+                Some((rows, mut ids)) => {
+                    if s.pending.is_empty() {
+                        s.tracks = Arc::new(rows);
+                        s.revision = crate::resource::ticket();
+                        s.removed.clear();
+                    } else {
+                        for (id, &(_, had)) in &s.pending {
+                            if had { ids.remove(id); } else { ids.insert(id.clone()); }
+                        }
+                        s.replace(rows, &ids);
                     }
-                    s.replace(rows, &ids);
+                    app.pages.favorite_ids = ids;
+                    s.loaded = true;
+                    Arc::downgrade(&s.tracks)
                 }
-                app.pages.favorite_ids = ids;
-                s.loaded = true;
-                Arc::downgrade(&s.tracks)
-            } else {
-                snapshot
             };
             if s.pending.is_empty() {
                 s.validation = tag.map(|tag| Validation { rows: validated, session, tag });
