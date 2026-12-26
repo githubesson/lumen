@@ -116,8 +116,8 @@ func (h *Tracks) Stream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// A download gets the library's metadata written in, as TIDAL downloads
-	// get TIDAL's; playback and HEAD probes get the file as stored.
-	if download && !raw && r.Method != http.MethodHead && h.serveTaggedLocal(w, r, t.ID, u.ID, t.FilePath) {
+	// get TIDAL's. Playback and raw downloads use the stored file.
+	if download && !raw && h.serveTaggedLocal(w, r, t.ID, u.ID, t.FilePath) {
 		return
 	}
 	w.Header().Set("Content-Type", audioContentType(t.Format, t.FilePath))
