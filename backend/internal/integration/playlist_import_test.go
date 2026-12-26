@@ -88,6 +88,12 @@ func TestImportCandidates(t *testing.T) {
 	check([]string{strings.Repeat("ab", 2500) + "c"}, nil, id)
 	check([]string{strings.Repeat("ab", 2500) + "d"}, []string{strings.ToUpper(long) + "X"})
 
+	// Exercise the indexed path even when this test starts on an empty
+	// database, which uses the small-library scan for the checks above.
+	seedCatalog(t, ctx, pool, 600)
+	check([]string{query, title}, []string{code, code}, byTitle, both, byCode)
+	check([]string{strings.Repeat("ab", 2500) + "c"}, nil, id)
+
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
 	if _, err := lib.ImportCandidates(canceled, viewer, []string{query}, nil); !errors.Is(err, context.Canceled) {
