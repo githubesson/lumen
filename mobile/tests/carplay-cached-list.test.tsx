@@ -4,7 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { CarPlayBridge } from "../components/carplay-bridge";
-import { qk } from "../lib/query-keys";
+import { invalidateLibrary, qk } from "../lib/query-keys";
 import type { CarPlayListTemplate, CarPlaySelectEvent } from "../modules/carplay";
 import { mountHeadless } from "./fixtures/headless-root";
 
@@ -202,6 +202,37 @@ it("still waits for a list with nothing cached", async () => {
   await act(async () => answer.resolve({ data: { tracks: [entry("Only"), entry("Two")] } }));
   expect(rows(opened())).toEqual(["track:Only", "track:Two"]);
   expect(updated()).toBeUndefined();
+});
+
+it("opens a cold playlist once with current rows after a library change during selection", async () => {
+  const cold = qk.playlistTracks("u", "q");
+  await tap("playlist:q");
+  await act(async () => invalidateLibrary(client));
+  await act(async () => answer.resolve({ data: { tracks: [entry("Before")] }, etag: "v1" }));
+  expect(h.listPlaylistTracksIfChanged).toHaveBeenCalledTimes(2);
+  expect(client.getQueryData(cold)).toBeUndefined();
+  expect(h.push).not.toHaveBeenCalled();
+  expect(h.finish).not.toHaveBeenCalled();
+
+  await act(async () => answer.resolve({ data: { tracks: [entry("After")] }, etag: "v2" }));
+  expect(rows(opened())).toEqual(["track:After"]);
+  expect(client.getQueryData(cold)).toMatchObject({ etag: "v2" });
+  expect(h.push).toHaveBeenCalledOnce();
+  expect(h.finish).toHaveBeenCalledOnce();
+});
+
+it("keeps a warm playlist stale if the read after a library change fails", async () => {
+  const cached = client.getQueryData(key);
+  await tap("playlist:p");
+  await act(async () => invalidateLibrary(client));
+  await act(async () => answer.resolve({ data: null }));
+  await act(async () => answer.reject(new TypeError("Network request failed")));
+  expect(h.listPlaylistTracksIfChanged).toHaveBeenCalledTimes(2);
+  expect(rows(opened())).toEqual(["track:Old A", "track:Old B"]);
+  expect(updated()).toBeUndefined();
+  expect(client.getQueryData(key)).toBe(cached);
+  expect(client.getQueryState(key)?.isInvalidated).toBe(true);
+  expect(h.finish).toHaveBeenCalledOnce();
 });
 
 it("reads only the cache offline", async () => {

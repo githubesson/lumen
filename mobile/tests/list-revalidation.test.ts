@@ -6,7 +6,8 @@ import type { FavoriteSummary } from "../lib/favorite-data";
 import {
   playlistTracksOptions, removeFromPlaylist, reorderPlaylist, type PlaylistSnapshot,
 } from "../lib/playlist-tracks-query";
-import { qk } from "../lib/query-keys";
+import { invalidateLibrary, qk } from "../lib/query-keys";
+import { retryQuery } from "../lib/query-policy";
 import { cachedSiriCatalog, loadSiriMediaQueue } from "../lib/siri-media";
 
 // How often the app downloads its long lists: against a server that sends
@@ -313,7 +314,28 @@ describe("favorites", () => {
   });
 });
 
-describe("playlist reads during restore", () => {
+describe("playlist reads during library changes", () => {
+  it.each(["cold", "warm"])("refreshes a %s playlist screen without waiting for a retry", async (start) => {
+    const options = playlistTracksOptions("user", "p");
+    if (start === "warm") {
+      state.client.setQueryData(options.queryKey, { ...server.playlist, etag: listTag(server.playlist) });
+    }
+    const arrive = hold("GET playlists/p/tracks");
+    const observer = new QueryObserver(state.client, { ...options, retry: retryQuery });
+    const close = observer.subscribe(() => {});
+    await vi.advanceTimersByTimeAsync(1);
+    server.playlist = without(server.playlist, 1);
+    invalidateLibrary(state.client);
+    arrive();
+    await vi.advanceTimersByTimeAsync(1);
+
+    expect(observer.getCurrentResult().data?.tracks).toEqual(server.playlist.tracks);
+    expect(server.log).toEqual([
+      `GET playlists/p/tracks ${start === "warm" ? 304 : 200}`, "GET playlists/p/tracks 200",
+    ]);
+    close();
+  });
+
   it.each(["query", "Siri"])("uses a full %s response when older rows hydrate mid-request", async (reader) => {
     const options = playlistTracksOptions("user", "p");
     const disk = new QueryClient();
@@ -376,7 +398,7 @@ describe("playlist tracks", () => {
     expect(server.log).toEqual(["GET playlists/p/tracks 200", "GET playlists/p/tracks 200"]);
   });
 
-  it.each([200, 304])("keeps an inactive query stale when an edit overtakes its %i", async (status) => {
+  it.each([200, 304])("rechecks an inactive query when an edit overtakes its %i", async (status) => {
     close();
     const options = { ...playlistTracksOptions("user", "p"), staleTime: 120_000 };
     const before = shown();
@@ -386,12 +408,15 @@ describe("playlist tracks", () => {
     await vi.advanceTimersByTimeAsync(1);
     server.playlist = without(server.playlist, 0);
     await state.client.invalidateQueries({ queryKey: key });
+    const finishRefresh = hold("GET playlists/p/tracks");
     arrive();
+    await vi.advanceTimersByTimeAsync(1);
 
     // A background download must not reconcile files against pre-edit rows.
-    await expect(pending).rejects.toThrow("playlist changed");
     expect(shown()).toBe(before);
     expect(state.client.getQueryState(key)?.isInvalidated).toBe(true);
+    finishRefresh();
+    expect((await pending).tracks).toEqual(server.playlist.tracks);
     expect((await state.client.fetchQuery(options)).tracks).toEqual(server.playlist.tracks);
     expect(server.log).toEqual([`GET playlists/p/tracks ${status}`, "GET playlists/p/tracks 200"]);
   });

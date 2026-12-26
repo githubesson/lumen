@@ -23,7 +23,11 @@ export async function fetchPlaylistSnapshot(
   if (result.data !== null) {
     return result.etag ? { ...result.data, etag: result.etag } : result.data;
   }
-  if (!etag) return client.listPlaylistTracks(id, options);
+  if (!etag) {
+    const data = await client.listPlaylistTracks(id, options);
+    if (sessionEnded()) throw new Error("The session has ended");
+    return data;
+  }
 
   // A 304 has no rows. Don't resurrect a removed or replaced snapshot.
   const latest = current();
@@ -37,16 +41,19 @@ export function playlistTracksOptions(userId: string | undefined, id: string | u
   return queryOptions({
     queryKey,
     queryFn: async ({ client, signal }) => {
+      const sessionEnded = watchSession();
       const initial = client.getQueryState<PlaylistSnapshot>(queryKey);
-      const result = await fetchPlaylistSnapshot(
+      const read = () => fetchPlaylistSnapshot(
         id!, () => client.getQueryData<PlaylistSnapshot>(queryKey), { signal },
       );
-      // Invalidation restarts an observed list, but a CarPlay or download
-      // read can be the only one in flight. Don't clear an intervening edit
-      // by publishing its pre-edit answer as fresh. Hydration replaces data.
+      const result = await read();
+      // Invalidation doesn't restart a cold or unobserved query. Read once
+      // more before publishing rows to the screen or download reconciler.
+      // Hydration replaces the data and mustn't displace a full response.
       const latest = client.getQueryState<PlaylistSnapshot>(queryKey);
       if (!initial?.isInvalidated && latest?.isInvalidated && latest.data === initial?.data) {
-        throw new Error("The playlist changed during the request");
+        if (signal.aborted || sessionEnded()) throw new Error("The playlist request was cancelled");
+        return read();
       }
       return result;
     },
