@@ -8,6 +8,7 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { MemoryRouter, useLocation } from "react-router-dom";
+import type { Playlist } from "../src/api";
 import CommandPalette from "../src/components/CommandPalette";
 
 const mock = vi.hoisted(() => ({ search: vi.fn(), close: vi.fn() }));
@@ -30,7 +31,8 @@ vi.mock("../src/lib/useTrackContextMenu", () => ({
 }));
 
 function Location() {
-  return <output>{useLocation().search}</output>;
+  const { pathname, search } = useLocation();
+  return <output>{pathname}{search}</output>;
 }
 beforeEach(() => {
   mock.search.mockReset();
@@ -64,14 +66,14 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function openPalette() {
+function openPalette(playlists: Playlist[] = []) {
   render(
     <MemoryRouter>
       <Location />
       <CommandPalette
         open
         onOpenChange={mock.close}
-        playlists={[]}
+        playlists={playlists}
         pendingInvites={0}
         onOpenTweaks={() => {}}
         onOpenUpload={() => {}}
@@ -79,6 +81,109 @@ function openPalette() {
     </MemoryRouter>,
   );
 }
+
+function playlists(count: number): Playlist[] {
+  return Array.from({ length: count }, (_, i) => ({
+    id: `pl-${i}`, name: `Road trip ${i}`, owner_id: "me", visibility: "private",
+    is_smart: false, created_at: "", updated_at: "",
+  }));
+}
+
+function selected() {
+  const items = document.querySelectorAll('[cmdk-item][aria-selected="true"]');
+  expect(items).toHaveLength(1);
+  return items[0];
+}
+
+it("pages through playlists with the keyboard and keeps the adjacent row selected", () => {
+  openPalette(playlists(51));
+  const input = screen.getByRole("combobox");
+  const press = (key: string) => fireEvent.keyDown(input, { key });
+  fireEvent.keyDown(input, { key: "ArrowDown", altKey: true });
+  expect(selected().textContent).toContain("Road trip 0");
+  for (let i = 0; i < 25; i++) press("ArrowDown");
+  expect(selected().textContent).toBe("Next playlists");
+  press("Enter");
+  expect(selected().textContent).toContain("Road trip 25");
+  expect(input.getAttribute("aria-activedescendant")).toBe(selected().id);
+  expect(screen.queryByText("Road trip 0")).toBeNull();
+  press("ArrowUp");
+  expect(selected().textContent).toBe("Previous playlists");
+  press("Enter");
+  expect(selected().textContent).toContain("Road trip 24");
+  press("ArrowDown");
+  press("Enter");
+  fireEvent.click(screen.getByText("Next playlists"));
+  expect(selected().textContent).toContain("Road trip 50");
+  expect(mock.close).not.toHaveBeenCalled();
+  press("Enter");
+  expect(screen.getByRole("status", { hidden: true }).textContent).toBe("/playlists/pl-50");
+  expect(mock.close).toHaveBeenCalledWith(false);
+});
+
+it("matches the whole collection and selects duplicate names by ID, even after search fails", async () => {
+  const rows = playlists(5_000);
+  rows[4998].name = rows[4999].name = "Play Ω";
+  mock.search.mockRejectedValue(new Error("Offline"));
+  openPalette(rows);
+  const input = screen.getByRole("combobox");
+  expect(document.querySelectorAll("[cmdk-item]").length).toBeLessThan(60);
+  expect(screen.getByText(/of 5000/)).toBeTruthy();
+  fireEvent.click(screen.getByText("Next playlists"));
+  fireEvent.change(input, { target: { value: "Ω" } });
+  expect(screen.getAllByText("Play Ω")).toHaveLength(2);
+  expect(selected().textContent).toContain("Play Ω");
+  expect(mock.search).not.toHaveBeenCalled();
+
+  fireEvent.change(input, { target: { value: "play" } });
+  const [first, second] = screen.getAllByText("Play Ω");
+  expect(screen.getByText("View all results")).toBeTruthy();
+  expect(screen.getByText("Favorites")).toBeTruthy();
+  fireEvent.pointerMove(first);
+  fireEvent.keyDown(input, { key: "ArrowDown" });
+  expect(selected().contains(second)).toBe(true);
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(mock.close).not.toHaveBeenCalled();
+  await screen.findByRole("alert");
+  expect(selected().contains(second)).toBe(true);
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(screen.getByRole("status", { hidden: true }).textContent).toBe("/playlists/pl-4999");
+});
+
+it("keeps a short list whole and hides it during a type-specific music search", () => {
+  openPalette(playlists(10));
+  expect(screen.getAllByText(/^Road trip/)).toHaveLength(10);
+  expect(screen.queryByText("Next playlists")).toBeNull();
+  const input = screen.getByRole("combobox");
+  fireEvent.change(input, { target: { value: "road" } });
+  fireEvent.click(screen.getByRole("tab", { name: "Albums" }));
+  expect(screen.queryByText(/^Road trip/)).toBeNull();
+  expect(screen.getByText("View all results")).toBeTruthy();
+  fireEvent.click(screen.getByRole("tab", { name: "All" }));
+  expect(screen.getAllByText(/^Road trip/)).toHaveLength(10);
+  expect(document.activeElement).toBe(input);
+});
+
+it("keeps a playlist highlighted when late music results land above it", async () => {
+  let finish!: (value: unknown) => void;
+  mock.search.mockImplementation((_options, local) => {
+    local({ tracks: [], albums: [], artists: [] });
+    return new Promise((resolve) => { finish = resolve; });
+  });
+  openPalette(playlists(100));
+  const input = screen.getByRole("combobox");
+  fireEvent.change(input, { target: { value: "Road trip 99" } });
+  await screen.findByText("Searching TIDAL…");
+  const row = screen.getByText("Road trip 99");
+  fireEvent.pointerMove(row);
+  await act(async () => {
+    finish({ tracks: [{ id: "new", title: "Late song", duration_ms: 1000 }], albums: [], artists: [] });
+  });
+  expect(screen.getByText("Late song")).toBeTruthy();
+  expect(selected().contains(row)).toBe(true);
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(screen.getByRole("status", { hidden: true }).textContent).toBe("/playlists/pl-99");
+});
 
 it("cancels the old command search when its type changes and preserves input focus", async () => {
   let finish!: (value: unknown) => void;
@@ -127,7 +232,7 @@ it("cancels the old command search when its type changes and preserves input foc
   expect(screen.getByText("Remote album")).toBeTruthy();
   fireEvent.click(screen.getByRole("option", { name: /Remote album/ }));
   expect(screen.getByRole("status", { hidden: true }).textContent).toBe(
-    "?q=hello&type=album&tidalAlbum=42",
+    "/library?q=hello&type=album&tidalAlbum=42",
   );
 });
 
@@ -141,7 +246,7 @@ it("opens the full search with the selected type", async () => {
   await waitFor(() => expect(mock.search).toHaveBeenCalled());
   fireEvent.click(screen.getByRole("option", { name: "View all results" }));
   expect(screen.getByRole("status", { hidden: true }).textContent).toBe(
-    "?q=hello&type=artist",
+    "/library?q=hello&type=artist",
   );
 });
 

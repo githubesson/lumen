@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Command } from "cmdk";
+import { Command, defaultFilter } from "cmdk";
 import { Description as DialogDescription, Title as DialogTitle } from "@radix-ui/react-dialog";
 import { useNavigate } from "react-router-dom";
 import {
@@ -10,6 +10,8 @@ import {
   Upload as ArrowUpTrayIcon,
   Shuffle as ArrowsRightLeftIcon,
   SkipBack as BackwardIcon,
+  ChevronDown,
+  ChevronUp,
   Clock as ClockIcon,
   Settings as Cog6ToothIcon,
   Disc3 as DiscIcon,
@@ -332,6 +334,9 @@ export default function CommandPalette({
       }}
       label="Command palette"
       shouldFilter={!searching}
+      // Playlist IDs distinguish duplicate names but shouldn't affect matching.
+      filter={(value, search, keywords) =>
+        defaultFilter(value.startsWith("playlist ") ? "playlist" : value, search, keywords)}
       loop
     >
       <DialogTitle className="sr-only">Command palette</DialogTitle>
@@ -344,6 +349,7 @@ export default function CommandPalette({
           value={query}
           onValueChange={(value) => {
             searchTyped();
+            if (listRef.current) listRef.current.scrollTop = 0;
             setQuery(value);
           }}
           onKeyDown={(e) => {
@@ -520,27 +526,12 @@ export default function CommandPalette({
             )}
           </Command.Group>
 
-          {playlists.length > 0 && (
-            <Command.Group heading="Playlists">
-              {playlists.map((p) => (
-                <Command.Item
-                  key={`pl-${p.id}`}
-                  value={`playlist ${p.name}`}
-                  onSelect={() => run(() => navigate(`/playlists/${p.id}`))}
-                >
-                  <QueueListIcon className="size-4 shrink-0 text-muted-foreground" />
-                  <span className="cmdk-item-main">
-                    <span className="cmdk-item-title">{p.name}</span>
-                    <span className="cmdk-item-sub">
-                      {p.visibility === "collaborative"
-                        ? "collaborative"
-                        : "private"}
-                    </span>
-                  </span>
-                </Command.Item>
-              ))}
-            </Command.Group>
-          )}
+          <PlaylistCommands
+            key={query}
+            playlists={playlists}
+            query={query.trim()}
+            onSelect={(id) => run(() => navigate(`/playlists/${id}`))}
+          />
 
           <Command.Group heading="Playback">
             {playback.map((a) => (
@@ -594,6 +585,79 @@ export default function CommandPalette({
       </div>
       {trackCtxMenu}
     </Command.Dialog>
+  );
+}
+
+const PLAYLIST_PAGE_SIZE = 25;
+
+function PlaylistCommands({ playlists, query, onSelect }: {
+  playlists: Playlist[];
+  query: string;
+  onSelect: (id: string) => void;
+}) {
+  const [offset, setOffset] = useState(0);
+  const group = useRef<HTMLDivElement>(null);
+  // Rank the whole collection before paging, even when music search turns
+  // off cmdk's filtering. Opening the palette doesn't need to scan it at all.
+  const matches = useMemo(() => {
+    if (!query) return playlists;
+    return playlists
+      // A single letter still uses cmdk's command matching. For music
+      // searches, rank titles directly so "play" doesn't match every row.
+      .map((p) => ({ p, score: defaultFilter(query.length === 1 ? `playlist ${p.name}` : p.name, query) }))
+      .filter(({ score }) => score > 0)
+      .sort((a, b) => b.score - a.score)
+      .map(({ p }) => p);
+  }, [playlists, query]);
+  const start = offset < matches.length ? offset : 0;
+  const end = Math.min(start + PLAYLIST_PAGE_SIZE, matches.length);
+  const changePage = (nextOffset: number) => {
+    setOffset(nextOffset);
+    // cmdk finishes filtering newly registered items after the page changes.
+    requestAnimationFrame(() => {
+      group.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest" });
+    });
+  };
+
+  if (!matches.length) return null;
+  const heading = matches.length > PLAYLIST_PAGE_SIZE
+    ? `Playlists · ${start + 1}–${end} of ${matches.length}`
+    : "Playlists";
+  // Each paging command becomes the adjacent playlist when selected. Keep
+  // its key, cmdk value and DOM id so the highlight follows it across pages.
+  const first = Math.max(0, start - 1);
+  return (
+    <Command.Group ref={group} heading={heading} onMouseDown={(e) => e.preventDefault()}>
+      {matches.slice(first, end + 1).map((p, index) => {
+        const previous = first + index < start;
+        const next = first + index === end;
+        const Icon = previous ? ChevronUp : next ? ChevronDown : QueueListIcon;
+        return (
+          <Command.Item
+            key={p.id}
+            value={`playlist ${p.id}`}
+            keywords={[p.name]}
+            onSelect={() => {
+              if (previous) changePage(start - PLAYLIST_PAGE_SIZE);
+              else if (next) changePage(end);
+              else onSelect(p.id);
+            }}
+          >
+            <Icon className="size-4 shrink-0 text-muted-foreground" />
+            <span className="cmdk-item-main">
+              <span className="cmdk-item-title">
+                {previous ? "Previous playlists" : next ? "Next playlists" : p.name}
+              </span>
+              {!previous && !next && (
+                <span className="cmdk-item-sub">
+                  {p.visibility === "collaborative" ? "collaborative" : "private"}
+                </span>
+              )}
+            </span>
+          </Command.Item>
+        );
+      })}
+    </Command.Group>
   );
 }
 
