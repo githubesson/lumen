@@ -60,7 +60,7 @@
   text-align: left;
   transition: background 120ms ease, transform var(--dur-press) var(--ease-out);
 }
-.ctx-item:active:not(:disabled) {
+.ctx-item:active:not(:disabled, [aria-disabled="true"]) {
   transform: scale(0.98);
 }
 
@@ -79,11 +79,11 @@
      `.card-play:active` at (0,2,0) cannot override. */
   .card:hover .card-play:active,
   .card:focus-within .card-play:active,
-  .ctx-item:active:not(:disabled) {
+  .ctx-item:active:not(:disabled, [aria-disabled="true"]) {
     transform: none;
   }
 }
-.ctx-item:hover:not(:disabled),
+.ctx-item:hover:not(:disabled, [aria-disabled="true"]),
 .ctx-item:focus-visible {
   background: var(--accent);
   color: var(--accent-foreground);
@@ -101,7 +101,8 @@
   color: inherit;
   box-shadow: none;
 }
-.ctx-item:disabled {
+.ctx-item:disabled,
+.ctx-item[aria-disabled="true"] {
   opacity: 0.5;
   cursor: default;
 }

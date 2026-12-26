@@ -242,20 +242,77 @@ describe("Tab closes the menu and focus goes back", () => {
   });
 });
 
-it("resumes a batched add after a failed batch instead of adding the first ones twice", async () => {
+it("keeps keyboard focus to retry just the failed batch on the same playlist", async () => {
   const many = Array.from({ length: 1500 }, (_, i): TrackListItem => ({ id: `t${i}`, title: `T${i}`, duration_ms: 1 }));
   mock.add.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("Offline"));
   renderMenu({ tracks: many });
   await act(async () => {});
-  await act(async () => { fireEvent.click(item("Mine")!); });
+  act(() => { item("Mine")!.focus(); });
+  await act(async () => { fireEvent.click(document.activeElement!); });
   expect(mock.add.mock.calls.map(([, ids]) => [ids[0], ids.length])).toEqual([["t0", 1000], ["t1000", 500]]);
   expect(screen.getByRole("alert").textContent).toContain("1000 of 1500 were added");
   expect((item("Mine") as HTMLButtonElement).disabled).toBe(false);
 
-  await act(async () => { fireEvent.click(item("Mine")!); });
-  expect(mock.add.mock.calls.slice(2).map(([, ids]) => [ids[0], ids.length])).toEqual([["t1000", 500]]);
+  expect(document.activeElement).toBe(item("Mine"));
+  await act(async () => { fireEvent.click(document.activeElement!); });
+  expect(mock.add.mock.calls.slice(2).map(([id, ids]) => [id, ids[0], ids.length])).toEqual([["mine", "t1000", 500]]);
   expect(screen.queryByRole("alert")).toBeNull();
-  expect((item("Mine") as HTMLButtonElement).disabled).toBe(true);
+  const completed = item("Mine") as HTMLButtonElement;
+  expect(document.activeElement).toBe(completed);
+  expect(completed.getAttribute("aria-disabled")).toBe("true");
+  await act(async () => { fireEvent.click(completed); });
+  expect(mock.add).toHaveBeenCalledTimes(3);
+  fireEvent.keyDown(completed, { key: "ArrowDown" });
+  expect(document.activeElement).toBe(item("Shared jonas"));
+  expect(completed.disabled).toBe(true);
+});
+
+it.each(["success", "failure"])("leaves focus alone after %s if the user moved away and back", async (result) => {
+  let finish!: () => void;
+  mock.add.mockReturnValueOnce(new Promise<void>((resolve, reject) => {
+    finish = () => result === "success" ? resolve() : reject(new Error("Offline"));
+  }));
+  renderMenu({});
+  await act(async () => {});
+  const target = item("Mine") as HTMLButtonElement;
+  act(() => { target.focus(); });
+  fireEvent.click(target);
+  expect(document.activeElement).toBe(target);
+  expect(target.getAttribute("aria-disabled")).toBe("true");
+  fireEvent.keyDown(target, { key: "ArrowDown" });
+  expect(target.disabled).toBe(true);
+  const next = item("Shared jonas");
+  expect(document.activeElement).toBe(next);
+  fireEvent.keyDown(next!, { key: "Home" });
+  expect(document.activeElement).toBe(item("Play"));
+  fireEvent.keyDown(item("Play")!, { key: "End" });
+  expect(document.activeElement).toBe(next);
+  await act(async () => { finish(); });
+  expect(document.activeElement).toBe(next);
+});
+
+it("doesn't focus a replacement row if the failed playlist was removed", async () => {
+  let fail!: (error: Error) => void;
+  mock.add.mockReturnValueOnce(new Promise<void>((_, reject) => { fail = reject; }));
+  const menu = () => (
+    <MemoryRouter><TrackContextMenu track={tracks[0]} x={0} y={0} onClose={vi.fn()} /></MemoryRouter>
+  );
+  const { rerender } = render(menu());
+  await act(async () => {});
+  const target = item("Mine") as HTMLButtonElement;
+  act(() => { target.focus(); });
+  fireEvent.click(target);
+  expect(document.activeElement).toBe(target);
+  expect(target.getAttribute("aria-disabled")).toBe("true");
+  fireEvent.keyDown(target, { key: "ArrowDown" });
+  expect(target.disabled).toBe(true);
+  const next = item("Shared jonas");
+  expect(document.activeElement).toBe(next);
+  mock.playlists = [playlist("other", "Other"), mock.playlists[1]];
+  rerender(menu());
+  expect(item("Mine")).toBeNull();
+  await act(async () => { fail(new Error("Offline")); });
+  expect(document.activeElement).toBe(next);
 });
 
 describe("a menu opened for other tracks starts over", () => {
