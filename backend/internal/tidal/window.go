@@ -93,7 +93,7 @@ func (c *Client) saveFile(ctx context.Context, id string, win trackWindow, file 
 	if _, err := file.Seek(0, io.SeekStart); err != nil {
 		return windowCut{}, err
 	}
-	resp, cut, err := c.fileResponse(ctx, id, win)
+	resp, cut, err := c.fileResponse(ctx, id, win, false)
 	if err != nil {
 		return windowCut{}, err
 	}

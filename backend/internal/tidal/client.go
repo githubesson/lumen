@@ -616,20 +616,22 @@ func tidalMediaClient(base *http.Client) *http.Client {
 // Range requests are not supported on the assembled file; the response
 // advertises Accept-Ranges: none and is delivered with chunked transfer.
 // The incoming request's Range/If-Range headers are intentionally not
-// forwarded to segment or playlist fetches.
+// forwarded to segment or playlist fetches. HEAD stops at the media
+// playlist, which already tells us the assembled file's content type.
 func (c *Client) FileResponse(ctx context.Context, id string, incoming *http.Request) (*http.Response, error) {
-	resp, _, err := c.fileResponse(ctx, id, trackWindow{})
+	head := incoming != nil && incoming.Method == http.MethodHead
+	resp, _, err := c.fileResponse(ctx, id, trackWindow{}, head)
 	return resp, err
 }
 
 // fileResponse is FileResponse for the segments that cover win.
-func (c *Client) fileResponse(ctx context.Context, id string, win trackWindow) (*http.Response, windowCut, error) {
+func (c *Client) fileResponse(ctx context.Context, id string, win trackWindow, head bool) (*http.Response, windowCut, error) {
 	slog.Debug("tidal hifi file resolve start", "track", id)
 	var cut windowCut
 	trim := func(p *parsedPlaylist) { cut = p.cut(win) }
 	resp, err := c.withStreamURL(ctx, id, func(streamURL string) (*http.Response, error) {
 		slog.Debug("tidal hifi file resolved", "track", id, "url", logSafeURL(streamURL))
-		return c.assembleHLSFile(ctx, streamURL, trim, func() { c.ForgetStreamURL(id) })
+		return c.assembleHLSFile(ctx, streamURL, head, trim, func() { c.ForgetStreamURL(id) })
 	})
 	if err != nil {
 		slog.Warn("tidal hifi file resolve failed", "track", id, "err", err)

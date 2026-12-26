@@ -108,6 +108,7 @@ func TestPlaybackReads(t *testing.T) {
 	router := chi.NewRouter()
 	router.Use(middleware.Authenticate(sessions), middleware.RequireUser)
 	router.Get("/tracks/{id}/stream", stream.Stream)
+	router.Head("/tracks/{id}/stream", stream.Stream)
 	router.Post("/roots", admin.Add)
 	router.Patch("/roots/{id}", admin.Patch)
 	router.Delete("/roots/{id}", admin.Delete)
@@ -141,6 +142,12 @@ func TestPlaybackReads(t *testing.T) {
 			}
 			if status == http.StatusPartialContent && w.Header().Get("Content-Range") != "bytes 4-7/16" {
 				t.Fatalf("wrong range: %v", w.Header())
+			}
+		}
+		if byteRange == "" {
+			head := request(http.MethodHead, streamURL, "", "")
+			if head.Code != status || head.Header().Get("Content-Type") != w.Header().Get("Content-Type") {
+				t.Fatalf("HEAD stream = %d %v, GET = %d %v", head.Code, head.Header(), w.Code, w.Header())
 			}
 		}
 	}

@@ -17,6 +17,7 @@ import (
 	"github.com/githubesson/lumen/internal/downloadfile"
 	"github.com/githubesson/lumen/internal/mediaembed"
 	"github.com/githubesson/lumen/internal/tidal"
+	"github.com/google/uuid"
 )
 
 // spoolFile writes data where streamTIDALDownload would have spooled the
@@ -189,5 +190,60 @@ func TestRawTIDALDownloadLooksUpNoTags(t *testing.T) {
 		if lookups.Load() != want || streams.Load() == 0 {
 			t.Errorf("download=%s: %d metadata lookups (want %d), %d for the audio", query, lookups.Load(), want, streams.Load())
 		}
+	}
+}
+
+// A filename probe ends at the media playlist, even for an encrypted
+// track. No metadata, cover, key, initialization or audio request.
+func TestTIDALDownloadProbe(t *testing.T) {
+	for _, tc := range []struct {
+		name, playlist, mime string
+	}{
+		{"fragmented MP4", "#EXT-X-MAP:URI=\"init.mp4\"\npart.m4s", "audio/mp4"},
+		{"FLAC", "part.flac?x=1", "audio/flac"},
+		{"AAC", "part.aac", "audio/mp4"},
+		{"transport stream", "part.ts", "video/mp2t"},
+		{"Ogg", "part.ogg", "audio/ogg"},
+		{"WAV", "part.wav", "audio/wav"},
+		{"empty", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeTIDAL(t)
+			f.variant = func(token string) string {
+				return "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key?" + token + "\"\n" + tc.playlist + "\n#EXT-X-ENDLIST\n"
+			}
+			s := newTIDALServer(t, f, "")
+			for _, query := range []string{"1", "raw"} {
+				req := httptest.NewRequest(http.MethodHead, "/api/tracks/tidal%3A123/stream?download="+query, nil)
+				req.AddCookie(&http.Cookie{Name: "session", Value: uuid.NewString()})
+				req.Header.Set("Range", "bytes=0-0")
+				w := httptest.NewRecorder()
+				s.handler.ServeHTTP(w, req)
+				switch {
+				case tc.mime == "":
+					if w.Code != http.StatusBadGateway {
+						t.Errorf("empty media playlist: status %d, want 502", w.Code)
+					}
+				case mediaembed.Available() && tc.mime != "audio/mp4" && tc.mime != "audio/flac":
+					if w.Code != http.StatusMethodNotAllowed || w.Header().Get("Allow") != http.MethodGet {
+						t.Errorf("container may change: status %d, headers %v", w.Code, w.Header())
+					}
+				default:
+					if w.Code != http.StatusOK || w.Body.Len() != 0 || w.Header().Get("Content-Type") != tc.mime {
+						t.Errorf("download=%s: status=%d headers=%v bytes=%d", query, w.Code, w.Header(), w.Body.Len())
+					}
+					if w.Header().Get("Cache-Control") != "private, max-age=0" || w.Header().Get("X-Content-Type-Options") != "nosniff" ||
+						w.Header().Get("Content-Length") != "" || w.Header().Get("ETag") != "" {
+						t.Errorf("unexpected probe headers: %v", w.Header())
+					}
+				}
+			}
+			if f.peek("/info/") != 0 || f.peek("range") != 0 {
+				t.Error("asked for track metadata or forwarded a range")
+			}
+			if got := f.took(); got != "1 manifest, 2 master, 2 variant, 0 segment" {
+				t.Errorf("upstream requests: %s", got)
+			}
+		})
 	}
 }
