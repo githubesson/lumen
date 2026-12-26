@@ -139,6 +139,38 @@ impl capture::PointerState {
 }
 
 impl RuntimeCore {
+    /// Lumen patch: the X11 host may leave a settled frame on screen if this move
+    /// crosses no interaction boundary. The host still delivers the move and
+    /// checks for queued input and new work afterwards.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn same_pointer_region(&self, x: f32, y: f32) -> bool {
+        let Some((px, py)) = self.pointer.pos else { return false };
+        let h = &self.tree.hover;
+        if !h.current || !h.drawn || !self.rests() || !self.in_viewport(px, py) || !self.in_viewport(x, y)
+            || self.pointer_captured() || self.pointer.drags_open != 0 || self.autoscroll_cursor().is_some()
+            || self.pointer.hover_paused || self.pointer.hover_hold.held() || self.layout_moving()
+            || self.kbd.focus.shown() || self.focused_input().is_some() || self.active_modal().is_some()
+            || !self.host.popups.is_empty() || self.help_target_changes(x, y)
+        {
+            return false;
+        }
+        // A selectable text block can have several links inside a single hit.
+        for &(id, rect) in self.hit.hits() {
+            let inside = self.hit_contains(id, rect, x, y);
+            if inside != self.hit_contains(id, rect, px, py) { return false; }
+            if inside && let Some(&i) = self.tree.node_index.get(&id)
+                && self.link_at(i, x, y) != self.link_at(i, px, py) { return false; }
+        }
+        // Even a repeated target can carry a velocity or a completion token.
+        let plain = |a: Anim| a == Anim::new(a.curve);
+        if h.tracks.iter().any(|&i| self.tree.nodes[i].hover_motion().is_some_and(|(a, b)| !plain(a) || !plain(b))) {
+            return false;
+        }
+        // Hover groups and paint-only hover need not have an input hit at all.
+        h.tracks.iter().chain(&h.shared).chain(&h.alone)
+            .all(|&i| self.node_contains(i, px, py) == self.node_contains(i, x, y))
+    }
+
     /// Hover under the pointer at (x, y): what's hovered and what it's inside. Returns whether
     /// moving layout holds hover this pass, for the `update_interaction` that follows.
     pub(in crate::runtime) fn refresh_hover(&mut self, x: f32, y: f32) -> bool {
@@ -457,3 +489,8 @@ impl RuntimeCore {
 #[cfg(test)]
 #[path = "../hover_tests.rs"]
 mod tests;
+
+// Lumen patch: exercised by tools/test-rune.sh.
+#[cfg(all(test, target_os = "linux"))]
+#[path = "idle_pointer_tests.rs"]
+mod idle_pointer_tests;
