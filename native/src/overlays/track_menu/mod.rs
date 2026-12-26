@@ -25,6 +25,7 @@ use crate::app::App;
 use crate::core::playlist_permissions::can_add_to_playlist;
 use crate::core::track_menu::{FavoriteState, unique_tracks};
 use crate::format::display_text;
+use crate::player::Queue;
 use crate::ui::icons as i;
 use crate::ui::track_row::{self, Actions};
 use crate::ui::track_select::Source;
@@ -46,11 +47,37 @@ pub struct MenuSelection {
     pub export_disabled_reason: Option<String>,
 }
 
+/// A menu owns the list as it was at the click. Some lists can snapshot
+/// their source cheaply and wait until Play to convert it to tracks.
+#[derive(Clone, Default)]
+pub enum MenuQueue {
+    #[default]
+    Empty,
+    Ready(Queue),
+    Deferred(std::rc::Rc<dyn Fn() -> Queue>),
+}
+
+impl<T: Into<Queue>> From<T> for MenuQueue {
+    fn from(queue: T) -> Self {
+        Self::Ready(queue.into())
+    }
+}
+
+impl MenuQueue {
+    fn into_playable(self) -> std::sync::Arc<Vec<TrackListItem>> {
+        match self {
+            Self::Empty => Default::default(),
+            Self::Ready(queue) => queue.into_playable(),
+            Self::Deferred(build) => build().into_playable(),
+        }
+    }
+}
+
 /// What a row knows that the menu needs (`bind`'s options).
 #[derive(Clone, Default)]
 pub struct MenuContext {
     /// Play's queue: the row's list (empty plays the track alone).
-    pub queue: crate::player::Queue,
+    pub queue: MenuQueue,
     pub play: Option<track_row::RowPlay>,
     /// `onEdit` / `onMoveToAlbum` / `onInfo` / `onShare` are wired.
     pub edit: bool,
@@ -63,7 +90,7 @@ pub struct MenuContext {
 impl MenuContext {
     /// `bind(track, { queue })`: Play from `queue`, Song info, and Share
     /// when the track can be shared (the hook's default wiring).
-    pub fn bind(track: &TrackListItem, queue: impl Into<crate::player::Queue>) -> MenuContext {
+    pub fn bind(track: &TrackListItem, queue: impl Into<MenuQueue>) -> MenuContext {
         MenuContext { queue: queue.into(), info: true, share: crate::ui::track_row::can_share(track), ..MenuContext::default() }
     }
 }

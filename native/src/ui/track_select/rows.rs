@@ -80,6 +80,24 @@ impl<'a> TrackRows<'a> {
         (0..self.len()).map(move |i| self.row(i).expect("row index out of bounds"))
     }
 
+    /// A menu needs owned copies of just the selected rows, in display
+    /// order, including duplicates. Avoid warming a whole playlist cache.
+    pub(super) fn selected(self, selection: &super::Selection) -> Vec<TrackListItem> {
+        let ids = &selection.ids;
+        if let Rows::Playlist(entries, order, cache) = self.rows && cache.get().is_none() {
+            let mut saved = selection.menu_rows.borrow_mut();
+            let (revision, indices) = &mut *saved;
+            if self.revision.is_none() || *revision != self.revision {
+                *indices = order.iter().copied().filter(|&i| ids.contains(&entries[i].track_id)).collect();
+                *revision = self.revision;
+            }
+            return indices.iter().map(|&i| entries[i].as_track()).collect();
+        }
+        let mut tracks = Vec::with_capacity(ids.len().min(self.len()));
+        tracks.extend(self.iter().filter(|t| ids.contains(&t.id)).cloned());
+        tracks
+    }
+
     pub fn get(self, index: usize) -> Option<&'a TrackListItem> {
         match self.rows {
             Rows::Tracks(rows, None) => rows.get(index),

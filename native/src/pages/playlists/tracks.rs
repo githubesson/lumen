@@ -257,7 +257,7 @@ fn track_row(app: &App, t: &Theme, e: &PlaylistTrackEntry, r: RowCtx) -> El {
             let selection = crate::ui::track_list::menu_selection(app, TRACKS_LIST, shown_source, &menu_track);
             let ctx = crate::overlays::track_menu::MenuContext {
                 selection,
-                ..crate::overlays::track_menu::MenuContext::bind(&menu_track, crate::player::Queue::new(queue_source(app)))
+                ..crate::overlays::track_menu::MenuContext::bind(&menu_track, detail::menu_queue(app))
             };
             crate::overlays::track_menu::open(app, menu_track.clone(), [at.x, at.y], ctx);
         })

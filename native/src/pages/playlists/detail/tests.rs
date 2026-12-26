@@ -10,8 +10,8 @@ fn rows(ids: &[&str]) -> Vec<PlaylistTrackEntry> {
 /// those rows.
 fn assert_in_step(d: &Detail) {
     let rows = d.rows();
-    assert_eq!((d.order.len(), d.queue().len()), (rows.len(), rows.len()));
-    assert!(d.order.iter().chain(&d.shown_idx).all(|&i| i < rows.len()));
+    assert_eq!((d.order.indices.len(), d.queue().len()), (rows.len(), rows.len()));
+    assert!(d.order.indices.iter().chain(&d.shown_idx).all(|&i| i < rows.len()));
     let shown: Vec<&str> = d.shown_idx.iter().map(|&i| rows[i].track_id.as_str()).collect();
     let items: Vec<&str> = d.shown_items().iter().map(|t| t.id.as_str()).collect();
     assert_eq!(shown, items);
@@ -56,7 +56,7 @@ fn the_table_only_converts_requested_rows_and_keeps_playback_stable_across_edits
     let mut app = App::for_tests(None);
     let mut d = Detail::new("p", 1, None, None);
     d.set_tracks(Some(rows(&["c", "a", "b"]).into()));
-    assert!(d.queue_items.get().is_none());
+    assert!(d.order.items.get().is_none());
     assert!(d.search_keys.is_empty());
     assert!(d.ids.get().is_none());
     app.pages.playlists.detail = Some(d);
@@ -64,7 +64,7 @@ fn the_table_only_converts_requested_rows_and_keeps_playback_stable_across_edits
     assert!(sync(&mut app));
     assert!(!sync(&mut app));
     assert_eq!(shown_source(&app)[0].id, "a");
-    assert!(detail(&app).unwrap().queue_items.get().is_none());
+    assert!(detail(&app).unwrap().order.items.get().is_none());
     tracks::play(&mut app, "a");
     let playing = queue_source(&app);
     assert_eq!(app.player.queue.len(), 3);
@@ -258,5 +258,136 @@ fn selection_borrows_sorted_and_filtered_entries_without_duplicating_track_metad
     select_all(&mut app, TRACKS_LIST, shown_source);
     assert!(app.widgets.lists.selection(TRACKS_LIST).ids.is_empty());
     let d = detail(&app).unwrap();
-    assert!(d.queue_items.get().is_none() && d.filtered_items.get().is_none());
+    assert!(d.order.items.get().is_none() && d.filtered_items.get().is_none());
+}
+
+fn playlist_table(ids: &[&str]) -> rune::Runtime<App> {
+    let mut app = App::for_tests(None);
+    let mut d = Detail::new("p", 1, None, None);
+    d.loaded = Some(serde_json::from_str(r#"{"id":"p","name":"Playlist"}"#).unwrap());
+    d.set_tracks(Some(rows(ids).into()));
+    app.pages.playlists.detail = Some(d);
+    let table = |app: &App, cx: &mut Cx<App>| {
+        let t = app.theme();
+        crate::ui::kit::scroll_area_with(&t, "content", view(app, &t, cx), true).h_full()
+    };
+    rune::Runtime::new(app, table, (1000.0, 900.0), rune::Env::default())
+}
+
+fn right_click(rt: &mut rune::Runtime<App>, key: &str) {
+    rt.invalidate();
+    rt.frame(0.02);
+    rt.settle_all();
+    rt.frame(0.25);
+    let (x, y) = rt.find(key).unwrap();
+    rt.secondary_down(x, y);
+    rt.secondary_up(x, y);
+    rt.frame(0.02);
+    assert!(rt.state.overlays.track_menu.is_open());
+}
+
+fn menu_keys(app: &mut App, keys: [Key; 2]) {
+    for key in keys {
+        assert!(crate::keys::on_key(app, &key.into(), &mut rune::Tx::default()));
+    }
+    assert!(!app.overlays.track_menu.is_open());
+}
+
+#[test]
+fn playlist_menu_only_builds_the_queue_on_play_and_shares_it_across_unchanged_reads() {
+    let mut rt = playlist_table(&["a", "b", "c"]);
+    right_click(&mut rt, "pl-row-1-b");
+    // With no playlist destinations, Song info is the last action.
+    menu_keys(&mut rt.state, [Key::End, Key::Enter]);
+    assert_eq!(rt.state.overlays.track_info.track_id.as_deref(), Some("b"));
+    assert!(detail(&rt.state).unwrap().order.items.get().is_none());
+    crate::overlays::track_info::close(&mut rt.state);
+
+    crate::ui::track_select::toggle_row(&mut rt.state, TRACKS_LIST, shown_source, "b", 1, false);
+    right_click(&mut rt, "pl-row-1-b");
+    assert!(detail(&rt.state).unwrap().order.items.get().is_none());
+    menu_keys(&mut rt.state, [Key::Home, Key::Enter]);
+    let first = queue_source(&rt.state);
+    assert!(std::ptr::eq(rt.state.player.current().unwrap(), &first[1]));
+    detail_mut(&mut rt.state).unwrap().apply_snapshot(PlaylistTracksIfChanged { etag: Some("same".into()), data: None });
+    right_click(&mut rt, "pl-row-2-c");
+    menu_keys(&mut rt.state, [Key::Home, Key::Enter]);
+    assert!(std::ptr::eq(rt.state.player.current().unwrap(), &first[2]));
+    assert!(Arc::ptr_eq(&first, &queue_source(&rt.state)));
+}
+
+#[test]
+fn playlist_menu_plays_the_full_click_order_after_reversal_and_replacement() {
+    let mut rt = playlist_table(&["c", "b", "a", "b"]);
+    let d = detail_mut(&mut rt.state).unwrap();
+    d.set_sort(SortKey::Title, true);
+    d.derive("b".into());
+    let original = Rc::downgrade(d.tracks.as_ref().unwrap());
+    right_click(&mut rt, "pl-row-3-b");
+    let d = detail_mut(&mut rt.state).unwrap();
+    assert!(d.order.items.get().is_none() && d.filtered_items.get().is_none());
+    d.set_sort(SortKey::Title, false);
+    d.set_tracks(Some(rows(&["replacement"]).into()));
+    menu_keys(&mut rt.state, [Key::Home, Key::Enter]);
+    let queue = &rt.state.player.queue;
+    assert_eq!(queue.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["a", "b", "b", "c"]);
+    assert!(std::ptr::eq(rt.state.player.current().unwrap(), &queue[1]));
+    assert!(original.upgrade().is_none());
+    assert!(detail(&rt.state).unwrap().order.items.get().is_none());
+    assert_eq!(queue_source(&rt.state)[0].id, "replacement");
+}
+
+#[test]
+fn playlist_menu_selection_uses_visible_rows_without_building_either_list() {
+    let mut rt = playlist_table(&["y2", "hidden", "y1", "y2"]);
+    crate::ui::track_select::select_all(&mut rt.state, TRACKS_LIST, shown_source);
+    let d = detail_mut(&mut rt.state).unwrap();
+    d.set_sort(SortKey::Title, true);
+    d.derive("y".into());
+    right_click(&mut rt, "pl-row-0-y2");
+    let d = detail(&rt.state).unwrap();
+    assert!(d.order.items.get().is_none() && d.filtered_items.get().is_none());
+    menu_keys(&mut rt.state, [Key::Home, Key::Enter]);
+    assert_eq!(rt.state.player.queue.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["y1", "y2"]);
+    assert_eq!(rt.state.widgets.lists.selection(TRACKS_LIST).ids.len(), 3);
+    assert!(detail(&rt.state).unwrap().order.items.get().is_none());
+}
+
+#[test]
+fn playlist_menu_filters_unavailable_tracks_from_a_shared_queue() {
+    let mut rt = playlist_table(&["a", "b", "c"]);
+    // The playlist wire entries don't carry availability. Exercise a
+    // converted queue that already has it, just as other list menus do.
+    let d = detail(&rt.state).unwrap();
+    let mut items: Vec<_> = d.rows().iter().map(PlaylistTrackEntry::as_track).collect();
+    items[1].unavailable = Some(true);
+    d.order.items.set(Arc::new(items)).unwrap();
+    right_click(&mut rt, "pl-row-2-c");
+    menu_keys(&mut rt.state, [Key::Home, Key::Enter]);
+    assert_eq!(rt.state.player.queue.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["a", "c"]);
+    assert_eq!(rt.state.player.current().unwrap().id, "c");
+    assert_eq!(queue_source(&rt.state).len(), 3);
+}
+
+#[test]
+fn playlist_menu_tracks_follow_selection_and_display_changes() {
+    use crate::ui::track_select::{select_all, toggle_row};
+
+    let mut rt = playlist_table(&["c", "a", "b", "b"]);
+    let app = &mut rt.state;
+    let selected = |app: &App| {
+        let selection = app.widgets.lists.selection(TRACKS_LIST);
+        selection.selected(shown_source(app)).into_iter().map(|t| t.id).collect::<Vec<_>>()
+    };
+    select_all(app, TRACKS_LIST, shown_source);
+    assert_eq!(selected(app), ["c", "a", "b", "b"]);
+    toggle_row(app, TRACKS_LIST, shown_source, "a", 1, false);
+    assert_eq!(selected(app), ["c", "b", "b"]);
+    detail_mut(app).unwrap().set_sort(SortKey::Title, true);
+    assert_eq!(selected(app), ["b", "b", "c"]);
+    detail_mut(app).unwrap().derive("b".into());
+    assert_eq!(selected(app), ["b", "b"]);
+    detail_mut(app).unwrap().set_tracks(Some(rows(&["b"]).into()));
+    assert_eq!(selected(app), ["b"]);
+    assert!(detail(app).unwrap().order.items.get().is_none());
 }
