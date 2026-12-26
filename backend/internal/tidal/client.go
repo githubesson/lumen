@@ -538,7 +538,12 @@ func (c *Client) openStream(ctx context.Context, streamURL string, incoming *htt
 			}
 		}
 	}
-	return tidalMediaClient(c.stream).Do(req)
+	resp, err := tidalMediaClient(c.stream).Do(req)
+	if err != nil {
+		return nil, err
+	}
+	reportMediaProgress(ctx, resp)
+	return resp, nil
 }
 
 // maxTIDALMediaRedirects mirrors net/http's default, which a custom
@@ -582,16 +587,24 @@ func tidalMediaClient(base *http.Client) *http.Client {
 // The incoming request's Range/If-Range headers are intentionally not
 // forwarded to segment or playlist fetches.
 func (c *Client) FileResponse(ctx context.Context, id string, incoming *http.Request) (*http.Response, error) {
+	resp, _, err := c.fileResponse(ctx, id, trackWindow{})
+	return resp, err
+}
+
+// fileResponse is FileResponse for the segments that cover win.
+func (c *Client) fileResponse(ctx context.Context, id string, win trackWindow) (*http.Response, windowCut, error) {
 	slog.Debug("tidal hifi file resolve start", "track", id)
+	var cut windowCut
+	trim := func(p *parsedPlaylist) { cut = p.cut(win) }
 	resp, err := c.withStreamURL(ctx, id, func(streamURL string) (*http.Response, error) {
 		slog.Debug("tidal hifi file resolved", "track", id, "url", logSafeURL(streamURL))
-		return c.assembleHLSFile(ctx, streamURL, func() { c.ForgetStreamURL(id) })
+		return c.assembleHLSFile(ctx, streamURL, trim, func() { c.ForgetStreamURL(id) })
 	})
 	if err != nil {
 		slog.Warn("tidal hifi file resolve failed", "track", id, "err", err)
-		return nil, err
+		return nil, windowCut{}, err
 	}
-	return resp, nil
+	return resp, cut, nil
 }
 
 const maxCoverBytes = 10 << 20

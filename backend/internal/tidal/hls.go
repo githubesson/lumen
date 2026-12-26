@@ -9,19 +9,22 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/url"
 	"path"
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // assembleHLSFile fetches the playlist at rawURL, descends into a master
 // playlist if present, then streams a concatenated, decrypted body of all
-// media segments. onRefused runs when TIDAL's media host refuses a segment
-// after the response has started, too late to report as an error.
-func (c *Client) assembleHLSFile(ctx context.Context, rawURL string, onRefused func()) (*http.Response, error) {
+// media segments, less any that trim drops from the media playlist. onRefused
+// runs when TIDAL's media host refuses a segment after the response has
+// started, too late to report as an error.
+func (c *Client) assembleHLSFile(ctx context.Context, rawURL string, trim func(*parsedPlaylist), onRefused func()) (*http.Response, error) {
 	if err := validateTIDALMediaURL(rawURL); err != nil {
 		slog.Warn("tidal hls file url rejected", "url", logSafeURL(rawURL), "err", err)
 		return nil, err
@@ -54,6 +57,7 @@ func (c *Client) assembleHLSFile(ctx context.Context, rawURL string, onRefused f
 	if len(parsed.segments) == 0 {
 		return nil, errors.New("tidal media playlist had no segments")
 	}
+	trim(&parsed)
 
 	// Fetch keys up front so resolution errors surface before streaming. A
 	// playlist may repeat one #EXT-X-KEY line before every segment, so each
@@ -330,6 +334,7 @@ type hlsKeyRef struct {
 type hlsSegment struct {
 	uri      string
 	keyIndex int
+	length   time.Duration // zero when the playlist doesn't say
 }
 
 // maxHLSSegments bounds the segments one download fetches. Every non-comment
@@ -364,6 +369,7 @@ func parseHLSPlaylist(body string) (parsedPlaylist, error) {
 	var p parsedPlaylist
 	lines := strings.Split(body, "\n")
 	curKeyIndex := -1
+	var curLength time.Duration
 	var pendingVariant *hlsVariant
 	for _, raw := range lines {
 		line := strings.TrimSpace(strings.TrimSuffix(raw, "\r"))
@@ -400,8 +406,9 @@ func parseHLSPlaylist(body string) (parsedPlaylist, error) {
 					p.initURI = u
 					p.initKey = curKeyIndex
 				}
-			case strings.HasPrefix(line, "#EXTINF"):
+			case strings.HasPrefix(line, "#EXTINF:"):
 				// Next non-comment line is a segment URI; handled below.
+				curLength = segmentLength(strings.TrimPrefix(line, "#EXTINF:"))
 			}
 			continue
 		}
@@ -414,9 +421,21 @@ func parseHLSPlaylist(body string) (parsedPlaylist, error) {
 		if len(p.segments) == maxHLSSegments {
 			return p, fmt.Errorf("hls playlist has more than %d segments", maxHLSSegments)
 		}
-		p.segments = append(p.segments, hlsSegment{uri: line, keyIndex: curKeyIndex})
+		p.segments = append(p.segments, hlsSegment{uri: line, keyIndex: curKeyIndex, length: curLength})
+		curLength = 0
 	}
 	return p, nil
+}
+
+// segmentLength parses #EXTINF's "<seconds>,[<title>]", or returns 0 if that
+// isn't a plausible length.
+func segmentLength(value string) time.Duration {
+	value, _, _ = strings.Cut(value, ",")
+	seconds, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
+	if err != nil || !(seconds > 0 && seconds < 3600) {
+		return 0
+	}
+	return time.Duration(math.Round(seconds * float64(time.Second)))
 }
 
 func pickBestVariant(variants []hlsVariant) hlsVariant {
