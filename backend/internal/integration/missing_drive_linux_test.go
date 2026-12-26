@@ -42,6 +42,8 @@ func inMountNamespace(t *testing.T) bool {
 	}
 	if err != nil {
 		t.Error(err)
+	} else if strings.Contains("\n"+string(out), "\n--- SKIP: "+t.Name()+" ") {
+		t.Skip("skipped in the namespace")
 	}
 	return false
 }
