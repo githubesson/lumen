@@ -41,7 +41,7 @@ vi.mock("@music-library/core", async (importOriginal) => ({
   useAuth: () => ({ me: { id: "u" } }),
   api: {
     getPlaylist: async () => ({ id: "p", name: "Mix", owner_id: "u", effective_role: "owner" }),
-    listPlaylistTracksIfChanged: h.read,
+    playlistTracksUpdate: h.read,
   },
 }));
 vi.mock("../components/empty-state", () => ({

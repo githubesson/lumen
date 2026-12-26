@@ -1,40 +1,89 @@
-import { api, ApiError, removePlaylistEntry, watchSession, type PlaylistTracks } from "@music-library/core";
+import {
+  api, ApiError, removePlaylistEntry, watchSession, type PlaylistTracks, type PlaylistUpdate,
+} from "@music-library/core";
 import { useSyncExternalStore } from "react";
-import { hashKey, queryOptions, type Query, type QueryClient, type QueryKey } from "@tanstack/react-query";
+import { hashKey, queryOptions, replaceEqualDeep, type Query, type QueryClient, type QueryKey } from "@tanstack/react-query";
+import { listTag, tagList } from "./list-tags";
 import { qk } from "./query-keys";
 import { isRefusal } from "./query-policy";
 
 export type PlaylistSnapshot = PlaylistTracks & { etag?: string };
 
+// The full ETag stays on the snapshot for edits. The count marker follows
+// only the exact object that came from the server, so a spread for a local
+// removal or quality update cannot copy it. React Query can reuse equal rows.
+function sharePlaylist(previous: unknown, next: unknown) {
+  return tagList(replaceEqualDeep(previous, next), listTag(next));
+}
+
+const marker = (value?: string) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value) ? value : undefined;
+const strong = (tag?: string) => tag?.replace(/^W\//, "");
+
+/** Only install a complete snapshot. Count indices refer to visible rows,
+ * not positions (a hidden upload can leave a gap) or distinct track IDs. */
+function snapshot(
+  result: PlaylistUpdate, previous: PlaylistSnapshot | undefined, base: string | undefined,
+): PlaylistSnapshot | undefined {
+  const { data, etag } = result;
+  if (!data) return;
+  if ("tracks" in data) {
+    if (!Array.isArray(data.tracks) || "counts" in data) return;
+    return etag ? tagList({ ...data, etag }, marker(result.base)) : data;
+  }
+  if (!previous || !base || data.base !== base || data.etag === strong(previous.etag)) return;
+  if (typeof data.etag !== "string" || !/^"[a-f0-9]{64}"$/.test(data.etag)) return;
+  const { counts } = data;
+  if (!Array.isArray(counts) || counts.length !== previous.tracks.length) return;
+  // user_track_stats.play_count is a PostgreSQL integer.
+  if (!counts.every((n) => Number.isInteger(n) && n >= 0 && n <= 0x7fffffff)) return;
+
+  const tracks = previous.tracks.map((row, i) => row.play_count === counts[i]
+    ? row : { ...row, play_count: counts[i] });
+  return tagList({ ...previous, tracks, etag: data.etag }, marker(result.base));
+}
+
 /** Siri owns its request deadline, but validates the same snapshot as the
  * playlist screen, CarPlay and download reconciliation. */
 export async function fetchPlaylistSnapshot(
+  userId: string | undefined,
   id: string,
   current: () => PlaylistSnapshot | undefined,
   options?: Pick<RequestInit, "signal">,
-  client: Pick<typeof api, "listPlaylistTracksIfChanged" | "listPlaylistTracks"> = api,
+  client: Pick<typeof api, "playlistTracksUpdate" | "listPlaylistTracks"> = api,
 ): Promise<PlaylistSnapshot> {
   const sessionEnded = watchSession();
-  const previous = current();
-  const etag = Array.isArray(previous?.tracks) ? previous.etag : undefined;
-  const result = await client.listPlaylistTracksIfChanged(id, etag, options);
-  if (sessionEnded()) throw new Error("The session has ended");
-
-  // A full answer stands on its own. The cache may have changed because
-  // older rows were restored from disk while this request was in flight.
-  if (result.data !== null) {
-    return result.etag ? { ...result.data, etag: result.etag } : result.data;
-  }
-  if (!etag) {
-    const data = await client.listPlaylistTracks(id, options);
+  const checkSession = () => {
     if (sessionEnded()) throw new Error("The session has ended");
-    return data;
+    if (options?.signal?.aborted) throw new Error("Playlist read superseded.");
+  };
+  const previous = current();
+  const etag = typeof previous?.etag === "string" && Array.isArray(previous.tracks) ? previous.etag : undefined;
+  const base = etag && marker(listTag(previous));
+  if (userId) {
+    const result = await client.playlistTracksUpdate(id, userId, etag, base, options)
+      .catch((error: unknown) => {
+        if (error instanceof SyntaxError || (error instanceof ApiError && error.status === 200)) return;
+        throw error;
+      });
+    checkSession();
+    // A full answer stands on its own, even if an older list was restored
+    // mid-request. A 304 has no rows and must not resurrect a removed copy.
+    if (result?.data === null && etag && (!result.etag || strong(result.etag) === strong(etag))) {
+      const latest = current();
+      if (!latest) throw new Error("The playlist is no longer cached");
+      return latest;
+    }
+    if (result?.data) {
+      // Only a vector depends on the exact object that sent the marker.
+      if (!("tracks" in result.data) && current() !== previous) throw new Error("Playlist read superseded.");
+      const next = snapshot(result, previous, base);
+      if (next) return next;
+    }
   }
-
-  // A 304 has no rows. Don't resurrect a removed or replaced snapshot.
-  const latest = current();
-  if (!latest) throw new Error("The playlist is no longer cached");
-  return latest;
+  // An unusable vector or a 304 without its snapshot gets one plain read.
+  const full = await client.listPlaylistTracks(id, options);
+  checkSession();
+  return full;
 }
 
 /** Keep display and playback rows for the lifetime of the exact query and session.
@@ -102,25 +151,32 @@ export function usePlaylistPreview(client: QueryClient, key: QueryKey) {
 /** Overlapping queries share the transfer (including its cancellation). */
 export function playlistTracksOptions(userId: string | undefined, id: string | undefined) {
   const queryKey = qk.playlistTracks(userId, id);
+  const sessionEnded = watchSession();
   return queryOptions({
     queryKey,
+    structuralSharing: sharePlaylist,
     queryFn: async ({ client, signal }) => {
-      const sessionEnded = watchSession();
+      if (sessionEnded()) throw new Error("Playlist read superseded.");
       const startedAt = Date.now();
       const initial = client.getQueryState<PlaylistSnapshot>(queryKey);
       const current = () => client.getQueryData<PlaylistSnapshot>(queryKey);
-      const result = await fetchPlaylistSnapshot(id!, current, { signal });
-      // Invalidation doesn't restart a cold or unobserved query. Hydrating
-      // older rows replaces the data and mustn't displace a full response.
+      let result = await fetchPlaylistSnapshot(userId, id!, current, { signal });
+      // Validate a cold or unobserved query invalidated during the first read.
+      // Keep that answer display-only until the recheck has confirmed it.
+      const state = client.getQueryState<PlaylistSnapshot>(queryKey);
+      if (!initial?.isInvalidated && state?.isInvalidated && state.data === initial?.data) {
+        if (signal.aborted || sessionEnded()) throw new Error("The playlist request was cancelled");
+        const preview = playlistPreview(client, queryKey)!;
+        preview.show(result, sessionEnded, startedAt);
+        result = await fetchPlaylistSnapshot(userId, id!, () => preview.current() ?? current(), { signal });
+      }
+      // A local write during either read wins. A disk restore retains the
+      // older snapshot timestamp and must yield to the server's answer.
       const latest = client.getQueryState<PlaylistSnapshot>(queryKey);
-      if (initial?.isInvalidated || !latest?.isInvalidated || latest.data !== initial?.data) return result;
-      if (signal.aborted || sessionEnded()) throw new Error("The playlist request was cancelled");
-
-      const preview = playlistPreview(client, queryKey)!;
-      preview.show(result, sessionEnded, startedAt);
-      // A 304 validates the first answer. A failed recheck still rejects
-      // the shared query so downloads can't reconcile against that answer.
-      return fetchPlaylistSnapshot(id!, () => preview.current() ?? current(), { signal });
+      if (latest && latest.data !== initial?.data && latest.data !== result && latest.dataUpdatedAt >= startedAt) {
+        throw new Error("Playlist read superseded.");
+      }
+      return result;
     },
   });
 }

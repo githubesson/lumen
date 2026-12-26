@@ -178,11 +178,12 @@ beforeEach(() => {
   home = [];
   synced = [];
   requests = [];
-  vi.stubGlobal("fetch", async (path: string) => {
+  vi.stubGlobal("fetch", async (path: string, init?: RequestInit) => {
     requests.push(path);
     if (path === "/api/auth/me") return new Promise<Response>((resolve) => { answerMe = resolve; });
     if (path === "/api/playlists") return Response.json([{ id: "theirs", name: "Their Mix" }]);
-    if (path === "/api/playlists/theirs/tracks") {
+    if (path === "/api/playlists/theirs/tracks?play_counts=1" &&
+        new Headers(init?.headers).get("X-Lumen-Playlist-User") === "other") {
       return Response.json({ tracks: [{ track_id: "theirs", title: "Theirs", duration_ms: 1 }] });
     }
     if (path.startsWith("/api/playlists/")) return new Response("not found", { status: 404 });

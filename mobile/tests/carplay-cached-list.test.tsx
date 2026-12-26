@@ -16,7 +16,7 @@ const h = vi.hoisted(() => ({
   update: vi.fn(async (_: CarPlayListTemplate) => {}),
   finish: vi.fn(async (_: string) => {}),
   play: vi.fn((..._: unknown[]) => true),
-  listPlaylistTracksIfChanged: vi.fn(),
+  playlistTracksUpdate: vi.fn(),
   offline: false,
   session: 0,
 }));
@@ -57,7 +57,7 @@ vi.mock("@music-library/core", async (importOriginal) => {
     ...(await importOriginal<typeof import("@music-library/core")>()),
     api: {
       listRecent: pending, listPlaylists: pending, listAlbumsPage: pending,
-      listPlaylistTracksIfChanged: h.listPlaylistTracksIfChanged,
+      playlistTracksUpdate: h.playlistTracksUpdate,
     },
     useAuth: () => auth,
     watchSession: () => {
@@ -115,7 +115,7 @@ let answer: {
 beforeEach(async () => {
   for (const mock of [h.push, h.update, h.finish, h.play]) mock.mockClear();
   h.offline = false;
-  h.listPlaylistTracksIfChanged.mockReset().mockImplementation(
+  h.playlistTracksUpdate.mockReset().mockImplementation(
     () => new Promise((resolve, reject) => { answer = { resolve, reject }; }),
   );
   client = new QueryClient();
@@ -138,19 +138,19 @@ it("opens a cached playlist while the server is silent, and frees the row", asyn
   await tap("playlist:p");
   expect(rows(opened())).toEqual(["track:Old A", "track:Old B"]);
   expect(h.finish).toHaveBeenCalledWith("tap");
-  expect(h.listPlaylistTracksIfChanged).toHaveBeenCalledOnce();
+  expect(h.playlistTracksUpdate).toHaveBeenCalledOnce();
   expect(updated()).toBeUndefined();
 });
 
 it("validates a stale copy once without rebuilding the list, then opens it fresh", async () => {
   const cached = client.getQueryData(key);
   await tap("playlist:p");
-  expect(h.listPlaylistTracksIfChanged).toHaveBeenCalledWith("p", "v1", { signal: expect.any(AbortSignal) });
+  expect(h.playlistTracksUpdate).toHaveBeenCalledWith("p", "u", "v1", undefined, { signal: expect.any(AbortSignal) });
   await act(async () => answer.resolve({ data: null }));
   expect(client.getQueryData(key)).toBe(cached);
   expect(updated()).toBeUndefined();
   await tap("playlist:p");
-  expect(h.listPlaylistTracksIfChanged).toHaveBeenCalledOnce();
+  expect(h.playlistTracksUpdate).toHaveBeenCalledOnce();
 });
 
 it("keeps a newer playlist if it arrives during validation", async () => {
@@ -197,7 +197,7 @@ it("doesn't delete a newer copy when an earlier read is refused", async () => {
 
 it("stops showing a list that was evicted during validation", async () => {
   await tap("playlist:p");
-  const { signal } = h.listPlaylistTracksIfChanged.mock.calls[0][2];
+  const { signal } = h.playlistTracksUpdate.mock.calls[0][4];
   await act(async () => client.removeQueries({ queryKey: key }));
   expect(signal.aborted).toBe(true);
   expect(rows(updated()!)).toEqual([]);
@@ -217,7 +217,7 @@ it("opens a cold playlist once with current rows after a library change during s
   await tap("playlist:q");
   await act(async () => invalidateLibrary(client));
   await act(async () => answer.resolve({ data: { tracks: [entry("Before")] }, etag: "v1" }));
-  expect(h.listPlaylistTracksIfChanged).toHaveBeenCalledTimes(2);
+  expect(h.playlistTracksUpdate).toHaveBeenCalledTimes(2);
   expect(client.getQueryData(cold)).toBeUndefined();
   expect(h.push).not.toHaveBeenCalled();
   expect(h.finish).not.toHaveBeenCalled();
@@ -235,7 +235,7 @@ it("keeps a warm playlist stale if the read after a library change fails", async
   await act(async () => invalidateLibrary(client));
   await act(async () => answer.resolve({ data: null }));
   await act(async () => answer.reject(new TypeError("Network request failed")));
-  expect(h.listPlaylistTracksIfChanged).toHaveBeenCalledTimes(2);
+  expect(h.playlistTracksUpdate).toHaveBeenCalledTimes(2);
   expect(rows(opened())).toEqual(["track:Old A", "track:Old B"]);
   expect(updated()).toBeUndefined();
   expect(client.getQueryData(key)).toBe(cached);
@@ -247,7 +247,7 @@ it("reads only the cache offline", async () => {
   h.offline = true;
   await tap("playlist:p");
   expect(rows(opened())).toEqual(["track:Old A", "track:Old B"]);
-  expect(h.listPlaylistTracksIfChanged).not.toHaveBeenCalled();
+  expect(h.playlistTracksUpdate).not.toHaveBeenCalled();
 });
 
 async function interruptColdRead() {
@@ -324,7 +324,7 @@ it("uses a newer first answer only in the car if a warm recheck fails", async ()
   await tap("playlist:p");
   await act(async () => invalidateLibrary(client));
   await act(async () => answer.resolve({ data: { tracks: [entry("Newer")] }, etag: "v2" }));
-  expect(h.listPlaylistTracksIfChanged).toHaveBeenLastCalledWith("p", "v2", expect.anything());
+  expect(h.playlistTracksUpdate).toHaveBeenLastCalledWith("p", "u", "v2", undefined, { signal: expect.any(AbortSignal) });
   await act(async () => answer.reject(new ApiError(503, "unavailable")));
   expect(rows(updated()!)).toEqual(["track:Newer"]);
   expect(client.getQueryData(key)).toBe(cached);
@@ -345,7 +345,7 @@ it("shows the first answer on both taps if the same recheck stalls and fails", a
   expect(h.finish).toHaveBeenCalledTimes(2);
   expect(updated()).toBeUndefined();
   expect(client.getQueryData(cold)).toBeUndefined();
-  expect(h.listPlaylistTracksIfChanged).toHaveBeenCalledTimes(2);
+  expect(h.playlistTracksUpdate).toHaveBeenCalledTimes(2);
 });
 
 it.each(["changed", "unchanged", "refused", "evicted", "signed out"])(
@@ -353,7 +353,7 @@ it.each(["changed", "unchanged", "refused", "evicted", "signed out"])(
   async (outcome) => {
     vi.useFakeTimers();
     const cold = await interruptColdRead();
-    expect(h.listPlaylistTracksIfChanged).toHaveBeenLastCalledWith("q", "v1", expect.anything());
+    expect(h.playlistTracksUpdate).toHaveBeenLastCalledWith("q", "u", "v1", undefined, { signal: expect.any(AbortSignal) });
     await act(async () => { await vi.advanceTimersByTimeAsync(999); });
     expect(h.push).not.toHaveBeenCalled();
     await act(async () => { await vi.advanceTimersByTimeAsync(1); });
@@ -445,7 +445,7 @@ it("keeps a failed recheck's answer for later online and offline opens", async (
   expect(h.push.mock.calls.map(([template]) => rows(template))).toEqual([
     ["track:First"], ["track:First"], ["track:First"],
   ]);
-  expect(h.listPlaylistTracksIfChanged).toHaveBeenCalledTimes(3);
+  expect(h.playlistTracksUpdate).toHaveBeenCalledTimes(3);
   expect(client.getQueryData(cold)).toBeUndefined();
 });
 
@@ -458,7 +458,7 @@ it.each([500, 1_500])("joins the phone's stalled retry %i ms after the recheck f
   await advance(delay);
   await tap("playlist:q");
   await advance(1_000);
-  expect(h.listPlaylistTracksIfChanged).toHaveBeenCalledTimes(3);
+  expect(h.playlistTracksUpdate).toHaveBeenCalledTimes(3);
   expect(rows(opened())).toEqual(["track:First"]);
   expect(h.finish).toHaveBeenCalledOnce();
   await act(async () => close());
@@ -468,7 +468,7 @@ it.each([300, 1_100])("keeps playable rows when the phone leaves after %i ms", a
   vi.useFakeTimers();
   const close = observeCold();
   const cold = await interruptColdRead();
-  const { signal } = h.listPlaylistTracksIfChanged.mock.lastCall![2];
+  const { signal } = h.playlistTracksUpdate.mock.lastCall![4];
   await advance(delay);
   await act(async () => close());
   expect(signal.aborted).toBe(true);

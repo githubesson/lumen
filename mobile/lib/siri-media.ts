@@ -17,6 +17,7 @@ import type {
   SiriMediaKind,
   SiriPlayMediaRequest,
 } from "../modules/siri-media";
+import { listTag, tagList } from "./list-tags";
 import { fetchPlaylistSnapshot, playlistPreview, type PlaylistSnapshot } from "./playlist-tracks-query";
 import { qk } from "./query-keys";
 import { isRefusal } from "./query-policy";
@@ -53,7 +54,7 @@ export function cachedSiriCatalog(
   queryClient: QueryClient,
   userId: string | undefined,
   isOffline: () => boolean,
-  client: SiriCatalogApi & Pick<typeof api, "listPlaylistTracksIfChanged"> = api,
+  client: SiriCatalogApi & Pick<typeof api, "playlistTracksUpdate"> = api,
 ): SiriCatalogApi {
   const sessionEnded = watchSession();
   const read = async <T>(
@@ -78,7 +79,9 @@ export function cachedSiriCatalog(
         // An edit can invalidate a list without changing its rows. Only
         // write if the query was idle and its state hasn't changed since.
         if ((!initial || initial.fetchStatus === "idle") && queryClient.getQueryState(queryKey) === initial) {
-          queryClient.setQueryData(queryKey, data);
+          // A Siri-only query can use default structural sharing, which
+          // assembles a new object from the response and unchanged rows.
+          tagList(queryClient.setQueryData(queryKey, data), listTag(data));
         }
         return data;
       },
@@ -119,7 +122,7 @@ export function cachedSiriCatalog(
       const key = qk.playlistTracks(userId, id);
       return read<PlaylistSnapshot>(
         key,
-        (current) => fetchPlaylistSnapshot(id, current, options, client),
+        (current) => fetchPlaylistSnapshot(userId, id, current, options, client),
         () => playlistPreview(queryClient, key)?.current(),
       );
     },
