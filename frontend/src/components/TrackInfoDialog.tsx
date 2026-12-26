@@ -471,9 +471,12 @@ function VersionLinker({
   useEffect(() => {
     if (!q) return;
     const controller = new AbortController();
+    // Local search returns the same first page without counting every match.
     api
-      .listTracks({ q, limit: 20, signal: controller.signal })
-      .then((items) => setResults({ q, items }))
+      .searchTracks({ q, sources: ["local"], limit: 20, signal: controller.signal })
+      .then(({ tracks }) => {
+        if (!controller.signal.aborted) setResults({ q, items: tracks ?? [] });
+      })
       .catch((err) => {
         if (!controller.signal.aborted) {
           setResults({ q, items: [] });
