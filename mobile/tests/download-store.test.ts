@@ -190,7 +190,7 @@ vi.mock("@music-library/core", () => ({
   api: {
     addPlaylistTracks: async () => {},
     listPlaylistTracks: (id: string) => h.listPlaylistTracks(id),
-    listPlaylistTracksIfChanged: (id: string, etag?: string) => h.conditional(id, etag),
+    playlistTracksUpdate: (id: string, _userId: string, etag?: string) => h.conditional(id, etag),
   },
   playlistEntryToTrack: (entry: { track_id: string; title: string; duration_ms: number }) => ({
     ...entry, id: entry.track_id,
@@ -1307,6 +1307,30 @@ describe("conditional download reads", () => {
       client.clear();
     },
   );
+
+  it("reconciles a confirmed count update against the original membership", async () => {
+    seedDownloads(["a", "removed"], "playlist:p");
+    const store = await freshStore();
+    h.kv.set(`auto-download.playlists.v1:v2:${store.accountKey}`, JSON.stringify(["p"]));
+    const { QueryClient } = await import("@tanstack/react-query");
+    const { setAutoDownloadAccount } = await import("../lib/downloads/auto-download");
+    const { tagList, listTag } = await import("../lib/list-tags");
+    const { qk } = await import("../lib/query-keys");
+    const client = new QueryClient();
+    const key = qk.playlistTracks("alice", "p");
+    const base = "a".repeat(64);
+    const next = "b".repeat(64);
+    const etag = `"${"c".repeat(64)}"`;
+    client.setQueryData(key, tagList({ ...serverTracks(["a"]), etag: "v1" }, base));
+    h.conditional.mockResolvedValueOnce({ data: { base, etag, counts: [3] }, base: next });
+    await setAutoDownloadAccount(store, client).syncAll();
+    expect(h.conditional).toHaveBeenCalledOnce();
+    expect(client.getQueryData(key)).toMatchObject({ etag, tracks: [{ track_id: "a", play_count: 3 }] });
+    expect(listTag(client.getQueryData(key))).toBe(next);
+    expect(store.isDownloaded("a")).toBe(true);
+    expect(store.isDownloaded("removed")).toBe(false);
+    client.clear();
+  });
 
   it("keeps a download when an add overtakes the last playlist recheck", async () => {
     seedDownloads(["a"], "playlist:p");

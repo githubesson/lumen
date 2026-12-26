@@ -75,6 +75,14 @@ func writeTagged(w http.ResponseWriter, r *http.Request, v any) bool {
 		return false
 	}
 	w.Header().Set("Content-Type", "application/json")
+	// Report success only for the full representation. A client receiving
+	// just an update has the rows and their covers already.
+	type updateWriter interface {
+		writeUpdate(*http.Request, any, string) bool
+	}
+	if updates, ok := w.(updateWriter); ok && updates.writeUpdate(r, v, tag) {
+		return false
+	}
 	w.WriteHeader(http.StatusOK)
 	_, err = w.Write(data)
 	return err == nil

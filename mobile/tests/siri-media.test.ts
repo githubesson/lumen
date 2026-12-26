@@ -197,7 +197,7 @@ describe("cachedSiriCatalog", () => {
   it("reads what the screens cached while offline", async () => {
     const queryClient = new QueryClient();
     queryClient.setQueryData(qk.playlistTracks("u-1", "p-1"), playlistTracks);
-    const client = { listPlaylistTracksIfChanged: vi.fn() };
+    const client = { playlistTracksUpdate: vi.fn() };
     const catalog = cachedSiriCatalog(
       queryClient,
       "u-1",
@@ -208,7 +208,7 @@ describe("cachedSiriCatalog", () => {
     await expect(
       loadSiriMediaQueue({ identifier: "x", lumenId: "p-1", title: "Road Trip", type: "playlist" }, undefined, catalog),
     ).resolves.toMatchObject([{ id: "t-1", title: "Downloaded" }]);
-    expect(client.listPlaylistTracksIfChanged).not.toHaveBeenCalled();
+    expect(client.playlistTracksUpdate).not.toHaveBeenCalled();
     // Nothing cached: fail rather than wait on a request that can't finish.
     await expect(catalog.listAlbumTracks("a-1")).rejects.toThrow("Not available offline");
   });
@@ -217,7 +217,7 @@ describe("cachedSiriCatalog", () => {
     const queryClient = new QueryClient();
     queryClient.setQueryData(qk.playlistTracks("u-1", "p-1"), { etag: "v1" });
     const { signal } = new AbortController();
-    const client = { listPlaylistTracksIfChanged: vi.fn().mockResolvedValue({ data: playlistTracks }) };
+    const client = { playlistTracksUpdate: vi.fn().mockResolvedValue({ data: playlistTracks }) };
     const catalog = cachedSiriCatalog(
       queryClient,
       "u-1",
@@ -226,7 +226,7 @@ describe("cachedSiriCatalog", () => {
     );
 
     await expect(catalog.listPlaylistTracks("p-1", { signal })).resolves.toBe(playlistTracks);
-    expect(client.listPlaylistTracksIfChanged).toHaveBeenCalledWith("p-1", undefined, { signal });
+    expect(client.playlistTracksUpdate).toHaveBeenCalledWith("p-1", "u-1", undefined, undefined, { signal });
     // Kept for a later request with no network.
     expect(queryClient.getQueryData(qk.playlistTracks("u-1", "p-1"))).toEqual(playlistTracks);
   });
@@ -236,7 +236,7 @@ describe("cachedSiriCatalog", () => {
     queryClient.setQueryData(qk.playlistTracks("u-1", "p-1"), playlistTracks);
     const unreachable = new Error("Network request failed");
     const client = {
-      listPlaylistTracksIfChanged: vi.fn().mockRejectedValue(unreachable),
+      playlistTracksUpdate: vi.fn().mockRejectedValue(unreachable),
       listAlbumTracks: vi.fn().mockRejectedValue(unreachable),
     };
     const catalog = cachedSiriCatalog(
@@ -263,7 +263,7 @@ describe("cachedSiriCatalog", () => {
       queryClient = new QueryClient();
       queryClient.setQueryData(key, cached);
       const client = {
-        listPlaylistTracksIfChanged: () => new Promise((resolve, reject) => { answer = { resolve, reject }; }),
+        playlistTracksUpdate: () => new Promise((resolve, reject) => { answer = { resolve, reject }; }),
       };
       const catalog = cachedSiriCatalog(
         queryClient,
@@ -382,7 +382,7 @@ describe("cachedSiriCatalog", () => {
       queryClient,
       "u-1",
       () => false,
-      { listPlaylistTracksIfChanged: vi.fn().mockRejectedValue(deleted) } as unknown as Parameters<
+      { playlistTracksUpdate: vi.fn().mockRejectedValue(deleted) } as unknown as Parameters<
         typeof cachedSiriCatalog
       >[3],
     );
