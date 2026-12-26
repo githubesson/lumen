@@ -104,6 +104,15 @@ impl El {
         { self.handlers.sites.drawn_layout = Some(std::panic::Location::caller()); }
         self
     }
+    /// Lumen patch: read the paint pass's visibility (including partially clipped elements
+    /// and the filter margin) on every drawn frame. Runs in reverse tree order so a parent
+    /// can act on its children's combined demand. No action, commit or extra frame.
+    pub fn on_paint<S: 'static>(mut self, f: impl Fn(&S, bool) + 'static) -> Self {
+        self.handlers.on_paint = Some(Rc::new(move |s, seen| {
+            if let Some(state) = s.cast::<S>() { f(state, seen); }
+        }));
+        self
+    }
     /// Called with `true` when this element comes on screen and `false` when it leaves, as a
     /// web page's `IntersectionObserver` reports: on screen is half of it showing in the window
     /// (or it covering half the window), where the frame drew it after scroll viewports and a

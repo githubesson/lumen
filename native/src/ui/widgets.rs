@@ -2,7 +2,7 @@
 
 use rune::{Color, Cursor, El, Icon, Shadow, el, icon, text};
 
-use crate::images::{Cover, Fit, Images};
+use crate::images::{Cover, Images};
 use crate::theme::Theme;
 use crate::ui::{font, ico};
 
@@ -127,28 +127,29 @@ pub fn cover_art_letter_size(
 /// cards' `.card-art`).
 pub(super) enum CoverBox {
     Fixed(f32, f32),
-    Square,
+    Square(f32),
 }
 
-/// `CoverArt` in `shape`: the image (fetched at the box's size; a square
-/// card's at 240 px, the widest a grid or shelf column runs, smaller ones
-/// drawing from its mips), the muted surface while it loads, or the
+/// `CoverArt` in `shape`: the image (at the box's size where known,
+/// otherwise a 240 pt shelf square), the muted surface while it loads, or the
 /// initial of `label` in `letter` px type. The image rounds its own
 /// corners: no clipping layer per cover.
 pub(super) fn cover(t: &Theme, images: &Images, url: Option<&str>, label: &str, shape: CoverBox, radius: f32, letter: f32) -> El {
     let (base, (fw, fh)) = match shape {
         CoverBox::Fixed(w, h) => (el().size(w, h), (w, h)),
-        CoverBox::Square => (el().w_full().aspect_ratio(1.0), (240.0, 240.0)),
+        CoverBox::Square(edge) => (el().w_full().aspect_ratio(1.0), (edge, edge)),
     };
     let base = base.radius(radius).fill(t.c.muted);
     let fit = images.sized(fw, fh);
-    let state = url.map(|u| images.get_lazy(u, fit)).unwrap_or(Cover::Failed);
-    let base = load_when_shown(base, &state, url, fit);
+    let (base, state) = match url {
+        Some(url) => images.lazy(base, url, fit),
+        None => (base, Cover::Failed),
+    };
     match state {
         Cover::Ready(img) => {
             let pic = match shape {
                 CoverBox::Fixed(w, h) => el().w(w).h(h),
-                CoverBox::Square => el().w_full().h_full(),
+                CoverBox::Square(_) => el().w_full().h_full(),
             };
             base.child(pic.radius(radius).pixels_fit(img.pixels(), rune::SurfaceFit::Fill))
         }
@@ -161,20 +162,6 @@ pub(super) fn cover(t: &Theme, images: &Images, url: Option<&str>, label: &str, 
 /// case, or "?".
 fn cover_letter(label: &str) -> String {
     label.trim().chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_else(|| "?".into())
-}
-
-/// `<img loading="lazy">`: a cover still loading fetches next while its box
-/// shows on screen, and waits behind those that show once it leaves. A view
-/// builds every card of a grid, so without it the covers far below would
-/// load with (or before) the ones in view.
-pub fn load_when_shown(base: El, state: &Cover, url: Option<&str>, fit: Fit) -> El {
-    let (Cover::Loading, Some(url)) = (state, url) else { return base };
-    let url = url.to_string();
-    base.on_visible(move |app: &mut crate::app::App, shown: bool, tx: &mut rune::Tx| {
-        app.images.want(&url, fit, shown);
-        // Only the fetch order changed; the cover shows when it arrives.
-        tx.live_only();
-    })
 }
 
 /// The overlay `.hover(..)` must draw over `base` so the element shows

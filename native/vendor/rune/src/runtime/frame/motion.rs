@@ -115,6 +115,12 @@ impl RuntimeCore {
         animating |= self.write_drawn_rects();
         // A selection's edge scroll stepped: it follows the pointer over this layout, and shows.
         if self.laid_edge_scroll(app) { animating |= self.build(); }
+        // Lumen patch: sample the final clipped paint, including scroll-only frames.
+        for &i in self.tree.paint_observers.iter().rev() {
+            if !self.subtree_exiting(i) && let Some(f) = &self.tree.nodes[i].handlers.on_paint {
+                f(app.states_ref(), self.paint.was_seen(i, false));
+            }
+        }
         self.report_at_bottom();
         animating |= self.report_visible_rows();
         self.report_layout();

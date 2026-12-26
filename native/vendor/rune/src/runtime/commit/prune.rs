@@ -29,8 +29,12 @@ impl RuntimeCore {
         let mut ordered = false;
         // Lumen patch: refresh the hover lists on both commit and exit pruning.
         self.tree.hover.reset();
+        self.tree.paint_observers.clear(); // Lumen patch
         for (i, n) in self.tree.nodes.iter().enumerate() {
             self.tree.hover.add(i, n);
+            if n.handlers.get().is_some_and(|h| h.on_paint.is_some()) {
+                self.tree.paint_observers.push(i);
+            }
             dissolve |= n.vis_flags.blend() == crate::render::Blend::PlusLighter;
             cache |= n.vis_flags.cache();
             if let Some(c) = n.cold.get() {

@@ -40,7 +40,7 @@ pub fn view(app: &App, t: &Theme, cx: &mut Cx<App>) -> El {
         let width = cx.layout_size("playlists-grid").map_or(960.0, |s| s[0]);
         grid(app, t, "playlists-grid", width, list.len(), |app, t, i, w| {
             let Some(p) = app.playlists.data.as_ref().and_then(|list| list.get(i)) else { return el() };
-            el().w(w).child(playlist_card(app, t, p))
+            el().w(w).child(playlist_card(app, t, p, w))
         }).mt(20.0)
     });
     page = page.child(state);
