@@ -14,22 +14,53 @@ type ImportCandidate struct {
 	path                       string
 }
 
-// ImportCandidates scans the visible local catalogue once per playlist,
-// narrowing by recording code or title before looking up artist credits.
-// Apply the same title folding to source and library in PostgreSQL.
+// ImportCandidates looks up visible local tracks by recording code or title.
+// Probe each distinct key separately: the hash indexes recheck a hit against
+// the key, which gets expensive against a whole playlist's worth of keys.
+// OFFSET 0 keeps Postgres from turning the probes into full-table joins.
 func (s *Store) ImportCandidates(ctx context.Context, viewer uuid.UUID, titles, codes []string) ([]ImportCandidate, error) {
+	const visible = artistPageTrackP1 + ` AND t.source='local'`
+	const folded = `lower(regexp_replace(t.title,'[[:space:][:punct:]]+','','g'))`
+	const byCode = `upper(t.isrc) IN (SELECT code FROM codes)`
+	// Keep at most one extra ID to detect overflow. A track matching both
+	// keys counts only once. If there are more than 20,000, we need the first
+	// 20,000 in ID order, so walk in that order using hashed key membership.
+	// Use the same walk for tiny libraries, where Postgres can otherwise
+	// choose a sequential scan for every single key.
 	rows, err := s.db.Query(ctx, `
+		WITH titles AS (
+			SELECT DISTINCT `+folded+` AS name FROM unnest($2::text[]) AS t(title)
+		), codes AS (
+			SELECT DISTINCT code FROM unnest($3::text[]) AS code
+		), hits AS MATERIALIZED (
+			SELECT hit.id FROM codes c
+			CROSS JOIN LATERAL (
+				SELECT t.id FROM tracks t WHERE `+visible+` AND upper(t.isrc) = c.code OFFSET 0
+			) hit
+			UNION ALL
+			SELECT hit.id FROM titles k
+			CROSS JOIN LATERAL (
+				SELECT t.id FROM tracks t WHERE `+visible+` AND `+folded+` = k.name
+				  AND (`+byCode+`) IS NOT TRUE OFFSET 0
+			) hit
+			LIMIT 20000 + 1
+		)
 		SELECT t.id, t.title, COALESCE(t.isrc,''), t.duration_ms, t.file_path, COALESCE(a.title,''),
 		       COALESCE((SELECT string_agg(ar.name, ', ' ORDER BY ta.position)
 		                 FROM track_artists ta JOIN artists ar ON ar.id=ta.artist_id
 		                 WHERE ta.track_id=t.id AND ta.role='primary'),'')
 		FROM tracks t LEFT JOIN albums a ON a.id=t.album_id
-		WHERE `+artistPageTrackP1+` AND t.source='local'
-		  AND (upper(t.isrc)=ANY($3::text[]) OR
-		       lower(regexp_replace(t.title,'[[:space:][:punct:]]+','','g')) IN
-		       (SELECT lower(regexp_replace(title,'[[:space:][:punct:]]+','','g'))
-		        FROM unnest($2::text[]) AS title))
-		ORDER BY t.id LIMIT 20000`, viewer, titles, codes)
+		WHERE t.id = ANY(CASE
+			WHEN NOT EXISTS (SELECT 1 FROM tracks OFFSET 511)
+			  OR EXISTS (SELECT 1 FROM hits OFFSET 20000)
+			THEN ARRAY(
+				SELECT t.id FROM tracks t
+				WHERE `+visible+` AND (`+byCode+` OR `+folded+` IN (SELECT name FROM titles))
+				ORDER BY t.id LIMIT 20000
+			)
+			ELSE ARRAY(SELECT id FROM hits)
+		END)
+		ORDER BY t.id`, viewer, titles, codes)
 	if err != nil {
 		return nil, err
 	}

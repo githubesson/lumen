@@ -1,0 +1,1 @@
+DROP INDEX CONCURRENTLY tracks_import_title_idx;

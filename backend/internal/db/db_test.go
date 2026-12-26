@@ -21,7 +21,7 @@ import (
 )
 
 // emptyDatabase creates a database for one test and returns its URL.
-func emptyDatabase(t *testing.T, ctx context.Context) string {
+func emptyDatabase(t testing.TB, ctx context.Context) string {
 	t.Helper()
 	base := os.Getenv("LUMEN_REVIEW_TEST_DATABASE_URL")
 	if base == "" {
@@ -84,7 +84,7 @@ func TestConcurrentMigrateBuildsIndexesWithoutDeadlocks(t *testing.T) {
 		"tracks_visible_title_idx", "tracks_visible_duration_idx", "user_track_stats_recent_idx",
 		"tracks_file_path_idx", "track_aliases_file_path_idx", "ingest_errors_file_path_idx",
 		"filen_downloads_track_idx", "artistgrid_downloads_track_idx",
-		"user_track_stats_favorite_order_idx",
+		"user_track_stats_favorite_order_idx", "tracks_import_title_idx", "tracks_import_isrc_idx",
 	}
 	var valid int
 	if err := conn.QueryRow(ctx, `
