@@ -90,7 +90,11 @@ interface CachedPlaylist extends TrackState {
   playlist: Playlist;
   tracks: PlaylistTrackEntry[];
   collabs: Collaborator[];
+  detailsRead?: number;
 }
+// Order details requests across route remounts. Track-only writes and
+// download polls carry the existing details version forward.
+let nextDetailsRead = 0;
 const cacheKey = (id: string | undefined) => (id ? `playlist:${id}` : undefined);
 
 async function readTracks(id: string, seed?: TrackState, signal?: AbortSignal): Promise<TrackRead> {
@@ -165,6 +169,7 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
   // starts from the sidebar's row, so the header is up while tracks load.
   const [cached] = useState(() => readCache<CachedPlaylist>(cacheKey(id)));
   const cacheEntry = useRef(cached);
+  const detailsRead = useRef(cached?.detailsRead);
   const [sessionEnded] = useState(watchSession);
   const {
     data: playlistRows,
@@ -246,15 +251,16 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
   const load = useCallback(async (seed?: CachedPlaylist) => {
     if (!id) return;
     const gen = ++loadGenRef.current;
-    if (sessionEnded()) return;
-    // A revisit may have read the old details before this save completed.
-    // Only yield to a different visit that wrote after this read began.
-    const atStart = readCache(cacheKey(id));
+    // A previous mount must never start a request as the next account.
+    // The current account can still be mounted after a failed sign-out.
+    if (routeIdRef.current !== id && sessionEnded()) return;
+    const readSessionEnded = watchSession();
+    const order = ++nextDetailsRead;
     const superseded = () => {
-      if (gen !== loadGenRef.current || sessionEnded()) return true;
+      if (gen !== loadGenRef.current || readSessionEnded()) return true;
       if (routeIdRef.current === id) return false;
-      const current = readCache(cacheKey(id));
-      return current !== atStart && current !== cacheEntry.current;
+      // A revisit can finish later yet have read the name before a save.
+      return (readCache<CachedPlaylist>(cacheKey(id))?.detailsRead ?? 0) > order;
     };
     editBase.current = undefined;
     foregroundRead.current = gen;
@@ -279,6 +285,7 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
         : [];
       if (superseded()) return;
       fullLoadDoneRef.current = true;
+      detailsRead.current = order;
       setPlaylist(p);
       if (pendingTrackMutationsRef.current === 0) {
         setTrackState((previous) => applyRead(previous, t));
@@ -328,7 +335,7 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
   useEffect(() => {
     // While revalidating, keep the complete seed even if the request fails.
     if (loadedPlaylist && tracks && (download || tracks !== cached?.tracks)) {
-      cacheEntry.current = { ...trackState, playlist: loadedPlaylist, tracks, collabs };
+      cacheEntry.current = { ...trackState, playlist: loadedPlaylist, tracks, collabs, detailsRead: detailsRead.current };
       writeCache(cacheKey(id), cacheEntry.current);
     }
   }, [id, loadedPlaylist, trackState, tracks, download, collabs, cached]);
