@@ -193,15 +193,22 @@ func (s *Service) ingestFile(ctx context.Context, path string, ownerID *uuid.UUI
 		return out
 	}
 	defer tx.Rollback(ctx)
+	// fail ends the ingest with err. It rolls back before recording the error,
+	// which needs a connection of its own: concurrent ingests that kept theirs
+	// while waiting for a second one could hold the whole pool forever.
+	fail := func(err error) Outcome {
+		_ = tx.Rollback(ctx)
+		out.Err = err
+		s.recordErr(ctx, path, err)
+		return out
+	}
 
 	artistIDs := make([]uuid.UUID, 0, len(md.Artists))
 	artistRoles := make([]string, 0, len(md.Artists))
 	for _, a := range md.Artists {
 		id, err := library.UpsertArtist(ctx, tx, a.Name)
 		if err != nil {
-			out.Err = fmt.Errorf("upsert artist %q: %w", a.Name, err)
-			s.recordErr(ctx, path, out.Err)
-			return out
+			return fail(fmt.Errorf("upsert artist %q: %w", a.Name, err))
 		}
 		artistIDs = append(artistIDs, id)
 		artistRoles = append(artistRoles, a.Role)
@@ -214,9 +221,7 @@ func (s *Service) ingestFile(ctx context.Context, path string, ownerID *uuid.UUI
 		if albumArtistName != "" && !isCompilation {
 			aid, err := library.UpsertArtist(ctx, tx, albumArtistName)
 			if err != nil {
-				out.Err = fmt.Errorf("upsert album artist: %w", err)
-				s.recordErr(ctx, path, out.Err)
-				return out
+				return fail(fmt.Errorf("upsert album artist: %w", err))
 			}
 			albumArtistID = &aid
 		}
@@ -229,9 +234,7 @@ func (s *Service) ingestFile(ctx context.Context, path string, ownerID *uuid.UUI
 
 		aid, err := library.UpsertAlbum(ctx, tx, md.Album, albumArtistID, md.Year, isCompilation, coverPath, ownerID)
 		if err != nil {
-			out.Err = fmt.Errorf("upsert album: %w", err)
-			s.recordErr(ctx, path, out.Err)
-			return out
+			return fail(fmt.Errorf("upsert album: %w", err))
 		}
 		albumID = &aid
 	}
@@ -259,9 +262,7 @@ func (s *Service) ingestFile(ctx context.Context, path string, ownerID *uuid.UUI
 	}
 	trackID, inserted, replacedPath, err := library.InsertTrack(ctx, tx, trackInsert)
 	if err != nil {
-		out.Err = fmt.Errorf("insert track: %w", err)
-		s.recordErr(ctx, path, out.Err)
-		return out
+		return fail(fmt.Errorf("insert track: %w", err))
 	}
 
 	// When the library already has this audio, one of the two files is removed
@@ -282,18 +283,14 @@ func (s *Service) ingestFile(ctx context.Context, path string, ownerID *uuid.UUI
 	adopted := false
 	if inserted && len(artistIDs) > 0 {
 		if err := library.LinkTrackArtists(ctx, tx, trackID, artistIDs, artistRoles); err != nil {
-			out.Err = fmt.Errorf("link artists: %w", err)
-			s.recordErr(ctx, path, out.Err)
-			return out
+			return fail(fmt.Errorf("link artists: %w", err))
 		}
 	}
 
 	if !inserted {
 		var canonicalOwner *uuid.UUID
 		if err := tx.QueryRow(ctx, `SELECT file_path, owner_id FROM tracks WHERE id = $1`, trackID).Scan(&canonicalPath, &canonicalOwner); err != nil {
-			out.Err = fmt.Errorf("lookup canonical track path: %w", err)
-			s.recordErr(ctx, path, out.Err)
-			return out
+			return fail(fmt.Errorf("lookup canonical track path: %w", err))
 		}
 		if readAhead && !sameCleanPath(canonicalPath, path) {
 			return reread()
@@ -328,18 +325,14 @@ func (s *Service) ingestFile(ctx context.Context, path string, ownerID *uuid.UUI
 					},
 					trackInsert, artistIDs, artistRoles, keepFile)
 				if aerr != nil {
-					out.Err = fmt.Errorf("adopt duplicate: %w", aerr)
-					s.recordErr(ctx, path, out.Err)
-					return out
+					return fail(fmt.Errorf("adopt duplicate: %w", aerr))
 				}
 			}
 			// A duplicate's ISRC still identifies the track's audio, if the
 			// file is still the one whose tags and audio were read.
 			if unchangedSince(path, stat) {
 				if err := library.FillTrackISRC(ctx, tx, trackID, md.ISRC); err != nil {
-					out.Err = fmt.Errorf("fill isrc: %w", err)
-					s.recordErr(ctx, path, out.Err)
-					return out
+					return fail(fmt.Errorf("fill isrc: %w", err))
 				}
 			}
 			if adopted {
@@ -351,18 +344,14 @@ func (s *Service) ingestFile(ctx context.Context, path string, ownerID *uuid.UUI
 				ArtistNames: joinArtistNames(md.Artists),
 				AlbumTitle:  md.Album,
 			}); err != nil {
-				out.Err = fmt.Errorf("record alias: %w", err)
-				s.recordErr(ctx, path, out.Err)
-				return out
+				return fail(fmt.Errorf("record alias: %w", err))
 			}
 		}
 		// Backfill audio info on the canonical row if it's still missing
 		// (e.g. the row was first written before native probing landed).
 		if err := library.UpdateTrackAudioInfoIfMissing(ctx, tx, trackID,
 			info.DurationMS, info.Bitrate, info.SampleRate, info.Channels, info.BitDepth); err != nil {
-			out.Err = fmt.Errorf("backfill audio info: %w", err)
-			s.recordErr(ctx, path, out.Err)
-			return out
+			return fail(fmt.Errorf("backfill audio info: %w", err))
 		}
 	}
 
@@ -374,16 +363,12 @@ func (s *Service) ingestFile(ctx context.Context, path string, ownerID *uuid.UUI
 			fingerprint = &library.IngestFingerprint{Size: stat.Size(), MTimeNS: stat.ModTime().UnixNano()}
 		}
 		if err := library.SetIngestFingerprint(ctx, tx, trackID, path, fingerprint); err != nil {
-			out.Err = fmt.Errorf("record ingest fingerprint: %w", err)
-			s.recordErr(ctx, path, out.Err)
-			return out
+			return fail(fmt.Errorf("record ingest fingerprint: %w", err))
 		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {
-		out.Err = err
-		s.recordErr(ctx, path, err)
-		return out
+		return fail(err)
 	}
 	if inserted && replacedPath == "" && s.dropIfVanished(ctx, path) {
 		out.Skipped = true
