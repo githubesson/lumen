@@ -395,15 +395,20 @@ it.each(["add", "library change"])("revalidates tracks saved before a mid-restor
   expect(client.getQueryState(key)).toMatchObject({
     isInvalidated: true, data: { tracks: [{ track_id: "cached" }] },
   });
-  const read = vi.spyOn(api, "listPlaylistTracksIfChanged").mockResolvedValue({
-    data: { tracks: [{ track_id: "added", title: "Added", duration_ms: 1, position: 0, added_at: "" }] },
-    etag: '"new"',
+  const otherRequests = globalThis.fetch;
+  const validators: (string | null)[] = [];
+  vi.stubGlobal("fetch", async (path: string, init?: RequestInit) => {
+    if (path.split("?")[0] !== "/api/playlists/mix/tracks") return otherRequests(path, init);
+    validators.push(new Headers(init?.headers).get("If-None-Match"));
+    return Response.json({
+      tracks: [{ track_id: "added", title: "Added", duration_ms: 1, position: 0, added_at: "" }],
+    }, { headers: { ETag: '"new"' } });
   });
   const observer = new QueryObserver(client, playlistTracksOptions("u", "mix"));
   const unsubscribe = observer.subscribe(() => {});
   try {
     await until(() => expect(observer.getCurrentResult().data?.etag).toBe('"new"'));
-    expect(read).toHaveBeenCalledWith("mix", '"saved"', expect.anything());
+    expect(validators).toEqual(['"saved"']);
     expect(observer.getCurrentResult().data?.tracks[0].track_id).toBe("added");
   } finally {
     unsubscribe();
