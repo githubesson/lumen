@@ -334,9 +334,12 @@ export default function CommandPalette({
       }}
       label="Command palette"
       shouldFilter={!searching}
-      // Playlist IDs distinguish duplicate names but shouldn't affect matching.
+      // Match the trimmed query used to rank playlists before paging. Their
+      // IDs distinguish duplicate names but shouldn't affect the score.
       filter={(value, search, keywords) =>
-        defaultFilter(value.startsWith("playlist ") ? "playlist" : value, search, keywords)}
+        value.startsWith("playlist ")
+          ? defaultFilter("playlist", search.trim(), keywords)
+          : defaultFilter(value, search, keywords)}
       loop
     >
       <DialogTitle className="sr-only">Command palette</DialogTitle>

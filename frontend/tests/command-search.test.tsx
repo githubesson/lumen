@@ -121,6 +121,24 @@ it("pages through playlists with the keyboard and keeps the adjacent row selecte
   expect(mock.close).toHaveBeenCalledWith(false);
 });
 
+it.each([" a", "o "])("keeps the playlist order and paging controls for %j", (query) => {
+  const rows = playlists(51);
+  rows.forEach((row, i) => { row.name = i % 2 ? `Radio hits ${i}` : `Focus ${i}`; });
+  openPalette(rows);
+  fireEvent.change(screen.getByRole("combobox"), { target: { value: query } });
+
+  // These titles tie for the single letter, so the input order spans both pages.
+  const titles = () => Array.from(
+    screen.getByRole("group", { name: /^Playlists ·/ }).querySelectorAll(".cmdk-item-title"),
+    (item) => item.textContent,
+  );
+  expect(titles()).toEqual([...rows.slice(0, 25).map((row) => row.name), "Next playlists"]);
+  fireEvent.click(screen.getByText("Next playlists"));
+  expect(titles()).toEqual(["Previous playlists", ...rows.slice(25, 50).map((row) => row.name), "Next playlists"]);
+  expect(selected().textContent).toContain(rows[25].name);
+  expect(mock.search).not.toHaveBeenCalled();
+});
+
 it("matches the whole collection and selects duplicate names by ID, even after search fails", async () => {
   const rows = playlists(5_000);
   rows[4998].name = rows[4999].name = "Play Ω";
