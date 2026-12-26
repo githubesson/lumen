@@ -298,7 +298,13 @@ function AuthGate() {
   }
 
   return (
-    <Stack screenOptions={{ headerShown: false }}>
+    <Stack
+      screenOptions={{ headerShown: false }}
+      screenLayout={({ route, children }) =>
+        restoring && (route.name === "playlist-picker" || route.name === "share-track")
+          ? <LoadingSplash />
+          : children}
+    >
       <Stack.Screen name="(auth)" />
       <Stack.Screen name="(tabs)" />
       <Stack.Screen

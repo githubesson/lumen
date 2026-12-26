@@ -210,9 +210,11 @@ function createDiskCache() {
     const large = entries.filter((entry) => saved.chunks?.[entry.queryHash]);
     const playlists = large.filter(isPlaylistTracks);
     const other = large.filter((entry) => !isPlaylistTracks(entry));
+    let openedHome = false;
     for (const entry of [...other, ...playlists]) {
       if (!current()) return;
       if (entry === playlists[0] && typeof owner === "string" && hasCachedHome(client, owner)) {
+        openedHome = true;
         onHome();
         if (!current()) return;
       }
@@ -228,6 +230,9 @@ function createDiskCache() {
         const data = JSON.parse(raw);
         if (!data || typeof data !== "object" || !usableData(entry, data)) continue;
         entry.state.data = tagList(data, saved.tags?.[entry.queryHash]);
+        // Edits from Home can invalidate a list before its query exists.
+        // Keep the offline copy and check its ETag on the next online open.
+        if (openedHome) entry.state.isInvalidated = true;
         hydrating = entry.queryHash;
         hydrate(client, { queries: [entry], mutations: [] });
         known.set(data, chunk);

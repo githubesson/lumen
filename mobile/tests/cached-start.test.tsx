@@ -1,7 +1,7 @@
 /** The root layout's launch, with the real auth, query cache and offline store. */
 import type { Me, Playlist, TrackListItem } from "@music-library/core";
-import { useIsRestoring, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
-import { act, useEffect, type ReactNode } from "react";
+import { QueryObserver, useIsRestoring, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { act, useEffect, useState, type ReactNode } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { qk } from "../lib/query-keys";
 import type { SiriPlayMediaRequest } from "../modules/siri-media";
@@ -21,6 +21,11 @@ const h = vi.hoisted(() => {
     carPlay: vi.fn(() => null),
     saved: new Map<string, string>(),
     Home: () => null as ReactNode,
+    Index: vi.fn(() => null),
+    Detail: () => null as ReactNode,
+    pushRoot: (_name: string) => {},
+    pushLibrary: (_name: string) => {},
+    spinner: vi.fn(() => null),
     Player: (_: { children: ReactNode }) => null as ReactNode,
     replace: vi.fn(),
     play: vi.fn(),
@@ -35,12 +40,35 @@ const h = vi.hoisted(() => {
 const Pass = vi.hoisted(() => ({ children }: { children?: ReactNode }) => children);
 
 vi.mock("react-native", () => ({
-  ActivityIndicator: () => null,
-  View: () => null,
+  ActivityIndicator: h.spinner,
+  View: Pass,
   AppState: { currentState: "active", addEventListener: () => ({ remove() {} }) },
 }));
+vi.mock("../components/empty-state", () => ({
+  EmptyState: ({ loading }: { loading: boolean }) => loading ? h.spinner() : null,
+}));
+
+// Run each navigator's real screenLayout on a push, keeping Home mounted below.
+type StackProps = {
+  initialRouteName?: string;
+  screenLayout?: (props: { route: { name: string }; children: ReactNode }) => ReactNode;
+};
 vi.mock("expo-router", () => ({
-  Stack: Object.assign(() => <h.Home />, { Screen: () => null }),
+  Stack: Object.assign(function Stack({ initialRouteName, screenLayout }: StackProps) {
+    const [pushed, push] = useState("");
+    useEffect(() => {
+      if (initialRouteName) h.pushLibrary = push;
+      else h.pushRoot = push;
+    }, [initialRouteName]);
+    const render = (name: string, children: ReactNode) =>
+      screenLayout ? screenLayout({ route: { name }, children }) : children;
+    return (
+      <>
+        {render(initialRouteName ?? "(tabs)", initialRouteName ? <h.Index /> : <h.Home />)}
+        {pushed && render(pushed, <h.Detail />)}
+      </>
+    );
+  }, { Screen: () => null }),
   useRouter: () => ({ replace: h.replace }),
   useSegments: () => h.segments,
 }));
@@ -125,7 +153,7 @@ function saveCache(owner: string, shelf?: "summary" | "full") {
   const chunks: Record<string, { file: string; bytes: number }> = {};
   const query = (queryKey: readonly unknown[], data: unknown) => ({
     queryKey, queryHash: JSON.stringify(queryKey),
-    state: { data, dataUpdatedAt: 1, status: "success", fetchStatus: "idle" },
+    state: { data, dataUpdatedAt: 1, status: "success", fetchStatus: "idle", isInvalidated: false },
   });
   const chunk = (key: readonly unknown[], name: string, data: unknown) => {
     const file = `data-${name}.json`;
@@ -135,11 +163,13 @@ function saveCache(owner: string, shelf?: "summary" | "full") {
     return query(key, undefined);
   };
   const mix = qk.playlistTracks(owner, "mix");
-  const tracks = { tracks: [{ track_id: "cached", title: "Cached", duration_ms: 1 }] };
+  const tracks = { etag: '"saved"', tracks: [{ track_id: "cached", title: "Cached", duration_ms: 1 }] };
+  const playlist = shelf ? chunk(mix, "mix", tracks) : query(mix, tracks);
+  playlist.state.dataUpdatedAt = Date.now() - 30_000;
   h.files.set("doc/query-cache/react-query.json", JSON.stringify({
     timestamp: Date.now(), buster: "v3:1", accountId: owner, chunks,
     clientState: { mutations: [], queries: [
-      shelf ? chunk(mix, "mix", tracks) : query(mix, tracks),
+      playlist,
       shelf ? chunk(qk.recent(owner), "recent", [cachedTrack]) : query(qk.recent(owner), [cachedTrack]),
       query(qk.playlists(owner), [{ id: "mix", name: "Road Trip" } as Playlist]),
       ...(shelf === "summary" ? [chunk(qk.favoriteSummary(owner), "shelf", {
@@ -207,6 +237,7 @@ beforeEach(() => {
   h.reads.clear();
   h.reading.clear();
   h.carPlay.mockClear();
+  h.Index.mockClear();
   h.segments = ["(tabs)"];
   h.saved.clear();
   h.saved.set("auth.me.v1", JSON.stringify(user));
@@ -235,6 +266,7 @@ beforeEach(() => {
 afterEach(async () => {
   await unmount();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 it("shows the cached Home while the server is silent, and nothing but /me goes out", async () => {
@@ -291,6 +323,90 @@ it.each(["summary", "full"] as const)("opens with cached %s favorites ahead of p
   expect(synced).toEqual(["u"]);
 });
 
+it.each([
+  ["albums/[id]", "pushLibrary", qk.album("u", "new")],
+  ["artists/[id]", "pushLibrary", qk.artist("u", "new")],
+  ["playlist-picker", "pushRoot", qk.playlistsWithTrack("u", "cached")],
+  ["share-track", "pushRoot", qk.track("u", "new")],
+] as const)(
+  "shows loading when Home pushes %s before the last playlist arrives",
+  async (route, push, queryKey) => {
+    saveCache("u", "summary");
+    const release = holdRead("mix");
+    const { default: LibraryStack } = await import("../app/(tabs)/(library,browse)/_layout");
+    const states: string[] = [];
+    h.Detail = function Detail() {
+      const picker = route === "playlist-picker";
+      const query = useQuery({
+        queryKey,
+        queryFn: () => new Promise<Playlist[]>(() => {}),
+        placeholderData: picker ? client.getQueryData<Playlist[]>(qk.playlists("u")) : undefined,
+      });
+      // With the query still idle, the picker would enable its placeholder rows
+      // and the uncached album would take its failure branch.
+      const state = picker
+        ? (query.isPlaceholderData && query.fetchStatus === "fetching" ? "held" : "enabled")
+        : (query.isLoading ? "loading" : "error");
+      useEffect(() => { states.push(state); }, [state]);
+      return null;
+    };
+    await mount(() => <LibraryStack segment="(library)" />);
+    await until(() => expect(h.reading.has("doc/query-cache/data-mix.json")).toBe(true));
+    expect(home).toEqual(["u: cached"]);
+    expect(h.Index).toHaveBeenCalled();
+    h.spinner.mockClear();
+    await act(async () => h[push](route));
+    expect(h.spinner).toHaveBeenCalled();
+    expect(states).toEqual([]);
+    await act(async () => answerMe(Response.json(user)));
+    expect(states).toEqual([]);
+    await release();
+    await until(() => expect(states).toEqual([route === "playlist-picker" ? "held" : "loading"]));
+  },
+);
+
+it.each(["add", "library change"])("revalidates tracks saved before a mid-restore %s", async (edit) => {
+  saveCache("u", "summary");
+  const release = holdRead("mix");
+  await launch();
+  await until(() => expect(h.reading.has("doc/query-cache/data-mix.json")).toBe(true));
+  await act(async () => answerMe(Response.json(user)));
+  const { api, libraryChanged } = await import("@music-library/core");
+  const { addTrackToPlaylist } = await import("../lib/add-to-playlist");
+  const { playlistTracksOptions } = await import("../lib/playlist-tracks-query");
+  const key = qk.playlistTracks("u", "mix");
+  expect(client.getQueryData(key)).toBeUndefined();
+  if (edit === "add") {
+    vi.spyOn(api, "addPlaylistTracks").mockResolvedValue(undefined);
+    const playlist = client.getQueryData<Playlist[]>(qk.playlists("u"))![0];
+    const result = await addTrackToPlaylist({
+      queryClient: client, userId: "u", trackId: "added", target: { kind: "existing", playlist },
+    });
+    expect(result.ok).toBe(true);
+  } else {
+    libraryChanged.emit();
+  }
+
+  await release();
+  await until(() => expect(restoring.at(-1)).toBe(false));
+  expect(client.getQueryState(key)).toMatchObject({
+    isInvalidated: true, data: { tracks: [{ track_id: "cached" }] },
+  });
+  const read = vi.spyOn(api, "listPlaylistTracksIfChanged").mockResolvedValue({
+    data: { tracks: [{ track_id: "added", title: "Added", duration_ms: 1, position: 0, added_at: "" }] },
+    etag: '"new"',
+  });
+  const observer = new QueryObserver(client, playlistTracksOptions("u", "mix"));
+  const unsubscribe = observer.subscribe(() => {});
+  try {
+    await until(() => expect(observer.getCurrentResult().data?.etag).toBe('"new"'));
+    expect(read).toHaveBeenCalledWith("mix", '"saved"', expect.anything());
+    expect(observer.getCurrentResult().data?.tracks[0].track_id).toBe("added");
+  } finally {
+    unsubscribe();
+  }
+});
+
 it("keeps a native playlist link behind the splash through the last read", async () => {
   h.segments = ["(tabs)", "(playlists)", "[id]"];
   saveCache("u", "summary");
@@ -330,6 +446,8 @@ it("waits for normal loading when cached recents are unreadable", async () => {
   await releaseMix();
   await until(() => expect(home).toEqual(["u: loading"]));
   expect(restoring).toEqual([false]);
+  // No early Home means there was no opportunity to edit this fresh list.
+  expect(client.getQueryState(qk.playlistTracks("u", "mix"))?.isInvalidated).toBe(false);
 });
 
 it("opens offline with the right cache and rechecks the session before syncing", async () => {
