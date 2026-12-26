@@ -39,7 +39,12 @@ type Device struct {
 	BrowserID      string
 	Capabilities   []string
 	ControlEnabled bool
+	QueueOmitted   bool // The receiver owns or has already seen this queue.
 	ConnectedAt    time.Time
+}
+
+func (d Device) HasQueue() bool {
+	return d.QueueOmitted || len(d.Queue) > 0
 }
 
 type Command struct {
@@ -250,6 +255,16 @@ func (h *Hub) IsAnnounced(sub *Subscription) bool {
 }
 
 func (h *Hub) Devices(userID uuid.UUID) []Device {
+	return h.devices(userID, nil, nil)
+}
+
+// DevicesFor skips copying queues the receiver won't need. A nil sentQueues
+// requests full queues from all other devices, as expected by older clients.
+func (h *Hub) DevicesFor(receiver *Subscription, sentQueues map[string]uint64) []Device {
+	return h.devices(receiver.UserID, receiver, sentQueues)
+}
+
+func (h *Hub) devices(userID uuid.UUID, receiver *Subscription, sentQueues map[string]uint64) []Device {
 	h.mu.Lock()
 	connections := h.connections[userID]
 	out := make([]Device, 0, len(connections))
@@ -273,8 +288,18 @@ func (h *Hub) Devices(userID uuid.UUID) []Device {
 	// Queue and capabilities are replaced, never modified in place.
 	// Keep copying large queues and sorting outside the shared lock.
 	for i := range out {
-		out[i].Queue = slices.Clone(out[i].Queue)
-		out[i].Capabilities = slices.Clone(out[i].Capabilities)
+		d := &out[i]
+		d.Capabilities = slices.Clone(d.Capabilities)
+		if len(d.Queue) == 0 {
+			continue
+		}
+		version, seen := sentQueues[d.DeviceID]
+		if (receiver != nil && d.DeviceID == receiver.DeviceID) || (seen && version == d.QueueVersion) {
+			d.QueueOmitted = true
+			d.Queue = nil
+		} else {
+			d.Queue = slices.Clone(d.Queue)
+		}
 	}
 	slices.SortFunc(out, func(a, b Device) int {
 		if n := cmp.Compare(a.DeviceName, b.DeviceName); n != 0 {
