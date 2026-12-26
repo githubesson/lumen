@@ -418,9 +418,27 @@ func (h *Playlists) ListTracks(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
+	writePlaylistTracks(w, r, tracks, queue)
+}
+
+func writePlaylistTracks(w http.ResponseWriter, r *http.Request, tracks []playlists.TrackDetail, queue playlists.TIDALQueue) {
 	// The tag covers visible track metadata: auto-downloads and edits can
 	// change rows without changing the playlist's own updated_at timestamp.
-	writeTagged(w, r, makeTracksResp(tracks, queue))
+	list := makeTracksResp(tracks, queue)
+	if !writeTagged(w, r, list) {
+		return
+	}
+	// Only a client receiving rows needs their covers. Revalidation and
+	// removal receipts also build this list just to hash it.
+	for i := range tracks {
+		if r.Context().Err() != nil {
+			return
+		}
+		raw := tracks[i].CoverURL
+		if raw != list.Tracks[i].CoverURL && !coverCache.warm(raw, remoteCoverWarmRow) {
+			return
+		}
+	}
 }
 
 func makeTracksResp(tracks []playlists.TrackDetail, queue playlists.TIDALQueue) tracksResp {
@@ -443,7 +461,7 @@ func makeTracksResp(tracks []playlists.TrackDetail, queue playlists.TIDALQueue) 
 			AddedByName:   t.AddedByName,
 			AddedAt:       t.AddedAt.Format("2006-01-02T15:04:05Z07:00"),
 			PlayCount:     t.PlayCount,
-			CoverURL:      proxyRemoteCoverURL(t.CoverURL, remoteCoverWarmRow),
+			CoverURL:      remoteCoverProxyPath(t.CoverURL),
 		}
 		if t.AlbumID != nil {
 			ti.AlbumID = t.AlbumID.String()

@@ -1,27 +1,99 @@
 package handlers
 
 import (
+	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strings"
 	"testing"
+
+	"github.com/githubesson/lumen/internal/playlists"
 )
 
 func TestPlaylistTracksValidator(t *testing.T) {
-	rows := tracksResp{Tracks: []trackItem{{TrackID: "track", Title: "Original"}}}
+	resetCoverCache(t)
+	// Leave jobs in the queue so even a single speculative fetch is visible.
+	coverCache.warmOnce.Do(func() {})
+	const cover = "https://resources.tidal.com/images/aa/640x640.jpg"
+	rows := []playlists.TrackDetail{{Title: "Original", CoverURL: cover}, {Position: 1, CoverURL: "/local"}}
 	request := httptest.NewRequest(http.MethodGet, "/", nil)
 	first := httptest.NewRecorder()
-	writeTagged(first, request, rows)
-	request.Header.Set("If-None-Match", first.Header().Get("ETag"))
+	writePlaylistTracks(first, request, rows, playlists.TIDALQueue{})
+	tag := first.Header().Get("ETag")
+	if first.Code != http.StatusOK || tag != `"`+digest(first.Body.Bytes())+`"` ||
+		!strings.Contains(first.Body.String(), "/api/covers/remote?url="+url.QueryEscape(cover)) {
+		t.Fatalf("first read: status %d, tag %q, body %s", first.Code, tag, first.Body)
+	}
+	checkWarm := func() {
+		t.Helper()
+		if got := len(coverCache.warmQueue); got != 1 {
+			t.Fatalf("queued %d covers, want one", got)
+		}
+		if got := <-coverCache.warmQueue; got != "https://resources.tidal.com/images/aa/80x80.jpg" {
+			t.Fatalf("warmed %q, want row thumbnail", got)
+		}
+	}
+	checkWarm()
+	request.Header.Set("If-None-Match", "W/"+tag)
 	unchanged := httptest.NewRecorder()
-	writeTagged(unchanged, request, rows)
-	if unchanged.Code != http.StatusNotModified || unchanged.Body.Len() != 0 {
+	writePlaylistTracks(unchanged, request, rows, playlists.TIDALQueue{})
+	if unchanged.Code != http.StatusNotModified || unchanged.Body.Len() != 0 || unchanged.Header().Get("ETag") != tag {
 		t.Fatalf("unchanged rows: status %d, body %q", unchanged.Code, unchanged.Body.String())
 	}
-	rows.Tracks[0].Title = "Edited"
+	if got := len(coverCache.warmQueue); got != 0 {
+		t.Fatalf("304 queued %d covers on a cold cache", got)
+	}
+	rows[0].Title = "Edited"
 	edited := httptest.NewRecorder()
-	writeTagged(edited, request, rows)
-	if edited.Code != http.StatusOK || edited.Header().Get("ETag") == first.Header().Get("ETag") {
+	writePlaylistTracks(edited, request, rows, playlists.TIDALQueue{})
+	if edited.Code != http.StatusOK || edited.Header().Get("ETag") == tag {
 		t.Fatal("track metadata changes must invalidate the response")
+	}
+	checkWarm()
+}
+
+func TestPlaylistRemovalTagsSkipCoverWarming(t *testing.T) {
+	resetCoverCache(t)
+	coverCache.warmOnce.Do(func() {})
+	rows := []playlists.TrackDetail{
+		{CoverURL: "https://resources.tidal.com/images/aa/640x640.jpg"},
+		{Position: 1, CoverURL: "https://resources.tidal.com/images/bb/640x640.jpg"},
+	}
+	list := makeTracksResp(rows, playlists.TIDALQueue{})
+	if _, _, err := contentTag(list); err != nil || !list.remove(0) {
+		t.Fatal("could not hash and edit the playlist")
+	}
+	_, receipt, err := contentTag(list)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows[1].Position = 0
+	_, current, err := contentTag(makeTracksResp(rows[1:], playlists.TIDALQueue{}))
+	if err != nil || current != receipt {
+		t.Fatalf("receipt tag %q, current tag %q, error %v", receipt, current, err)
+	}
+	if got := len(coverCache.warmQueue); got != 0 {
+		t.Fatalf("hashing the removal queued %d covers", got)
+	}
+}
+
+type failedPlaylistWriter struct{ *httptest.ResponseRecorder }
+
+func (failedPlaylistWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+
+func TestPlaylistTracksSkipWarmingOnDisconnect(t *testing.T) {
+	resetCoverCache(t)
+	coverCache.warmOnce.Do(func() {})
+	rows := []playlists.TrackDetail{{CoverURL: "https://resources.tidal.com/images/aa/640x640.jpg"}}
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	writePlaylistTracks(failedPlaylistWriter{httptest.NewRecorder()}, req, rows, playlists.TIDALQueue{})
+	ctx, cancel := context.WithCancel(req.Context())
+	cancel()
+	writePlaylistTracks(httptest.NewRecorder(), req.WithContext(ctx), rows, playlists.TIDALQueue{})
+	if got := len(coverCache.warmQueue); got != 0 {
+		t.Fatalf("disconnected requests queued %d covers", got)
 	}
 }
 

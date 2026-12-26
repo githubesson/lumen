@@ -572,19 +572,24 @@ const (
 	remoteCoverWarmFull = 0  // detail and hero art, requested without a size
 )
 
-// proxyRemoteCoverURL swaps an absolute remote cover URL for the same-origin
-// proxy path and starts warming the RAM cache with the variant for warmSize
-// (see remoteCoverVariant), so the image is hot by the time the client asks
-// for it. Empty, relative, and disallowed-host URLs pass through unchanged.
+// proxyRemoteCoverURL also warms the variant the client will ask for.
 func proxyRemoteCoverURL(raw string, warmSize int) string {
+	proxied := remoteCoverProxyPath(raw)
+	if proxied != raw {
+		coverCache.warm(raw, warmSize)
+	}
+	return proxied
+}
+
+// remoteCoverProxyPath rewrites allowed covers without fetching anything.
+// Empty, relative, and disallowed-host URLs pass through unchanged.
+func remoteCoverProxyPath(raw string) string {
 	if raw == "" || !strings.HasPrefix(raw, "http") {
 		return raw
 	}
-	u, err := allowedRemoteCoverURL(raw)
-	if err != nil {
+	if _, err := allowedRemoteCoverURL(raw); err != nil {
 		return raw
 	}
-	coverCache.warm(remoteCoverVariant(u, warmSize).String())
 	return "/api/covers/remote?url=" + url.QueryEscape(raw)
 }
 
