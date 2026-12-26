@@ -31,6 +31,8 @@ type catchUpLibrary struct {
 	svc  *Service
 	root string
 	flac []byte
+
+	overwritten string // a file that was, see difference
 }
 
 func newCatchUpLibrary(t *testing.T) *catchUpLibrary {
@@ -106,7 +108,11 @@ func (l *catchUpLibrary) rescan() *RescanProgress {
 // back so a test can list them.
 func (l *catchUpLibrary) watcher() *Watcher {
 	l.t.Helper()
-	w := NewWatcher(l.svc)
+	return l.watchWith(NewWatcher(l.svc))
+}
+
+func (l *catchUpLibrary) watchWith(w *Watcher) *Watcher {
+	l.t.Helper()
 	w.debounce = time.Hour
 	fw, err := fsnotify.NewWatcher()
 	if err != nil {
