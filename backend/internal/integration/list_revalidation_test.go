@@ -89,6 +89,67 @@ func decodeList(t *testing.T, data []byte) (v any) {
 	return v
 }
 
+func TestTrackPageRevalidation(t *testing.T) {
+	ctx, pool := openRedteamDB(t)
+	viewer, other := redteamUser(t, ctx, pool), redteamUser(t, ctx, pool)
+	s := newListServer(t, pool, viewer, other)
+	shared := redteamTrack(t, ctx, pool, nil, nil)
+	query := uuid.NewString()
+	mustExec(t, pool, `UPDATE tracks SET title = $1 WHERE id = $2`, query+" A", shared)
+	path := "/tracks?sort=title&limit=1&q=" + query
+	page := func(user uuid.UUID, path, held, total string) *httptest.ResponseRecorder {
+		t.Helper()
+		rec := s.send(user, http.MethodGet, path, held, nil)
+		h := rec.Header()
+		if rec.Code != http.StatusOK || h.Get("X-Total-Count") != total || h.Get("Cache-Control") != "private, no-cache" {
+			t.Fatalf("GET %s: %d %v %s", path, rec.Code, h, rec.Body)
+		}
+		if tag := h.Get("ETag"); tag == "" || tag == held {
+			t.Fatalf("GET %s: held %q, got %q", path, held, tag)
+		}
+		return rec
+	}
+
+	first := page(viewer, path, "", "1")
+	tag := first.Header().Get("ETag")
+	same := s.send(viewer, http.MethodGet, path, tag, nil)
+	if same.Code != http.StatusNotModified || same.Body.Len() != 0 {
+		t.Fatalf("unchanged page: %d %s", same.Code, same.Body)
+	}
+	for _, name := range []string{"ETag", "Cache-Control", "X-Total-Count", "Vary"} {
+		if got := same.Header().Get(name); got == "" || got != first.Header().Get(name) {
+			t.Fatalf("304 %s = %q, first response %q", name, got, first.Header().Get(name))
+		}
+	}
+	// Even when both accounts see exactly the same page, don't validate
+	// one account's copy for the other.
+	page(other, path, tag, "1")
+	if rec := s.send(uuid.Nil, http.MethodGet, path, tag, nil); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("signed out with a validator: %d", rec.Code)
+	}
+
+	// Only the total changes on the first page, and only for the owner.
+	own := redteamTrack(t, ctx, pool, &viewer, nil)
+	mustExec(t, pool, `UPDATE tracks SET title = $1 WHERE id = $2`, query+" B", own)
+	more := page(viewer, path, tag, "2")
+	if more.Body.String() != first.Body.String() {
+		t.Fatal("adding the second track changed the first row")
+	}
+	tag = more.Header().Get("ETag")
+	second := page(viewer, path+"&offset=1", tag, "2")
+	hidden := page(other, path+"&offset=1", second.Header().Get("ETag"), "1")
+	if !strings.Contains(second.Body.String(), own.String()) || strings.TrimSpace(hidden.Body.String()) != "[]" {
+		t.Fatalf("personal upload: owner got %s, other got %s", second.Body, hidden.Body)
+	}
+	if err := library.NewStore(pool).SetFavorite(ctx, viewer, shared, true); err != nil {
+		t.Fatal(err)
+	}
+	fav := page(viewer, path, tag, "2")
+	if !strings.Contains(fav.Body.String(), `"favorited":true`) {
+		t.Fatalf("missing favorite: %s", fav.Body)
+	}
+}
+
 // cachedList is one list as a client keeps it: revalidated, never reloaded.
 type cachedList struct {
 	path string
