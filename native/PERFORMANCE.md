@@ -63,6 +63,16 @@ The HLS reader trades memory for fewer requests. It retains up to eight entries 
 
 The Windows workflow now packages the stripped thin-LTO `dist` profile. A MinGW packaging comparison during development reduced the executable from 67.51 to 33.23 MB, the portable ZIP from 23.30 to 14.43 MB and the installer from 17.22 to 11.13 MB. Both Windows profiles produced matching playlist captures under Wine. Production MSVC package sizes remain unmeasured. The ordinary Linux release binary grew from 59.20 to 59.84 MB.
 
+## Artwork in a scrolling page
+
+Rune builds more cards than fit on screen. Loading every mounted cover could exceed the 32 MiB decoded cache, even on a stationary page with 40 playlists at 2× scale. Each decode would then evict another cover and wake the view to request it again.
+
+The [artwork scheduler](src/images/viewport.rs) collects the cards and rows that intersect the paint pass, including partial tiles and Rune's filter margin. The sidebar and main pane share that set. An offscreen row can reuse a cached bitmap without starting work. Waiting jobs that leave the set are discarded. Running jobs can finish and provide a warm cache on return. Header requests still go first. The tradeoff is less prefetch during scrolling.
+
+The Playlists grid sizes artwork to its column. If the visible set itself would overflow the budget, the scheduler reduces the longest edges in steps while keeping smaller thumbnails at their requested size. Its estimate allows for square SVG mipmaps and reserves 2 MiB for a header. Very large windows can therefore show slightly softer artwork. The budget counts cached pixels only. It excludes the renderer, worker scratch space and encoded files.
+
+Run `cargo test --locked images::viewport` from `native/` to exercise the real view and queued jobs with local images. The tests reject repeated stationary work and check that another view after idle does not start more jobs. Synchronous headless captures load inline and bypass the interactive scheduler.
+
 ## Rendering and GPU selection
 
 Rune already uses wgpu. The renderer now reuses a retained target between eligible draws and avoids submitting large runs of unrelated instances for small damage rectangles. Hover work is indexed when the tree changes. Headless sequences exercise the same partial renderer. The native UI builds only a window of large card grids and long discography shelves.

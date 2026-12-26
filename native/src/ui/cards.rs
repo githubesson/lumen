@@ -21,7 +21,7 @@ pub type Action = Rc<dyn Fn(&mut App)>;
 pub fn square_art(t: &Theme, images: &Images, url: Option<&str>, label: &str, radius: f32) -> El {
     // `font-size: clamp(16px, 32%, 40px)`: a percentage of the inherited
     // 14 px, so the letter is 16 px.
-    crate::ui::widgets::cover(t, images, url, label, crate::ui::widgets::CoverBox::Square, radius, 16.0)
+    crate::ui::widgets::cover(t, images, url, label, crate::ui::widgets::CoverBox::Square(240.0), radius, 16.0)
 }
 
 /// `.card`'s padding, gap and type for the density.
@@ -193,12 +193,15 @@ pub fn playlist_subtitle(p: &Playlist) -> String {
 }
 
 /// `PlaylistCard`: a playlist's tile, the same on Home and the Playlists page.
-pub fn playlist_card(app: &App, t: &Theme, p: &Playlist) -> El {
+pub fn playlist_card(app: &App, t: &Theme, p: &Playlist, width: f32) -> El {
     let key = format!("playlist-card-{}", p.id);
-    let (_, _, title_fs) = card_metrics(t);
+    let (pad, _, title_fs) = card_metrics(t);
     let art_url = media::playlist_art(p, Some(384));
     let art = match &art_url {
-        Some(u) => square_art(t, &app.images, Some(u), &p.name, t.radius_lg()),
+        Some(u) => {
+            let square = crate::ui::widgets::CoverBox::Square((width - 2.0 * pad).max(1.0));
+            crate::ui::widgets::cover(t, &app.images, Some(u), &p.name, square, t.radius_lg(), 16.0)
+        }
         None => el()
             .w_full()
             .aspect_ratio(1.0)

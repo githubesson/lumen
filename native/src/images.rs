@@ -14,11 +14,12 @@
 //! covers at once.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 mod disk;
+mod viewport;
 
 use rune::{Image, ImageCache};
 
@@ -27,7 +28,6 @@ use crate::net::LateWaker;
 
 #[derive(Clone)]
 enum Slot {
-    Loading,
     Ready(Picture),
     Failed,
 }
@@ -70,9 +70,8 @@ impl Picture {
     }
 }
 
-/// Decoded covers kept in memory, in bytes of pixels: some ten screens of a
-/// card grid. Past it a cover decodes again from the bytes, in memory or on
-/// disk, in a few milliseconds on a worker.
+/// Budget in bytes of pixels. Large, high-DPI grids can fill this with
+/// visible art alone, so the viewport limits the largest decode sizes.
 const DECODED_BUDGET: usize = 32 << 20;
 /// Keep about one recently browsed grid warm while the window rests. Covers
 /// used by the current view stay even when they take more than this.
@@ -111,13 +110,21 @@ impl<V: Clone> Lru<V> {
     }
 
     fn put(&mut self, key: String, value: V, bytes: usize) {
+        self.put_keeping(key, value, bytes, &HashSet::new());
+    }
+
+    fn put_keeping(&mut self, key: String, value: V, bytes: usize, visible: &HashSet<String>) {
         self.remove(&key);
         self.tick += 1;
         self.bytes += bytes;
         self.order.insert(self.tick, key.clone());
         self.map.insert(key, (value, bytes, self.tick));
         while self.bytes > self.budget && self.order.len() > 1 {
-            let Some((_, k)) = self.order.pop_first() else { break };
+            // Prefer a cold entry, including a late arrival from another page.
+            // Even if estimates were low, never grow the cache to pin a view.
+            let (&tick, _) = self.order.iter().find(|(_, k)| !visible.contains(*k))
+                .or_else(|| self.order.first_key_value()).unwrap();
+            let k = self.order.remove(&tick).unwrap();
             if let Some((_, b, _)) = self.map.remove(&k) {
                 self.bytes -= b;
             }
@@ -138,13 +145,32 @@ impl<V: Clone> Lru<V> {
     }
 }
 
+struct Decoded {
+    slots: Lru<Slot>,
+    /// Queue and worker identities must survive bitmap eviction.
+    loading: HashSet<String>,
+    visible: HashSet<String>,
+}
+
+impl Decoded {
+    fn new() -> Self {
+        Self { slots: Lru::new(DECODED_BUDGET), loading: HashSet::new(), visible: HashSet::new() }
+    }
+
+    fn publish(&mut self, key: String, slot: Slot, bytes: usize) {
+        self.loading.remove(&key);
+        // A failed fallback decode retained no pixels.
+        let cost = if matches!(slot, Slot::Failed) { 64 } else { bytes };
+        self.slots.put_keeping(key, slot, cost, &self.visible);
+    }
+}
+
 impl Lru<Slot> {
-    /// Evict old bitmaps in LRU order. Keep pending jobs and negative
-    /// lookups so a rest cannot start duplicate work or retry missing art.
-    fn trim_idle(&mut self, before_view: u64) {
+    /// Evict old bitmaps in LRU order, keeping this view and negative lookups.
+    fn trim_idle(&mut self, before_view: u64, visible: &HashSet<String>) {
         if self.bytes <= IDLE_DECODED_BUDGET { return; }
         self.order.retain(|&tick, key| {
-            if self.bytes <= IDLE_DECODED_BUDGET || tick > before_view || !matches!(self.map[key].0, Slot::Ready(_)) {
+            if self.bytes <= IDLE_DECODED_BUDGET || tick > before_view || visible.contains(key) || !matches!(self.map[key].0, Slot::Ready(_)) {
                 return true;
             }
             let (_, bytes, _) = self.map.remove(key).unwrap();
@@ -154,14 +180,9 @@ impl Lru<Slot> {
     }
 }
 
-/// Workers that take the job at the back first. An urgent request goes to
-/// the back: after a fast scroll the covers on screen were asked for last,
-/// so they load before the rows scrolled past. A lazy one (`loading="lazy"`
-/// in the web app: a cover built off screen, as a grid builds every card)
-/// waits at the front, in the order asked, until it comes on screen
-/// ([`Images::want`] moves it to the back). Past `MAX_QUEUED` the job
-/// at the front is dropped and its slot forgotten, so a cover that shows
-/// again asks again.
+/// Workers take the job at the back first. Headers go there immediately.
+/// Covers enter at the front once painted. A full queue drops excess
+/// covers, which can ask again on the next arrival.
 struct Stack<J: Task = Job> {
     jobs: Mutex<VecDeque<J>>,
     ready: Condvar,
@@ -181,10 +202,8 @@ const WORKERS: usize = 8;
 /// A job on the [`Stack`].
 trait Task: Send + 'static {
     fn run(self);
-    /// Dropped unrun, past `MAX_QUEUED`.
+    /// Dropped unrun after scrolling away or passing `MAX_QUEUED`.
     fn dropped(self);
-    /// What it fetches, to find it again in the queue.
-    fn key(&self) -> &str;
 }
 
 impl<J: Task> Stack<J> {
@@ -217,16 +236,6 @@ impl<J: Task> Stack<J> {
         }
     }
 
-    /// Moves the waiting job for `key` to the back (next to run, `urgent`) or
-    /// the front. False when none waits (running, done or dropped).
-    fn reorder(&self, key: &str, urgent: bool) -> bool {
-        let mut jobs = self.jobs.lock().unwrap();
-        let Some(at) = jobs.iter().position(|j| j.key() == key) else { return false };
-        let job = jobs.remove(at).unwrap();
-        if urgent { jobs.push_back(job) } else { jobs.push_front(job) }
-        true
-    }
-
     fn close(&self) {
         self.closed.store(true, Ordering::Release);
         self.jobs.lock().unwrap().clear();
@@ -252,7 +261,7 @@ type InFlight = Arc<(Mutex<Option<Option<Arc<[u8]>>>>, Condvar)>;
 
 struct Shared {
     /// Keyed by size and path, not server: [`Images::set_client`] clears it.
-    decoded: Mutex<Lru<Slot>>,
+    decoded: Mutex<Decoded>,
     encoded: Mutex<Lru<Arc<[u8]>>>,
     /// Coalesces concurrent fetches for the same `(generation, base|url)` across workers.
     in_flight: Mutex<HashMap<(u64, String), InFlight>>,
@@ -265,6 +274,13 @@ struct Shared {
 }
 
 impl Shared {
+    /// One poll picks up every cover that finished since the last one.
+    fn notify(&self, waker: &LateWaker) {
+        if !self.arrived.swap(true, Ordering::Release) {
+            waker.wake();
+        }
+    }
+
     /// Singleflight lookup/fetch of encoded bytes for `(generation, mem_key)`:
     /// if another worker in the same session generation is already reading disk
     /// or hitting the network for the same URL, wait for its result instead of
@@ -341,6 +357,7 @@ pub struct Images {
     shared: Arc<Shared>,
     jobs: Arc<Stack>,
     session: Mutex<ImageSession>,
+    viewport: viewport::Viewport,
     waker: LateWaker,
     sync: AtomicBool,
     /// The window's device pixels per point, as the last view ran.
@@ -357,7 +374,7 @@ impl Images {
         Images {
             cache: Arc::new(OnceLock::new()),
             shared: Arc::new(Shared {
-                decoded: Mutex::new(Lru::new(DECODED_BUDGET)),
+                decoded: Mutex::new(Decoded::new()),
                 encoded: Mutex::new(Lru::new(ENCODED_BUDGET)),
                 in_flight: Mutex::new(HashMap::new()),
                 arrived: AtomicBool::new(false),
@@ -365,6 +382,7 @@ impl Images {
             }),
             jobs: Stack::new(),
             session: Mutex::default(),
+            viewport: Default::default(),
             waker,
             sync: Default::default(),
             scale: AtomicU32::new(1.0f32.to_bits()),
@@ -403,7 +421,8 @@ impl Images {
         // Before the clear: a job checks it under the same lock it writes in.
         self.shared.generation.fetch_add(1, Ordering::AcqRel);
         self.jobs.jobs.lock().unwrap().clear();
-        self.shared.decoded.lock().unwrap().clear();
+        *self.shared.decoded.lock().unwrap() = Decoded::new();
+        self.viewport.clear();
         self.shared.encoded.lock().unwrap().clear();
     }
 
@@ -414,7 +433,7 @@ impl Images {
 
     /// Mark the start of the root view, including its virtual rows.
     pub fn begin_view(&self, scale: f32) {
-        self.before_view.store(self.shared.decoded.lock().unwrap().tick, Ordering::Relaxed);
+        self.before_view.store(self.shared.decoded.lock().unwrap().slots.tick, Ordering::Relaxed);
         if scale.is_finite() && scale > 0.0 {
             self.scale.store(scale.to_bits(), Ordering::Relaxed);
         }
@@ -423,7 +442,9 @@ impl Images {
     /// Rune's idle/hidden callback. Leave encoded bytes and the active
     /// budget alone so returning to a page can reuse downloads.
     pub fn rest(&self) {
-        self.shared.decoded.lock().unwrap().trim_idle(self.before_view.load(Ordering::Relaxed));
+        let mut decoded = self.shared.decoded.lock().unwrap();
+        let Decoded { slots, visible, .. } = &mut *decoded;
+        slots.trim_idle(self.before_view.load(Ordering::Relaxed), visible);
     }
 
     fn scale(&self) -> f32 {
@@ -441,27 +462,26 @@ impl Images {
         self.get(&crate::api::media::thumbnail_url(url, pixels))
     }
 
-    /// The cover at `url` decoded to `fit`. It may be off screen: its fetch
-    /// waits behind every cover on screen until [`Images::want`] says it
-    /// shows (`CoverArt`'s `loading="lazy"`).
-    pub fn get_lazy(&self, url: &str, fit: Fit) -> Cover {
-        self.request(url, fit, false)
-    }
-
-    /// A cover came on screen (`shown`): fetch it next, asking again if it
-    /// was dropped. One that left before it loaded waits behind those that
-    /// show.
-    pub fn want(&self, url: &str, fit: Fit, shown: bool) {
-        let key = Self::key(url, fit);
-        if !shown {
-            self.jobs.reorder(&key, false);
-            return;
+    /// Only read the cache while building the view. Rune can build several
+    /// screens of virtual rows before it knows which boxes will be painted.
+    fn get_lazy(&self, url: &str, fit: Fit) -> Cover {
+        if self.sync.load(Ordering::Relaxed) {
+            return self.request(url, fit, false);
         }
-        let slot = self.shared.decoded.lock().unwrap().get(&key);
+        let key = Self::key(url, self.viewport.fit(fit, self.scale()));
+        let mut decoded = self.shared.decoded.lock().unwrap();
+        let slot = if decoded.visible.contains(&key) {
+            decoded.slots.get(&key)
+        } else {
+            // Merely mounting an overscan tile must not refresh its age.
+            decoded.slots.map.get(&key).map(|(slot, ..)| slot.clone())
+        };
+        drop(decoded);
         match slot {
-            Some(Slot::Loading) => { self.jobs.reorder(&key, true); }
-            Some(Slot::Ready(_) | Slot::Failed) => {}
-            None => { self.request(url, fit, true); }
+            Some(Slot::Ready(pic)) => Cover::Ready(pic),
+            Some(Slot::Failed) => Cover::Failed,
+            None if self.session.lock().unwrap().client.is_none() => Cover::Failed,
+            None => Cover::Loading,
         }
     }
 
@@ -493,16 +513,17 @@ impl Images {
 
     fn request(&self, url: &str, fit: Fit, urgent: bool) -> Cover {
         let key = Self::key(url, fit);
-        if let Some(slot) = self.shared.decoded.lock().unwrap().get(&key) {
+        let session = self.session.lock().unwrap();
+        let mut decoded = self.shared.decoded.lock().unwrap();
+        if let Some(slot) = decoded.slots.get(&key) {
             return match slot {
-                Slot::Loading => Cover::Loading,
                 Slot::Ready(picture) => Cover::Ready(picture),
                 Slot::Failed => Cover::Failed,
             };
         }
-        let session = self.session.lock().unwrap();
         let Some(client) = &session.client else { return Cover::Failed };
-        self.shared.decoded.lock().unwrap().put(key.clone(), Slot::Loading, 64);
+        if !decoded.loading.insert(key.clone()) { return Cover::Loading; }
+        drop(decoded);
         let job = Job {
             client: client.for_session(),
             account: session.account.clone(),
@@ -552,15 +573,11 @@ impl Task for Job {
         Job::run(self);
     }
 
-    fn key(&self) -> &str {
-        &self.key
-    }
-
-    /// The slot is forgotten, so the row asks again if it shows again.
+    /// Release only this session's waiting slot, outside the queue lock.
     fn dropped(self) {
         let mut decoded = self.shared.decoded.lock().unwrap();
-        if self.current() && matches!(decoded.get(&self.key), Some(Slot::Loading)) {
-            decoded.remove(&self.key);
+        if self.current() {
+            decoded.loading.remove(&self.key);
         }
     }
 }
@@ -578,12 +595,9 @@ impl Job {
         if !self.current() {
             return;
         }
-        decoded.put(self.key.clone(), slot, bytes);
+        decoded.publish(self.key.clone(), slot, bytes);
         drop(decoded);
-        // One poll picks up every cover that finished since the last one.
-        if !self.shared.arrived.swap(true, Ordering::Release) {
-            self.waker.wake();
-        }
+        self.shared.notify(&self.waker);
     }
 
     /// Still for the server the cache holds covers of. Ask with `decoded`
@@ -862,10 +876,9 @@ mod tests {
             for path in [url, "/api/albums/a/cover?size=64"] {
                 let Cover::Ready(pic) = images.get_lazy(path, fit) else { panic!("missing image") };
                 assert_eq!(pic.size(), Some([(32. * scale) as u32; 2]));
-                images.want(path, fit, true);
             }
         }
-        assert_eq!(images.shared.decoded.lock().unwrap().map.len(), 3);
+        assert_eq!(images.shared.decoded.lock().unwrap().slots.map.len(), 3);
         assert_eq!(Images::url(url, Fit::Natural), url);
         assert_eq!(Images::url(url, Fit::Corner(24, 24)), url);
         let paths: Vec<_> = server.requests().into_iter().map(|r| r.path).collect();
@@ -913,7 +926,7 @@ mod tests {
         started.run();
         assert!(images.jobs.jobs.lock().unwrap().is_empty());
         assert!(server.requests().is_empty());
-        assert!(images.shared.decoded.lock().unwrap().map.is_empty());
+        assert!(images.shared.decoded.lock().unwrap().slots.map.is_empty());
     }
 
     #[test]
@@ -952,8 +965,9 @@ mod tests {
         let ready = || Slot::Ready(Picture(rune::Pixels::new()));
         let cost = IDLE_DECODED_BUDGET + 1;
         {
-            let mut lru = images.shared.decoded.lock().unwrap();
-            lru.put("pending".into(), Slot::Loading, 64);
+            let mut decoded = images.shared.decoded.lock().unwrap();
+            decoded.loading.insert("pending".into());
+            let lru = &mut decoded.slots;
             lru.put("failed".into(), Slot::Failed, 64);
             lru.put("visible".into(), ready(), cost);
             lru.put("old".into(), ready(), cost);
@@ -962,12 +976,13 @@ mod tests {
         images.begin_view(1.0);
         assert!(matches!(images.get("visible"), Cover::Ready(_)));
         images.rest();
-        let lru = images.shared.decoded.lock().unwrap();
+        let decoded = images.shared.decoded.lock().unwrap();
+        let lru = &decoded.slots;
         assert!(matches!(lru.map["visible"].0, Slot::Ready(_)));
-        assert!(matches!(lru.map["pending"].0, Slot::Loading));
+        assert!(decoded.loading.contains("pending"));
         assert!(matches!(lru.map["failed"].0, Slot::Failed));
         assert!(!lru.map.contains_key("old"));
-        assert_eq!((lru.bytes, lru.order.len(), lru.budget), (cost + 128, 3, DECODED_BUDGET));
+        assert_eq!((lru.bytes, lru.order.len(), lru.budget), (cost + 64, 2, DECODED_BUDGET));
         assert_eq!(images.shared.encoded.lock().unwrap().bytes, 1);
         assert!(!images.take_arrived());
     }
@@ -979,7 +994,7 @@ mod tests {
             lru.put(key.into(), Slot::Ready(Picture(rune::Pixels::new())), IDLE_DECODED_BUDGET / 2);
         }
         lru.get("a");
-        lru.trim_idle(lru.tick);
+        lru.trim_idle(lru.tick, &HashSet::new());
         assert_eq!(lru.bytes, IDLE_DECODED_BUDGET);
         assert!(!lru.map.contains_key("b"));
         assert!(lru.get("c").is_some() && lru.get("a").is_some());
@@ -994,9 +1009,6 @@ mod tests {
         }
         fn dropped(self) {
             self.1.lock().unwrap().push((self.0, false));
-        }
-        fn key(&self) -> &str {
-            ["a", "b", "c", "d"].get(self.0 as usize).copied().unwrap_or("")
         }
     }
 
@@ -1021,25 +1033,6 @@ mod tests {
         let ran: Vec<u32> = log.lock().unwrap().iter().map(|&(n, _)| n).collect();
         assert_eq!(ran.first(), Some(&(MAX_QUEUED as u32 + 2)));
         assert!(ran.windows(2).all(|w| w[0] > w[1]));
-    }
-
-    #[test]
-    fn lazy_jobs_wait_in_order_until_they_show() {
-        let stack: Arc<Stack<Probe>> = Stack::new();
-        let log = Arc::new(Mutex::new(Vec::new()));
-        stack.started.call_once(|| {});
-        // A grid asks for four covers top to bottom; the third comes on screen.
-        for n in 0..4 {
-            stack.push(Probe(n, log.clone()), false);
-        }
-        assert!(stack.reorder("c", true));
-        assert!(!stack.reorder("x", true));
-        let order: Vec<u32> = stack.jobs.lock().unwrap().iter().rev().map(|p| p.0).collect();
-        assert_eq!(order, vec![2, 0, 1, 3]);
-        // It scrolls away again before it loads.
-        assert!(stack.reorder("c", false));
-        let order: Vec<u32> = stack.jobs.lock().unwrap().iter().rev().map(|p| p.0).collect();
-        assert_eq!(order, vec![0, 1, 3, 2]);
     }
 
     #[test]
@@ -1071,7 +1064,7 @@ mod tests {
     #[test]
     fn singleflight_coalesces_concurrent_fetches() {
         let shared = Arc::new(Shared {
-            decoded: Mutex::new(Lru::new(DECODED_BUDGET)),
+            decoded: Mutex::new(Decoded::new()),
             encoded: Mutex::new(Lru::new(ENCODED_BUDGET)),
             in_flight: Mutex::new(HashMap::new()),
             arrived: AtomicBool::new(false),
@@ -1105,7 +1098,7 @@ mod tests {
     #[test]
     fn singleflight_isolates_across_session_generation_change() {
         let shared = Arc::new(Shared {
-            decoded: Mutex::new(Lru::new(DECODED_BUDGET)),
+            decoded: Mutex::new(Decoded::new()),
             encoded: Mutex::new(Lru::new(ENCODED_BUDGET)),
             in_flight: Mutex::new(HashMap::new()),
             arrived: AtomicBool::new(false),

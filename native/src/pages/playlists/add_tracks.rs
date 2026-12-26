@@ -13,7 +13,7 @@ use crate::images::{Cover, Fit};
 use crate::theme::Theme;
 use crate::ui::forms::search_input;
 use crate::ui::kit::{Dialog, scroll_area_fit};
-use crate::ui::{Btn, css_border_bottom, font, line, load_when_shown, tnum};
+use crate::ui::{Btn, css_border_bottom, font, line, tnum};
 
 use super::detail::{self, detail, detail_mut};
 use super::logic::error_message;
@@ -171,8 +171,7 @@ fn is_existing(t: &TrackListItem, existing: &HashSet<String>) -> bool {
 /// for again, redrawing the window forever.
 fn mini_art(app: &App, url: &str) -> El {
     let fit = Fit::Corner(32, 32);
-    let state = app.images.get_lazy(url, fit);
-    let mut tile = load_when_shown(el().size(32.0, 32.0).clip_rounded(0.0), &state, Some(url), fit);
+    let (mut tile, state) = app.images.lazy(el().size(32.0, 32.0).clip_rounded(0.0), url, fit);
     if let Cover::Ready(img) = state {
         let [w, h] = img.size().unwrap_or([32, 32]);
         tile = tile.child(el().size(w as f32, h as f32).absolute(0.0, 0.0).pixels_fit(img.pixels(), rune::SurfaceFit::Fill));
