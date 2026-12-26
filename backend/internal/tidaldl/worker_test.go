@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/githubesson/lumen/internal/storage"
 	"github.com/githubesson/lumen/internal/tidal"
 )
 
@@ -82,7 +83,7 @@ func TestCheckFreeSpaceMeasuresNearestExistingDir(t *testing.T) {
 	if err := (&Worker{MinFreeBytes: 1}).checkFreeSpace(dir); err != nil {
 		t.Fatalf("1 byte floor: %v", err)
 	}
-	if _, ok := freeBytes(root); !ok {
+	if _, ok := storage.FreeBytes(root); !ok {
 		t.Skip("free space is not measurable on this platform")
 	}
 	if err := (&Worker{MinFreeBytes: 1 << 62}).checkFreeSpace(dir); err == nil {
