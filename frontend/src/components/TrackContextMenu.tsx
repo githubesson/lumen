@@ -174,6 +174,18 @@ export default function TrackContextMenu({
   const [downloading, setDownloading] = useState(false);
   const [viewingAlbum, setViewingAlbum] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const keyboardAdd = useRef<{ button: HTMLButtonElement; next: HTMLElement } | null>(null);
+
+  // Wait for React to re-enable the failed button. A blur after the initial
+  // move cancels the return, even if the user later comes back to `next`.
+  useLayoutEffect(() => {
+    if (addingId || !keyboardAdd.current) return;
+    const { button, next } = keyboardAdd.current;
+    keyboardAdd.current = null;
+    if (error && document.activeElement === next && button.isConnected && !button.disabled) {
+      button.focus();
+    }
+  }, [addingId, error]);
 
   // Another client may have changed the playlists since the shell loaded
   // them, so revalidate on open. The add buttons wait for a successful fresh
@@ -322,8 +334,12 @@ export default function TrackContextMenu({
     const menu = ref.current;
     if (menu && document.activeElement === event.currentTarget) {
       const next = event.detail === 0 ? menuKeyTarget(menu, event.currentTarget, "ArrowDown") : null;
-      if (next) next.focus();
-      else menu.focus({ preventScroll: true });
+      if (next) {
+        next.focus();
+        keyboardAdd.current = { button: event.currentTarget, next };
+      } else {
+        menu.focus({ preventScroll: true });
+      }
     }
     setAddingId(p.id);
     setError(null);
@@ -486,6 +502,7 @@ export default function TrackContextMenu({
         ["--ctx-origin-y" as string]: `${y - coords.y}px`,
       }}
       onKeyDown={onKeyDown}
+      onBlur={() => { keyboardAdd.current = null; }}
       onContextMenu={(e) => e.preventDefault()}
       // Prevent cmdk / Radix from treating clicks on menu items as "outside"
       // events and dismissing parent dialogs before onClick fires. Stop at
@@ -760,11 +777,18 @@ function PlaylistGroup({
       className="ctx-scroll"
       role="group"
       aria-labelledby={headingId}
-      onScroll={windowed ? (event) => {
+      onScroll={(event) => {
         const top = Math.floor(event.currentTarget.scrollTop / PLAYLIST_HEIGHT);
+        if (top === first) return;
+        // A refresh can start windowing a list that was already scrolled.
+        // Keep its position even while all the buttons are mounted.
+        if (!windowed) {
+          setFirst(top);
+          return;
+        }
         // Fill even a scrollbar jump before the browser paints the gap.
-        if (top !== first) flushSync(() => setFirst(top));
-      } : undefined}
+        flushSync(() => setFirst(top));
+      }}
     >
       {indices.map((index, i) => {
         const p = playlists[index];

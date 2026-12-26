@@ -1,4 +1,4 @@
-import { expect, test } from "playwright/test";
+import { expect, test, type Page } from "playwright/test";
 import { playlists, tracks } from "./fixtures";
 import { mockApi } from "./mock-api";
 
@@ -6,16 +6,17 @@ const rows = Array.from({ length: 128 }, (_, i) => ({
   ...playlists[2], id: `mix-${i}`, name: `Mix ${i}`, cover: { track_id: `art-${i}` },
 }));
 
-test.beforeEach(async ({ page }) => {
+async function openLibrary(page: Page, count = rows.length) {
   await mockApi(page, { signedIn: true });
   await page.route("**/api/playlists", (route) => route.fulfill({
-    json: [{ ...playlists[0], effective_role: "viewer" }, ...rows],
+    json: [{ ...playlists[0], effective_role: "viewer" }, ...rows.slice(0, count)],
   }));
   await page.route("**/api/tracks/art-64/cover*", (route) => route.fulfill({ status: 404 }));
   await page.goto("/library");
-});
+}
 
 test("playlist focus survives scrolling away and crossing the rendered range", async ({ page }) => {
+  await openLibrary(page);
   const track = page.locator(".table-tracks tbody tr").first();
   await track.locator(".track-title").click({ button: "right" });
   const menu = page.getByRole("menu");
@@ -49,6 +50,7 @@ test("playlist focus survives scrolling away and crossing the rendered range", a
 });
 
 test("multiple adds keep their destinations and skip completed rows after scrolling", async ({ page }) => {
+  await openLibrary(page);
   const adds: { path: string; ids: string[] }[] = [];
   await page.route("**/api/playlists/*/tracks", (route) => {
     const req = route.request();
@@ -91,4 +93,52 @@ test("multiple adds keep their destinations and skip completed rows after scroll
   })));
   await page.keyboard.press("Escape");
   await expect(list).toHaveCount(0);
+});
+
+test("Enter retries the same playlist after a failed keyboard add", async ({ page }) => {
+  await openLibrary(page);
+  const adds: string[] = [];
+  await page.route("**/api/playlists/*/tracks", (route) => {
+    adds.push(new URL(route.request().url()).pathname);
+    return adds.length === 1 ? route.abort("connectionreset") : route.fulfill({ status: 204 });
+  });
+  await page.locator(".table-tracks tbody .track-title").first().click({ button: "right" });
+  const menu = page.getByRole("menu");
+  const list = menu.getByRole("group", { name: "Add to playlist" });
+  const target = list.locator('[aria-posinset="2"]');
+  await expect(target).toBeEnabled();
+  await menu.getByRole("menuitem", { name: "Song info" }).focus();
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("ArrowDown");
+  await expect(target).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(menu.getByRole("alert")).toBeVisible();
+  await expect(target).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(target.locator(".lucide-check")).toBeVisible();
+  await expect(list.locator('[aria-posinset="3"]')).toBeFocused();
+  expect(adds).toEqual(["/api/playlists/mix-1/tracks", "/api/playlists/mix-1/tracks"]);
+});
+
+test("a refresh that starts windowing keeps the scrolled playlists visible", async ({ page }) => {
+  await openLibrary(page, 50);
+  await expect(page.locator(".sidebar-playlist").first()).toBeAttached();
+  let release!: () => void;
+  const refresh = new Promise<void>((resolve) => { release = resolve; });
+  await page.route("**/api/playlists", async (route) => {
+    await refresh;
+    await route.fulfill({ json: rows.slice(0, 51) });
+  });
+
+  await page.locator(".table-tracks tbody .track-title").first().click({ button: "right" });
+  const list = page.getByRole("group", { name: "Add to playlist" });
+  const middle = list.getByRole("menuitem").filter({ hasText: "Mix 28" });
+  await expect(middle).toBeDisabled();
+  await list.evaluate((el) => { el.scrollTop = 750; });
+  await expect(middle).toBeInViewport();
+  release();
+  await expect(list.getByRole("menuitem").first()).toBeEnabled();
+  await expect(middle).toBeInViewport();
+  await expect(middle).toHaveAttribute("aria-setsize", "51");
+  expect(await list.evaluate((el) => el.scrollTop)).toBe(750);
 });
