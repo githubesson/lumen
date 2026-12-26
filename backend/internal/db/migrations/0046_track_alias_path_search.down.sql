@@ -1,0 +1,1 @@
+DROP INDEX CONCURRENTLY track_aliases_path_trgm;
