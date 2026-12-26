@@ -1,6 +1,8 @@
 import { Tabs } from "expo-router";
+import { useIsRestoring } from "@tanstack/react-query";
 import { DockProvider } from "../../components/dock/dock-context";
 import { BottomDock } from "../../components/dock/bottom-dock";
+import { EmptyState } from "../../components/empty-state";
 import { OfflineBanner } from "../../components/offline-banner";
 
 /**
@@ -11,9 +13,12 @@ import { OfflineBanner } from "../../components/offline-banner";
  * stacks own their headers, so the tab navigator's are off.
  */
 export default function TabsLayout() {
+  const restoring = useIsRestoring();
   return (
     <DockProvider>
       <Tabs
+        screenLayout={({ route, children }) =>
+          restoring && route.name !== "(library)" ? <EmptyState fill loading /> : children}
         tabBar={(props) => <BottomDock {...props} />}
         screenOptions={{ headerShown: false }}
       >

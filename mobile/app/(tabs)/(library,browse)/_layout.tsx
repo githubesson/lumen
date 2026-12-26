@@ -1,4 +1,6 @@
 import { Stack } from "expo-router";
+import { useIsRestoring } from "@tanstack/react-query";
+import { EmptyState } from "../../../components/empty-state";
 import { stackScreenOptions } from "../../../theme/stack-options";
 
 /**
@@ -23,11 +25,17 @@ export const unstable_settings = {
 };
 
 export default function LibraryStackLayout({ segment }: { segment: string }) {
+  const restoring = useIsRestoring();
   const group = segment.match(/\((.*)\)/)?.[1];
   const initialRouteName =
     group === "browse" ? ANCHORS.browse : ANCHORS.library;
   return (
-    <Stack screenOptions={stackScreenOptions} initialRouteName={initialRouteName}>
+    <Stack
+      screenOptions={stackScreenOptions}
+      initialRouteName={initialRouteName}
+      screenLayout={({ route, children }) =>
+        restoring && route.name !== ANCHORS.library ? <EmptyState fill loading /> : children}
+    >
       <Stack.Screen name="index" options={{ title: "Home" }} />
       <Stack.Screen name="mix" options={{ title: "Made for you", headerLargeTitle: false }} />
       <Stack.Screen name="room" options={{ title: "Listening room", headerLargeTitle: false }} />
