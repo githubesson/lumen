@@ -1,5 +1,5 @@
 import type { LibraryChange, SearchType, TrackDetail } from "@music-library/core";
-import type { QueryClient } from "@tanstack/react-query";
+import { hashKey, type QueryClient, type QueryKey } from "@tanstack/react-query";
 
 /**
  * Centralized React Query key factory.
@@ -118,6 +118,26 @@ export const qk = {
   homeRediscover: (seed: string) => ["home", "rediscover", seed] as const,
 } as const;
 
+// React Query ignores repeated invalidations of a stale query. Track edits
+// separately, including when a cold Siri read has no query to invalidate.
+const playlistEdits = new WeakMap<QueryClient, Map<string, symbol>>();
+
+export function watchPlaylistEdits(client: QueryClient, key: QueryKey) {
+  let edits = playlistEdits.get(client);
+  if (!edits) {
+    edits = new Map();
+    playlistEdits.set(client, edits);
+  }
+  const hash = hashKey(key);
+  const revision = edits.get(hash);
+  return () => playlistEdits.get(client) !== edits || edits.get(hash) !== revision;
+}
+
+export function invalidatePlaylistTracks(client: QueryClient, queryKey: ReturnType<typeof qk.playlistTracks>) {
+  playlistEdits.get(client)?.set(hashKey(queryKey), Symbol());
+  return client.invalidateQueries({ queryKey });
+}
+
 /**
  * Invalidate every query affected by a library content change — uploads, track
  * deletes, metadata edits, album edits, and admin rescans. This is the single
@@ -127,6 +147,8 @@ export const qk = {
  * need to `emit()` rather than remember the full invalidation set themselves.
  */
 export function invalidateLibrary(queryClient: QueryClient, change?: LibraryChange): void {
+  // Every playlist read observes the change, except for cover-only edits.
+  if (change?.kind !== "album-cover") playlistEdits.delete(queryClient);
   if (change) {
     // The edit screen has already written the authoritative album. Exclude
     // unrelated detail pages, history and account administration queries.

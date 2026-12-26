@@ -1,7 +1,7 @@
 import type { QueryClient } from "@tanstack/react-query";
 import { api, errorMessage, type Playlist } from "@music-library/core";
 import type { AddConfirmationResult } from "../components/add-confirmation/store";
-import { qk } from "./query-keys";
+import { invalidatePlaylistTracks, qk } from "./query-keys";
 import { rememberRecentPlaylist } from "./recent-playlists";
 
 export type AddTarget =
@@ -65,9 +65,7 @@ export async function addTrackToPlaylist({
           : playlist,
       ),
   );
-  void queryClient.invalidateQueries({
-    queryKey: qk.playlistTracks(userId, playlistId),
-  });
+  void invalidatePlaylistTracks(queryClient, qk.playlistTracks(userId, playlistId));
   // updated_at moved, which orders the lists, and a new or empty playlist
   // takes its art from this track. This also refreshes the picker's lists.
   void queryClient.invalidateQueries({ queryKey: qk.playlists(userId) });
