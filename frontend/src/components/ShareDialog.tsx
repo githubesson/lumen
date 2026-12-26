@@ -335,7 +335,7 @@ function HeaderBlock({ track }: { track: TrackDetail }) {
   return (
     <div style={{ display: "flex", gap: 12, alignItems: "center" }}>
       <CoverArt
-        src={track.has_cover ? trackCoverUrl(track) : undefined}
+        src={track.has_cover ? trackCoverUrl(track, 128) : undefined}
         label={track.title}
         size={64}
         radius={10}

@@ -15,6 +15,23 @@ message types they do not recognize are safe to ignore.
 Every client message carries a monotonically increasing `revision` for that
 connection. Replayed or out-of-order revisions are ignored.
 
+The optional query parameter `queue_delta=1` makes the server
+[send each queue once](#queues) instead of in every snapshot. Servers that do
+not know it ignore it.
+
+### Device IDs
+
+A device has one connection at a time: a new one with the same `device_id`
+replaces the previous one, which may not have timed out yet.
+
+The desktop and mobile apps store one ID per installation. In a browser every
+tab has its own player, so every tab is a device with its own ID. It keeps that
+ID across reloads and reconnects. The ID of a closed tab is not used again, so
+its last playback and commands meant for it never reach another tab. Older web
+builds share one ID per browser, so their tabs replace each other's connection.
+
+`playback_activity` rows of devices that have been gone for a day are deleted.
+
 ## Activity messages
 
 Existing clients publish playback state with `activity.update` and remove it
@@ -65,7 +82,8 @@ Supported capabilities are:
 - `volume`: `set_volume` and `set_muted`
 - `queue`: `set_shuffle` and `set_repeat`
 
-Only connections that sent `device.hello` appear in `devices.snapshot`.
+Only connections that sent `device.hello` appear in `devices.snapshot`, and
+[tabs of one browser](#browser-tabs) share a row.
 Activity-only clients continue to work but are not remotely controllable.
 
 ```json
@@ -85,6 +103,40 @@ Activity-only clients continue to work but are not remotely controllable.
   ]
 }
 ```
+
+### Browser tabs
+
+A tab adds `browser_id` to its `device.hello`: an ID that all tabs of that
+browser share. The server then lists the browser once instead of once per tab:
+
+- A tab with a track, playing or paused, always has its own entry, because
+  someone may be controlling it.
+- The other tabs share one entry, and only while no tab of that browser has a
+  track. It is the tab that last had a track, or else the one connected longest,
+  so opening or closing another tab does not change it.
+- A client's own entry is always there and stands for its browser, so a tab only
+  sees the tabs next to it that have a track.
+
+This only changes the list. A tab without an entry still receives snapshots, and
+commands from and to it work. `device_name` is the browser and the system it runs
+on, such as `Chrome on Windows`.
+
+A device without `browser_id` is a browser of its own under its `device_id`. Older
+web builds use the shared ID as their `device_id`, so their tabs are listed
+together with newer ones.
+
+### Queues
+
+A device may add a `queue` to `activity.update`: up to 50 tracks around the
+current one, resent only when it changes. An omitted queue means it is
+unchanged. `devices.snapshot` then carries it in that device's entry:
+
+- A client's own entry never has a `queue`.
+- With `queue_delta=1`, a queue is sent once per connection and again whenever
+  it changes. In between, the entry has `"queue_unchanged": true` and the client
+  keeps the queue it has. An entry with neither field has no queue.
+- Without `queue_delta=1`, every snapshot has every other device's full queue,
+  because older clients read a missing queue as an empty one.
 
 The snapshot is refreshed when devices connect, announce, disconnect, or
 publish activity. Online presence is intentionally ephemeral and in-memory;

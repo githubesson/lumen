@@ -262,7 +262,7 @@ export function apiRoutes(signedIn: boolean): [string, RegExp, Handler][] {
       const artist = data.artists.find((a) => a.id === m[1]);
       return artist ? { json: artist } : notFound;
     }],
-    ["GET", /^\/api\/search$/, (_m, url) => ({ json: data.search(url.searchParams.get("q") ?? "", url.searchParams.get("type") ?? "all") })],
+    ["GET", /^\/api\/search$/, (_m, url) => ({ json: data.search(url.searchParams.get("q") ?? "", url.searchParams.get("type") ?? "all", url.searchParams.get("sources") ?? undefined) })],
     ["GET", /^\/api\/covers\/remote$/, (_m, url) => cover(url.searchParams.get("url") ?? "remote")],
     ["GET", /^\/api\/covers\/sign$/, (_m, url) => ({
       json: { url: `${url.origin}/api/public/covers/album/${url.searchParams.get("album_id")}?sig=4b1d9e`, expires_at: 1_792_540_800 },
@@ -273,6 +273,7 @@ export function apiRoutes(signedIn: boolean): [string, RegExp, Handler][] {
     }],
 
     // Listening
+    ["GET", /^\/api\/favorites\/summary$/, () => ({ json: { ids: data.favorites.map((t) => t.id), tracks: data.favorites.slice(0, 12) } })],
     ["GET", /^\/api\/favorites$/, (_m, url) => ({ json: Number(url.searchParams.get("offset") ?? 0) > 0 ? [] : data.favorites })],
     ["GET", /^\/api\/recent$/, (_m, url) => ({ json: data.recent.slice(0, Number(url.searchParams.get("limit") ?? 100)) })],
     ["GET", /^\/api\/stats\/replay$/, (_m, url) => ({

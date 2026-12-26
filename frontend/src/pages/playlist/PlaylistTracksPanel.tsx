@@ -473,8 +473,8 @@ const PlaylistRow = memo(function PlaylistRow({
           className="mini-art"
           src={
             entry.album_id
-              ? albumCoverUrl(entry.album_id)
-              : coverUrl(entry.track_id)
+              ? albumCoverUrl(entry.album_id, 64)
+              : coverUrl(entry.track_id, 64)
           }
           label={entry.album_title || entry.title}
         />

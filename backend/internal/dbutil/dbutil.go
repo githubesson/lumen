@@ -25,6 +25,26 @@ const uniqueViolation = "23505"
 // break a deadlock.
 const deadlockDetected = "40P01"
 
+// outlastGrace is how long Outlast goes on for.
+const outlastGrace = 5 * time.Second
+
+// Outlast returns a context for finishing work that a request ending shouldn't
+// undo. It has all the time ctx has, and a few seconds from when ctx ends.
+func Outlast(ctx context.Context) (context.Context, context.CancelFunc) {
+	out, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	stop := context.AfterFunc(ctx, func() {
+		select {
+		case <-time.After(outlastGrace):
+			cancel()
+		case <-out.Done():
+		}
+	})
+	return out, func() {
+		stop()
+		cancel()
+	}
+}
+
 // WithTx runs fn inside a transaction. It commits when fn returns nil and rolls
 // back otherwise; the deferred rollback is a no-op once Commit has succeeded.
 // The pgx.Tx passed to fn is only valid for the duration of the call.

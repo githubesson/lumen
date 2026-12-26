@@ -10,6 +10,15 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+func savedPicks(ctx context.Context, db *pgxpool.Pool, viewer uuid.UUID, day time.Time) ([][]uuid.UUID, error) {
+	var picks [][]uuid.UUID
+	err := db.QueryRow(ctx, `SELECT picks FROM daily_mixes WHERE user_id=$1 AND mix_day=$2`, viewer, day).Scan(&picks)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	return picks, err
+}
+
 // Only the first visit of the UTC day ranks songs. A concurrent first visit
 // might see newer listening stats; both callers use the database winner.
 // Don't pin an empty library, or one whose entire selection has since gone.
@@ -17,9 +26,8 @@ func dailySnapshot(ctx context.Context, db *pgxpool.Pool, viewer uuid.UUID, day 
 	if len(songs) == 0 {
 		return nil, nil
 	}
-	var prior [][]uuid.UUID
-	err := db.QueryRow(ctx, `SELECT picks FROM daily_mixes WHERE user_id=$1 AND mix_day=$2`, viewer, day).Scan(&prior)
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+	prior, err := savedPicks(ctx, db, viewer, day)
+	if err != nil {
 		return nil, err
 	}
 	if len(prior) > 0 {

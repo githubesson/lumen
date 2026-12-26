@@ -34,3 +34,11 @@ type Walker interface {
 	// Walk calls fn for every object whose key starts with prefix + "/".
 	Walk(ctx context.Context, prefix string, fn func(key string, modTime time.Time) error) error
 }
+
+// Toucher is implemented by backends that can refresh an object's
+// modification time without rewriting it. It is optional: callers rewrite the
+// object on backends without.
+type Toucher interface {
+	// Touch sets the object's ModTime to now.
+	Touch(ctx context.Context, key string) error
+}

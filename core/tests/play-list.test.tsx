@@ -47,6 +47,21 @@ describe("usePlayFromList", () => {
     act(() => result.current.playTrack(refreshed[1]));
     expect(play).toHaveBeenCalledWith(refreshed[1], refreshed);
   });
+
+  it("passes on how to fetch the rest only while there is one", () => {
+    const play = vi.fn();
+    const tracks = [t("a"), t("b")];
+    const rest = async () => [...tracks, t("c")];
+    const { result, rerender } = renderHook(
+      ({ more }: { more?: typeof rest }) => usePlayFromList(play, tracks, more),
+      { initialProps: { more: rest } as { more?: typeof rest } },
+    );
+    act(() => result.current.playTrack(tracks[1]));
+    expect(play).toHaveBeenLastCalledWith(tracks[1], tracks, { rest });
+    rerender({});
+    act(() => result.current.playTrack(tracks[1]));
+    expect(play).toHaveBeenLastCalledWith(tracks[1], tracks);
+  });
 });
 
 describe("listPlaybackState", () => {

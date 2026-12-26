@@ -29,9 +29,14 @@ var (
 )
 
 type Device struct {
-	Queue          json.RawMessage
-	DeviceID       string
-	DeviceName     string
+	Queue json.RawMessage
+	// QueueVersion changes with Queue and is never reused by another queue.
+	QueueVersion uint64
+	DeviceID     string
+	DeviceName   string
+	// BrowserID is shared by the tabs of one browser. For other devices it is
+	// the device ID.
+	BrowserID      string
 	Capabilities   []string
 	ControlEnabled bool
 	ConnectedAt    time.Time
@@ -85,9 +90,11 @@ type commandExpiry struct {
 
 type deviceConnection struct {
 	queue        json.RawMessage
+	queueVersion uint64
 	subscription *Subscription
 	announced    bool
 	deviceName   string
+	browserID    string
 	capabilities []string
 	control      bool
 	connectedAt  time.Time
@@ -100,6 +107,7 @@ type deviceConnection struct {
 type Hub struct {
 	mu             sync.Mutex
 	nextConnection uint64
+	queueVersion   uint64
 	connections    map[uuid.UUID]map[string]*deviceConnection
 	snapshots      map[uuid.UUID]*playbackSnapshot
 	pending        map[commandKey]*pendingCommand
@@ -188,6 +196,7 @@ func (h *Hub) Announce(
 	deviceName string,
 	capabilities []string,
 	controlEnabled bool,
+	browserID string,
 ) bool {
 	// Publish a new immutable slice so readers can copy it after unlocking.
 	caps := make([]string, 0, len(capabilities))
@@ -210,6 +219,7 @@ func (h *Hub) Announce(
 	connection.deviceName = strings.TrimSpace(deviceName)
 	connection.capabilities = caps
 	connection.control = controlEnabled
+	connection.browserID = cmp.Or(strings.TrimSpace(browserID), sub.DeviceID)
 	h.signalDevicesLocked(sub.UserID)
 	return true
 }
@@ -225,6 +235,8 @@ func (h *Hub) UpdateQueue(sub *Subscription, queue json.RawMessage) bool {
 	}
 	if !bytes.Equal(connection.queue, queue) {
 		connection.queue = append(json.RawMessage(nil), queue...)
+		h.queueVersion++
+		connection.queueVersion = h.queueVersion
 	}
 	h.signalDevicesLocked(sub.UserID)
 	return true
@@ -248,10 +260,12 @@ func (h *Hub) Devices(userID uuid.UUID) []Device {
 		out = append(out, Device{
 			DeviceID:       deviceID,
 			DeviceName:     connection.deviceName,
+			BrowserID:      connection.browserID,
 			Capabilities:   connection.capabilities,
 			ControlEnabled: connection.control,
 			ConnectedAt:    connection.connectedAt,
 			Queue:          connection.queue,
+			QueueVersion:   connection.queueVersion,
 		})
 	}
 	h.mu.Unlock()

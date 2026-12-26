@@ -20,7 +20,7 @@ export default function LyricsSidebar() {
   const { mounted } = useTransitionMount(open, 280);
 
   const coverSrc =
-    current && current.has_cover !== false ? trackCoverUrl(current) : null;
+    current && current.has_cover !== false ? trackCoverUrl(current, 96) : null;
 
   // On phones the panel is a drawer over the page, so Escape closes it, as it
   // does the navigation drawer. Keys another layer already handled are left.

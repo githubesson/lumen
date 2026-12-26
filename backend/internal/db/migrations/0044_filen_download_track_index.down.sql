@@ -1,0 +1,1 @@
+DROP INDEX CONCURRENTLY filen_downloads_track_idx;
