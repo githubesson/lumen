@@ -60,6 +60,7 @@ type Service struct {
 	// deletes it under the write lock, so a rewrite can't land between them.
 	coverMu sync.RWMutex
 	covers  coverCache
+	aliases aliasCache
 }
 
 // log returns the service logger, falling back to the slog default so call
@@ -148,6 +149,9 @@ func (s *Service) ingestFile(ctx context.Context, path string, ownerID *uuid.UUI
 		path = fixed
 		out.Path = path
 	}
+	// A failed retry, including an incomplete probe or cover, invalidates a
+	// previous success even if the file still looks the same.
+	s.aliases.set(path, nil)
 	roots := s.AllRoots(ctx) // before the transaction: it may need a connection too
 	stat, err := os.Stat(path)
 	if err != nil {
@@ -303,6 +307,7 @@ func (s *Service) ingestFile(ctx context.Context, path string, ownerID *uuid.UUI
 	adopted := false
 	retagged := false // took tags that changed in a file it had already
 	movedFrom, ownFile := "", ownFileThere
+	var original os.FileInfo
 	if inserted && len(artistIDs) > 0 {
 		if err := library.LinkTrackArtists(ctx, tx, trackID, artistIDs, artistRoles); err != nil {
 			return fail(fmt.Errorf("link artists: %w", err))
@@ -327,7 +332,7 @@ func (s *Service) ingestFile(ctx context.Context, path string, ownerID *uuid.UUI
 		own := ownerID == nil || (canonicalOwner != nil && *canonicalOwner == *ownerID)
 		var ferr error
 		if !sameCleanPath(canonicalPath, path) {
-			ownFile, ferr = s.findOwnFile(ctx, tx, roots, trackID, canonicalPath, shaHex)
+			ownFile, original, ferr = s.findOwnFile(ctx, tx, roots, trackID, canonicalPath, shaHex)
 			if ferr == nil && own && ownFile == ownFileMoved && unchangedSince(path, stat) {
 				// This is the track's file under its new name. From here on
 				// it is handled as the track's own file, ingested again.
@@ -395,8 +400,8 @@ func (s *Service) ingestFile(ctx context.Context, path string, ownerID *uuid.UUI
 		}
 	}
 
+	var fingerprint *library.IngestFingerprint
 	if ownerID == nil {
-		var fingerprint *library.IngestFingerprint
 		// Do not remember an incomplete probe/cover or a file replaced while
 		// reading it. A later rescan must retry these even without a new mtime.
 		if perr == nil && coverErr == nil && info.DurationMS > 0 && unchangedSince(path, stat) {
@@ -417,7 +422,17 @@ func (s *Service) ingestFile(ctx context.Context, path string, ownerID *uuid.UUI
 
 	switch {
 	case !written:
-		// Kept, whatever it is: see above.
+		// Only remember copies where we can also check for in-place edits
+		// that preserved the size and mtime (sameChangeTime).
+		if runtime.GOOS == "linux" && fingerprint != nil && original != nil && !adopted {
+			s.aliases.set(path, &knownAlias{
+				IngestedAlias: library.IngestedAlias{
+					TrackID: trackID, OriginalPath: canonicalPath, AudioSHA256: shaBytes,
+					Full: trackInsert.Full, HasISRC: md.ISRC != "",
+				},
+				original: original, copy: stat,
+			})
+		}
 	case inserted:
 		// A personal upload was promoted to global and now points at this
 		// file; its old copy under .users/ is redundant.
