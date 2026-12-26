@@ -225,8 +225,9 @@ func (h *Tracks) List(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
+	out := trackListItems(items, favs)
 	w.Header().Set("X-Total-Count", strconv.FormatInt(total, 10))
-	writeJSON(w, http.StatusOK, trackListItems(items, favs))
+	writeJSON(w, http.StatusOK, out)
 }
 
 // Favorite sets the favorite flag on a track for the current user. It and
