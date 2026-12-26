@@ -460,6 +460,9 @@ impl Media {
     /// Seek to `seconds`; returns where decoding resumes (exactly there).
     fn seek(&mut self, seconds: f64, ctx: &Ctx) -> Result<f64, String> {
         let target = if self.duration > 0.0 { seconds.clamp(0.0, self.duration) } else { seconds.max(0.0) };
+        // The old feed is no longer playable. A backward seek can need
+        // network reads here, before new_feed replaces its buffer estimate.
+        ctx.voice.buffered_until.store(target.to_bits(), Ordering::Relaxed);
         self.from_start = target == 0.0;
         match &self.kind {
             Kind::Hls(stream) => {
@@ -638,5 +641,38 @@ impl Opus {
         let gain = self.gain;
         self.buffer[range.clone()].iter_mut().for_each(|s| *s *= gain);
         Ok(range)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::test_server::{Server, wav};
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    #[test]
+    fn a_backward_seek_discards_the_old_buffer_before_reopening_the_stream() {
+        let server = Server::start();
+        server.route("/song.wav", wav(48_000, 48_000 * 8, |_| (0.0, 0.0)), "audio/wav", true);
+        let ctx = Ctx {
+            voice: Arc::new(VoiceState::new(1, &server.url("/song.wav"))),
+            http: Http::new(None),
+            format: OutFormat::default(),
+            ctl: channel().1,
+            mixer: channel().0,
+            events: EventSink::new(Default::default()).0,
+        };
+        let mut media = Media::open(&ctx).unwrap();
+        ctx.voice.set_position(6.0);
+        media.seek(6.0, &ctx).unwrap();
+        assert!(media.next_chunk().unwrap().is_some());
+        ctx.voice.buffered_until.store(7f64.to_bits(), Ordering::Relaxed);
+
+        ctx.voice.set_position(1.0);
+        server.cut(256, Duration::ZERO);
+        media.seek(1.0, &ctx).unwrap();
+        assert!(media.next_chunk().unwrap().is_some());
+        assert!(ctx.voice.retried_early.load(Ordering::Relaxed));
     }
 }

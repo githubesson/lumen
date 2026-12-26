@@ -267,7 +267,7 @@ impl HlsStream {
     }
 
     /// GET a part of the stream, through an outage if there is one.
-    fn get(&self, url: &str, limit: u64, segment: Option<usize>) -> Result<Vec<u8>, HttpError> {
+    fn get(&self, url: &str, limit: u64, segment: Option<(usize, &AtomicBool)>) -> Result<Vec<u8>, HttpError> {
         let mut retry = Retry::default();
         let cancel = &self.voice.cancelled;
         loop {
@@ -280,24 +280,27 @@ impl HlsStream {
             match Http::read_bytes(response, limit, cancel) {
                 Ok(body) => return Ok(body),
                 Err(e) => {
-                    // The worker can prefetch later segments before the
-                    // decoder has even probed the first one.
-                    let due = segment.is_some_and(|i| {
-                        i <= self.playlist.segment_at(self.voice.position() + FIRST_PAUSE.as_secs_f64()).0
+                    // A seek moves the playhead before the new reader is
+                    // probed and the old one dropped. Exclude both stale
+                    // downloads and prefetch beyond the next retry.
+                    let due = segment.is_some_and(|(i, dropped)| {
+                        let now = self.voice.position();
+                        !dropped.load(Ordering::Relaxed)
+                            && i >= self.playlist.segment_at(now).0
+                            && i <= self.playlist.segment_at(now + FIRST_PAUSE.as_secs_f64()).0
                     });
-                    let again = if due { retry.interrupted(&self.voice) } else { retry.again(0, cancel) };
-                    if !again { return Err(e); }
+                    if !retry.interrupted(&self.voice, due) { return Err(e); }
                 }
             }
         }
     }
 
     /// One segment (or the init section, `None`), fetched and decrypted.
-    fn fetch(&self, index: Option<usize>) -> Result<Chunk, String> {
-        self.chunks.fetch(index, || self.download(index))
+    fn fetch(&self, index: Option<usize>, dropped: &AtomicBool) -> Result<Chunk, String> {
+        self.chunks.fetch(index, || self.download(index, dropped))
     }
 
-    fn download(&self, index: Option<usize>) -> Result<Vec<u8>, String> {
+    fn download(&self, index: Option<usize>, dropped: &AtomicBool) -> Result<Vec<u8>, String> {
         let (uri, key, sequence) = match index {
             None => {
                 let (uri, key) = self.playlist.init.clone().ok_or("no init section")?;
@@ -310,7 +313,7 @@ impl HlsStream {
         };
         let url = resolve(&self.url, &uri);
         let what = if index.is_none() { "HLS init section".to_string() } else { format!("HLS segment {}", index.unwrap_or(0) + 1) };
-        let body = self.get(&url, 64 << 20, index).map_err(|e| format!("{what}: {e}"))?;
+        let body = self.get(&url, 64 << 20, index.map(|i| (i, dropped))).map_err(|e| format!("{what}: {e}"))?;
         match key {
             None => Ok(body),
             Some(k) => {
@@ -346,6 +349,7 @@ impl HlsStream {
         let dropped = reader.dropped.clone();
         let _ = std::thread::Builder::new().name("lumen-hls".into()).spawn(move || {
             let stopped = || stream.voice.cancelled.load(Ordering::Relaxed) || dropped.load(Ordering::Relaxed);
+            let fetch = |index| stream.fetch(index, &dropped);
             let send = |chunk: Result<Chunk, String>| {
                 let success = chunk.is_ok();
                 !stopped() && tx.send(chunk).is_ok() && success
@@ -355,17 +359,17 @@ impl HlsStream {
             // requests. Fetch them together, but deliver init before audio.
             if init && next < stream.playlist.segments.len() {
                 let delivered = std::thread::scope(|scope| {
-                    let first_audio = scope.spawn(|| stream.fetch(Some(next)));
-                    if !send(stream.fetch(None)) { return false; }
+                    let first_audio = scope.spawn(|| fetch(Some(next)));
+                    if !send(fetch(None)) { return false; }
                     send(first_audio.join().unwrap_or_else(|_| Err("HLS fetch worker stopped".into())))
                 });
                 if !delivered { return; }
                 next += 1;
-            } else if init && !send(stream.fetch(None)) {
+            } else if init && !send(fetch(None)) {
                 return;
             }
             for i in next..stream.playlist.segments.len() {
-                if stopped() || !send(stream.fetch(Some(i))) { return; }
+                if stopped() || !send(fetch(Some(i))) { return; }
             }
         });
         reader
@@ -538,7 +542,8 @@ mod startup_tests {
         let list = "#EXTM3U\n#EXTINF:4,\na\n#EXTINF:4,\nb\n#EXTINF:4,\nc\n#EXT-X-ENDLIST\n";
         let stream = HlsStream::open(Http::new(None), &server.url("/list.m3u8"), list, voice.clone()).unwrap();
 
-        assert!(stream.fetch(Some(0)).unwrap_err().contains("404"));
+        let dropped = AtomicBool::new(false);
+        assert!(stream.fetch(Some(0), &dropped).unwrap_err().contains("404"));
         assert_eq!(server.log.lock().unwrap().len(), 1);
         assert!(!voice.retried_early.load(Ordering::Relaxed));
 
@@ -546,16 +551,34 @@ mod startup_tests {
         // decoded samples reach the ring. It can afford the ordinary wait.
         server.route("/b", vec![2; 10], "video/mp4", false);
         server.cut(5, Duration::ZERO);
-        assert_eq!(&**stream.fetch(Some(1)).unwrap(), &[2; 10]);
+        assert_eq!(&**stream.fetch(Some(1), &dropped).unwrap(), &[2; 10]);
         assert!(!voice.retried_early.load(Ordering::Relaxed));
 
         voice.set_position(7.9);
         voice.buffered_until.store(8f64.to_bits(), Ordering::Relaxed);
         server.route("/c", vec![3; 10], "video/mp4", false);
         server.cut(5, Duration::ZERO);
-        assert_eq!(&**stream.fetch(Some(2)).unwrap(), &[3; 10]);
+        assert_eq!(&**stream.fetch(Some(2), &dropped).unwrap(), &[3; 10]);
         assert!(voice.retried_early.load(Ordering::Relaxed));
         assert_eq!(server.log.lock().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn a_seek_reserves_the_early_attempt_for_the_live_reader_at_the_playhead() {
+        let server = Server::start();
+        let voice = Arc::<VoiceState>::default();
+        let list = "#EXTM3U\n#EXTINF:4,\na\n#EXTINF:4,\nb\n#EXTINF:4,\nc\n#EXT-X-ENDLIST\n";
+        let stream = HlsStream::open(Http::new(None), &server.url("/list.m3u8"), list, voice.clone()).unwrap();
+
+        // The old reader can still be fetching /a during the new probe,
+        // or finishing /b after it was dropped. Only /c is due and live.
+        voice.set_position(7.9);
+        for (i, path, dropped) in [(0, "/a", false), (1, "/b", true), (2, "/c", false)] {
+            server.route(path, vec![1; 10], "video/mp4", false);
+            server.cut(5, Duration::ZERO);
+            assert_eq!(&**stream.fetch(Some(i), &AtomicBool::new(dropped)).unwrap(), &[1; 10]);
+            assert_eq!(voice.retried_early.load(Ordering::Relaxed), i == 2);
+        }
     }
 
     #[test]
@@ -662,7 +685,7 @@ mod startup_tests {
             server.route("/b", sealed.clone(), "video/mp4", false);
             let stream = HlsStream::open(Http::new(None), &server.url("/list.m3u8"), list, Arc::default()).unwrap();
             server.cut(cut, Duration::from_secs(4));
-            if broken == "/a" { stream.fetch(Some(0)).unwrap(); } else { stream.key(0).unwrap(); }
+            if broken == "/a" { stream.fetch(Some(0), &AtomicBool::new(false)).unwrap(); } else { stream.key(0).unwrap(); }
             let mut bytes = Vec::new();
             stream.reader(0).read_to_end(&mut bytes).unwrap();
             assert_eq!(bytes, [vec![1; 10], vec![200; 32]].concat(), "broken off in {broken}");
