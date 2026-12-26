@@ -247,8 +247,7 @@ func (s *Service) readAhead(ctx context.Context, root string, p *RescanProgress,
 		}
 		abs, absErr := filepath.Abs(path)
 		if fingerprint, ok := fingerprints[abs]; absErr == nil && ok {
-			if info, err := d.Info(); err == nil && info.Mode().IsRegular() &&
-				info.Size() == fingerprint.Size && info.ModTime().UnixNano() == fingerprint.MTimeNS {
+			if matchesFingerprint(d, fingerprint) {
 				p.Processed.Add(1)
 				p.Dedup.Add(1)
 				p.Unchanged.Add(1)
@@ -285,6 +284,14 @@ func (s *Service) readAhead(ctx context.Context, root string, p *RescanProgress,
 	})
 	s.log().Info("rescan walk finished", "root", root, "supported_files_found", supportedFound)
 	return err
+}
+
+// matchesFingerprint reports whether a walked file is still the one its last
+// successful ingest read.
+func matchesFingerprint(d fs.DirEntry, fingerprint library.IngestFingerprint) bool {
+	info, err := d.Info()
+	return err == nil && info.Mode().IsRegular() &&
+		info.Size() == fingerprint.Size && info.ModTime().UnixNano() == fingerprint.MTimeNS
 }
 
 // Keep separately configured dot-directory roots: an outer scan skips them.

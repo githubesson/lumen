@@ -39,25 +39,27 @@ func (s *Store) IngestFingerprints(ctx context.Context, roots []string) (map[str
 	if len(roots) == 0 {
 		return out, nil
 	}
-	cwd, err := os.Getwd()
-	if err != nil {
-		return nil, err
-	}
+	cwd, cwdErr := os.Getwd()
 	absolutePrefixes := make([]string, 0, len(roots))
 	prefixes := make([]string, 0, 3*len(roots))
 	for _, root := range roots {
 		abs, err := filepath.Abs(root)
 		if err != nil {
-			return nil, err
+			continue // a relative root and no working directory: nothing to scan
 		}
 		prefix := strings.TrimSuffix(abs, string(filepath.Separator)) + string(filepath.Separator)
 		absolutePrefixes = append(absolutePrefixes, prefix)
 		prefixes = append(prefixes, prefix)
 		// Ingest preserves relative MUSIC_PATH values in the database, while
-		// the scanner compares absolute paths. Load both representations.
+		// the scanner compares absolute paths. Load both representations. A
+		// working directory that is gone, or on another Windows volume, has no
+		// relative one.
+		if cwdErr != nil {
+			continue
+		}
 		rel, err := filepath.Rel(cwd, abs)
 		if err != nil {
-			return nil, err
+			continue
 		}
 		if rel == "." {
 			// Files directly under cwd have no directory prefix. Scope the
