@@ -94,6 +94,52 @@ function firstPlayableIndex(
   return -1;
 }
 
+// A row picked from a playlist can be the second copy of the same song.
+// Some callers supply a separate track object, so still accept an ID match.
+function trackIndex(queue: TrackListItem[], track: TrackListItem): number {
+  const row = queue.indexOf(track);
+  return row >= 0 ? row : queue.findIndex((entry) => entry.id === track.id);
+}
+
+// Prefer the entire history in order, even across insertions. Otherwise
+// match surviving rows, skipping deletions in the preview. Both passes
+// advance through each list at most once, even with repeated songs.
+function afterPlayed(list: TrackListItem[], played: TrackListItem[]): number {
+  let matched = 0;
+  for (let i = 0; i < list.length; i++) {
+    if (list[i].id === played[matched].id) matched++;
+    if (matched === played.length) return i + 1;
+  }
+  // The last position tells us whether an ID is still ahead in the
+  // history. A match for b in [a,b,a] leaves only the later a to match.
+  const last = new Map<string, number>();
+  played.forEach((track, i) => last.set(track.id, i));
+  let next = 0;
+  let resume = 0;
+  for (let i = 0; i < list.length && next < played.length; i++) {
+    const id = list[i].id;
+    if ((last.get(id) ?? -1) < next) continue;
+    while (played[next].id !== id) next++;
+    next++;
+    resume = i + 1;
+  }
+  return resume;
+}
+
+// Shuffle and Play Next own their order. Each queued occurrence (including
+// a manual pick) accounts for just one occurrence in the full playlist.
+function missingTracks(list: TrackListItem[], queue: TrackListItem[], from: number): TrackListItem[] {
+  const counts = new Map<string, number>();
+  for (const { id } of queue) counts.set(id, (counts.get(id) ?? 0) + 1);
+  return list.filter(({ id }, index) => {
+    if (index < from) return false;
+    const count = counts.get(id) ?? 0;
+    if (!count) return true;
+    counts.set(id, count - 1);
+    return false;
+  });
+}
+
 const PLAYBACK_ERROR_FALLBACK = "Couldn't play this track.";
 
 /** What asking for a failed stream again found. */
@@ -509,29 +555,29 @@ export function usePlayerCore({
   // Adds what follows `start`, the part of the list `play` was given: at the
   // end, or when shuffled among the tracks still to come, behind any Play Next
   // picks.
-  const addRest = useCallback((list: TrackListItem[], start: TrackListItem[]) => {
+  const addRest = useCallback((all: TrackListItem[], start: TrackListItem[]) => {
     const state = queueStateRef.current;
-    // A playlist can repeat a track past the preview. Match the prefix by
-    // position, so a later repeat doesn't swallow the intervening tracks.
+    const list = playableTracks(all);
     const sameStart = start.every((track, i) => track.id === list[i]?.id);
-    // If the list was edited, keep what played and follow the current track
-    // in the new order (or take the new list from the top if it disappeared).
-    // Never replace a queue the listener has rearranged.
+    // Without local edits, follow the playlist's new order after the last
+    // surviving played row, keeping even a removed current song playing.
     if (!sameStart && state.queue === start && state.current) {
-      const at = list.findIndex((track) => track.id === state.current?.id);
-      const queue = start.slice(0, state.index + 1).concat(playableTracks(list.slice(at + 1)));
+      const played = start.slice(0, state.index + 1);
+      const queue = played.concat(list.slice(afterPlayed(list, played)));
       notePick();
       setQueue(queue);
       setSourceQueue(queue);
       queueStateRef.current = { ...state, queue, sourceQueue: queue };
       return;
     }
-    const queued = new Set(state.queue.map((track) => track.id));
-    const started = new Set(start.map((track) => track.id));
-    const end = sameStart ? start.length : list.findLastIndex((track) => started.has(track.id)) + 1;
-    const extra = playableTracks(list.slice(end)).filter(
-      (track) => !queued.has(track.id) || (sameStart && started.has(track.id)),
-    );
+    let from = 0;
+    if (!sameStart && !state.shuffle) {
+      // New rows above the start shouldn't play out of turn. If nothing
+      // from the preview remains, the whole new list can follow the picks.
+      const started = new Set(start.map((track) => track.id));
+      from = Math.max(0, list.findIndex((track) => started.has(track.id)));
+    }
+    const extra = state.queue === start ? list.slice(start.length) : missingTracks(list, state.queue, from);
     if (!extra.length) return;
     let nextQueue = state.queue.concat(extra);
     if (state.shuffle) {
@@ -579,7 +625,7 @@ export function usePlayerCore({
       // Shuffled, the clicked track is pinned at position 0 and the rest
       // shuffled: every track plays exactly once before any wrap.
       const nextQueue = shuffled ? fisherYatesWithAnchor(base, track.id) : base;
-      const nextIndex = shuffled ? 0 : Math.max(0, base.findIndex((t) => t.id === track.id));
+      const nextIndex = shuffled ? 0 : Math.max(0, trackIndex(base, track));
       setSourceQueue(base);
       setQueue(nextQueue);
       setIndex(nextIndex);
@@ -647,7 +693,7 @@ export function usePlayerCore({
       const source = state.shuffle
         ? withPlayNext(
             state.sourceQueue,
-            state.sourceQueue.findIndex((track) => track.id === playing.id),
+            trackIndex(state.sourceQueue, playing),
             picked,
             run,
           ).list
@@ -916,7 +962,7 @@ export function usePlayerCore({
     // jump. Off: back to the list order, at the playing track's place in it.
     const nextQueue = value ? fisherYatesWithAnchor(source, current?.id ?? null) : source;
     const nextIndex =
-      value || !current ? 0 : Math.max(0, source.findIndex((t) => t.id === current.id));
+      value || !current ? 0 : Math.max(0, trackIndex(source, current));
     setQueue(nextQueue);
     setIndex(nextIndex);
     queueStateRef.current = {

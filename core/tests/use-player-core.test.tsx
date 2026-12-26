@@ -586,7 +586,9 @@ describe("usePlayerCore", () => {
       const list = new Promise<TrackListItem[]>((yes, no) => { finish = yes; fail = no; });
       return {
         ...fake,
-        play: () => act(() => { fake.result.current.controls.play(t("a"), [t("a"), t("b")], { rest: () => list }); }),
+        play: (tracks = [t("a"), t("b")], at = 0) => act(() => {
+          fake.result.current.controls.play(tracks[at], tracks, { rest: () => list });
+        }),
         finish: (tracks: TrackListItem[]) => act(async () => finish(tracks)),
         fail: () => act(async () => fail(new Error("offline"))),
       };
@@ -620,6 +622,80 @@ describe("usePlayerCore", () => {
       await finish([t("new"), t("a"), t("c"), t("b"), t("d")]);
       expect(ids(result.current.state.queue)).toEqual(["a", "c", "b", "d"]);
       expect(adapter.play).toHaveBeenCalledOnce();
+    });
+
+    it.each([
+      { preview: "aba", full: "nabac", next: "c" },
+      { preview: "aba", full: "aabac", next: "c" },
+      { preview: "abc", full: "abd", next: "d" },
+      { preview: "aba", full: "baca", next: "ca" },
+      { preview: "aba", full: "abc", next: "c" },
+      { preview: "abc", full: "nd", next: "nd" },
+    ])("resumes after the played part of $preview when the list becomes $full", async ({ preview, full, next }) => {
+      const { result, play, finish, adapter, emit } = await playStart();
+      play([...preview].map(t));
+      for (let i = 1; i < preview.length; i++) act(() => result.current.controls.next());
+      vi.mocked(adapter.load).mockClear();
+      await finish([...full].map(t));
+      expect(ids(result.current.state.queue)).toEqual([...preview, ...next]);
+      expect(result.current.state.index).toBe(preview.length - 1);
+      expect(adapter.load).not.toHaveBeenCalled();
+      act(() => emit("ended"));
+      expect(adapter.load).toHaveBeenLastCalledWith(`test://stream/${next[0]}`);
+    });
+
+    it("starts at the clicked repeat and waits for its successor", async () => {
+      const { result, play, finish, emit } = await playStart();
+      play([t("a"), t("b"), t("a")], 2);
+      expect(result.current.state.index).toBe(2);
+      act(() => emit("ended"));
+      await finish([t("new"), t("a"), t("b"), t("a"), t("c")]);
+      expect(result.current.state).toMatchObject({ index: 3, current: { id: "c" }, isPlaying: true });
+    });
+
+    it.each([
+      { full: "acdb", rest: "cd" },
+      { full: "nabcda", rest: "cda" },
+      { full: "acxxdb", rest: "cxd" },
+    ])("keeps Play Next ahead of all remaining occurrences in $full", async ({ full, rest }) => {
+      const { result, play, finish, emit } = await playStart();
+      play();
+      act(() => { result.current.controls.playNext([t("x")]); });
+      await finish([...full].map(t));
+      expect(ids(result.current.state.queue)).toEqual(["a", "x", "b", ...rest]);
+      act(() => emit("ended"));
+      expect(result.current.state.current?.id).toBe("x");
+    });
+
+    it.each(["acdb", "nabcda"])("shuffles in all remaining occurrences in %s", async (full) => {
+      const { result, play, finish } = await playStart();
+      act(() => result.current.controls.setShuffle(true));
+      play();
+      await finish([...full].map(t));
+      expect(ids(result.current.state.queue).sort()).toEqual([...full].sort());
+      expect(result.current.state.queue[0].id).toBe("a");
+      act(() => result.current.controls.setShuffle(false));
+      expect(ids(result.current.state.queue).sort()).toEqual([...full].sort());
+    });
+
+    it("matches the playable list and skips unavailable copies of queued songs", async () => {
+      const { result, play, finish } = await playStart();
+      play();
+      act(() => { result.current.controls.playNext([t("x")]); });
+      await finish([{ ...t("a"), unavailable: true }, t("a"), t("b"), { ...t("x"), unavailable: true }, t("x"), t("a")]);
+      expect(ids(result.current.state.queue)).toEqual(["a", "x", "b", "a"]);
+    });
+
+    it("keeps picks ahead of a large shuffled playlist with the last preview song moved to the end", async () => {
+      const { result, play, finish } = await playStart();
+      const tracks = Array.from({ length: 10_000 }, (_, i) => t(String(i)));
+      act(() => result.current.controls.setShuffle(true));
+      play(tracks.slice(0, 32));
+      act(() => { result.current.controls.playNext([t("x"), t("y")]); });
+      await finish([...tracks.slice(0, 31), ...tracks.slice(32), tracks[31]]);
+      expect(ids(result.current.state.queue.slice(0, 3))).toEqual(["0", "x", "y"]);
+      expect(result.current.state.queue).toHaveLength(10_002);
+      expect(new Set(ids(result.current.state.queue)).size).toBe(10_002);
     });
 
     it("drops preview rows no longer visible without interrupting the current song", async () => {
