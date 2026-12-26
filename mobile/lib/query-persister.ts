@@ -7,6 +7,7 @@ import {
   type Query,
   type QueryClient,
 } from "@tanstack/react-query";
+import { listTag, tagList } from "./list-tags";
 import { isRefusal } from "./query-policy";
 import type { PersistedClient } from "@tanstack/react-query-persist-client";
 
@@ -101,7 +102,12 @@ const CHUNK = /^data-[a-z0-9-]+\.json$/;
 
 type Entry = PersistedClient["clientState"]["queries"][number];
 type Chunk = { file: string; bytes: number };
-type Manifest = PersistedClient & { accountId?: string; chunks?: Record<string, Chunk> };
+type Manifest = PersistedClient & {
+  accountId?: string;
+  chunks?: Record<string, Chunk>;
+  /** ETags of the lists that have one (see list-tags), by query. */
+  tags?: Record<string, string>;
+};
 
 function isCollection({ queryKey: [root, , kind] }: Entry) {
   return root === "user" &&
@@ -157,6 +163,7 @@ function createDiskCache() {
     // Unmodified v3 caches contain every query inline. New caches can
     // hydrate Home's small queries immediately, ahead of the long lists.
     const inline = entries.filter((entry) => !saved.chunks?.[entry.queryHash]);
+    for (const entry of inline) tagList(entry.state.data, saved.tags?.[entry.queryHash]);
     hydrate(client, { queries: inline, mutations: [] });
     const large = entries.filter((entry) => saved.chunks?.[entry.queryHash]);
     large.sort((a, b) => Number(a.queryKey[2] === "playlist-tracks") -
@@ -170,7 +177,7 @@ function createDiskCache() {
         if (!current()) return;
         const data = JSON.parse(raw);
         if (!data || typeof data !== "object") continue;
-        entry.state.data = data;
+        entry.state.data = tagList(data, saved.tags?.[entry.queryHash]);
         hydrate(client, { queries: [entry], mutations: [] });
         known.set(data, chunk);
         chunks.set(entry.queryHash, chunk);
@@ -190,6 +197,7 @@ function createDiskCache() {
     }
     const keep = new Map<string, Chunk>();
     const queries: Entry[] = [];
+    const tags: Record<string, string> = {};
     let left = CACHE_BUDGET;
     const entries = snapshot.clientState.queries.sort((a, b) => b.state.dataUpdatedAt - a.state.dataUpdatedAt);
     for (const entry of entries) {
@@ -219,6 +227,8 @@ function createDiskCache() {
         }
       }
       if (chunk) keep.set(key, chunk);
+      const tag = listTag(original);
+      if (tag) tags[key] = tag;
       const state = { ...entry.state, data: chunk ? undefined : data };
       // A transport failure may leave usable data behind. Never restore the
       // failure as a successful response or retain a serialized Error.
@@ -236,6 +246,7 @@ function createDiskCache() {
       accountId: owner ?? undefined,
       clientState: { mutations: [], queries },
       chunks: Object.fromEntries(keep),
+      tags,
     };
     const temp = tempCacheFile();
     const file = cacheFile();

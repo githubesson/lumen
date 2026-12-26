@@ -143,6 +143,7 @@ test("artist detail", async ({ page }, testInfo) => {
 test("search results", async ({ page }, testInfo) => {
   await go(page, "/library?q=night&type=all");
   await ready(page, page.getByRole("heading", { name: "Songs" }));
+  await expect(page.getByText("Loading more…")).toBeHidden();
   await checkUI(page, testInfo);
 });
 

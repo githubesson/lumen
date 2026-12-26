@@ -7,6 +7,17 @@ import type { PlaylistTrackEntry, TrackListItem } from "./api";
  * call sites, which is how a rule drifts without anyone noticing.
  */
 
+const BARE_ID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
+/**
+ * The form of a track id to compare by. Library, album and artist lists give a
+ * library track its bare id, while favorites, playlists and history prefix it
+ * with its source ("local:…").
+ */
+export function canonicalTrackId(id: string): string {
+  return BARE_ID.test(id) ? `local:${id.toLowerCase()}` : id;
+}
+
 /** The tracks of a list that can actually be played (see `unavailable`). */
 export function playableTracks<T extends TrackListItem>(tracks: readonly T[]): T[] {
   return tracks.filter((track) => !track.unavailable);

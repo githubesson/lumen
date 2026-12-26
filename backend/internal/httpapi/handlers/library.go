@@ -173,10 +173,8 @@ func (h *Library) uploadFiles(ctx context.Context, u *models.User, scope string,
 
 	// Tracks this request added, undone if the client goes away mid-request.
 	// A failed shared upload keeps its file, cancelled or not: the watcher
-	// ingests it a moment later and may promote a user's personal copy of the
-	// same audio onto it, which removing the file under it would leave
-	// pointing at nothing (ingest's dropIfVanished covers new rows only). A
-	// cancel doesn't cut a shared ingest short (below), so this is rare.
+	// ingests it a moment later. A cancel doesn't cut a shared ingest short
+	// (below), so this is rare.
 	var added []uuid.UUID
 	for _, fh := range files {
 		if ctx.Err() != nil {

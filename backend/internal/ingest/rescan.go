@@ -1,6 +1,7 @@
 package ingest
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"errors"
@@ -8,14 +9,20 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/sync/semaphore"
+
+	"github.com/githubesson/lumen/internal/imagesafe"
 	"github.com/githubesson/lumen/internal/library"
 	"github.com/githubesson/lumen/internal/musicroots"
 	"github.com/githubesson/lumen/internal/pathsafe"
+	"github.com/githubesson/lumen/internal/safego"
 )
 
 // RescanProgress is updated during a walk; callers can snapshot it for
@@ -114,7 +121,7 @@ func (s *Service) RescanWithOptions(ctx context.Context, p *RescanProgress, opti
 		)
 	}
 	if s.Library != nil {
-		if err := s.findUploads(ctx, liveRoots); err != nil {
+		if err := s.findUploads(ctx, liveRoots, p); err != nil {
 			return err
 		}
 	}
@@ -149,12 +156,117 @@ func (s *Service) RescanWithOptions(ctx context.Context, p *RescanProgress, opti
 	return nil
 }
 
+const (
+	// How far a rescan reads ahead of the file it is writing to the database:
+	// at most this many files, with at most this many bytes of pictures whose
+	// covers are still being made.
+	scanAheadFiles    = 32
+	scanAheadPictures = 32 << 20
+	// scanCoverMemory bounds what the covers being made at once may allocate.
+	// Ordinary covers fit several times; a 6000px one takes it all.
+	scanCoverMemory = 256 << 20
+)
+
+// scanFile is one file on its way through a rescan.
+type scanFile struct {
+	path string
+	src  *source // nil when it could not be read ahead
+	// ready is closed once src's cover is stored.
+	ready chan struct{}
+}
+
+// rescanRoot ingests every changed file under root. Files are read one at a
+// time and written to the database one at a time, both in walk order: a
+// spinning disk is slowest when read in several places at once, and which copy
+// of a duplicate is kept, whose spelling of an artist's name is used and which
+// cover an album gets all depend on the order. The two run side by side, and
+// covers, which only need the CPU, are made several at a time.
 func (s *Service) rescanRoot(ctx context.Context, root string, p *RescanProgress, fingerprints map[string]library.IngestFingerprint, drives scanDrives) error {
 	s.log().Info("rescan walking", "root", root)
 	// Fix non-UTF-8 names before enumerating: renaming a directory during the
 	// ingest walk would strand its already-listed children until the next
 	// rescan, while a pre-pass keeps everything ingestable in this one.
 	s.sanitizeTree(ctx, root)
+
+	readCtx, stop := context.WithCancel(ctx)
+	files := make(chan scanFile, scanAheadFiles)
+	var walkErr error
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer stop()
+	wg.Go(func() {
+		defer close(files)
+		_, walkErr = safego.Call("rescan walk", func() (struct{}, error) {
+			return struct{}{}, s.readAhead(readCtx, root, p, fingerprints, drives, files, &wg)
+		})
+	})
+
+	for file := range files {
+		select {
+		case <-file.ready:
+		case <-ctx.Done():
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		p.count(s.ingestFile(ctx, file.path, nil, false, file.src))
+	}
+	return walkErr
+}
+
+// count adds a file that was ingested to the progress.
+func (p *RescanProgress) count(out Outcome) {
+	p.Processed.Add(1)
+	switch {
+	case out.Err != nil:
+		p.Errored.Add(1)
+	case out.Skipped:
+		// File vanished between walk and ingest (hard-deleted by the
+		// service) — not an error, not a dedup hit.
+	case out.Inserted:
+		p.Inserted.Add(1)
+	default:
+		p.Dedup.Add(1)
+	}
+}
+
+// readAhead walks root and sends the files to ingest, in walk order, with
+// their contents read and their covers being stored by goroutines added to wg.
+func (s *Service) readAhead(ctx context.Context, root string, p *RescanProgress, fingerprints map[string]library.IngestFingerprint, drives scanDrives, files chan<- scanFile, wg *sync.WaitGroup) error {
+	pictures := semaphore.NewWeighted(scanAheadPictures)
+	memory := semaphore.NewWeighted(scanCoverMemory)
+	// Half the CPUs for reading and making covers, so that a scan leaves room
+	// to serve requests.
+	cpus := semaphore.NewWeighted(int64(max(1, min(4, runtime.GOMAXPROCS(0)/2))))
+	read := func(path string) (*source, error) {
+		if err := cpus.Acquire(ctx, 1); err != nil {
+			return nil, err
+		}
+		defer cpus.Release(1)
+		stat, err := os.Stat(path)
+		if err != nil {
+			return nil, nil // ingestFile handles it when its turn comes
+		}
+		return readSource(ctx, path, stat), nil
+	}
+	normalize := func(ctx context.Context, data []byte) ([]byte, error) {
+		cfg, _, err := imagesafe.DecodeConfig(bytes.NewReader(data))
+		if err != nil {
+			return nil, err
+		}
+		// The decoded picture, and the scaler's rows of four float64s.
+		need := min(int64(cfg.Height)*int64(cfg.Width*4+maxStoredCoverDimension*32), scanCoverMemory)
+		if err := memory.Acquire(ctx, need); err != nil {
+			return nil, err
+		}
+		defer memory.Release(need)
+		if err := cpus.Acquire(ctx, 1); err != nil {
+			return nil, err
+		}
+		defer cpus.Release(1)
+		return normalizeCoverBytes(ctx, data)
+	}
+
 	var supportedFound int64
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -181,31 +293,51 @@ func (s *Service) rescanRoot(ctx context.Context, root string, p *RescanProgress
 		}
 		abs, absErr := filepath.Abs(path)
 		if fingerprint, ok := fingerprints[abs]; absErr == nil && ok {
-			if info, err := d.Info(); err == nil && info.Mode().IsRegular() &&
-				info.Size() == fingerprint.Size && info.ModTime().UnixNano() == fingerprint.MTimeNS {
+			if matchesFingerprint(d, fingerprint) {
 				p.Processed.Add(1)
 				p.Dedup.Add(1)
 				p.Unchanged.Add(1)
 				return nil
 			}
 		}
-		out := s.IngestFile(ctx, path)
-		p.Processed.Add(1)
-		switch {
-		case out.Err != nil:
-			p.Errored.Add(1)
-		case out.Skipped:
-			// File vanished between walk and ingest (hard-deleted by the
-			// service) — not an error, not a dedup hit.
-		case out.Inserted:
-			p.Inserted.Add(1)
-		default:
-			p.Dedup.Add(1)
+
+		file := scanFile{path: path, ready: make(chan struct{})}
+		if file.src, err = read(path); err != nil {
+			return err
 		}
-		return nil
+		if src := file.src; src != nil && src.err == nil && src.md.Picture != nil {
+			held := min(int64(len(src.md.Picture.Data)), scanAheadPictures)
+			if err := pictures.Acquire(ctx, held); err != nil {
+				return err
+			}
+			wg.Go(func() {
+				defer close(file.ready)
+				defer pictures.Release(held)
+				src.coverPath, src.coverErr = safego.Call("rescan cover", func() (string, error) {
+					return s.saveCover(ctx, src, normalize)
+				})
+				src.md.Picture = nil
+			})
+		} else {
+			close(file.ready)
+		}
+		select {
+		case files <- file:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	})
 	s.log().Info("rescan walk finished", "root", root, "supported_files_found", supportedFound)
 	return err
+}
+
+// matchesFingerprint reports whether a walked file is still the one its last
+// successful ingest read.
+func matchesFingerprint(d fs.DirEntry, fingerprint library.IngestFingerprint) bool {
+	info, err := d.Info()
+	return err == nil && info.Mode().IsRegular() &&
+		info.Size() == fingerprint.Size && info.ModTime().UnixNano() == fingerprint.MTimeNS
 }
 
 // Keep separately configured dot-directory roots: an outer scan skips them.
@@ -241,7 +373,7 @@ func uniqueScanRoots(roots []string) []string {
 
 // findUploads brings back personal uploads whose file was missing and is there
 // again. They aren't walked, as the walk doesn't know whose they are.
-func (s *Service) findUploads(ctx context.Context, roots []string) error {
+func (s *Service) findUploads(ctx context.Context, roots []string, p *RescanProgress) error {
 	uploads, err := s.Library.DeletedUploads(ctx)
 	if err != nil {
 		return fmt.Errorf("load deleted uploads: %w", err)
@@ -251,7 +383,8 @@ func (s *Service) findUploads(ctx context.Context, roots []string) error {
 			return err
 		}
 		if _, err := os.Stat(u.Path); err == nil && pathsafe.WithinAnyRoot(roots, u.Path) {
-			s.IngestFileAs(ctx, u.Path, &u.OwnerID, false)
+			p.Total.Add(1)
+			p.count(s.IngestFileAs(ctx, u.Path, &u.OwnerID, false))
 		}
 	}
 	return nil

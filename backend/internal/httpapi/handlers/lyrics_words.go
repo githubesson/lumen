@@ -31,8 +31,8 @@ const (
 	// taken to belong to another recording.
 	lyricsPlusDurationTolerance = 3.0
 
-	wordLyricsCacheTTL = 24 * time.Hour
-	wordLyricsCacheMax = 256
+	lyricsCacheTTL = 24 * time.Hour
+	lyricsCacheMax = 256
 )
 
 // Times are in milliseconds, and nil when the reply leaves them out.
@@ -80,19 +80,20 @@ type wordLyricsResult struct {
 	WordLyrics   []wordLyricsLine `json:"wordLyrics"`
 }
 
-// wordLyricsCache keeps recent word-timed replies. Misses aren't kept:
-// LyricsPlus often finds a song shortly after the first request for it.
-type wordLyricsCache struct {
+// lyricsCache keeps recent word-timed replies, and LRCLIB's when they came too
+// late for the request that asked. Misses aren't kept: LyricsPlus often finds a
+// song shortly after the first request for it.
+type lyricsCache struct {
 	mu      sync.Mutex
-	entries map[string]wordLyricsEntry
+	entries map[string]lyricsCacheEntry
 }
 
-type wordLyricsEntry struct {
+type lyricsCacheEntry struct {
 	body    []byte
 	expires time.Time
 }
 
-func (c *wordLyricsCache) get(key string) ([]byte, bool) {
+func (c *lyricsCache) get(key string) ([]byte, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	entry, ok := c.entries[key]
@@ -102,13 +103,13 @@ func (c *wordLyricsCache) get(key string) ([]byte, bool) {
 	return entry.body, true
 }
 
-func (c *wordLyricsCache) put(key string, body []byte) {
+func (c *lyricsCache) put(key string, body []byte) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.entries == nil {
-		c.entries = make(map[string]wordLyricsEntry)
+		c.entries = make(map[string]lyricsCacheEntry)
 	}
-	if _, exists := c.entries[key]; !exists && len(c.entries) >= wordLyricsCacheMax {
+	if _, exists := c.entries[key]; !exists && len(c.entries) >= lyricsCacheMax {
 		oldest := ""
 		for k, entry := range c.entries {
 			if oldest == "" || entry.expires.Before(c.entries[oldest].expires) {
@@ -117,7 +118,18 @@ func (c *wordLyricsCache) put(key string, body []byte) {
 		}
 		delete(c.entries, oldest)
 	}
-	c.entries[key] = wordLyricsEntry{body: body, expires: time.Now().Add(wordLyricsCacheTTL)}
+	c.entries[key] = lyricsCacheEntry{body: body, expires: time.Now().Add(lyricsCacheTTL)}
+}
+
+func lyricsCacheKey(provider string, query url.Values) string {
+	return strings.Join([]string{provider, query.Get("track_name"), query.Get("artist_name"), query.Get("album_name"), query.Get("duration"), query.Get("q")}, "\x00")
+}
+
+func cachedLyrics(result lyricsResponse, body []byte) lyricsResponse {
+	result.status = http.StatusOK
+	result.header = http.Header{"Content-Type": {"application/json"}}
+	result.body = body
+	return result
 }
 
 func (h *Lyrics) lyricsPlusBaseURL() string {
@@ -137,8 +149,8 @@ func (h *Lyrics) fetchLyricsPlus(ctx context.Context, query url.Values) lyricsRe
 		return result
 	}
 
-	key := strings.Join([]string{query.Get("track_name"), query.Get("artist_name"), query.Get("album_name"), query.Get("duration")}, "\x00")
-	body, cached := h.words.get(key)
+	key := lyricsCacheKey(result.provider, query)
+	body, cached := h.cache.get(key)
 	if !cached {
 		var err error
 		body, err = h.requestLyricsPlus(ctx, title, artist, query)
@@ -151,12 +163,9 @@ func (h *Lyrics) fetchLyricsPlus(ctx context.Context, query url.Values) lyricsRe
 			result.err = err
 			return result
 		}
-		h.words.put(key, body)
+		h.cache.put(key, body)
 	}
-	result.status = http.StatusOK
-	result.header = http.Header{"Content-Type": {"application/json"}}
-	result.body = body
-	return result
+	return cachedLyrics(result, body)
 }
 
 func (h *Lyrics) requestLyricsPlus(ctx context.Context, title, artist string, query url.Values) ([]byte, error) {

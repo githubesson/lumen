@@ -403,6 +403,11 @@ func (s *Store) SavedTIDALCopies(ctx context.Context, tidalIDs []string, viewerI
 	if len(tidalIDs) == 0 {
 		return out, nil
 	}
+	// Before the query: the lookup can need a connection of its own.
+	var roots []string
+	if s.PlayableRoots != nil {
+		roots = s.PlayableRoots(ctx)
+	}
 	rows, err := s.db.Query(ctx, `
 		SELECT
 			d.tidal_id, t.file_path,
@@ -425,10 +430,6 @@ func (s *Store) SavedTIDALCopies(ctx context.Context, tidalIDs []string, viewerI
 		return nil, err
 	}
 	defer rows.Close()
-	var roots []string
-	if s.PlayableRoots != nil {
-		roots = s.PlayableRoots(ctx)
-	}
 	for rows.Next() {
 		var (
 			tidalID, path string
@@ -463,6 +464,11 @@ type TrackMatchKey struct {
 // AlbumTrackKeys returns the match keys of an album's tracks visible to the
 // viewer.
 func (s *Store) AlbumTrackKeys(ctx context.Context, albumID, viewerID uuid.UUID) (map[uuid.UUID]TrackMatchKey, error) {
+	// Before the query: the lookup can need a connection of its own.
+	var roots []string
+	if s.PlayableRoots != nil {
+		roots = s.PlayableRoots(ctx)
+	}
 	rows, err := s.db.Query(ctx, `
 		SELECT t.id, COALESCE(t.isrc, ''), COALESCE(t.disc_no, 0), COALESCE(t.track_no, 0), t.title, t.file_path
 		FROM tracks t
@@ -473,10 +479,6 @@ func (s *Store) AlbumTrackKeys(ctx context.Context, albumID, viewerID uuid.UUID)
 		return nil, err
 	}
 	defer rows.Close()
-	var roots []string
-	if s.PlayableRoots != nil {
-		roots = s.PlayableRoots(ctx)
-	}
 	out := map[uuid.UUID]TrackMatchKey{}
 	for rows.Next() {
 		var (

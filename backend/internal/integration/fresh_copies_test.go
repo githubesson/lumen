@@ -2,6 +2,7 @@ package integration
 
 import (
 	"bytes"
+	"errors"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +18,7 @@ import (
 	"github.com/githubesson/lumen/internal/auth"
 	"github.com/githubesson/lumen/internal/httpapi/handlers"
 	"github.com/githubesson/lumen/internal/httpapi/middleware"
+	"github.com/githubesson/lumen/internal/library"
 )
 
 // copyFile copies a file like cp, or like cp -p unless fresh.
@@ -318,31 +320,72 @@ func TestAFileIsNoDuplicateOfItself(t *testing.T) {
 	}
 }
 
-// Someone's own upload that turns up in the shared library becomes the shared
-// track. If the shared file was only there for a while, the upload is what is
-// left of it.
-func TestAnUploadIsKeptForWhenTheSharedFileIsDeleted(t *testing.T) {
+// Someone's own upload stays theirs when the song turns up in the shared
+// library: that file may only be there for a while, and nobody else is to see
+// the upload's name and tags.
+func TestAnUploadStaysItsUsers(t *testing.T) {
 	m := newMovedLibrary(t)
 	upload := filepath.Join(m.primary, ".users", m.user.String(), "secret name.flac")
-	writeFLAC(t, upload, "Song "+m.sfx, "TITLE=Private words", "ARTIST=Artist "+m.sfx)
+	writeFLAC(t, upload, "Song "+m.sfx, "TITLE=Private words", "ARTIST=Private name "+m.sfx, "ALBUM=Private album "+m.sfx,
+		"GENRE=Private", "COMMENT=Private", "TRACKNUMBER=7", "DATE=1999", "ISRC=GBAYE0601498")
 	out := m.svc.IngestFileAs(m.ctx, upload, &m.user, true)
 	if out.Err != nil || !out.Inserted {
 		t.Fatalf("upload = %+v", out)
 	}
-	m.love(out.TrackID)
-	shared := m.write(m.primary, "song.flac", "Song")
+	id, other := out.TrackID, redteamUser(t, m.ctx, m.pool)
+	m.love(id)
+	looks := m.shown(id)
+	personal := func() {
+		t.Helper()
+		m.wantFiles(upload)
+		if live := m.live(); live[id] != upload {
+			t.Fatalf("library = %v, want %s at %s", live, id, upload)
+		}
+		if got := m.refs(id); got != loved {
+			t.Errorf("the upload has %s; want %s", got, loved)
+		}
+		if got := m.shown(id); got != looks {
+			t.Errorf("the upload shows %+v, want %+v", got, looks)
+		}
+		if _, err := m.lib.GetTrack(m.ctx, id, m.user); err != nil {
+			t.Error(err)
+		}
+		if _, err := m.lib.GetTrack(m.ctx, id, other); !errors.Is(err, library.ErrNotFound) {
+			t.Errorf("someone else gets the upload: %v", err)
+		}
+	}
+	m.write(m.primary, "left.flac", "Left") // without it the drive may only be away
+	shared := filepath.Join(m.primary, "song.flac")
+	writeFLAC(t, shared, "Song "+m.sfx, "TITLE=Song")
 	m.rescan()
-	m.wantFiles(upload, shared)
-	m.wantCopies(out.TrackID, shared, upload)
-	other := redteamUser(t, m.ctx, m.pool)
-	versions, body := getTrackVersions(t, m.ctx, m.pool, m.lib, other, out.TrackID)
+	personal()
+	var sharedID uuid.UUID
+	if err := m.pool.QueryRow(m.ctx, `SELECT id FROM tracks WHERE file_path = $1 AND owner_id IS NULL`, shared).Scan(&sharedID); err != nil {
+		t.Fatal(err)
+	}
+	versions, body := getTrackVersions(t, m.ctx, m.pool, m.lib, other, sharedID)
 	if versions.AliasCount != 0 || strings.Contains(body, "secret") || strings.Contains(body, "Private") {
 		t.Errorf("everyone sees the upload: %s", body)
+	}
+	for _, query := range []string{"secret name", ".users", "Private words"} {
+		found, err := m.lib.ListTracks(m.ctx, library.ListTracksParams{ViewerID: other, Query: query, Limit: 10})
+		if err != nil || len(found) != 0 {
+			t.Errorf("someone else finds %d tracks for %q (%v)", len(found), query, err)
+		}
 	}
 
 	m.remove(shared)
 	m.rescan()
-	m.wantOnly(out.TrackID, upload)
+	personal()
+	if live := m.live(); live[sharedID] != "" {
+		t.Errorf("the shared track plays %s", live[sharedID])
+	}
+	writeFLAC(t, shared, "Song "+m.sfx, "TITLE=Song")
+	m.rescan()
+	personal()
+	if live := m.live(); live[sharedID] != shared {
+		t.Errorf("library = %v, want %s at %s", live, sharedID, shared)
+	}
 }
 
 // A shared file the server wrote is there to stay, so it does replace an

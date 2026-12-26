@@ -363,7 +363,7 @@ func TestDuplicateWithFullerMetadataBecomesCanonical(t *testing.T) {
 	}
 	globalBare := filepath.Join(primary, "promo.flac")
 	writeFLAC(t, globalBare, promoAudio)
-	if out := ingestOK(globalBare, nil); out.TrackID != personal.TrackID || !out.Inserted || !out.Promoted {
+	if out := svc.IngestFileAs(ctx, globalBare, nil, true); out.Err != nil || out.TrackID != personal.TrackID || !out.Inserted || !out.Promoted {
 		t.Fatalf("promotion = %+v", out)
 	}
 	globalTagged := filepath.Join(primary, "promo tagged.flac")

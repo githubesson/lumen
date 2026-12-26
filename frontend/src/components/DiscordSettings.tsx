@@ -341,7 +341,7 @@ function PreviewArt({
   isPlaying: boolean;
   title?: string;
 }) {
-  const src = card.cover && track ? trackCoverUrl(track) : null;
+  const src = card.cover && track ? trackCoverUrl(track, 128) : null;
   const [failed, setFailed] = useState<string | null>(null);
   return (
     <div className="discord-card-art" title={title}>

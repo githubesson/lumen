@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/githubesson/lumen/internal/httpapi/middleware"
@@ -183,6 +184,31 @@ func TestSearchPartialTIDALFailureAndSourceOffsets(t *testing.T) {
 	}
 	if resp.Artists[1].ID != "tidal:12" || resp.Artists[1].SourceID != "12" {
 		t.Fatal("remote identity lost")
+	}
+}
+
+// Clients ask for the library alone first and skip TIDAL when it's not there,
+// so that answer has to say so.
+func TestSearchReportsWhetherTIDALIsThere(t *testing.T) {
+	var asked atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { asked.Add(1) }))
+	defer server.Close()
+	for want, client := range map[bool]*tidal.Client{
+		false: nil,
+		true:  tidal.NewClient(tidal.Config{HifiAPIURL: server.URL}),
+	} {
+		store := &searchTestLibrary{viewer: uuid.New()}
+		w := runSearch(t, &Search{Library: store, TIDAL: client}, store.viewer, "q=hello&type=all&sources=local")
+		var resp map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatal(w.Body.String())
+		}
+		if resp["tidal"] != want {
+			t.Errorf("tidal = %v, want %v", resp["tidal"], want)
+		}
+	}
+	if n := asked.Load(); n != 0 {
+		t.Errorf("a library search made %d TIDAL requests", n)
 	}
 }
 

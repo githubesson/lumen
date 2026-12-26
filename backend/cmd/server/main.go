@@ -15,6 +15,7 @@ import (
 	"github.com/githubesson/lumen/internal/analysis"
 	"github.com/githubesson/lumen/internal/apitracker"
 	"github.com/githubesson/lumen/internal/artistgrid"
+	"github.com/githubesson/lumen/internal/audiocache"
 	"github.com/githubesson/lumen/internal/auth"
 	"github.com/githubesson/lumen/internal/config"
 	"github.com/githubesson/lumen/internal/db"
@@ -102,7 +103,7 @@ func main() {
 		Library: libraryStore,
 	}
 	sessions := auth.NewSessionStore(pool, cfg.CookieName, cfg.CookieSecure, cfg.SessionTTL)
-	startWorker(func() { runSessionCleanup(ctx, logger, sessions) })
+	startWorker(func() { runRowCleanup(ctx, logger, sessions, activityStore) })
 
 	if err := auth.SeedAdmin(ctx, logger, usersStore, cfg.AdminUsername, cfg.AdminPassword, cfg.AdminPasswordFiles()); err != nil {
 		logger.Error("admin seed failed", "err", err)
@@ -137,11 +138,7 @@ func main() {
 	var watcher *ingest.Watcher
 	if _, err := os.Stat(cfg.MusicPath); err == nil {
 		watcher = ingest.NewWatcher(ingestSvc)
-		startWorker(func() {
-			if err := watcher.Run(ctx); err != nil {
-				logger.Warn("watcher stopped", "err", err)
-			}
-		})
+		startWorker(func() { watcher.Run(ctx) })
 	} else {
 		logger.Warn("music path not found; watcher disabled", "path", cfg.MusicPath)
 	}
@@ -168,6 +165,18 @@ func main() {
 			logger.Warn("track bit depth backfill failed", "err", err)
 		}
 	})
+
+	tidalAudio := audiocache.New(audiocache.Config{
+		Dir:          cfg.TIDALCacheDir,
+		MaxBytes:     cfg.TIDALCacheMaxBytes,
+		MusicRoots:   ingestSvc.AllRoots(ctx),
+		MinFreeBytes: cfg.TIDALDownloadMinFreeBytes,
+		Secret:       cfg.CoverSignKey,
+		Logger:       logger,
+	})
+	if tidalAudio != nil {
+		startWorker(func() { tidalAudio.Run(ctx) })
+	}
 
 	previewBuilder := &preview.Builder{CacheDir: cfg.PreviewCacheDir}
 	startWorker(func() { runPreviewCachePrune(ctx, logger, previewBuilder) })
@@ -250,6 +259,7 @@ func main() {
 		Playlists:        playlistsStore,
 		Activity:         activityStore,
 		TIDAL:            tidalClient,
+		TIDALAudio:       tidalAudio,
 		LastFM:           lastFMService,
 		Storage:          store,
 		MusicRoots:       musicRootsStore,
@@ -309,17 +319,17 @@ func main() {
 	}
 }
 
-func runSessionCleanup(ctx context.Context, logger *slog.Logger, sessions *auth.SessionStore) {
+func runRowCleanup(ctx context.Context, logger *slog.Logger, sessions *auth.SessionStore, playback *activity.Store) {
 	cleanup := func() {
 		deleted, err := sessions.DeleteExpired(ctx)
-		if err != nil {
-			if !errors.Is(err, context.Canceled) {
-				logger.Warn("expired session cleanup failed", "err", err)
-			}
-			return
+		if err != nil && !errors.Is(err, context.Canceled) {
+			logger.Warn("expired session cleanup failed", "err", err)
 		}
 		if deleted > 0 {
 			logger.Info("expired sessions removed", "count", deleted)
+		}
+		if err := playback.DeleteStale(ctx); err != nil && !errors.Is(err, context.Canceled) {
+			logger.Warn("stale playback activity cleanup failed", "err", err)
 		}
 	}
 	cleanup()

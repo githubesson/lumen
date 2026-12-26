@@ -1,6 +1,7 @@
 import { ApiError } from "@music-library/core";
 import { QueryClient, dehydrate } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { listTag, tagList } from "../lib/list-tags";
 import { createQueryPersistence } from "../lib/query-persister";
 import { invalidateLibrary, qk } from "../lib/query-keys";
 import { makePollInterval } from "../lib/use-screen-poll";
@@ -91,6 +92,31 @@ describe("offline query persistence", () => {
     next.client.removeQueries({ queryKey: favorites });
     await next.cache.flush();
     expect([...disk.files.keys()]).toEqual([manifest]);
+  });
+
+  it("keeps each list's ETag with exactly the copy it came with", async () => {
+    const { client, cache } = await launch();
+    const long = [{ title: "a".repeat(90_000) }];
+    const tags = (from: QueryClient) => [favorites, recent].map((key) => listTag(from.getQueryData(key)));
+    tagList(client.setQueryData(favorites, long), "long");
+    tagList(client.setQueryData(recent, ["a"]), "short");
+    await cache.flush();
+    const next = await launch();
+    expect(tags(next.client)).toEqual(["long", "short"]);
+    // A local edit is a copy the server never sent.
+    next.client.setQueryData(favorites, [{ title: "edited" }, ...long]);
+    await next.cache.flush();
+    const edited = await launch();
+    expect(tags(edited.client)).toEqual([undefined, "short"]);
+    // The app is killed before it saves what it just downloaded.
+    tagList(edited.client.setQueryData(recent, ["b"]), "newer");
+    const restarted = await launch();
+    expect(restarted.client.getQueryData(recent)).toEqual(["a"]);
+    expect(tags(restarted.client)).toEqual([undefined, "short"]);
+    // The copy is lost, and its ETag with it.
+    restarted.client.removeQueries({ queryKey: recent });
+    await restarted.cache.flush();
+    expect(JSON.parse(disk.files.get(manifest)!).tags).toEqual({});
   });
 
   it("keeps a good refresh fallback on network loss and drops refused data", async () => {

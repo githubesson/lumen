@@ -199,7 +199,12 @@ func TestHiddenUploadsComeBack(t *testing.T) {
 	m.ingest(m.write(m.primary, "shared.flac", "Shared")) // everyone has that now
 	m.write(m.primary, ".users/"+m.user.String()+"/Song.flac", "Song")
 	m.write(m.primary, ".users/"+m.user.String()+"/Shared.flac", "Shared")
-	m.rescan()
+	// Apps reload the library if a rescan went through any file.
+	m.remove(filepath.Join(m.primary, "shared.flac"))
+	m.write(m.primary, "shared.flac", "Shared")
+	if p := m.rescan(); p.Total.Load() != 2 || p.Processed.Load() != 2 || p.Errored.Load() != 0 {
+		t.Errorf("went through %d of %d files, %d failed; want the shared one and the upload", p.Processed.Load(), p.Total.Load(), p.Errored.Load())
+	}
 	m.wantAll(songs{path: id})
 	if _, err := os.Stat(shared); err != nil {
 		t.Error(err)

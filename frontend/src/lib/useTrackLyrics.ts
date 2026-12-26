@@ -9,6 +9,7 @@ import {
   fetchLyricsCached,
   lyricsCacheKey,
   peekLyricsCache,
+  type LyricsCacheEntry,
 } from "./lyricsCache";
 
 /**
@@ -39,20 +40,28 @@ export function useTrackLyrics(track: TrackListItem | null, enabled: boolean) {
     }
 
     let cancelled = false;
-    const cached = peekLyricsCache(key);
-
-    if (cached) {
-      // A cached answer for the new track replaces the previous track's.
-      if (cached.status === "hit") {
-        // eslint-disable-next-line react-hooks/set-state-in-effect
-        setLyrics(cached.lyrics);
+    const cancel = () => {
+      cancelled = true;
+    };
+    const show = (entry: LyricsCacheEntry) => {
+      if (cancelled) return;
+      if (entry.status === "hit") {
+        setLyrics(entry.lyrics);
         setError(null);
+        void entry.later?.then(show);
       } else {
         setLyrics(null);
         setError(LYRICS_NOT_FOUND_MESSAGE);
       }
+    };
+
+    const cached = peekLyricsCache(key);
+    if (cached) {
+      // A cached answer for the new track replaces the previous track's.
+      show(cached);
+      // eslint-disable-next-line react-hooks/set-state-in-effect
       setLoading(false);
-      return;
+      return cancel;
     }
 
     setLoading(true);
@@ -60,16 +69,7 @@ export function useTrackLyrics(track: TrackListItem | null, enabled: boolean) {
     setLyrics(null);
 
     void fetchLyricsCached(track)
-      .then((entry) => {
-        if (cancelled) return;
-        if (entry.status === "hit") {
-          setLyrics(entry.lyrics);
-          setError(null);
-        } else {
-          setLyrics(null);
-          setError(LYRICS_NOT_FOUND_MESSAGE);
-        }
-      })
+      .then(show)
       .catch((err) => {
         if (cancelled) return;
         console.error("Failed to fetch lyrics:", err);
@@ -80,9 +80,7 @@ export function useTrackLyrics(track: TrackListItem | null, enabled: boolean) {
         if (!cancelled) setLoading(false);
       });
 
-    return () => {
-      cancelled = true;
-    };
+    return cancel;
   }, [enabled, key]);
 
   return { lyrics, loading, error };

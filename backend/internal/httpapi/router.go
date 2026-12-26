@@ -14,6 +14,7 @@ import (
 	"github.com/githubesson/lumen/internal/analysis"
 	"github.com/githubesson/lumen/internal/apitracker"
 	"github.com/githubesson/lumen/internal/artistgrid"
+	"github.com/githubesson/lumen/internal/audiocache"
 	"github.com/githubesson/lumen/internal/auth"
 	"github.com/githubesson/lumen/internal/filen"
 	"github.com/githubesson/lumen/internal/httpapi/handlers"
@@ -43,6 +44,7 @@ type Deps struct {
 	Activity       *activity.Store
 	Analysis       *analysis.Worker
 	TIDAL          *tidal.Client
+	TIDALAudio     *audiocache.Cache
 	LastFM         *lastfm.Service
 	Storage        storage.Storage
 	MusicRoots     *musicroots.Store
@@ -178,6 +180,7 @@ func NewRouter(d Deps) http.Handler {
 		Storage:      d.Storage,
 		Ingest:       d.Ingest,
 		TIDAL:        d.TIDAL,
+		AudioCache:   d.TIDALAudio,
 		CoverSignKey: d.CoverSignKey,
 		LastFM:       d.LastFM,
 		Background:   d.Background,

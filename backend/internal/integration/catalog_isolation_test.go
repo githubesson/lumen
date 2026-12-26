@@ -187,7 +187,7 @@ func TestPersonalUploadsCannotAlterSharedCatalog(t *testing.T) {
 		globalPath := "/music/uploads/" + title + ".mp3"
 		id, inserted, replaced := insertTrack(t, library.TrackInsert{
 			Title: "Real Title", DurationMS: 2000,
-			FilePath: globalPath, FileSize: 2, Format: "mp3", AudioSHA256: sha[:],
+			FilePath: globalPath, FileSize: 2, Format: "mp3", AudioSHA256: sha[:], TakeOver: true,
 		})
 		if id != personalID {
 			t.Fatalf("promotion changed track id: %s != %s", id, personalID)
