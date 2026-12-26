@@ -34,6 +34,11 @@ pub trait AudioAdapter {
     fn load(&mut self, url: &str);
     /// Start loading the next source without disturbing the current one.
     fn prepare_next(&mut self, url: &str);
+    /// Use a fresh prepared source in place of a load on a queue click.
+    /// The caller still sends play. False leaves the regular load path intact.
+    fn load_prepared(&mut self, _url: &str) -> bool {
+        false
+    }
     /// Promote and start the source passed to `prepare_next`; false when it
     /// isn't ready, so the core falls back to `load` + `play`.
     fn activate_prepared(&mut self, url: &str) -> bool;
@@ -169,6 +174,16 @@ pub mod fake {
             let mut s = self.0.borrow_mut();
             s.calls.push(format!("prepare {url}"));
             s.prepared = Some(url.to_string());
+        }
+        fn load_prepared(&mut self, url: &str) -> bool {
+            let mut s = self.0.borrow_mut();
+            if !s.prepared_ready || s.prepared.as_deref() != Some(url) {
+                return false;
+            }
+            s.calls.push(format!("load_prepared {url}"));
+            s.loaded = s.prepared.take();
+            s.time = 0.0;
+            true
         }
         fn activate_prepared(&mut self, url: &str) -> bool {
             let mut s = self.0.borrow_mut();

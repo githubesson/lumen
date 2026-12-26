@@ -44,6 +44,7 @@ impl Default for OutFormat {
 }
 
 /// What the adapter, a voice's decoder and the mixer share about a voice.
+#[derive(Default)]
 pub struct VoiceState {
     pub id: u64,
     pub url: String,
@@ -52,6 +53,8 @@ pub struct VoiceState {
     /// Decoded audio is buffered (or the source is done): `HAVE_CURRENT_DATA`.
     pub ready: AtomicBool,
     pub failed: AtomicBool,
+    /// Only one of a queue click and a gapless hand-off can take frame zero.
+    claimed: AtomicBool,
     /// Dropped: the decoder stops.
     pub cancelled: Arc<AtomicBool>,
     /// True while the decoder is parked waiting for ring-buffer room.
@@ -64,17 +67,14 @@ impl VoiceState {
         VoiceState {
             id,
             url: url.to_string(),
-            position: AtomicU64::new(0f64.to_bits()),
-            duration: AtomicU64::new(0f64.to_bits()),
-            ready: AtomicBool::new(false),
-            failed: AtomicBool::new(false),
-            cancelled: Arc::new(AtomicBool::new(false)),
-            decoder_waiting: AtomicBool::new(false),
-            decoder_thread: std::sync::OnceLock::new(),
+            ..Default::default()
         }
     }
     pub fn set_decoder_thread(&self, thread: std::thread::Thread) {
         let _ = self.decoder_thread.set(thread);
+    }
+    fn claim_start(&self) -> bool {
+        !self.claimed.swap(true, Ordering::Relaxed)
     }
     pub fn wake_decoder(&self) {
         if let Some(t) = self.decoder_thread.get() {
@@ -263,6 +263,25 @@ struct VoiceRef {
     ctl: Sender<DecoderCmd>,
 }
 
+/// A click can reuse a voice only while it would send the same media request.
+/// Drop the session snapshot when this voice leaves the prepared slot.
+struct PreparedVoice {
+    voice: VoiceRef,
+    session: Option<Client>,
+    cookie: Option<String>,
+    metadata_seen: bool,
+}
+
+impl PreparedVoice {
+    fn matches_session(&self, client: Option<&Client>) -> bool {
+        match (&self.session, client) {
+            (None, None) => true,
+            (Some(old), Some(now)) => old.session_active() && old.base() == now.base() && self.cookie == now.cookie_header(),
+            _ => false,
+        }
+    }
+}
+
 impl Drop for VoiceRef {
     fn drop(&mut self) {
         self.state.cancelled.store(true, Ordering::Release);
@@ -278,7 +297,7 @@ pub struct EngineAdapter {
     http: source::Http,
     next_id: u64,
     active: Option<VoiceRef>,
-    prepared: Option<VoiceRef>,
+    prepared: Option<PreparedVoice>,
     /// The prepared voice the engine moved on to by itself at the end of
     /// the current one, until the core activates it.
     auto: Option<u64>,
@@ -318,10 +337,9 @@ impl EngineAdapter {
         self.engine.send_mixer(cmd);
     }
 
-    fn spawn(&mut self, url: &str) -> (VoiceRef, Box<MixVoice>) {
+    fn spawn(&mut self, url: &str, cookie: Option<String>) -> (VoiceRef, Box<MixVoice>) {
         self.next_id += 1;
         let state = Arc::new(VoiceState::new(self.next_id, url));
-        let cookie = self.client.lock().unwrap().as_ref().and_then(Client::cookie_header);
         let format = *self.engine.output.format.lock().unwrap();
         let (ctl, rx) = channel();
         let voice = Box::new(MixVoice::new(state.clone(), ctl.clone()));
@@ -338,17 +356,17 @@ impl EngineAdapter {
 
     fn prepared_ready(&self, url: &str) -> bool {
         self.prepared.as_ref().is_some_and(|p| {
-            p.state.url == url && p.state.ready.load(Ordering::Acquire) && !p.state.failed.load(Ordering::Relaxed)
+            p.voice.state.url == url && p.voice.state.ready.load(Ordering::Acquire) && !p.voice.state.failed.load(Ordering::Relaxed)
         })
     }
 
     fn activate(&mut self, url: &str, fade_seconds: f64) -> bool {
         // The engine already moved on to it.
         if let (Some(auto), Some(p)) = (self.auto, &self.prepared)
-            && p.state.id == auto
-            && p.state.url == url
+            && p.voice.state.id == auto
+            && p.voice.state.url == url
         {
-            self.active = self.prepared.take();
+            self.active = self.prepared.take().map(|p| p.voice);
             self.auto = None;
             self.replay_prepared_error();
             return true;
@@ -358,8 +376,8 @@ impl EngineAdapter {
         }
         let rate = self.engine.output.format.lock().unwrap().rate;
         let Some(prepared) = self.prepared.take() else { return false };
-        self.send(MixerCmd::Activate { id: prepared.state.id, fade_frames: (fade_seconds * rate as f64) as u64 });
-        let old = self.active.replace(prepared);
+        self.send(MixerCmd::Activate { id: prepared.voice.state.id, fade_frames: (fade_seconds * rate as f64) as u64 });
+        let old = self.active.replace(prepared.voice);
         self.outgoing = old.filter(|_| fade_seconds > 0.0).map(|v| (v, Instant::now() + Duration::from_secs_f64(fade_seconds + 1.0)));
         self.auto = None;
         true
@@ -395,20 +413,47 @@ impl AudioAdapter for EngineAdapter {
             self.send(MixerCmd::SetCurrent(None));
             return;
         }
-        let (voice, mix) = self.spawn(url);
+        let cookie = self.client.lock().unwrap().as_ref().and_then(Client::cookie_header);
+        let (voice, mix) = self.spawn(url, cookie);
         self.send(MixerCmd::SetCurrent(Some(mix)));
         self.active = Some(voice);
     }
 
     fn prepare_next(&mut self, url: &str) {
-        if self.prepared.as_ref().is_some_and(|p| p.state.url == url) {
+        if self.prepared.as_ref().is_some_and(|p| p.voice.state.url == url) {
             return;
         }
         self.auto = None;
         self.prepared_error = None;
-        let (voice, mix) = self.spawn(url);
+        let session = self.client.lock().unwrap().as_ref().map(Client::for_session);
+        let cookie = session.as_ref().and_then(Client::cookie_header);
+        let (voice, mix) = self.spawn(url, cookie.clone());
         self.send(MixerCmd::SetPrepared(Some(mix)));
-        self.prepared = Some(voice);
+        self.prepared = Some(PreparedVoice { voice, session, cookie, metadata_seen: false });
+    }
+
+    fn load_prepared(&mut self, url: &str) -> bool {
+        if !self.playing || self.outgoing.is_some() || self.auto.is_some()
+            || self.prepared_error.is_some() || !self.prepared_ready(url)
+        {
+            return false;
+        }
+        let Some(p) = &self.prepared else { return false };
+        // The mixer can already be playing this voice before we see Ended.
+        if !p.matches_session(self.client.lock().unwrap().as_ref())
+            || p.voice.state.position() != 0.0 || !p.voice.state.claim_start()
+        {
+            return false;
+        }
+        let id = p.voice.state.id;
+        self.send(MixerCmd::LoadPrepared { id });
+        if p.metadata_seen {
+            // Metadata drained during preparation never reached the player.
+            self.queue.push_back(EngineEvent::Metadata { id });
+        }
+        self.active = self.prepared.take().map(|p| p.voice);
+        self.error_detail = None;
+        true
     }
 
     fn activate_prepared(&mut self, url: &str) -> bool {
@@ -492,9 +537,15 @@ impl AudioAdapter for EngineAdapter {
         while let Some(event) = self.queue.pop_front() {
             let mapped = match event {
                 EngineEvent::Metadata { id } if self.is_active(id) => Some(AdapterEvent::LoadedMetadata),
+                EngineEvent::Metadata { id } => {
+                    if let Some(p) = &mut self.prepared && p.voice.state.id == id {
+                        p.metadata_seen = true;
+                    }
+                    None
+                }
                 EngineEvent::Seeked { id, epoch } if self.is_active(id) && epoch == self.seek_epoch => Some(AdapterEvent::Seeked),
                 EngineEvent::Ended { id, next } if self.is_active(id) => {
-                    if next.is_some() && next == self.prepared.as_ref().map(|p| p.state.id) {
+                    if next.is_some() && next == self.prepared.as_ref().map(|p| p.voice.state.id) {
                         self.auto = next;
                     }
                     Some(AdapterEvent::Ended)
@@ -503,7 +554,7 @@ impl AudioAdapter for EngineAdapter {
                     self.error_detail = Some(detail);
                     Some(AdapterEvent::Error)
                 }
-                EngineEvent::Error { id, detail } if self.prepared.as_ref().is_some_and(|p| p.state.id == id) => {
+                EngineEvent::Error { id, detail } if self.prepared.as_ref().is_some_and(|p| p.voice.state.id == id) => {
                     self.prepared_error = Some((id, detail));
                     None
                 }
