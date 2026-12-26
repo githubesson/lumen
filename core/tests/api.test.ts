@@ -18,6 +18,18 @@ import {
   trackSharePreviewVideoUrl,
 } from "../src/api";
 
+it("asks for provisional lyrics only when told to", async () => {
+  const fetchMock = vi.fn(async (_url: string) => Response.json({}));
+  vi.stubGlobal("fetch", fetchMock);
+  await api.getLyrics({ track_name: "Song", duration: 200, provisional: true });
+  await api.getLyrics({ track_name: "Song", duration: 200 });
+  vi.unstubAllGlobals();
+  expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+    "/api/lyrics?track_name=Song&duration=200&provisional=1",
+    "/api/lyrics?track_name=Song&duration=200",
+  ]);
+});
+
 describe("discovery requests", () => {
   afterEach(() => vi.unstubAllGlobals());
 

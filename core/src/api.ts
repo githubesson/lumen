@@ -832,6 +832,8 @@ export const api = {
     artist_name?: string;
     album_name?: string;
     duration?: number;
+    /** Take provisional lyrics rather than wait for a slow provider. */
+    provisional?: boolean;
   }, options: RequestOptions = {}) =>
     request<LyricsResult>(
       `/api/lyrics${buildQuery({
@@ -839,6 +841,7 @@ export const api = {
         artist_name: params.artist_name,
         album_name: params.album_name,
         duration: params.duration,
+        provisional: params.provisional ? 1 : undefined,
       })}`,
       options,
     ),
