@@ -95,30 +95,58 @@ test("multiple adds keep their destinations and skip completed rows after scroll
   await expect(list).toHaveCount(0);
 });
 
-test("Enter retries the same playlist after a failed keyboard add", async ({ page }) => {
-  await openLibrary(page);
-  const adds: string[] = [];
-  await page.route("**/api/playlists/*/tracks", (route) => {
-    adds.push(new URL(route.request().url()).pathname);
-    return adds.length === 1 ? route.abort("connectionreset") : route.fulfill({ status: 204 });
+for (const interruption of ["scroll", "window blur"]) {
+  test(`Enter retries the same playlist after a ${interruption} during a failed add`, async ({ page }) => {
+    await openLibrary(page, interruption === "scroll" ? 128 : 5);
+    const adds: string[] = [];
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    await page.route("**/api/playlists/*/tracks", async (route) => {
+      adds.push(new URL(route.request().url()).pathname);
+      if (adds.length === 1) {
+        await pending;
+        return route.abort("connectionreset");
+      }
+      return route.fulfill({ status: 204 });
+    });
+    await page.locator(".table-tracks tbody .track-title").first().click({ button: "right" });
+    const menu = page.getByRole("menu");
+    const list = menu.getByRole("group", { name: "Add to playlist" });
+    const item = (i: number) => list.getByRole("menuitem").filter({ has: page.getByText(`Mix ${i}`, { exact: true }) });
+    const target = item(1);
+    await expect(target).toBeEnabled();
+    await menu.getByRole("menuitem", { name: "Song info" }).focus();
+    await page.keyboard.press("ArrowDown");
+    await page.keyboard.press("ArrowDown");
+    await expect(target).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(target).toBeDisabled();
+    await expect(target).toBeFocused();
+    if (interruption === "scroll") {
+      await list.hover();
+      await page.mouse.wheel(0, 800);
+      await expect(item(30)).toBeInViewport();
+    } else {
+      // Switching windows sends focusout and focusin without changing
+      // the active element in this document. Headless tabs don't do this.
+      await page.evaluate(() => {
+        for (const type of ["focusout", "focusin"]) {
+          document.activeElement!.dispatchEvent(new FocusEvent(type, { bubbles: true }));
+        }
+      });
+    }
+    await expect(target).toBeFocused();
+    await page.keyboard.press("Enter");
+    release();
+    await expect(menu.getByRole("alert")).toBeVisible();
+    await expect(target).toBeFocused();
+    await expect(target).toBeInViewport();
+    await page.keyboard.press("Enter");
+    await expect(target.locator(".lucide-check")).toBeVisible();
+    await expect(item(2)).toBeFocused();
+    expect(adds).toEqual(["/api/playlists/mix-1/tracks", "/api/playlists/mix-1/tracks"]);
   });
-  await page.locator(".table-tracks tbody .track-title").first().click({ button: "right" });
-  const menu = page.getByRole("menu");
-  const list = menu.getByRole("group", { name: "Add to playlist" });
-  const target = list.locator('[aria-posinset="2"]');
-  await expect(target).toBeEnabled();
-  await menu.getByRole("menuitem", { name: "Song info" }).focus();
-  await page.keyboard.press("ArrowDown");
-  await page.keyboard.press("ArrowDown");
-  await expect(target).toBeFocused();
-  await page.keyboard.press("Enter");
-  await expect(menu.getByRole("alert")).toBeVisible();
-  await expect(target).toBeFocused();
-  await page.keyboard.press("Enter");
-  await expect(target.locator(".lucide-check")).toBeVisible();
-  await expect(list.locator('[aria-posinset="3"]')).toBeFocused();
-  expect(adds).toEqual(["/api/playlists/mix-1/tracks", "/api/playlists/mix-1/tracks"]);
-});
+}
 
 test("a refresh that starts windowing keeps the scrolled playlists visible", async ({ page }) => {
   await openLibrary(page, 50);

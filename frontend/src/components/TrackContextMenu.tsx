@@ -174,18 +174,6 @@ export default function TrackContextMenu({
   const [downloading, setDownloading] = useState(false);
   const [viewingAlbum, setViewingAlbum] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const keyboardAdd = useRef<{ button: HTMLButtonElement; next: HTMLElement } | null>(null);
-
-  // Wait for React to re-enable the failed button. A blur after the initial
-  // move cancels the return, even if the user later comes back to `next`.
-  useLayoutEffect(() => {
-    if (addingId || !keyboardAdd.current) return;
-    const { button, next } = keyboardAdd.current;
-    keyboardAdd.current = null;
-    if (error && document.activeElement === next && button.isConnected && !button.disabled) {
-      button.focus();
-    }
-  }, [addingId, error]);
 
   // Another client may have changed the playlists since the shell loaded
   // them, so revalidate on open. The add buttons wait for a successful fresh
@@ -329,18 +317,10 @@ export default function TrackContextMenu({
 
   const runAddToPlaylist = async (p: Playlist, event: MouseEvent<HTMLButtonElement>) => {
     if (addingId) return;
-    // Disabling a focused button drops focus onto the page. Keep the keys
-    // in the menu without moving the list under a pointer click.
-    const menu = ref.current;
-    if (menu && document.activeElement === event.currentTarget) {
-      const next = event.detail === 0 ? menuKeyTarget(menu, event.currentTarget, "ArrowDown") : null;
-      if (next) {
-        next.focus();
-        keyboardAdd.current = { button: event.currentTarget, next };
-      } else {
-        menu.focus({ preventScroll: true });
-      }
-    }
+    const button = event.currentTarget;
+    const keyboard = event.detail === 0 && document.activeElement === button;
+    // Keep pointer adds in the menu without scrolling under the cursor.
+    if (!keyboard && document.activeElement === button) ref.current?.focus({ preventScroll: true });
     setAddingId(p.id);
     setError(null);
     const prior = landed.current.get(p.id);
@@ -361,6 +341,13 @@ export default function TrackContextMenu({
       );
     } finally {
       setAddingId(null);
+    }
+    // Only advance after success so Enter retries the intended playlist.
+    // If the user navigated away or the playlist disappeared, leave focus alone.
+    const menu = ref.current;
+    if (keyboard && document.activeElement === button && menu?.contains(button)) {
+      if (done === trackIds.length) menuKeyTarget(menu, button, "ArrowDown")?.focus();
+      else button.scrollIntoView?.({ block: "nearest" });
     }
     if (done === start) return;
     // An add can finish after Escape, an outside click, or navigation.
@@ -502,7 +489,6 @@ export default function TrackContextMenu({
         ["--ctx-origin-y" as string]: `${y - coords.y}px`,
       }}
       onKeyDown={onKeyDown}
-      onBlur={() => { keyboardAdd.current = null; }}
       onContextMenu={(e) => e.preventDefault()}
       // Prevent cmdk / Radix from treating clicks on menu items as "outside"
       // events and dismissing parent dialogs before onClick fires. Stop at
@@ -795,6 +781,9 @@ function PlaylistGroup({
         const gap = i === 0 ? 0 : index - indices[i - 1] - 1;
         const added = addedIds.has(p.id);
         const busy = addingId === p.id;
+        // A native disabled button loses focus. Keep the active row mounted
+        // and focused during the request. runAddToPlaylist rejects repeat adds.
+        const pendingFocus = busy && focusedId === p.id;
         // Your own playlists go unlabelled; a shared one names its owner.
         const owner = p.effective_role !== "owner" ? p.owner_name : undefined;
         return (
@@ -806,9 +795,15 @@ function PlaylistGroup({
             aria-posinset={windowed ? index + 1 : undefined}
             aria-setsize={windowed ? count : undefined}
             style={windowed ? { height: PLAYLIST_HEIGHT, marginTop: gap * PLAYLIST_HEIGHT } : undefined}
-            onFocus={windowed ? () => setFocusedId(p.id) : undefined}
+            onFocus={() => setFocusedId(p.id)}
+            onBlur={(event) => {
+              // Switching windows blurs the button without changing the
+              // document's active element. Only forget a real focus move.
+              if (document.activeElement !== event.currentTarget) setFocusedId(undefined);
+            }}
             onClick={(event) => onAdd(p, event)}
-            disabled={busy || added || !canAdd}
+            aria-disabled={pendingFocus || undefined}
+            disabled={(busy && !pendingFocus) || added || !canAdd}
           >
             <CoverArt
               className="ctx-pl-art"
