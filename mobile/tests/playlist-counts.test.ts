@@ -139,24 +139,44 @@ it("retains a newer complete write during a slow full response", async () => {
   expect(listTag(cached())).toBeUndefined();
 });
 
-it("rechecks an invalidated count read against the original snapshot", async () => {
-  const before = cached();
-  send.mockResolvedValueOnce(Response.json(update, { headers: { [header]: next } }));
-  send.mockImplementationOnce(async () => {
-    expect(cached()).toBe(before);
-    expect(listTag(before)).toBe(base);
-    expect(client.getQueryState(options.queryKey)?.isInvalidated).toBe(true);
-    return Response.json({ ...data, tracks: [] }, { headers: { ETag: changed, [header]: next } });
-  });
-  const pending = read();
-  await client.invalidateQueries({ queryKey: options.queryKey });
-  await expect(pending).resolves.toMatchObject({ tracks: [], etag: changed });
-  expect(send).toHaveBeenCalledTimes(2);
-  expect(headers().get(header)).toBe(base);
-  expect(headers().get("If-None-Match")).toBe("W/" + tag);
-  expect(listTag(cached())).toBe(next);
-  expect(client.getQueryState(options.queryKey)?.isInvalidated).toBe(false);
-});
+it.each(["unchanged", "counts", "full", "dropped"])(
+  "validates an interrupted count update before sharing it (%s)",
+  async (response) => {
+    const before = cached();
+    const finalTag = `"${"f".repeat(64)}"`;
+    const finalBase = "e".repeat(64);
+    send.mockResolvedValueOnce(Response.json(update, { headers: { [header]: next } }));
+    send.mockImplementationOnce(async () => {
+      expect(cached()).toBe(before);
+      expect(listTag(before)).toBe(base);
+      expect(client.getQueryState(options.queryKey)?.isInvalidated).toBe(true);
+      if (response === "dropped") throw new TypeError("fetch failed");
+      if (response === "unchanged") return new Response(null, { status: 304, headers: { ETag: changed } });
+      if (response === "counts") {
+        return Response.json({ base: next, etag: finalTag, counts: [3, 1, 3] }, { headers: { [header]: finalBase } });
+      }
+      return Response.json({ ...data, tracks: [] }, { headers: { ETag: finalTag, [header]: finalBase } });
+    });
+    const pending = read();
+    await client.invalidateQueries({ queryKey: options.queryKey });
+    if (response === "dropped") {
+      await expect(pending).rejects.toThrow();
+      expect(cached()).toBe(before);
+      expect(listTag(cached())).toBe(base);
+      expect(client.getQueryState(options.queryKey)?.isInvalidated).toBe(true);
+    } else {
+      await pending;
+      const expected = response === "unchanged" ? update.counts : response === "counts" ? [3, 1, 3] : [];
+      expect(cached().tracks.map((row) => row.play_count)).toEqual(expected);
+      expect(cached().etag).toBe(response === "unchanged" ? changed : finalTag);
+      expect(listTag(cached())).toBe(response === "unchanged" ? next : finalBase);
+      expect(client.getQueryState(options.queryKey)?.isInvalidated).toBe(false);
+    }
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(headers().get(header)).toBe(next);
+    expect(headers().get("If-None-Match")).toBe(changed);
+  },
+);
 
 it("retains a newer local write during the post-invalidation read", async () => {
   send.mockResolvedValueOnce(Response.json(update, { headers: { [header]: next } }));

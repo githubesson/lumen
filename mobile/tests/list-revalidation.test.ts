@@ -315,6 +315,39 @@ describe("favorites", () => {
 });
 
 describe("playlist reads during library changes", () => {
+  it.each(["unchanged", "restore", "newer edit", "legacy"])(
+    "validates the first cold answer without publishing it early (%s)",
+    async (scenario) => {
+      server.old = scenario === "legacy";
+      const options = playlistTracksOptions("user", "p");
+      const arrive = hold("GET playlists/p/tracks");
+      const pending = state.client.fetchQuery(options);
+      await vi.advanceTimersByTimeAsync(1);
+      invalidateLibrary(state.client);
+      const finish = hold("GET playlists/p/tracks");
+      arrive();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(state.client.getQueryData(options.queryKey)).toBeUndefined();
+      expect(server.log).toEqual(["GET playlists/p/tracks 200", `GET playlists/p/tracks ${server.old ? 200 : 304}`]);
+
+      const other = without(server.playlist, 1);
+      const replacement = { ...other, etag: listTag(other) };
+      if (scenario === "restore") {
+        const disk = new QueryClient();
+        disk.setQueryData(options.queryKey, replacement, { updatedAt: Date.now() - 86_400_000 });
+        hydrate(state.client, dehydrate(disk));
+        disk.clear();
+      } else if (scenario === "newer edit") {
+        state.client.setQueryData(options.queryKey, replacement);
+      }
+      finish();
+      const expected = scenario === "newer edit" ? replacement
+        : server.old ? server.playlist : { ...server.playlist, etag: listTag(server.playlist) };
+      await expect(pending).resolves.toEqual(expected);
+      expect(state.client.getQueryData(options.queryKey)).toEqual(expected);
+    },
+  );
+
   it.each(["cold", "warm"])("refreshes a %s playlist screen without waiting for a retry", async (start) => {
     const options = playlistTracksOptions("user", "p");
     if (start === "warm") {
