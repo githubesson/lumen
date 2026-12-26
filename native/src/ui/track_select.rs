@@ -513,6 +513,32 @@ mod tests {
     }
 
     #[test]
+    fn a_new_heart_keeps_incremental_selection_after_an_unchanged_refresh() {
+        use crate::api::testing::{MockServer, Res};
+        use crate::pages::favorites::{refresh, selection_rows, toggle};
+
+        let reply = |rows: &[TrackListItem]| Res::json(&serde_json::to_string(rows).unwrap());
+        let rows = ["c", "a", "b"].map(track);
+        let server = MockServer::start(vec![reply(&rows[1..]), Res::new(204), reply(&rows[..1]), reply(&rows)]);
+        let mut app = App::for_tests(Some(server.client()));
+        refresh(&mut app);
+        app.settle_sync();
+        toggle(&mut app, "c");
+        app.settle_sync();
+        let revision = selection_rows(&app).revision.unwrap();
+        refresh(&mut app);
+        app.settle_sync();
+        assert!(app.pages.favorites.error.is_none());
+        assert_eq!(*app.pages.favorites.tracks, rows);
+        assert_eq!(selection_rows(&app).revision, Some(revision));
+        toggle_row(&mut app, "favorites", selection_rows, "c", 0, false);
+        let s = app.widgets.lists.selection("favorites");
+        assert_eq!(s.totals(selection_rows(&app)), (1, true));
+        assert_eq!(s.totals.unwrap().revision, revision);
+        assert!(s.visible.get().is_none());
+    }
+
+    #[test]
     fn unique_partial_selection_tracks_local_rows_across_ranges_and_refreshes() {
         let mut app = App::for_tests(None);
         let remote = |id| TrackListItem { source: Some(crate::api::TrackSource::Tidal), ..track(id) };

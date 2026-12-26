@@ -87,13 +87,14 @@ fn unchanged_refresh_preserves_the_queue_but_changed_metadata_lands() {
 
 #[test]
 fn the_newest_heart_can_be_restored_if_an_immediate_undo_fails() {
-    let server = MockServer::start(vec![reply("ab"), reply("c"), Res::new(500)]);
+    let server = MockServer::start(vec![reply("ab"), Res::new(204), reply("c"), Res::new(500)]);
     let mut app = setup(&server);
-    app.pages.favorite_ids.insert("c".into());
-    sync_rows(&mut app, Some("c".into()));
     toggle(&mut app, "c");
+    // Undo after the write succeeds but before the newest row is applied.
+    app.net.sender().send(|app| toggle(app, "c"));
     app.settle_sync();
     assert_ids(&app, "cab");
+    assert!(app.pages.favorites.deduplicated);
 }
 
 #[test]
@@ -140,6 +141,20 @@ fn selection_counts_visible_copies_when_a_refresh_overlaps_new_hearts() {
     let s = app.widgets.lists.selection("favorites");
     let rows = selection_rows(&app);
     assert_eq!(s.all_some(rows), (s.selected(rows).len() == rows.len(), true));
+}
+
+#[test]
+fn a_new_heart_also_checks_rows_held_for_rollback() {
+    let server = MockServer::start(vec![reply(""), reply("c"), Res::new(204), Res::new(204), reply("c"), Res::new(500)]);
+    let mut app = setup(&server);
+    refresh(&mut app);
+    toggle(&mut app, "b");
+    toggle(&mut app, "c");
+    // The refresh already installed c. Hide it while the newest read is out.
+    app.net.sender().send(|app| toggle(app, "c"));
+    app.settle_sync();
+    assert_eq!(*app.pages.favorites.tracks, rows("c"));
+    assert!(!app.pages.favorites.deduplicated);
 }
 
 #[test]

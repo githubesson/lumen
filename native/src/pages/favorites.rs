@@ -141,7 +141,7 @@ enum Update {
 /// A single new heart normally needs only the new first row. Fall back to
 /// the complete list for overlapping changes, a missing row or a different
 /// server order (including a favorite just added on another device).
-fn sync_rows(app: &mut App, added: Option<String>) {
+fn sync_rows(app: &mut App, added: Option<String>, click_revision: u64) {
     let Some(client) = app.client.as_ref().map(|c| c.for_session()) else { return };
     let s = &mut app.pages.favorites;
     let single = s.loaded && !s.loading && s.pending.is_empty() && s.tracks.len() + 1 == app.pages.favorite_ids.len();
@@ -166,8 +166,12 @@ fn sync_rows(app: &mut App, added: Option<String>) {
             let ids = &app.pages.favorite_ids;
             match result {
                 Ok(Update::Newest(row)) if ids.contains(&row.id) || s.pending.get(&row.id).is_some_and(|&(_, had)| had) => {
-                    // This read did not check the ID against the rest of the list.
-                    s.deduplicated = false;
+                    // A new heart was absent at the click. Only changed rows
+                    // can already contain it. Also check rows held for rollback.
+                    if s.deduplicated {
+                        let repeated = s.revision != click_revision && s.tracks.iter().any(|t| t.id == row.id);
+                        s.deduplicated = !repeated && !s.removed.iter().any(|(_, t)| t.id == row.id);
+                    }
                     // A second click can unheart the track while this read
                     // is out. Keep the row for rollback until that write lands.
                     for (rank, _) in &mut s.removed { *rank += 1; }
@@ -192,6 +196,7 @@ pub fn toggle(app: &mut App, id: &str) {
     let s = &mut app.pages.favorites;
     if s.pending.contains_key(id) { return; }
     let had = app.pages.favorite_ids.remove(id);
+    let click_revision = s.revision;
     let token = crate::resource::ticket();
     s.pending.insert(id.to_string(), (token, had));
     if had {
@@ -226,7 +231,7 @@ pub fn toggle(app: &mut App, id: &str) {
             if std::mem::take(&mut s.refresh_after_writes) {
                 refresh(app);
             } else if rows {
-                sync_rows(app, (!had && result.is_ok()).then_some(id));
+                sync_rows(app, (!had && result.is_ok()).then_some(id), click_revision);
             }
         },
     );
@@ -242,7 +247,7 @@ pub fn enter(app: &mut App, loc: &Location) {
     refresh(app);
 }
 
-fn selection_rows(app: &App) -> TrackRows<'_> {
+pub(crate) fn selection_rows(app: &App) -> TrackRows<'_> {
     let s = &app.pages.favorites;
     let rows = TrackRows::new(&s.tracks).versioned(s.revision);
     if s.deduplicated { rows.unique_ids() } else { rows }
