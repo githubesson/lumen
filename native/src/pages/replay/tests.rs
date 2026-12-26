@@ -95,6 +95,90 @@ fn days_label(app: &App) -> &'static str {
     bento::days_label(calendar(app).as_ref())
 }
 
+fn replay_runtime() -> rune::Runtime<App> {
+    let mut app = App::for_tests(None);
+    app.pages.replay.request = Some(replay_queries(Period::ThisYear, dates::now_ms()));
+    let mut rt = rune::Runtime::new(app, |app, cx| view(app, &app.theme(), cx), (1280.0, 820.0), rune::Env::new(true, 1.0));
+    rt.poll = Some(crate::ui::blocks::poll_numbers);
+    rt
+}
+
+fn show_plays(rt: &mut rune::Runtime<App>, plays: u64) {
+    rt.update(|app, _| {
+        let s = &mut app.pages.replay;
+        let q = s.request.as_ref().unwrap();
+        let mut data = ReplayData::default();
+        data.summary.total_plays = plays;
+        s.cache.store(q, &q.daily, data);
+    });
+    rt.frame(0.0);
+}
+
+fn assert_plays(rt: &rune::Runtime<App>, expected: &str) {
+    assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some(expected)), "missing text {expected}");
+    assert!(rt.accessibility_tree().nodes.iter().any(|(_, n)| n.value() == Some(expected)), "missing accessible value {expected}");
+}
+
+#[test]
+fn reduced_replay_counts_settle_even_after_repeated_views_and_motion_changes() {
+    let mut rt = replay_runtime();
+    rt.set_system_reduced_motion(true);
+    rt.frame(0.0); // Still waiting for the answer.
+    for plays in [802, 802, 905] {
+        show_plays(&mut rt, plays);
+        assert_plays(&rt, &plays.to_string());
+        rt.frame(0.02);
+        assert_eq!(rt.wake_deadline(), None);
+    }
+    let commits = rt.stats.commits;
+    rt.frame(0.02);
+    assert_eq!(rt.stats.commits, commits);
+
+    rt.set_system_reduced_motion(false);
+    rt.frame(0.02);
+    assert_plays(&rt, "905");
+    assert_eq!(rt.wake_deadline(), None);
+    show_plays(&mut rt, 105);
+    rt.frame(0.0);
+    rt.frame(0.3);
+    assert_plays(&rt, "205");
+    rt.set_system_reduced_motion(true);
+    rt.frame(0.0);
+    assert_plays(&rt, "105");
+    rt.frame(0.02); // Drain the wake already requested before the preference changed.
+    assert_eq!(rt.wake_deadline(), None);
+}
+
+#[test]
+fn replay_counts_retarget_from_the_visible_value_and_commit_the_last_tick() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut rt = replay_runtime();
+    let woke = Arc::new(AtomicBool::new(false));
+    let wake = woke.clone();
+    rt.state.waker.set(Arc::new(move || wake.store(true, Ordering::Relaxed)));
+    // A large count keeps the last rounded step distinct from the endpoint.
+    show_plays(&mut rt, 8_000_000);
+    assert!(woke.load(Ordering::Relaxed));
+    rt.frame(0.0);
+    assert!(rt.wake_deadline().is_some());
+    rt.frame(0.3);
+    assert_plays(&rt, "7,000,000");
+    show_plays(&mut rt, 15_000_000);
+    assert_plays(&rt, "7,000,000");
+    rt.frame(0.0);
+    rt.frame(0.3);
+    assert_plays(&rt, "14,000,000");
+    rt.frame(0.31);
+    assert_plays(&rt, "15,000,000");
+    assert_eq!(rt.wake_deadline(), None);
+    woke.store(false, Ordering::Relaxed);
+    show_plays(&mut rt, 15_000_000);
+    assert!(!woke.load(Ordering::Relaxed));
+    assert_eq!(rt.wake_deadline(), None);
+}
+
 #[test]
 fn asks_for_plays_by_day_and_caches_them_under_the_daily_key() {
     let daily = answer("day", 10);

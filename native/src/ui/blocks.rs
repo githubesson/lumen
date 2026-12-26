@@ -284,11 +284,11 @@ pub struct Numbers {
     clock: std::cell::Cell<f64>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct Run {
     from: f64,
     to: f64,
-    /// When it started (clock seconds); None until the next poll starts it.
+    /// Only unequal endpoints need a clock. The next poll starts the count.
     start: Option<f64>,
 }
 
@@ -314,18 +314,18 @@ impl Run {
 pub fn animated_value(app: &App, cx: &rune::Cx<App>, key: &str, value: f64) -> f64 {
     let nums = &app.widgets.numbers;
     let now = nums.clock.get();
-    let shown = if cx.is_reduced_motion() {
-        nums.runs.borrow_mut().insert(key.to_string(), Run { from: value, to: value, start: Some(now) });
-        value
-    } else {
-        let mut runs = nums.runs.borrow_mut();
-        let run = runs.entry(key.to_string()).or_insert(Run { from: 0.0, to: value, start: None });
-        if run.to != value {
-            *run = Run { from: run.at(now), to: value, start: None };
+    let mut runs = nums.runs.borrow_mut();
+    let run = runs.entry(key.to_string()).or_default();
+    if cx.is_reduced_motion() {
+        *run = Run { from: value, to: value, start: None };
+    } else if run.to != value {
+        *run = Run { from: run.at(now), to: value, start: None };
+        // The view discovers new targets after poll, possibly on an otherwise idle frame.
+        if run.from != run.to {
+            app.waker.wake();
         }
-        run.at(now)
-    };
-    shown
+    }
+    run.at(now)
 }
 
 /// Runs before each frame: starts new counts and keeps frames coming while
@@ -333,21 +333,25 @@ pub fn animated_value(app: &App, cx: &rune::Cx<App>, key: &str, value: f64) -> f
 pub fn poll_numbers(app: &mut App, clock: f64, tx: &mut rune::Tx) -> bool {
     let nums = &app.widgets.numbers;
     nums.clock.set(clock);
+    let mut changed = false;
     let mut moving = false;
     for run in nums.runs.borrow_mut().values_mut() {
-        if run.start.is_none() {
-            run.start = Some(clock);
+        if run.from == run.to {
+            continue;
         }
-        if clock < run.start.unwrap_or(clock) + COUNT_SECS {
+        // Commit the exact final value once, even when no further wake is due.
+        changed = true;
+        if clock < *run.start.get_or_insert(clock) + COUNT_SECS {
             moving = true;
         } else {
             run.from = run.to;
+            run.start = None;
         }
     }
     if moving {
         tx.wake_after(std::time::Duration::from_millis(16));
     }
-    moving
+    changed
 }
 
 /// `Math.round(n).toLocaleString()`.
