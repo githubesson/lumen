@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { Disc3 as DiscIcon, Play as PlayIcon, Sparkles as SparklesIcon } from "lucide-react";
 import {
@@ -80,6 +80,11 @@ export interface SourceState<T> {
   reload: () => void;
 }
 
+export interface PlaylistPreview {
+  tracks: TrackListItem[];
+  total: number;
+}
+
 export interface PanelContext {
   play: Play;
   bindCtx: BindTrackMenu;
@@ -98,7 +103,7 @@ export interface PanelContext {
   favorites: FavoritesState;
   playlists: ApiResource<Playlist[]>;
   replay: (period: Period | undefined) => SourceState<ReplayData>;
-  playlistTracks: (id: string | undefined) => SourceState<TrackListItem[]>;
+  playlistTracks: (id: string | undefined) => SourceState<PlaylistPreview>;
   /** Jump back in's track, or null while recently played loads. */
   hero: TrackListItem | null;
 }
@@ -446,10 +451,10 @@ function TrackRowsPanel({
   loading,
   error,
   reload,
-  usual = LIST_ROWS,
+  alert,
   paged,
   rest,
-  footer,
+  playAll,
 }: PanelProps & {
   sub: string;
   to: string;
@@ -457,16 +462,18 @@ function TrackRowsPanel({
   loading: boolean;
   error: string | null;
   reload: () => void;
-  usual?: number;
+  alert?: string;
   /** Home asks for as many as its room wants. */
   paged?: boolean;
   /** Fetches the whole list to play, when `tracks` is only the start of it. */
   rest?: () => Promise<TrackListItem[]>;
-  footer?: (shown: TrackListItem[]) => ReactNode;
+  /** Visible playlist size, including rows beyond the preview. */
+  playAll?: number;
 }) {
-  const fill = useBoardFill(usual);
+  const fill = useBoardFill(LIST_ROWS);
   useWant(ctx, panel.id, paged ? fill.count : null);
-  const player = usePlayFromList(ctx.play, tracks, rest);
+  const player = usePlayFromList(ctx.play, tracks, rest, playAll);
+  const first = playAll ? tracks.find((track) => !track.unavailable) : undefined;
   const title = panelTitle(panel, ctx.playlists.data);
   const shown = tracks.slice(0, fill.count);
   const placeholders = ctx.pending(tracks.length, loading, error);
@@ -475,8 +482,13 @@ function TrackRowsPanel({
       sub={sub}
       title={title}
       to={to}
+      alert={alert}
       status={ctx.ownsSource(panel.id) && <PanelStatus title={title} loading={loading} error={error} reload={reload} />}
-      footer={footer?.(shown)}
+      footer={first && (
+        <Button onClick={() => player.playTrack(first)} leadingIcon={<PlayIcon className="size-4" />}>
+          {`Play all ${playAll}`}
+        </Button>
+      )}
     >
       <div {...fill.area}>
         {placeholders ? (
@@ -546,26 +558,41 @@ function AddedPanel({ panel, ctx }: PanelProps) {
 }
 
 function PlaylistPanel({ panel, ctx }: PanelProps) {
-  const source = ctx.playlistTracks(panel.playlist);
-  const tracks = source.data ?? EMPTY_TRACKS;
+  const id = panel.playlist;
+  const source = ctx.playlistTracks(id);
+  const tracks = source.data?.tracks ?? EMPTY_TRACKS;
+  const total = source.data?.total ?? 0;
+  const [failed, setFailed] = useState<TrackListItem[] | null>(null);
+  const pending = useRef<{ tracks: TrackListItem[]; queue: Promise<TrackListItem[]> } | null>(null);
+  // A second pick while the list loads can share the read. The player owns
+  // the queue even after leaving Home, and ignores a superseded pick.
+  const rest = id && tracks.length < total ? async () => {
+    if (pending.current?.tracks === tracks) return pending.current.queue;
+    setFailed(null);
+    const queue = api.listPlaylistTracks(id).then((list) => list.tracks.map(playlistEntryToTrack));
+    pending.current = { tracks, queue };
+    try {
+      return await queue;
+    } catch (error) {
+      if (pending.current?.queue === queue) setFailed(tracks);
+      throw error;
+    } finally {
+      if (pending.current?.queue === queue) pending.current = null;
+    }
+  } : undefined;
   return (
     <TrackRowsPanel
       panel={panel}
       ctx={ctx}
       sub="Playlist"
-      to={`/playlists/${encodeURIComponent(panel.playlist ?? "")}`}
+      to={`/playlists/${encodeURIComponent(id ?? "")}`}
       tracks={tracks}
       loading={source.loading}
       error={source.error}
       reload={source.reload}
-      usual={LIST_ROWS}
-      footer={() =>
-        tracks.length > 0 && (
-          <Button onClick={() => startListPlayback(ctx.play, tracks, false)} leadingIcon={<PlayIcon className="size-4" />}>
-            {`Play all ${tracks.length}`}
-          </Button>
-        )
-      }
+      playAll={total}
+      rest={rest}
+      alert={failed === tracks ? "Could not load the rest of the playlist. Play it again to retry." : undefined}
     />
   );
 }

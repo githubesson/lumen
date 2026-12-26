@@ -18,6 +18,12 @@ export function canonicalTrackId(id: string): string {
   return BARE_ID.test(id) ? `local:${id.toLowerCase()}` : id;
 }
 
+// A TIDAL download can replace a playlist entry between the preview and
+// the full read. Only compare by its origin here. Playback still uses id.
+export function playlistKey(track: TrackListItem): string {
+  return track.tidal_origin ? `tidal:${track.tidal_origin}` : canonicalTrackId(track.id);
+}
+
 /** The tracks of a list that can actually be played (see `unavailable`). */
 export function playableTracks<T extends TrackListItem>(tracks: readonly T[]): T[] {
   return tracks.filter((track) => !track.unavailable);
@@ -80,6 +86,7 @@ export function playlistEntryToTrack(entry: PlaylistTrackEntry): TrackListItem {
     cover_url: entry.cover_url,
     source: entry.source,
     source_id: entry.source_id,
+    tidal_origin: entry.tidal_origin,
     source_album_id: entry.source_album_id,
   };
 }

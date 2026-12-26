@@ -388,6 +388,7 @@ type trackItem struct {
 	Position      int    `json:"position"`
 	TrackID       string `json:"track_id"`
 	DBTrackID     string `json:"db_track_id,omitempty"`
+	TIDALOrigin   string `json:"tidal_origin,omitempty"`
 	Source        string `json:"source,omitempty"`
 	SourceID      string `json:"source_id,omitempty"`
 	SourceAlbumID string `json:"source_album_id,omitempty"`
@@ -409,6 +410,10 @@ func (h *Playlists) ListTracks(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if r.URL.Query().Get("preview") == "1" {
+		h.trackPreview(w, r, pid, u.ID)
+		return
+	}
 	tracks, queue, err := h.Store.TracksWithQueue(r.Context(), pid, u.ID)
 	if err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
@@ -421,13 +426,16 @@ func writePlaylistTracks(w http.ResponseWriter, r *http.Request, tracks []playli
 	// The tag covers visible track metadata: auto-downloads and edits can
 	// change rows without changing the playlist's own updated_at timestamp.
 	list := makeTracksResp(tracks, queue)
-	if !writeTagged(w, r, list) {
-		return
+	if writeTagged(w, r, list) {
+		list.warmCovers(r.Context(), tracks)
 	}
-	// Only a client receiving rows needs their covers. Revalidation and
-	// removal receipts also build this list just to hash it.
+}
+
+// Only warm covers for rows sent to the client. Revalidations and removal
+// receipts also build a response to hash, but send no tracks.
+func (list tracksResp) warmCovers(ctx context.Context, tracks []playlists.TrackDetail) {
 	for i := range tracks {
-		if r.Context().Err() != nil {
+		if ctx.Err() != nil {
 			return
 		}
 		raw := tracks[i].CoverURL
@@ -446,6 +454,7 @@ func makeTracksResp(tracks []playlists.TrackDetail, queue playlists.TIDALQueue) 
 			Position:      t.Position,
 			TrackID:       id,
 			DBTrackID:     dbID,
+			TIDALOrigin:   t.TIDALOrigin,
 			Source:        source,
 			SourceID:      sourceID,
 			SourceAlbumID: t.ExternalAlbumID,

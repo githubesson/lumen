@@ -3,6 +3,7 @@ import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { TrackListItem } from "../src/api";
 import { api } from "../src/api";
+import { playlistEntryToTrack } from "../src/track";
 import { ApiError } from "../src/api-transport";
 import type { AudioAdapter, AudioAdapterEvent } from "../src/player/audio-adapter";
 import type { PlayerControls } from "../src/player/player-core";
@@ -586,7 +587,9 @@ describe("usePlayerCore", () => {
       const list = new Promise<TrackListItem[]>((yes, no) => { finish = yes; fail = no; });
       return {
         ...fake,
-        play: () => act(() => { fake.result.current.controls.play(t("a"), [t("a"), t("b")], { rest: () => list }); }),
+        play: (tracks = [t("a"), t("b")], at = 0, previewTotal?: number) => act(() => {
+          fake.result.current.controls.play(tracks[at], tracks, { rest: () => list, previewTotal });
+        }),
         finish: (tracks: TrackListItem[]) => act(async () => finish(tracks)),
         fail: () => act(async () => fail(new Error("offline"))),
       };
@@ -604,6 +607,210 @@ describe("usePlayerCore", () => {
       // Playback wasn't touched.
       expect(adapter.play).toHaveBeenCalledOnce();
       expect(adapter.load).toHaveBeenCalledOnce();
+    });
+
+    it("keeps repeated playlist entries beyond the preview without losing intervening tracks", async () => {
+      const { result, play, finish } = await playStart();
+      play();
+      act(() => { result.current.controls.playNext([t("x")]); });
+      await finish([t("a"), t("b"), t("c"), t("a"), t("x"), t("d"), t("b")]);
+      expect(ids(result.current.state.queue)).toEqual(["a", "x", "b", "c", "a", "d", "b"]);
+    });
+
+    it("follows the current track in the new order when the preview changed during the fetch", async () => {
+      const { result, play, finish, adapter } = await playStart();
+      play();
+      await finish([t("new"), t("a"), t("c"), t("b"), t("d")]);
+      expect(ids(result.current.state.queue)).toEqual(["a", "c", "b", "d"]);
+      expect(adapter.play).toHaveBeenCalledOnce();
+    });
+
+    it.each([
+      { preview: "aba", full: "nabac", next: "c" },
+      { preview: "aba", full: "aabac", next: "c" },
+      { preview: "abc", full: "abd", next: "d" },
+      { preview: "aba", full: "baca", next: "ca" },
+      { preview: "aba", full: "abc", next: "c" },
+      { preview: "abc", full: "nd", next: "nd" },
+    ])("resumes after the played part of $preview when the list becomes $full", async ({ preview, full, next }) => {
+      const { result, play, finish, adapter, emit } = await playStart();
+      play([...preview].map(t));
+      for (let i = 1; i < preview.length; i++) act(() => result.current.controls.next());
+      vi.mocked(adapter.load).mockClear();
+      await finish([...full].map(t));
+      expect(ids(result.current.state.queue)).toEqual([...preview, ...next]);
+      expect(result.current.state.index).toBe(preview.length - 1);
+      expect(adapter.load).not.toHaveBeenCalled();
+      act(() => emit("ended"));
+      expect(adapter.load).toHaveBeenLastCalledWith(`test://stream/${next[0]}`);
+    });
+
+    it.each([
+      { shift: 9968, pick: false },
+      { shift: 9968, pick: true },
+      { shift: 100, pick: false },
+      { shift: 1, pick: true },
+    ])("keeps the rows above a preview moved down by $shift (Play Next: $pick)", async ({ shift, pick }) => {
+      const { result, play, finish, adapter } = await playStart();
+      const tracks = Array.from({ length: 10_000 }, (_, i) => t(String(i)));
+      const preview = tracks.slice(0, 32);
+      const rest = tracks.slice(32);
+      play(preview, 0, tracks.length);
+      if (pick) act(() => { result.current.controls.playNext([t("pick")]); });
+      await finish([...rest.slice(0, shift), ...preview, ...rest.slice(shift)]);
+      const expected = pick
+        ? [preview[0], t("pick"), ...preview.slice(1), ...rest]
+        : [preview[0], ...rest.slice(0, shift), ...preview.slice(1), ...rest.slice(shift)];
+      expect(result.current.state.queue).toHaveLength(expected.length);
+      expect(ids(result.current.state.queue)).toEqual(ids(expected));
+      expect(adapter.play).toHaveBeenCalledOnce();
+    });
+
+    it("skips a genuine prepend when the visible total increases", async () => {
+      const { result, play, finish } = await playStart();
+      play([t("a"), t("b")], 0, 3);
+      await finish([t("new"), t("a"), t("b"), t("c")]);
+      expect(ids(result.current.state.queue)).toEqual(["a", "b", "c"]);
+    });
+
+    it("keeps the third copy when a reorder brings it ahead of the current song", async () => {
+      const { result, play, finish } = await playStart();
+      play([..."abaca"].map(t), 3, 6);
+      await finish([..."abaacd"].map(t));
+      expect(ids(result.current.state.queue)).toEqual([..."abacad"]);
+    });
+
+    it.each([
+      { at: 0, moved: 0, to: 9999 },
+      { at: 4, moved: 4, to: 9999 },
+      { at: 19, moved: 19, to: 0 },
+      { at: 19, moved: 4, to: 9999 },
+      { at: 0, moved: 0, to: 9000 },
+    ])("preserves unheard tracks when moving $moved to $to while playing $at", async ({ at, moved, to }) => {
+      const { result, play, finish, adapter } = await playStart();
+      const tracks = Array.from({ length: 10_000 }, (_, i) => t(String(i)));
+      play(tracks.slice(0, 32), at);
+      const full = [...tracks];
+      full.splice(moved, 1);
+      full.splice(to, 0, tracks[moved]);
+      await finish(full);
+      expect(ids(result.current.state.queue)).toEqual(ids(tracks));
+      expect(result.current.state.index).toBe(at);
+      expect(adapter.load).toHaveBeenCalledOnce();
+    });
+
+    it.each([
+      { preview: "ab", full: "acdb", next: "cd" },
+      { preview: "ab", full: "bacdeb", next: "cdeb" },
+      { preview: "abc", full: "cabd", next: "d" },
+      { preview: "a", full: "bcda", next: "bcd" },
+    ])("keeps tracks moved before the current row in $full", async ({ preview, full, next }) => {
+      const { result, play, finish } = await playStart();
+      play([...preview].map(t), preview.length - 1);
+      await finish([...full].map(t));
+      expect(ids(result.current.state.queue)).toEqual([...preview, ...next]);
+    });
+
+    for (const mode of ["plain", "shuffle", "Play Next"]) {
+      it.each(["current", "all"])("matches %s TIDAL downloads in " + mode + " without restarting", async (swapped) => {
+        const { result, play, finish, adapter } = await playStart();
+        const entry = (position: number, downloaded: boolean) => {
+          // The current song occurs both earlier in the preview and again beyond it.
+          const origin = [3, 19, 34].includes(position) ? "repeat" : String(position + 100);
+          const local = "local:550e8400-e29b-41d4-a716-" + (origin === "repeat" ? "999" : origin).padStart(12, "0");
+          return playlistEntryToTrack({
+            position, track_id: downloaded ? local : "tidal:" + origin,
+            source: downloaded ? "local" : "tidal",
+            source_id: downloaded ? undefined : origin,
+            tidal_origin: downloaded ? origin : undefined,
+            title: "Song " + origin, duration_ms: 180_000, added_at: "2026-10-02T00:00:00Z",
+          });
+        };
+        const preview = Array.from({ length: 32 }, (_, i) => entry(i, false));
+        const full = Array.from({ length: 36 }, (_, i) => entry(i, swapped === "all" || i === 19));
+        if (mode === "shuffle") act(() => result.current.controls.setShuffle(true));
+        play(preview, 19);
+        if (mode === "Play Next") act(() => { result.current.controls.playNext([t("pick")]); });
+        await finish(full);
+        const { queue, current, index } = result.current.state;
+        expect(current).toBe(preview[19]);
+        expect(adapter.load).toHaveBeenCalledExactlyOnceWith("test://stream/tidal:repeat");
+        expect(adapter.play).toHaveBeenCalledOnce();
+        expect(index).toBe(mode === "shuffle" ? 0 : 19);
+        if (mode === "Play Next") expect(queue[index + 1].id).toBe("pick");
+        const keys = queue.map((track) => track.tidal_origin ?? track.source_id ?? track.id);
+        const expected = full.map((track) => track.tidal_origin ?? track.source_id);
+        if (mode === "Play Next") expected.splice(20, 0, "pick");
+        if (mode === "shuffle") expect(keys.sort()).toEqual(expected.sort());
+        else expect(keys).toEqual(expected);
+        expect(ids(queue)).toContain(full[35].id);
+        if (mode === "plain") {
+          act(() => result.current.controls.next());
+          expect(adapter.load).toHaveBeenLastCalledWith(`test://stream/${full[20].id}`);
+        }
+      });
+    }
+
+    it("starts at the clicked repeat and waits for its successor", async () => {
+      const { result, play, finish, emit } = await playStart();
+      play([t("a"), t("b"), t("a")], 2);
+      expect(result.current.state.index).toBe(2);
+      act(() => emit("ended"));
+      await finish([t("new"), t("a"), t("b"), t("a"), t("c")]);
+      expect(result.current.state).toMatchObject({ index: 3, current: { id: "c" }, isPlaying: true });
+    });
+
+    it.each([
+      { full: "acdb", rest: "cd" },
+      { full: "nabcda", rest: "cda" },
+      { full: "acxxdb", rest: "cxd" },
+    ])("keeps Play Next ahead of all remaining occurrences in $full", async ({ full, rest }) => {
+      const { result, play, finish, emit } = await playStart();
+      play();
+      act(() => { result.current.controls.playNext([t("x")]); });
+      await finish([...full].map(t));
+      expect(ids(result.current.state.queue)).toEqual(["a", "x", "b", ...rest]);
+      act(() => emit("ended"));
+      expect(result.current.state.current?.id).toBe("x");
+    });
+
+    it.each(["acdb", "nabcda"])("shuffles in all remaining occurrences in %s", async (full) => {
+      const { result, play, finish } = await playStart();
+      act(() => result.current.controls.setShuffle(true));
+      play();
+      await finish([...full].map(t));
+      expect(ids(result.current.state.queue).sort()).toEqual([...full].sort());
+      expect(result.current.state.queue[0].id).toBe("a");
+      act(() => result.current.controls.setShuffle(false));
+      expect(ids(result.current.state.queue).sort()).toEqual([...full].sort());
+    });
+
+    it("matches the playable list and skips unavailable copies of queued songs", async () => {
+      const { result, play, finish } = await playStart();
+      play();
+      act(() => { result.current.controls.playNext([t("x")]); });
+      await finish([{ ...t("a"), unavailable: true }, t("a"), t("b"), { ...t("x"), unavailable: true }, t("x"), t("a")]);
+      expect(ids(result.current.state.queue)).toEqual(["a", "x", "b", "a"]);
+    });
+
+    it("keeps picks ahead of a large shuffled playlist with the last preview song moved to the end", async () => {
+      const { result, play, finish } = await playStart();
+      const tracks = Array.from({ length: 10_000 }, (_, i) => t(String(i)));
+      act(() => result.current.controls.setShuffle(true));
+      play(tracks.slice(0, 32));
+      act(() => { result.current.controls.playNext([t("x"), t("y")]); });
+      await finish([...tracks.slice(0, 31), ...tracks.slice(32), tracks[31]]);
+      expect(ids(result.current.state.queue.slice(0, 3))).toEqual(["0", "x", "y"]);
+      expect(result.current.state.queue).toHaveLength(10_002);
+      expect(new Set(ids(result.current.state.queue)).size).toBe(10_002);
+    });
+
+    it("drops preview rows no longer visible without interrupting the current song", async () => {
+      const { result, play, finish } = await playStart();
+      play();
+      await finish([]);
+      expect(ids(result.current.state.queue)).toEqual(["a"]);
+      expect(result.current.state.isPlaying).toBe(true);
     });
 
     it("mixes it into what's still to play when shuffled, behind Play Next", async () => {
@@ -743,6 +950,57 @@ describe("usePlayerCore", () => {
       state.time = 90;
       act(() => emit("timeupdate"));
       expect(adapter.prepareNext).toHaveBeenLastCalledWith("test://stream/c");
+    });
+
+    describe("Play Next from the library while a playlist download finishes", () => {
+      const uuid = "550e8400-e29b-41d4-a716-000000000077";
+      const local = t("local:" + uuid);
+      const remote = t("tidal:77");
+      const downloaded = playlistEntryToTrack({
+        position: 500, track_id: local.id, source: "local", tidal_origin: "77",
+        added_at: "2026-10-12T00:00:00Z", title: local.title, duration_ms: local.duration_ms,
+      });
+
+      for (const shuffle of [false, true]) {
+        it.each([local.id, uuid])(`queues a pick of %s just once (shuffle: ${shuffle})`, async (id) => {
+          const { result, play, finish, emit } = await playStart();
+          if (shuffle) act(() => result.current.controls.setShuffle(true));
+          const rows = Array.from({ length: 500 }, (_, i) => t(String(i)));
+          play(rows.slice(0, 32));
+          const pick = t(id);
+          act(() => { result.current.controls.playNext([pick]); });
+          await finish([...rows, downloaded]);
+          const queue = result.current.state.queue;
+          expect(queue[1]).toBe(pick);
+          expect(queue).toHaveLength(501);
+          expect(queue).not.toContain(downloaded);
+          act(() => emit("ended"));
+          expect(result.current.state.current).toBe(pick);
+        });
+      }
+
+      it.each([
+        { name: "local first", rows: [local, downloaded] },
+        { name: "download first", rows: [downloaded, local] },
+        { name: "remote first", rows: [remote, downloaded] },
+        { name: "remote last", rows: [downloaded, remote] },
+      ])("counts a preview entry and a pick once each with $name", async ({ rows }) => {
+        const { result, play, finish } = await playStart();
+        play([t("a"), remote]);
+        act(() => { result.current.controls.playNext([local]); });
+        await finish([t("a"), ...rows, t("b"), downloaded]);
+        expect(ids(result.current.state.queue)).toEqual(["a", local.id, remote.id, "b", local.id]);
+      });
+
+      it.each([0, 2])("lets one download account for only one local copy at position %i", async (at) => {
+        const { result, play, finish } = await playStart();
+        play([t("a"), local, local]);
+        act(() => { result.current.controls.playNext([remote]); });
+        const rows = [remote, remote];
+        rows.splice(at, 0, downloaded);
+        await finish([t("a"), ...rows]);
+        expect(ids(result.current.state.queue)).toEqual(["a", remote.id, local.id, local.id, remote.id]);
+      });
     });
   });
 

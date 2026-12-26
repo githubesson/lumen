@@ -66,7 +66,7 @@ func (h *MCP) getPlaylist(ctx context.Context, c *mcpCaller, in mcpPlaylist) (an
 	if err != nil {
 		return nil, err
 	}
-	rows, err := h.Playlists.Store.TrackPage(ctx, id, c.user.ID, limit+1, in.Offset)
+	rows, err := h.Playlists.Store.TrackPage(ctx, id, c.user.ID, limit+1, in.Offset, nil)
 	if err != nil {
 		return nil, mcpStoreError(err)
 	}

@@ -13,6 +13,20 @@ import (
 )
 
 func TestPlaylistTracksValidator(t *testing.T) {
+	t.Run("full", func(t *testing.T) {
+		checkPlaylistValidator(t, func(w http.ResponseWriter, r *http.Request, rows []playlists.TrackDetail) {
+			writePlaylistTracks(w, r, rows, playlists.TIDALQueue{})
+		})
+	})
+	t.Run("preview", func(t *testing.T) {
+		checkPlaylistValidator(t, func(w http.ResponseWriter, r *http.Request, rows []playlists.TrackDetail) {
+			writePlaylistPreview(w, r, rows, 100)
+		})
+	})
+}
+
+func checkPlaylistValidator(t *testing.T, write func(http.ResponseWriter, *http.Request, []playlists.TrackDetail)) {
+	t.Helper()
 	resetCoverCache(t)
 	// Leave jobs in the queue so even a single speculative fetch is visible.
 	coverCache.warmOnce.Do(func() {})
@@ -20,7 +34,7 @@ func TestPlaylistTracksValidator(t *testing.T) {
 	rows := []playlists.TrackDetail{{Title: "Original", CoverURL: cover}, {Position: 1, CoverURL: "/local"}}
 	request := httptest.NewRequest(http.MethodGet, "/", nil)
 	first := httptest.NewRecorder()
-	writePlaylistTracks(first, request, rows, playlists.TIDALQueue{})
+	write(first, request, rows)
 	tag := first.Header().Get("ETag")
 	if first.Code != http.StatusOK || tag != `"`+digest(first.Body.Bytes())+`"` ||
 		!strings.Contains(first.Body.String(), "/api/covers/remote?url="+url.QueryEscape(cover)) {
@@ -38,7 +52,7 @@ func TestPlaylistTracksValidator(t *testing.T) {
 	checkWarm()
 	request.Header.Set("If-None-Match", "W/"+tag)
 	unchanged := httptest.NewRecorder()
-	writePlaylistTracks(unchanged, request, rows, playlists.TIDALQueue{})
+	write(unchanged, request, rows)
 	if unchanged.Code != http.StatusNotModified || unchanged.Body.Len() != 0 || unchanged.Header().Get("ETag") != tag {
 		t.Fatalf("unchanged rows: status %d, body %q", unchanged.Code, unchanged.Body.String())
 	}
@@ -47,7 +61,7 @@ func TestPlaylistTracksValidator(t *testing.T) {
 	}
 	rows[0].Title = "Edited"
 	edited := httptest.NewRecorder()
-	writePlaylistTracks(edited, request, rows, playlists.TIDALQueue{})
+	write(edited, request, rows)
 	if edited.Code != http.StatusOK || edited.Header().Get("ETag") == tag {
 		t.Fatal("track metadata changes must invalidate the response")
 	}

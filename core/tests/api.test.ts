@@ -118,6 +118,16 @@ describe("complete favorites", () => {
     vi.stubGlobal("fetch", vi.fn(async () => Response.json(body, { headers: { ETag: '"v2"' } })));
     expect(await api.listPlaylistTracksIfChanged("playlist", '"v1"')).toEqual({ etag: '"v2"', data: body });
   });
+  it("only requests a limited playlist when explicitly previewing it", async () => {
+    const fetchMock = vi.fn(async (_url: string) => Response.json({ tracks: [], total: 0 }));
+    vi.stubGlobal("fetch", fetchMock);
+    await api.previewPlaylistTracks("my/list", 32);
+    await api.listPlaylistTracks("my/list");
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      "/api/playlists/my%2Flist/tracks?preview=1&limit=32",
+      "/api/playlists/my%2Flist/tracks",
+    ]);
+  });
   it("handles an unchanged playlist without parsing an empty response", async () => {
     const fetchMock = vi.fn(async () => new Response(null, { status: 304, headers: { ETag: '"rows"' } }));
     vi.stubGlobal("fetch", fetchMock);
