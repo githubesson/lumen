@@ -227,6 +227,10 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
   // Whether a full load (details, rows, collaborators) has committed since
   // mount. An edit can supersede the mount load; the edit then reloads it.
   const fullLoadDoneRef = useRef(false);
+  // An in-flight read may have finished before its render. A removal
+  // only offers the ETag of a confirmed snapshot still on screen.
+  const editBase = useRef<TrackState>();
+  useEffect(() => { editBase.current = trackState; }, [trackState]);
   const routeIdRef = useRef(id);
   useEffect(() => {
     routeIdRef.current = id;
@@ -234,10 +238,12 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
   }, [id]);
   const invalidateLoads = () => {
     loadGenRef.current += 1;
+    editBase.current = undefined;
   };
   const load = useCallback(async (seed?: CachedPlaylist) => {
     if (!id || routeIdRef.current !== id) return;
     const gen = ++loadGenRef.current;
+    editBase.current = undefined;
     foregroundRead.current = gen;
     try {
       // Fetch collaborators alongside when the row we already have says the
@@ -343,13 +349,17 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
         return;
       }
       const gen = loadGenRef.current;
+      editBase.current = undefined;
       const request = new AbortController();
       controller = request;
       void readTracks(id, trackState, request.signal)
         .then((read) => {
           if (!request.signal.aborted && gen === loadGenRef.current) {
             // A newer foreground read may already have queued its render.
-            if (read.download === trackState.download && read.etag === trackState.etag) return;
+            if (read.download === trackState.download && read.etag === trackState.etag) {
+              editBase.current = trackState;
+              return;
+            }
             setTrackState((previous) => previous === trackState ? applyRead(previous, read) : previous);
           }
         })
@@ -445,7 +455,7 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
   // of being dropped. If one fails, the edits queued behind it were computed
   // from rows that no longer match the server, so they're discarded and the
   // page reloads once the queue drains.
-  const commitTracks = (next: PlaylistTrackEntry[], mutate: () => Promise<unknown>, fallback: string) => {
+  const commitTracks = (next: PlaylistTrackEntry[], mutate: () => Promise<string | void>, fallback: string) => {
     if (!id) return Promise.resolve();
     const epoch = trackMutationEpochRef.current;
     pendingTrackMutationsRef.current += 1;
@@ -453,12 +463,13 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
     trackMutationGenRef.current = loadGenRef.current;
     setTrackState((previous) => ({ tracks: next, download: previous.download }));
     const run = async () => {
+      let confirmedEtag: string | void = undefined;
       // Still sent after navigating away: the edit was the user's intent.
       if (epoch !== trackMutationEpochRef.current || trackMutationErrorRef.current !== null) {
         trackMutationErrorRef.current ??= fallback;
       } else {
         try {
-          await mutate();
+          confirmedEtag = await mutate();
         } catch (err) {
           trackMutationEpochRef.current += 1;
           trackMutationErrorRef.current = errorMessage(err, fallback);
@@ -490,19 +501,27 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
         await load();
         return;
       }
-      const gen = loadGenRef.current;
-      foregroundRead.current = gen;
-      try {
-        const fresh = await readTracks(id);
-        if (gen !== loadGenRef.current || pendingTrackMutationsRef.current > 0 || routeIdRef.current !== id) return;
-        setTrackState((previous) => applyRead(previous, fresh));
-        updatePlaylists((listed) => listed?.map((row) => row.id === id ? { ...row, cover: coverFor(fresh.tracks) } : row) ?? listed);
-        setError(null);
-      } catch {
-        // The edits went through; the optimistic rows already match them.
-      } finally {
-        if (foregroundRead.current === gen) foregroundRead.current = undefined;
+      let rows = next;
+      if (confirmedEtag) {
+        const etag = confirmedEtag;
+        setTrackState((previous) => previous.tracks === next ? { ...previous, etag } : previous);
+      } else {
+        const gen = loadGenRef.current;
+        foregroundRead.current = gen;
+        try {
+          const fresh = await readTracks(id);
+          if (gen !== loadGenRef.current || pendingTrackMutationsRef.current > 0 || routeIdRef.current !== id) return;
+          setTrackState((previous) => applyRead(previous, fresh));
+          rows = fresh.tracks;
+        } catch {
+          // The edits went through. Keep the optimistic rows without an ETag.
+          return;
+        } finally {
+          if (foregroundRead.current === gen) foregroundRead.current = undefined;
+        }
       }
+      updatePlaylists((listed) => listed?.map((row) => row.id === id ? { ...row, cover: coverFor(rows) } : row) ?? listed);
+      setError(null);
     };
     const job = trackMutationsRef.current.then(run);
     trackMutationsRef.current = job.catch(() => {});
@@ -513,7 +532,13 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
     const next = removePlaylistEntry(tracks, position);
     // Someone else's edit may have moved the entries since: say which is meant.
     const track = tracks.find((entry) => entry.position === position)?.db_track_id;
-    await commitTracks(next, () => api.removePlaylistTrack(id, position, { track }), "Failed to remove track.");
+    // Capture before the optimistic edit clears the tag. A queued edit is
+    // based on unconfirmed rows, so the queue still ends with one read.
+    const base = track && editBase.current === trackState ? trackState.etag : undefined;
+    await commitTracks(next, async () => {
+      const receipt = await api.removePlaylistTrack(id, position, { base, track });
+      if (base && typeof receipt?.etag === "string") return receipt.etag.trim();
+    }, "Failed to remove track.");
   };
   const onReorder = async (from: number, to: number) => {
     if (!id || !tracks || from === to) return;
