@@ -177,6 +177,21 @@ func TestTIDALAutoDownloadAPI(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT tidal_origin FROM playlist_tracks WHERE playlist_id = $1`, playlist.ID).Scan(&origin); err != nil || origin == nil || *origin != tidalID {
 		t.Fatalf("tidal_origin = %v, %v; want %q", origin, err, tidalID)
 	}
+	// A preview can still refer to the TIDAL track when the full queue
+	// arrives with its local replacement. Both reads must identify the pair.
+	for _, suffix := range []string{"", "?preview=1&limit=1"} {
+		rec := do(member, http.MethodGet, "/api/playlists/"+playlist.ID.String()+"/tracks"+suffix, "")
+		var list struct {
+			Tracks []struct {
+				ID     string `json:"track_id"`
+				Origin string `json:"tidal_origin"`
+			} `json:"tracks"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil || rec.Code != http.StatusOK ||
+			len(list.Tracks) != 1 || list.Tracks[0].ID != "local:"+local.String() || list.Tracks[0].Origin != tidalID {
+			t.Errorf("saved copy %q: %d %s", suffix, rec.Code, rec.Body)
+		}
+	}
 	// A client holding a pre-swap snapshot sends the retired TIDAL row's id;
 	// its favorite must land on the saved copy.
 	remote, err := lib.UpsertRemoteTrack(ctx, library.RemoteTrackInput{

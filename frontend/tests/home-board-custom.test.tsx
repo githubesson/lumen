@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { MemoryRouter } from "react-router-dom";
 import type { Playlist, ReplayData, TrackListItem } from "../src/api";
@@ -6,21 +6,28 @@ import type { HomeBoardTweak } from "../src/contracts/desktop";
 import Home from "../src/pages/Home";
 import { ThemeProvider } from "../src/context/Theme";
 import { clearResourceCache } from "../src/lib/resourceCache";
+import { stubBoardLayout } from "./board-fill-layout";
 import { replayQueries } from "@music-library/core/replay/replay";
+import { useRoutedPlayerControls } from "@music-library/core/player/use-routed-player-controls";
+import type { PlayerControls } from "@music-library/core/player/player-core";
 
 const mock = vi.hoisted(() => ({
   recent: vi.fn(), tracks: vi.fn(), replay: vi.fn(), getAlbum: vi.fn(), albumTracks: vi.fn(),
-  playlistTracks: vi.fn(), play: vi.fn(), bind: vi.fn(), playlists: [] as Playlist[] | null, playlistsFailed: false,
+  playlistTracks: vi.fn(), fullPlaylist: vi.fn(), play: vi.fn(), bind: vi.fn(), playlists: [] as Playlist[] | null, playlistsFailed: false,
+  targetDeviceId: null as string | null, close: vi.fn(),
 }));
 vi.mock("../../core/src/api", async (original) => ({
   ...await original<typeof import("../../core/src/api")>(),
   api: {
     listRecent: mock.recent, listTracks: mock.tracks, getReplay: mock.replay, getAlbum: mock.getAlbum,
-    listAlbumTracks: mock.albumTracks, listPlaylistTracks: mock.playlistTracks,
+    listAlbumTracks: mock.albumTracks, previewPlaylistTracks: mock.playlistTracks, listPlaylistTracks: mock.fullPlaylist,
   },
 }));
 vi.mock("../src/context/Auth", () => ({ useAuth: () => ({ me: { id: "user", username: "Listener" } }) }));
-vi.mock("../src/context/Player", () => ({ usePlayerControls: () => ({ play: mock.play }) }));
+vi.mock("../src/context/Player", () => ({
+  usePlayerControls: () => ({ play: mock.play }),
+  useRemotePlayback: () => ({ targetDeviceId: mock.targetDeviceId }),
+}));
 vi.mock("../src/context/Favorites", () => ({
   useFavorites: () => ({ tracks: [], ids: new Set(), loaded: true, loading: false, error: null, refresh: vi.fn() }),
 }));
@@ -33,7 +40,7 @@ vi.mock("../src/context/Playlists", () => ({
     reload: vi.fn(),
   }),
 }));
-vi.mock("../src/lib/useTrackContextMenu", () => ({ useTrackContextMenu: () => ({ bind: mock.bind, menu: null }) }));
+vi.mock("../src/lib/useTrackContextMenu", () => ({ useTrackContextMenu: () => ({ bind: mock.bind, menu: null, close: mock.close }) }));
 
 const track = (id: string, artist: string, extra: Partial<TrackListItem> = {}): TrackListItem => ({
   id, title: `Track ${id}`, artist, duration_ms: 180_000, source: "local", ...extra,
@@ -70,6 +77,8 @@ const askedFor = () =>
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mock.play.mockReset();
+  mock.targetDeviceId = null;
   // jsdom doesn't lay out, and the dropdowns scroll their pick into view.
   Element.prototype.scrollIntoView = vi.fn();
   clearResourceCache();
@@ -155,13 +164,263 @@ it("shows the new kinds of panel, each from the period it was given", async () =
   // A playlist's tracks, under its name; each plays the playlist from there.
   const pinned = within(panel("playlist")!);
   expect(pinned.getByText("Late drives")).toBeTruthy();
-  expect(mock.playlistTracks).toHaveBeenCalledWith("pl-1", expect.anything());
+  expect(mock.playlistTracks).toHaveBeenCalledWith("pl-1", 32, expect.anything());
   fireEvent.click(pinned.getByRole("button", { name: "Play Track p2" }));
   expect(mock.play).toHaveBeenLastCalledWith(expect.objectContaining({ id: "p2" }), [
     expect.objectContaining({ id: "p1" }), expect.objectContaining({ id: "p2" }),
   ]);
   fireEvent.click(pinned.getByRole("button", { name: "Play all 2" }));
   expect(mock.play).toHaveBeenLastCalledWith(expect.objectContaining({ id: "p1" }), expect.any(Array));
+  // An older server that ignores preview already returned the whole list.
+  expect(mock.fullPlaylist).not.toHaveBeenCalled();
+});
+
+it("shares a bounded playlist preview and loads the queue only on Play all, row or context Play", async () => {
+  mock.playlists = [playlist("pl-1", "Late drives")];
+  // The positions include gaps where another user's uploads were omitted.
+  const tracks = Array.from({ length: 70 }, (_, i) => ({
+    ...track(`p${i}`, "Kestrel Bay"), track_id: `p${i}`, position: 2 * i,
+  }));
+  mock.playlistTracks.mockResolvedValue({ tracks: tracks.slice(0, 32), total: tracks.length });
+  arrange({ panels: [
+    { id: "playlist", kind: "playlist", w: 3, h: 1, playlist: "pl-1" },
+    { id: "playlist-2", kind: "playlist", w: 3, h: 1, playlist: "pl-1" },
+  ] });
+  await renderHome();
+  expect(mock.playlistTracks).toHaveBeenCalledExactlyOnceWith("pl-1", 32, { signal: expect.any(AbortSignal) });
+  expect(mock.fullPlaylist).not.toHaveBeenCalled();
+  const pinned = within(panel("playlist")!);
+  expect(pinned.getAllByRole("listitem")).toHaveLength(5);
+  const playAll = pinned.getByRole("button", { name: "Play all 70" });
+  const row = pinned.getByRole("button", { name: "Play Track p2" });
+  const menu = mock.bind.mock.calls.find(([t]) => t.id === "p3")![1];
+  const ids = (queue: TrackListItem[]) => queue.map((t) => t.id);
+  for (const [id, pick] of [
+    ["p0", () => fireEvent.click(playAll)],
+    ["p2", () => fireEvent.click(row)],
+    ["p3", () => menu.onPlay()],
+  ] as const) {
+    pick();
+    const [current, queue, options] = mock.play.mock.lastCall!;
+    expect(current.id).toBe(id);
+    expect(ids(queue)).toEqual(ids(tracks.slice(0, 32)));
+    expect(options.previewTotal).toBe(70);
+    mock.fullPlaylist.mockResolvedValueOnce({ tracks });
+    await act(async () => { expect(ids(await options.rest())).toEqual(ids(tracks)); });
+    expect(mock.fullPlaylist).toHaveBeenLastCalledWith("pl-1");
+  }
+  expect(mock.fullPlaylist).toHaveBeenCalledTimes(3);
+});
+
+it("shares a slow queue read across picks and retries after a connection failure", async () => {
+  mock.playlists = [playlist("pl-1", "Late drives")];
+  const tracks = ["a", "b", "c"].map((id, position) => ({ ...track(id, "Kestrel Bay"), track_id: id, position }));
+  mock.playlistTracks.mockResolvedValue({ tracks: tracks.slice(0, 2), total: 3 });
+  arrange({ panels: [{ id: "playlist", kind: "playlist", w: 6, h: 1, playlist: "pl-1" }] });
+  await renderHome();
+  let fail!: (error: Error) => void;
+  const pending = new Promise<never>((_, reject) => { fail = reject; });
+  mock.fullPlaylist.mockReturnValueOnce(pending).mockResolvedValueOnce({ tracks });
+  // Like the real player, start the queue read at the time of each pick.
+  const reads: Promise<TrackListItem[]>[] = [];
+  mock.play.mockImplementation((_track, _queue, options) => { reads.push(options.rest()); });
+  const play = screen.getByRole("button", { name: "Play all 3" });
+  fireEvent.click(play);
+  fireEvent.click(screen.getByRole("button", { name: "Play Track b" }));
+  expect(mock.fullPlaylist).toHaveBeenCalledTimes(1);
+  // The player compares promises to discard a superseded pick.
+  expect(reads[0]).not.toBe(reads[1]);
+  await act(async () => {
+    fail(new Error("offline"));
+    expect((await Promise.allSettled(reads)).map((r) => r.status)).toEqual(["rejected", "rejected"]);
+  });
+  expect(screen.getByRole("alert").textContent).toContain("Could not load the rest");
+  fireEvent.click(play);
+  expect((await reads[2]).map((t) => t.id)).toEqual(["a", "b", "c"]);
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+function pinRemotePlaylist() {
+  mock.targetDeviceId = "desktop";
+  mock.playlists = [playlist("pl-1", "Late drives")];
+  arrange({ panels: [{ id: "playlist", kind: "playlist", w: 6, h: 1, playlist: "pl-1" }] });
+  return Array.from({ length: 10_000 }, (_, position) => {
+    const id = position === 2 ? "p0" : `p${position}`;
+    return { ...track(id, "Kestrel Bay"), track_id: id, position };
+  });
+}
+
+it("sends a complete remote window immediately so a later pick from another controller wins", async () => {
+  const tracks = pinRemotePlaylist();
+  mock.playlistTracks.mockImplementation(async (_id, limit) => ({ tracks: tracks.slice(0, limit), total: tracks.length }));
+  let finish!: () => void;
+  mock.fullPlaylist.mockReturnValue(new Promise((resolve) => { finish = () => resolve({ tracks }); }));
+  const plays: { sender: string; track: TrackListItem; queue: TrackListItem[] }[] = [];
+  function controller(sender: string) {
+    return renderHook(() => useRoutedPlayerControls({
+      controls: {} as PlayerControls,
+      targetDevice: {
+        deviceId: "desktop", deviceName: "Desktop", controlEnabled: true, online: true,
+        capabilities: ["playback"], connectedAt: "", activity: null,
+      },
+      controlled: { volume: 1, muted: false, shuffle: false, repeat: "off" },
+      sendCommand: async (_action, args) => {
+        plays.push({ sender, ...JSON.parse(JSON.stringify(args)) });
+        return { status: "applied", commandId: "id", sourceDeviceId: sender, targetDeviceId: "desktop" };
+      },
+    })).result;
+  }
+  const a = controller("A");
+  const b = controller("B");
+  mock.play.mockImplementation(a.current.play);
+  await renderHome();
+  fireEvent.click(screen.getAllByRole("button", { name: "Play Track p0" })[1]);
+  const other = track("other", "Other");
+  b.current.play(other, [other]);
+  await act(async () => finish());
+  expect(plays.map((event) => event.sender)).toEqual(["A", "B"]);
+  const { queue, track: current } = plays[0];
+  expect(queue).toHaveLength(50);
+  const at = queue.findIndex((entry) => entry.id === current.id);
+  expect(queue[at - 1].id).toBe("p1");
+  expect(queue[at + 1].id).toBe("p3");
+  expect(mock.fullPlaylist).not.toHaveBeenCalled();
+});
+
+it.each(["short", "unavailable"])("offers a retry instead of sending a partial remote queue (%s)", async (reason) => {
+  const tracks = pinRemotePlaylist();
+  const rows = tracks.slice(0, reason === "short" ? 32 : 81);
+  if (reason === "unavailable") rows[45] = { ...rows[45], unavailable: true };
+  mock.playlistTracks.mockResolvedValueOnce({ tracks: rows, total: tracks.length })
+    .mockResolvedValueOnce({ tracks: tracks.slice(0, 81), total: tracks.length });
+  mock.fullPlaylist.mockRejectedValueOnce(new Error("offline"));
+  await renderHome();
+  expect(screen.queryByRole("button", { name: /Play all/ })).toBeNull();
+  expect(mock.bind).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "Retry late drives" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Play all 10000" }));
+  expect(mock.play.mock.lastCall).toHaveLength(2);
+  expect(mock.play.mock.lastCall![1]).toHaveLength(81);
+  expect(mock.fullPlaylist).toHaveBeenCalledOnce();
+});
+
+it("limits remote picks to the first 32 rows even when the last one needs 49 following songs", async () => {
+  const tracks = pinRemotePlaylist();
+  tracks[31] = { ...tracks[30], position: 31 };
+  mock.playlistTracks.mockImplementation(async (_id, limit) => ({ tracks: tracks.slice(0, limit), total: tracks.length }));
+  const restore = stubBoardLayout({ playlist: 52 * 100 });
+  try {
+    await renderHome();
+    expect(screen.getAllByRole("listitem")).toHaveLength(32);
+    fireEvent.click(screen.getAllByRole("button", { name: "Play Track p30" })[1]);
+    const [selected, queue] = mock.play.mock.lastCall!;
+    expect(selected).toBe(queue[31]);
+    expect(queue.slice(31)).toHaveLength(50);
+  } finally {
+    restore();
+  }
+});
+
+it.each([null, "desktop"])("keeps the menu's repeated pick when a cached playlist refreshes on %s", async (target) => {
+  const tracks = pinRemotePlaylist();
+  mock.targetDeviceId = target;
+  let finish!: () => void;
+  mock.playlistTracks.mockImplementation(async (_id, limit) => {
+    if (mock.playlistTracks.mock.calls.length === 2) await new Promise<void>((resolve) => { finish = resolve; });
+    return { tracks: tracks.slice(0, limit), total: tracks.length };
+  });
+  (await renderHome()).unmount();
+  mock.bind.mockClear();
+  await renderHome();
+  const secondPick = () => mock.bind.mock.calls.findLast(([track]) => track.id === "p0")!;
+  const [cached, menu] = secondPick();
+  expect(menu.queue[2]).toBe(cached);
+  await act(async () => finish());
+  expect(secondPick()[0]).not.toBe(cached);
+  menu.onPlay();
+  expect(mock.play).toHaveBeenCalledOnce();
+  const [selected, queue, options] = mock.play.mock.lastCall!;
+  expect(selected).toBe(queue[2]);
+  expect(queue[3].id).toBe("p3");
+  expect(queue).toHaveLength(target ? 81 : 32);
+  if (target) {
+    expect(options).toBeUndefined();
+  } else {
+    mock.fullPlaylist.mockRejectedValueOnce(new Error("offline"));
+    await act(async () => { await expect(options.rest()).rejects.toThrow("offline"); });
+    expect(screen.getByRole("alert").textContent).toContain("Could not load the rest");
+  }
+});
+
+it("clears an expansion error when the refreshed playlist fits in the preview", async () => {
+  const tracks = pinRemotePlaylist();
+  mock.targetDeviceId = null;
+  let finish!: () => void;
+  mock.playlistTracks.mockResolvedValueOnce({ tracks: tracks.slice(0, 32), total: tracks.length })
+    .mockReturnValueOnce(new Promise((resolve) => {
+      finish = () => resolve({ tracks: tracks.slice(0, 5), total: 5 });
+    }));
+  (await renderHome()).unmount();
+  await renderHome();
+  fireEvent.click(screen.getByRole("button", { name: "Play all 10000" }));
+  mock.fullPlaylist.mockRejectedValueOnce(new Error("offline"));
+  await act(async () => { await expect(mock.play.mock.lastCall![2].rest()).rejects.toThrow("offline"); });
+  expect(screen.getByRole("alert").textContent).toContain("Could not load the rest");
+  await act(async () => finish());
+  expect(screen.getByRole("button", { name: "Play all 5" })).toBeTruthy();
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it("discards local preview actions and pending menus across target changes", async () => {
+  const tracks = pinRemotePlaylist();
+  mock.targetDeviceId = null;
+  let finish!: () => void;
+  mock.playlistTracks.mockImplementation(async (_id, limit) => {
+    if (limit > 32) await new Promise<void>((resolve) => { finish = resolve; });
+    return { tracks: tracks.slice(0, limit), total: tracks.length };
+  });
+  const view = await renderHome();
+  const switchTo = (id: string | null) => {
+    mock.targetDeviceId = id;
+    view.rerender(<MemoryRouter><ThemeProvider><Home /></ThemeProvider></MemoryRouter>);
+  };
+  const menu = () => mock.bind.mock.calls.findLast(([t]) => t.id === "p3")![1];
+  const localMenu = menu();
+  mock.close.mockClear();
+  switchTo("desktop");
+  expect(mock.close).toHaveBeenCalled();
+  expect(screen.queryByRole("button", { name: /Play all/ })).toBeNull();
+  localMenu.onPlay();
+  expect(mock.play).not.toHaveBeenCalled();
+  await act(async () => finish());
+  const desktopMenu = menu();
+  desktopMenu.onPlay();
+  expect(mock.play.mock.lastCall).toHaveLength(2);
+  expect(mock.play.mock.lastCall![1]).toHaveLength(81);
+  mock.close.mockClear();
+  switchTo("phone");
+  expect(mock.close).toHaveBeenCalled();
+  desktopMenu.onPlay();
+  expect(mock.play).toHaveBeenCalledOnce();
+  switchTo(null);
+  localMenu.onPlay();
+  expect(mock.play).toHaveBeenCalledOnce();
+  fireEvent.click(await screen.findByRole("button", { name: "Play all 10000" }));
+  expect(mock.play.mock.lastCall![1]).toHaveLength(32);
+  expect(mock.play.mock.lastCall![2].rest).toBeTypeOf("function");
+});
+
+it("offers retry after a preview request fails and uses a complete short preview as the queue", async () => {
+  mock.playlists = [playlist("pl-1", "Late drives")];
+  mock.playlistTracks.mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce({
+    tracks: [{ ...track("p1", "Kestrel Bay"), track_id: "p1", position: 4 }], total: 1,
+  });
+  arrange({ panels: [{ id: "playlist", kind: "playlist", w: 6, h: 1, playlist: "pl-1" }] });
+  await renderHome();
+  fireEvent.click(screen.getByRole("button", { name: "Retry late drives" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Play all 1" }));
+  expect(mock.play).toHaveBeenLastCalledWith(expect.objectContaining({ id: "p1" }), [expect.objectContaining({ id: "p1" })]);
+  expect(mock.fullPlaylist).not.toHaveBeenCalled();
 });
 
 it("asks for nothing from Replay when no panel shows a period", async () => {
@@ -411,7 +670,7 @@ it("asks for a pinned playlist anyway when the playlists list can't be had", asy
   mock.playlistTracks.mockResolvedValue({ tracks: [{ ...track("p1", "Kestrel Bay"), track_id: "p1", position: 0 }] });
   arrange({ panels: [{ id: "playlist", kind: "playlist", w: 6, h: 1, playlist: "pl-1" }] });
   const view = await renderHome();
-  expect(mock.playlistTracks).toHaveBeenCalledWith("pl-1", expect.anything());
+  expect(mock.playlistTracks).toHaveBeenCalledWith("pl-1", 32, expect.anything());
   expect(within(panel("playlist")!).getByRole("button", { name: "Play Track p1" })).toBeTruthy();
 
   // Retrying the list doesn't empty the panel or ask for its tracks again.

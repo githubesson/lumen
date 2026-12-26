@@ -7,13 +7,12 @@ import type {
 } from "./activity-sync";
 import {
   clampVolume,
-  fisherYatesWithAnchor,
   nextRepeatMode,
   type PlayerControls,
 } from "./player-core";
 import {
-  buildRemoteQueue,
   compactRemoteTrack,
+  remotePlayWindow,
   type ControlledPlaybackState,
 } from "./remote-control";
 
@@ -124,11 +123,9 @@ export function useRoutedPlayerControls({
       // The device gets a window of the queue, so shuffle the whole list
       // first; the mode follows once the device has accepted the start.
       const { shuffle, radio, rest } = options ?? {};
-      const send = (list: TrackListItem[] | undefined) => {
-        const source = shuffle && list ? fisherYatesWithAnchor(list, track.id) : list;
-        const nextQueue = buildRemoteQueue(track, source);
+      const send = ({ track: selected, queue: nextQueue }: ReturnType<typeof remotePlayWindow>) => {
         void sendCommand("play_track", {
-          track: compactRemoteTrack(track),
+          track: compactRemoteTrack(selected),
           queue: nextQueue.map(compactRemoteTrack),
           ...(radio && { radio: { seed: radio.seed, next_page: radio.nextPage, station: radio.station } }),
         }).then((result) => {
@@ -140,14 +137,16 @@ export function useRoutedPlayerControls({
       const pick = (latestPick.current = {});
       // Nothing can join the device's queue later: when its window would reach
       // past the tracks at hand, the list has to be complete first.
-      const loaded = queue?.at(-1)?.id;
-      if (rest && (shuffle || !loaded || buildRemoteQueue(track, queue).some((item) => item.id === loaded))) {
-        const sendLatest = (list: TrackListItem[] | undefined) => {
-          if (latestPick.current === pick) send(list);
-        };
-        void rest().then(sendLatest, () => sendLatest(queue));
+      const window = rest && shuffle ? null : remotePlayWindow(track, queue, shuffle);
+      const sendCurrent = () => send(window ?? remotePlayWindow(track, queue, shuffle));
+      if (rest && (!window || window.atEnd)) {
+        void rest().then((list) => {
+          if (latestPick.current === pick) send(remotePlayWindow(track, list, shuffle, queue ?? []));
+        }, () => {
+          if (latestPick.current === pick) sendCurrent();
+        });
       } else {
-        send(queue);
+        sendCurrent();
       }
     },
     [canPlayLocally, localPlay, sendCommand, remoteTarget],

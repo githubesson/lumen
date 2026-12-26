@@ -141,7 +141,7 @@ export function BoardTrackList({
     <List className="board-list" style={listStyle(tracks.length)}>
       {tracks.map((track, i) => (
         <li
-          key={track.id}
+          key={`${track.id}:${i}`}
           className="board-row"
           data-ranked={ranked || undefined}
           data-bare={bare || undefined}

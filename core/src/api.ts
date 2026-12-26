@@ -803,6 +803,12 @@ export const api = {
       method: "POST",
     }),
 
+  /** Older servers ignore the preview request and return every row without a total. */
+  previewPlaylistTracks: (id: string, limit: number, options: RequestOptions = {}) =>
+    request<{ tracks: PlaylistTrackEntry[]; total?: number }>(
+      `/api/playlists/${pathID(id)}/tracks${buildQuery({ preview: 1, limit })}`, options,
+    ),
+
   listPlaylistTracks: (id: string, options: RequestOptions = {}) =>
     request<PlaylistTracks>(`/api/playlists/${pathID(id)}/tracks`, options).then(fullPlaylist),
   /**
@@ -986,6 +992,8 @@ export interface TrackListItem {
   db_track_id?: string;
   source?: TrackSource;
   source_id?: string;
+  /** Original TIDAL ID of a playlist row now backed by a local download. */
+  tidal_origin?: string;
   source_album_id?: string;
   title: string;
   album_id?: string;
@@ -1198,9 +1206,12 @@ export interface PlaylistCover {
 export interface PlaylistTrackEntry {
   position: number;
   track_id: string;
+  unavailable?: boolean;
   db_track_id?: string;
   source?: TrackSource;
   source_id?: string;
+  /** Original TIDAL ID of a playlist row now backed by a local download. */
+  tidal_origin?: string;
   source_album_id?: string;
   title: string;
   album_id?: string;

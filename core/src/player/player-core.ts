@@ -62,6 +62,8 @@ export interface PlayOptions {
    * the queue first, it goes on from there.
    */
   rest?: () => Promise<TrackListItem[]>;
+  /** Visible list size when the preview was read, before filtering unavailable rows. */
+  previewTotal?: number;
 }
 
 export interface PlayerControls {
@@ -112,6 +114,13 @@ export interface TimeState {
 export interface PlayerClock extends TimeState {
   /** The playhead right now, in seconds. For effects and timers, not renders. */
   position: () => number;
+}
+
+// A row picked from a playlist can be the second copy of the same song.
+// Some callers supply a separate track object, so still accept an ID match.
+export function trackIndex(queue: TrackListItem[], track: TrackListItem): number {
+  const row = queue.indexOf(track);
+  return row >= 0 ? row : queue.findIndex((entry) => entry.id === track.id);
 }
 
 /**

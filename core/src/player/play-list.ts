@@ -21,26 +21,26 @@ export function usePlayFromList(
   play: PlayerControls["play"],
   tracks: readonly TrackListItem[],
   rest?: () => Promise<TrackListItem[]>,
+  previewTotal?: number,
 ): PlayFromList {
   const queue = useMemo(() => playableTracks(tracks), [tracks]);
-  const queueRef = useRef(queue);
-  const restRef = useRef(rest);
+  const list = useRef({ queue, rest, previewTotal });
   // Refreshed from an effect rather than during render: a discarded render
   // must not mutate a ref. Every reader is an event handler, so a tick of lag
   // is harmless.
   useEffect(() => {
-    queueRef.current = queue;
-    restRef.current = rest;
-  }, [queue, rest]);
+    list.current = { queue, rest, previewTotal };
+  }, [queue, rest, previewTotal]);
   const playTrack = useCallback(
     (track: TrackListItem) => {
       if (track.unavailable) return;
-      if (restRef.current) play(track, queueRef.current, { rest: restRef.current });
-      else play(track, queueRef.current);
+      const { queue, rest, previewTotal } = list.current;
+      if (rest) play(track, queue, { rest, previewTotal });
+      else play(track, queue);
     },
     [play],
   );
-  const getQueue = useCallback(() => queueRef.current, []);
+  const getQueue = useCallback(() => list.current.queue, []);
   return useMemo(() => ({ playTrack, getQueue }), [playTrack, getQueue]);
 }
 
