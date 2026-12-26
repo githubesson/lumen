@@ -131,7 +131,8 @@ async function readManifest(file: File): Promise<Manifest | undefined> {
  * until the replacement manifest is durable, including during app suspension. */
 function createDiskCache() {
   let chunks = new Map<string, Chunk>();
-  let known = new WeakMap<object, Chunk>();
+  // For rejected query data, remember only a lower bound on its UTF-8 size.
+  let known = new WeakMap<object, Chunk | { bytes: number }>();
   let serial = 0;
   let sweep = true;
   let accountId: string | null | undefined;
@@ -204,20 +205,26 @@ function createDiskCache() {
       if (queries.length === MAX_PERSISTED_QUERIES) break;
       const key = entry.queryHash;
       const original = entry.state.data;
-      const data = limitInfiniteData(original);
       const object = original && typeof original === "object" ? original : undefined;
-      let chunk = object ? known.get(object) : undefined;
-      if (chunk && chunks.get(key) !== chunk) chunk = undefined;
+      const cached = object ? known.get(object) : undefined;
       const limit = Math.min(left, isCollection(entry) ? COLLECTION_BUDGET : DETAIL_BUDGET);
+      if (cached && cached.bytes > limit) continue;
+
+      const data = limitInfiniteData(original);
+      let chunk = cached && chunks.get(key);
+      if (chunk !== cached) chunk = undefined;
       if (chunk) {
-        if (chunk.bytes > limit) continue;
         left -= chunk.bytes;
       } else {
         const raw = JSON.stringify(data);
-        if (raw === undefined || raw.length > limit) continue;
-        // UTF-8 bytes set the disk budget, independent of title language.
-        const bytes = new TextEncoder().encode(raw).byteLength;
-        if (bytes > limit) continue;
+        if (raw === undefined) continue;
+        // UTF-8 takes at least one byte per UTF-16 code unit. Only encode
+        // when the string might fit, including after the budget grows.
+        const bytes = raw.length > limit ? raw.length : new TextEncoder().encode(raw).byteLength;
+        if (bytes > limit) {
+          if (object) known.set(object, { bytes });
+          continue;
+        }
         left -= bytes;
         if (object && bytes >= LARGE_DATA) {
           const file = `data-${Date.now().toString(36)}-${++serial}.json`;
