@@ -409,10 +409,10 @@ type trackItem struct {
 	CoverURL      string `json:"cover_url,omitempty"`
 }
 
-func (h *Playlists) ListTracks(w http.ResponseWriter, r *http.Request) {
+func (h *Playlists) trackListRequest(w http.ResponseWriter, r *http.Request) (http.ResponseWriter, *models.User, uuid.UUID) {
 	u, pid, role := h.playlistRole(w, r)
 	if role == "" {
-		return
+		return nil, nil, uuid.Nil
 	}
 	if r.URL.Query().Get("play_counts") == "1" {
 		w.Header().Add("Vary", "X-Lumen-Playlist-User, X-Lumen-Playlist-Base")
@@ -420,10 +420,18 @@ func (h *Playlists) ListTracks(w http.ResponseWriter, r *http.Request) {
 		if viewer := r.Header.Get("X-Lumen-Playlist-User"); viewer != "" {
 			if viewer != u.ID.String() {
 				http.Error(w, "session changed", http.StatusForbidden)
-				return
+				return nil, nil, uuid.Nil
 			}
 			w = &playlistCountWriter{w, u.ID, pid, role}
 		}
+	}
+	return w, u, pid
+}
+
+func (h *Playlists) ListTracks(w http.ResponseWriter, r *http.Request) {
+	w, u, pid := h.trackListRequest(w, r)
+	if u == nil {
+		return
 	}
 	tracks, queue, err := h.Store.TracksWithQueue(r.Context(), pid, u.ID)
 	if err != nil {
