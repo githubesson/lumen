@@ -193,10 +193,16 @@ type RemoteTrackInput struct {
 // The row is not shown in the local library, but it gives playlists, favorites,
 // and play history the same stable FK target that local files already use.
 func (s *Store) UpsertRemoteTrack(ctx context.Context, in RemoteTrackInput) (id uuid.UUID, err error) {
-	err = dbutil.WithTx(ctx, s.db, func(tx pgx.Tx) error {
+	save := func(tx pgx.Tx) error {
 		id, err = writeRemoteTrack(ctx, tx, in, true)
 		return err
-	})
+	}
+	err = dbutil.WithTx(ctx, s.db, save)
+	if dbutil.IsUniqueViolation(err) {
+		// Somebody saved the track in the same instant (writeRemoteTrack has
+		// more on it). Its row can be seen now, so this updates it.
+		err = dbutil.WithTx(ctx, s.db, save)
+	}
 	if err != nil {
 		return uuid.Nil, err
 	}
