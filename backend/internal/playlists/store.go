@@ -501,7 +501,10 @@ func (s *Store) EntryIDs(ctx context.Context, id, viewerID uuid.UUID, refs []tra
 	return ids, nil
 }
 
-const visiblePlaylistTrack = `t.deleted_at IS NULL AND (t.owner_id IS NULL OR t.owner_id = $2)`
+// Before ANALYZE, Postgres can estimate just one visible track and scan
+// the whole playlist once per track. COALESCE keeps the two selectivity
+// guesses from compounding, while leaving the owner filter indexable.
+const visiblePlaylistTrack = `COALESCE(t.deleted_at IS NULL, false) AND (t.owner_id IS NULL OR t.owner_id = $2)`
 
 // tracksDetailed returns tracks in a playlist visible to viewerID (global
 // tracks + viewer's own personal tracks). Other users' personal tracks are
