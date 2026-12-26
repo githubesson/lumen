@@ -83,6 +83,7 @@ struct Writer {
     tx: rtrb::Producer<f32>,
     done: Arc<AtomicBool>,
     channels: usize,
+    end: f64,
 }
 
 impl Worker {
@@ -160,7 +161,8 @@ impl Worker {
         let done = Arc::new(AtomicBool::new(false));
         let feed = Feed { rx, done: done.clone(), start, epoch: self.epoch, format, low_water: cap * 3 / 4 };
         let _ = self.ctx.mixer.send(MixerCmd::Feed { id: self.ctx.voice.id, feed });
-        Writer { tx, done, channels: format.channels }
+        self.ctx.voice.buffered_until.store(start.to_bits(), Ordering::Relaxed);
+        Writer { tx, done, channels: format.channels, end: start }
     }
 
     /// Decode into `writer` until the end of the stream (Ok) or a command.
@@ -267,6 +269,8 @@ impl Worker {
             // The producer has already observed room for n complete samples.
             if writer.tx.push_entire_slice(&samples[at..at + n]).is_err() { continue; }
             at += n;
+            writer.end += (n / ch) as f64 / self.ctx.format.rate as f64;
+            self.ctx.voice.buffered_until.store(writer.end.to_bits(), Ordering::Relaxed);
             self.ctx.voice.ready.store(true, Ordering::Release);
         }
         Ok(())
@@ -318,18 +322,11 @@ enum Kind {
 impl Media {
     fn open(ctx: &Ctx) -> Result<Media, String> {
         let url = &ctx.voice.url;
-        let response = ctx.http.get(url, None).map_err(|e| format!("Stream: {e}"))?;
+        let response = ctx.http.get(url, &ctx.voice.cancelled).map_err(|e| format!("Stream: {e}"))?;
         let ty = content_type(&response);
-        let cancel = ctx.voice.cancelled.clone();
         if hls::is_hls(url, &ty) {
-            let mut body = Vec::new();
-            response
-                .into_body()
-                .into_reader()
-                .take(4 << 20)
-                .read_to_end(&mut body)
-                .map_err(|e| format!("HLS playlist: {e}"))?;
-            let stream = HlsStream::open(ctx.http.clone(), url, &String::from_utf8_lossy(&body), cancel)?;
+            let body = Http::read_bytes(response, 4 << 20, &ctx.voice.cancelled).map_err(|e| format!("HLS playlist: {e}"))?;
+            let stream = HlsStream::open(ctx.http.clone(), url, &String::from_utf8_lossy(&body), ctx.voice.clone())?;
             let duration = stream.playlist.duration();
             let source = stream.reader(0);
             let mut media = Media::probe(Kind::Hls(stream), Box::new(source), None, Hint::new())?;
@@ -337,7 +334,7 @@ impl Media {
             return Ok(media);
         }
         let hint = hint_for(url, &ty);
-        let source = HttpSource::from_response(ctx.http.clone(), url, response, cancel);
+        let source = HttpSource::from_response(ctx.http.clone(), url, response, ctx.voice.clone());
         let len = source.len();
         Media::probe(Kind::File { http: ctx.http.clone(), url: url.clone(), hint: hint.clone() }, Box::new(source), len, hint)
     }
@@ -463,6 +460,9 @@ impl Media {
     /// Seek to `seconds`; returns where decoding resumes (exactly there).
     fn seek(&mut self, seconds: f64, ctx: &Ctx) -> Result<f64, String> {
         let target = if self.duration > 0.0 { seconds.clamp(0.0, self.duration) } else { seconds.max(0.0) };
+        // The old feed is no longer playable. A backward seek can need
+        // network reads here, before new_feed replaces its buffer estimate.
+        ctx.voice.buffered_until.store(target.to_bits(), Ordering::Relaxed);
         self.from_start = target == 0.0;
         match &self.kind {
             Kind::Hls(stream) => {
@@ -501,8 +501,8 @@ impl Media {
                     // Past the end, or a stream that can't seek: open it again and decode up to the target.
                     Err(_) => {
                         let Kind::File { http, url, hint } = &self.kind else { unreachable!() };
-                        let response = http.get(url, None).map_err(|e| format!("Stream: {e}"))?;
-                        let source = HttpSource::from_response(http.clone(), url, response, ctx.voice.cancelled.clone());
+                        let response = http.get(url, &ctx.voice.cancelled).map_err(|e| format!("Stream: {e}"))?;
+                        let source = HttpSource::from_response(http.clone(), url, response, ctx.voice.clone());
                         let len = source.len();
                         let kind = Kind::File { http: http.clone(), url: url.clone(), hint: hint.clone() };
                         let (duration, exact) = (self.duration, self.exact_duration);
@@ -641,5 +641,38 @@ impl Opus {
         let gain = self.gain;
         self.buffer[range.clone()].iter_mut().for_each(|s| *s *= gain);
         Ok(range)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::test_server::{Server, wav};
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    #[test]
+    fn a_backward_seek_discards_the_old_buffer_before_reopening_the_stream() {
+        let server = Server::start();
+        server.route("/song.wav", wav(48_000, 48_000 * 8, |_| (0.0, 0.0)), "audio/wav", true);
+        let ctx = Ctx {
+            voice: Arc::new(VoiceState::new(1, &server.url("/song.wav"))),
+            http: Http::new(None),
+            format: OutFormat::default(),
+            ctl: channel().1,
+            mixer: channel().0,
+            events: EventSink::new(Default::default()).0,
+        };
+        let mut media = Media::open(&ctx).unwrap();
+        ctx.voice.set_position(6.0);
+        media.seek(6.0, &ctx).unwrap();
+        assert!(media.next_chunk().unwrap().is_some());
+        ctx.voice.buffered_until.store(7f64.to_bits(), Ordering::Relaxed);
+
+        ctx.voice.set_position(1.0);
+        server.cut(256, Duration::ZERO);
+        media.seek(1.0, &ctx).unwrap();
+        assert!(media.next_chunk().unwrap().is_some());
+        assert!(ctx.voice.retried_early.load(Ordering::Relaxed));
     }
 }

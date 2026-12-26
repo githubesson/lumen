@@ -44,16 +44,21 @@ impl Default for OutFormat {
 }
 
 /// What the adapter, a voice's decoder and the mixer share about a voice.
+#[derive(Default)]
 pub struct VoiceState {
     pub id: u64,
     pub url: String,
     position: AtomicU64,
     duration: AtomicU64,
+    /// End of the current decoded feed in seconds. Only a hint for reconnects.
+    buffered_until: AtomicU64,
+    /// Shared by every read, HLS worker and seek for this voice.
+    retried_early: AtomicBool,
     /// Decoded audio is buffered (or the source is done): `HAVE_CURRENT_DATA`.
     pub ready: AtomicBool,
     pub failed: AtomicBool,
     /// Dropped: the decoder stops.
-    pub cancelled: Arc<AtomicBool>,
+    pub cancelled: AtomicBool,
     /// True while the decoder is parked waiting for ring-buffer room.
     pub decoder_waiting: AtomicBool,
     decoder_thread: std::sync::OnceLock<std::thread::Thread>,
@@ -64,13 +69,7 @@ impl VoiceState {
         VoiceState {
             id,
             url: url.to_string(),
-            position: AtomicU64::new(0f64.to_bits()),
-            duration: AtomicU64::new(0f64.to_bits()),
-            ready: AtomicBool::new(false),
-            failed: AtomicBool::new(false),
-            cancelled: Arc::new(AtomicBool::new(false)),
-            decoder_waiting: AtomicBool::new(false),
-            decoder_thread: std::sync::OnceLock::new(),
+            ..Default::default()
         }
     }
     pub fn set_decoder_thread(&self, thread: std::thread::Thread) {

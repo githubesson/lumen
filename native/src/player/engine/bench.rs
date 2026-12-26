@@ -1,10 +1,10 @@
 //! Exercise the engine and real network readers without a sound card.
 use super::hls::HlsStream;
 use super::source::{Http, HttpSource};
+use super::VoiceState;
 use super::test_server::{Server, wav};
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 /// When ALSA can't open a device, play briefly on the fallback clock.
@@ -87,8 +87,9 @@ fn perf_file_seeks() {
     let url = server.url("/track");
     let http = Http::new(None);
     let start = Instant::now();
-    let response = http.get(&url, None).unwrap();
-    let mut source = HttpSource::from_response(http, &url, response, Arc::new(AtomicBool::new(false)));
+    let voice = Arc::<VoiceState>::default();
+    let response = http.get(&url, &voice.cancelled).unwrap();
+    let mut source = HttpSource::from_response(http, &url, response, voice);
     let mut buf = vec![0; 128 << 10];
     for start_kib in [0, 128, 256, 150, 164, 135, 192, 256, 1800, 1928, 1820, 1860] {
         let pos = start_kib * 1024;
