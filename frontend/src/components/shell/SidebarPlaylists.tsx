@@ -40,27 +40,43 @@ export default function SidebarPlaylists({
   // Keep small collections fully available to browser find.
   const windowed = count > WHOLE_LIST_MAX;
   const [range, setRange] = useState({ start: 0, end: 20 });
+  const anchor = useRef<{ id: string; offset: number }>();
   const updateRange = useCallback(() => {
     const list = ref.current;
     if (!list || !rows.current) return;
     // Both the section title and "All playlists" scroll with the rows.
     const top = list.scrollTop - rows.current.offsetTop;
-    const start = Math.max(0, Math.floor(top / ROW_HEIGHT) - OVERSCAN);
+    const first = Math.floor(top / ROW_HEIGHT);
+    const visible = playlists?.[first];
+    // While the heading is in view, leave the list at the top on refresh.
+    anchor.current = visible ? { id: visible.id, offset: top - first * ROW_HEIGHT } : undefined;
+    if (!windowed) return;
+    const start = Math.max(0, first - OVERSCAN);
     const end = Math.min(count, Math.ceil((top + list.clientHeight) / ROW_HEIGHT) + OVERSCAN);
     setRange((prev) => (prev.start === start && prev.end === end ? prev : { start, end }));
-  }, [count, ref]);
+  }, [count, playlists, ref, windowed]);
 
   useLayoutEffect(() => {
+    const list = ref.current;
+    const before = anchor.current;
+    anchor.current = undefined;
+    // A refresh can move a playlist to the front without changing the count.
+    // Restore the first visible row before measuring the new window. Use an
+    // absolute offset in case the browser also anchored a short list.
+    if (list && rows.current && playlists && before) {
+      const index = playlists.findIndex((p) => p.id === before.id);
+      if (index >= 0) list.scrollTop = rows.current.offsetTop + index * ROW_HEIGHT + before.offset;
+    }
+
     // The list is a single child of the scroller. A count change can move
     // either edge (or clamp scrollTop) without replacing that child.
     measure();
-    if (!windowed || !ref.current) return;
     updateRange();
-    if (typeof ResizeObserver === "undefined") return;
+    if (!windowed || !list || typeof ResizeObserver === "undefined") return;
     const resize = new ResizeObserver(updateRange);
-    resize.observe(ref.current);
+    resize.observe(list);
     return () => resize.disconnect();
-  }, [count, measure, ref, updateRange, windowed]);
+  }, [measure, playlists, ref, updateRange, windowed]);
 
   // Keep the current route exposed, and let native Tab enter from either end
   // or move one row from focus even after a jump to a distant scroll position.
@@ -82,10 +98,12 @@ export default function SidebarPlaylists({
       <div
         ref={ref}
         className="sidebar-playlists"
+        data-windowed={windowed || undefined}
         onScroll={() => {
           measure();
           // Fill a large scroll jump before the browser paints it.
           if (windowed) flushSync(updateRange);
+          else updateRange();
         }}
       >
         <div className="nav-section-title">
@@ -119,7 +137,7 @@ export default function SidebarPlaylists({
           </div>
         )}
         {playlists && count > 0 && (
-          <ul ref={rows} aria-label="Playlists">
+          <ul ref={rows} role="list" aria-label="Playlists">
             {rendered.map((i, n) => {
               const playlist = playlists[i];
               // The first and last rows stay mounted, so gaps between rows

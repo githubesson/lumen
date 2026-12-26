@@ -96,3 +96,49 @@ test("the compact rail exposes the current playlist, then refreshes to a short l
   await expect(sidebar.locator(".sidebar-scroll-arrow-up")).toBeDisabled();
   await expect(sidebar.getByRole("link", { name: "List 2", exact: true })).toBeInViewport();
 });
+
+for (const count of [40, 200]) {
+  test(`the sidebar keeps its place when ${count} playlists refresh`, async ({ page }) => {
+    const rows = Array.from({ length: count }, (_, i) => ({
+      ...playlists[0], id: `list-${i}`, name: `Playlist ${i}`,
+    }));
+    await mockApi(page, { signedIn: true });
+    await page.route("**/api/playlists", (route) => route.fulfill({ json: rows }));
+    await page.goto("/library");
+    const scroller = page.locator(".sidebar-playlists");
+    await expect(scroller.locator("ul")).toHaveAttribute("role", "list");
+    await expect(scroller.locator("li").first()).toHaveAttribute("aria-setsize", String(count));
+    await scroller.evaluate((el) => { el.scrollTop = 600; });
+    await expect(page.locator(".sidebar-scroll-arrow-up")).toBeEnabled();
+
+    // The top edge cuts through one row. Check the same link below the fade
+    // stays at the same offset, including that partial row.
+    const link = scroller.locator('a[href="/playlists/list-18"]');
+    const position = () => link.evaluate((el) => {
+      const list = el.closest(".sidebar-playlists")!;
+      return { top: list.scrollTop, offset: el.getBoundingClientRect().top - list.getBoundingClientRect().top };
+    });
+    const { offset } = await position();
+    expect(offset).toBeGreaterThan(0);
+
+    rows.unshift({ ...rows[0], id: "new-list", name: "New list" });
+    await go(page, "/");
+    await expect(scroller.locator("li").first()).toContainText("New list");
+    await expect.poll(position).toEqual({ top: 632, offset });
+
+    // Updating a playlist moves it to the front without changing the count.
+    await go(page, "/library");
+    await expect(page.locator('.nav-item[href="/library"]')).toHaveAttribute("aria-current", "page");
+    const desktop = page.viewportSize()!.width > 760;
+    if (desktop) await link.focus();
+    rows.unshift(rows.pop()!);
+    await go(page, "/");
+    await expect(scroller.locator("li").first()).toContainText(`Playlist ${count - 1}`);
+    await expect.poll(position).toEqual({ top: 664, offset });
+    if (desktop) {
+      await expect(link).toBeFocused();
+      await page.keyboard.press("Tab");
+      await expect(scroller.locator('a[href="/playlists/list-19"]')).toBeFocused();
+    }
+  });
+}

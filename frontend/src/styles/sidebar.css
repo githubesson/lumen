@@ -219,15 +219,15 @@
 .sidebar-playlists {
   flex: 1 1 auto;
   min-height: 0;
-  /* Rows measure their offset from here. Keep changes to the gaps between
-     rendered rows from moving the scroll position. */
+  /* Rows measure their offset from here. */
   position: relative;
-  overflow-anchor: none;
   overflow-y: auto;
   padding: 0 8px 12px;
   scroll-padding-block: var(--sidebar-fade);
   scrollbar-width: none;
 }
+/* Only windowed lists change the gaps between rows while scrolling. */
+.sidebar-playlists[data-windowed] { overflow-anchor: none; }
 .sidebar-playlists::-webkit-scrollbar { display: none; }
 .sidebar-playlists-scroller[data-forward] > .sidebar-playlists {
   mask-image: linear-gradient(black calc(100% - var(--sidebar-fade)), transparent);
