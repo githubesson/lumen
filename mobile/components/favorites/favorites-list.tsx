@@ -1,4 +1,4 @@
-import { sortTrackRows } from "../../lib/sort-track-rows";
+import { useSortedTracks } from "../../lib/sort-track-rows";
 import { useCallback, useEffect, useMemo } from "react";
 import { RefreshControl, StyleSheet } from "react-native";
 import {
@@ -75,11 +75,7 @@ export function useFavoritesListModel(
   const pendingRemovalIds = usePendingFavoriteRemovalIds();
   const { sortKey, sortAsc, onSelectSort, onToggleSortDirection } = useTrackSort();
 
-  const tracks = useMemo(
-    () =>
-      sortTrackRows(data ?? [], sortKey, sortAsc, (track) => track),
-    [data, sortKey, sortAsc],
-  );
+  const tracks = useSortedTracks(data, sortKey, sortAsc);
   const queue = useMemo(
     () => countedTracks(mode, tracks, pendingRemovalIds),
     [mode, tracks, pendingRemovalIds],
