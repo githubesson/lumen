@@ -13,10 +13,7 @@ export function usePlayerDisplay() {
     usePlayer();
   const { targetDevice, commandPending } = useRemotePlayback();
   const isRemoteMode = !!targetDevice;
-  const displayTitle = displayText(
-    current?.title,
-    targetDevice ? `Nothing playing on ${targetDevice.deviceName}` : "Nothing playing",
-  );
+  const displayTitle = displayText(current?.title, "Nothing playing");
   const displayArtist = current
     ? `${displayText(current.artist, "—")}${
         current.album_title ? ` · ${displayText(current.album_title)}` : ""

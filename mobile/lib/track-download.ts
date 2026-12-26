@@ -57,6 +57,9 @@ export function isRejectedStreamContentType(contentType?: string) {
 
 export function looksLikeMediaBytes(bytes: Uint8Array, contentType?: string) {
   if (bytes.length < 4) return false;
+  // An HLS playlist, not the song. The type can't tell: the server goes by the
+  // file's name.
+  if (String.fromCharCode(...bytes.slice(0, 7)) === "#EXTM3U") return false;
   const type = contentType?.split(";")[0]?.toLowerCase().trim();
   if (type?.startsWith("audio/") || type?.startsWith("video/")) return true;
   if (type === "application/octet-stream" || !type) {
@@ -65,7 +68,8 @@ export function looksLikeMediaBytes(bytes: Uint8Array, contentType?: string) {
   return true;
 }
 
-/** Sniff the audio container from magic bytes (the first 16 are enough).
+/** Sniff the audio container from magic bytes (the first 16 are enough, except
+ *  for an MP3 that starts with junk: {@link MP3_PROBE_BYTES}).
  *  Used for validation and when the transport gives no usable content type
  *  (e.g. background downloads finalized after restart). */
 export function extensionForMediaBytes(
@@ -82,5 +86,46 @@ export function extensionForMediaBytes(
   if (ascii(0, 4) === "OggS") return "ogg";
   if (ascii(0, 4) === "RIFF") return "wav";
   if (ascii(4, 4) === "ftyp") return "m4a";
+  // Some MP4 files start with another box. Its size comes first, and no text
+  // starts with a byte that low.
+  if (bytes[0] < 9 && ["free", "skip", "wide", "mdat", "moov"].includes(ascii(4, 4))) return "m4a";
+  if (hasMp3Frames(bytes)) return "mp3";
   return undefined;
+}
+
+/** Enough of a file to find the first frames of an MP3 that starts with junk,
+ *  such as padding or a tag players skip. */
+export const MP3_PROBE_BYTES = 64 * 1024;
+
+/** Three MP3 frames in a row, each where the one before says it ends. An error
+ *  page can't pass for that: UTF-8 text has no 0xFF byte. */
+function hasMp3Frames(bytes: Uint8Array): boolean {
+  for (let start = 0; start + 4 <= bytes.length; start += 1) {
+    let at = start;
+    let frames = 0;
+    while (frames < 3) {
+      const length = mp3FrameLength(bytes, at);
+      // Version, layer and sample rate hold for the whole file.
+      if (!length || bytes[at + 1] !== bytes[start + 1] || (bytes[at + 2] ^ bytes[start + 2]) & 0x0c) break;
+      at += length;
+      frames += 1;
+    }
+    if (frames === 3) return true;
+  }
+  return false;
+}
+
+const MP3_KBPS = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
+const MP3_KBPS_LOW = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
+
+/** Length of the MPEG layer III frame at `at`, or 0 when there is none. */
+function mp3FrameLength(bytes: Uint8Array, at: number): number {
+  if (at + 4 > bytes.length || bytes[at] !== 0xff || (bytes[at + 1] & 0xe6) !== 0xe2) return 0;
+  const version = (bytes[at + 1] >> 3) & 3; // 3: MPEG 1, 2: MPEG 2, 0: MPEG 2.5
+  const rate = [44100, 48000, 32000][(bytes[at + 2] >> 2) & 3];
+  const kbps = (version === 3 ? MP3_KBPS : MP3_KBPS_LOW)[bytes[at + 2] >> 4];
+  if (version === 1 || !rate || !kbps) return 0;
+  const hz = version === 3 ? rate : version === 2 ? rate / 2 : rate / 4;
+  const padding = (bytes[at + 2] >> 1) & 1;
+  return Math.floor(((version === 3 ? 144 : 72) * kbps * 1000) / hz) + padding;
 }

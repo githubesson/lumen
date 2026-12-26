@@ -55,6 +55,9 @@ type searchResp struct {
 	Artists     []searchArtistResp  `json:"artists"`
 	Sources     []string            `json:"sources"`
 	Warnings    []string            `json:"warnings,omitempty"`
+	// TIDAL is whether this server can search TIDAL. Clients ask for library
+	// results on their own first, and skip the TIDAL request when it's false.
+	TIDAL bool `json:"tidal"`
 }
 
 type searchStream struct {
@@ -147,7 +150,7 @@ func (h *Search) Search(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Search) runSearch(ctx context.Context, viewer uuid.UUID, query string, limit int, sources []string, streams []searchStream, explicitSources bool) (searchResp, error) {
-	resp := searchResp{Sources: sources, Tracks: []trackListItemResp{}, Albums: []searchAlbumResp{}, Artists: []searchArtistResp{}, NextOffsets: map[string]int{}}
+	resp := searchResp{Sources: sources, Tracks: []trackListItemResp{}, Albums: []searchAlbumResp{}, Artists: []searchArtistResp{}, NextOffsets: map[string]int{}, TIDAL: h.TIDAL.Configured()}
 	type result struct {
 		data  searchResp
 		count int

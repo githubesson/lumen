@@ -13,7 +13,7 @@ import (
 // library tracks, which other packages' tests insert concurrently.
 func TestMain(m *testing.M) {
 	const env = "LUMEN_REVIEW_TEST_DATABASE_URL"
-	if base := os.Getenv(env); base != "" {
+	if base := os.Getenv(env); base != "" && os.Getenv(mountTest) == "" {
 		if own, err := testdb.Sibling(context.Background(), base, "_integration"); err == nil {
 			os.Setenv(env, own)
 		} else {

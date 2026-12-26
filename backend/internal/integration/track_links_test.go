@@ -131,7 +131,7 @@ func TestLinkedTracksShowTheFullestTagsAndPlayTheBestFile(t *testing.T) {
 	}
 	ingestNew := func(path string) uuid.UUID {
 		t.Helper()
-		out := svc.IngestFileAs(ctx, path, nil)
+		out := svc.IngestFile(ctx, path)
 		if out.Err != nil || !out.Inserted {
 			t.Fatalf("ingest %s = %+v", path, out)
 		}
@@ -300,7 +300,7 @@ func TestLinkedTrackGroups(t *testing.T) {
 		t.Helper()
 		p := filepath.Join(root, name)
 		writeFLAC(t, p, "group-"+name+"-"+sfx, tags...)
-		out := svc.IngestFileAs(ctx, p, nil)
+		out := svc.IngestFile(ctx, p)
 		if out.Err != nil || !out.Inserted {
 			t.Fatalf("ingest %s = %+v", p, out)
 		}
@@ -1076,7 +1076,7 @@ func TestAdminDeleteHandlerRemovesTheRightFiles(t *testing.T) {
 		if _, err := os.Stat(p); err != nil {
 			writeFLAC(t, p, "removal-"+name+"-"+sfx, tags...)
 		}
-		out := svc.IngestFileAs(ctx, p, nil)
+		out := svc.IngestFile(ctx, p)
 		if out.Err != nil || !out.Inserted {
 			t.Fatalf("ingest %s = %+v", p, out)
 		}

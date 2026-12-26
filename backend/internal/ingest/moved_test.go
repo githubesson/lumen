@@ -376,19 +376,33 @@ func TestWatcherShowsTheTagsOfARewrittenFile(t *testing.T) {
 	}
 }
 
-// A file moved out of a read-only root on another drive is copied into the
-// primary root first. That copy is a duplicate until the original goes, and
-// must be there when it does.
+// A file moved to another drive is copied there first. That copy is a duplicate
+// until the original goes, and must be there when it does.
 func TestWatcherKeepsACopyMadeToMoveAFile(t *testing.T) {
-	l := watchLibrary(t)
-	old, id := l.add(l.extra, "song.flac", "Song")
-	to := l.write(l.primary, "song.flac", "Song")
-	l.settle()
-	if err := os.Remove(old); err != nil {
-		t.Fatal(err)
+	for _, tc := range []struct {
+		name string
+		from func(l *watchedLibrary) string
+	}{
+		{"from an extra folder", func(l *watchedLibrary) string { return l.extra }},
+		{"within the main folder", func(l *watchedLibrary) string { return l.primary }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l := watchLibrary(t)
+			old, id := l.add(tc.from(l), "old/song.flac", "Song")
+			to := l.write(l.primary, "new/song.flac", "Song")
+			l.settle()
+			for _, p := range []string{old, to} {
+				if _, err := os.Stat(p); err != nil {
+					t.Fatalf("a file was removed: %v", err)
+				}
+			}
+			if err := os.Remove(old); err != nil {
+				t.Fatal(err)
+			}
+			l.settle()
+			l.wantAt(id, to)
+		})
 	}
-	l.settle()
-	l.wantAt(id, to)
 }
 
 func TestWatcherFollowsARenamedFolder(t *testing.T) {
@@ -557,7 +571,7 @@ func TestWatcherKeepsASavedTIDALTrackThatMoves(t *testing.T) {
 func TestRescanLeavesHeldRemovalsToTheWatcher(t *testing.T) {
 	l := watchLibraryHolding(t, time.Hour)
 	path, id := l.add(l.primary, "song.flac", "Song")
-	l.write(l.primary, "other.flac", "Other")
+	l.add(l.primary, "other.flac", "Other")
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}

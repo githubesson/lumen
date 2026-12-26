@@ -477,7 +477,9 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
   const onRemove = async (position: number) => {
     if (!id || !tracks) return;
     const next = removePlaylistEntry(tracks, position);
-    await commitTracks(next, () => api.removePlaylistTrack(id, position), "Failed to remove track.");
+    // Someone else's edit may have moved the entries since: say which is meant.
+    const track = tracks.find((entry) => entry.position === position)?.db_track_id;
+    await commitTracks(next, () => api.removePlaylistTrack(id, position, { track }), "Failed to remove track.");
   };
   const onReorder = async (from: number, to: number) => {
     if (!id || !tracks || from === to) return;
@@ -673,7 +675,7 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
               playlist.custom_cover
                 ? playlistCoverUrl(playlist.id, playlist.custom_cover, HEADER_ART_SIZE)
                 : firstCoverTrack
-                  ? trackCoverUrl(firstCoverTrack)
+                  ? trackCoverUrl(firstCoverTrack, HEADER_ART_SIZE)
                   : null
             }
             // Plain art until the tracks say whether there's a cover, rather

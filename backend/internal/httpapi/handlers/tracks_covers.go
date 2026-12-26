@@ -3,6 +3,8 @@ package handlers
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"image"
@@ -12,6 +14,7 @@ import (
 	"net/url"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -36,6 +39,10 @@ const maxServedCoverDimension = 1024
 const maxCoverUploadBytes int64 = 16 << 20
 
 const maxRemoteCoverBytes int64 = 16 << 20
+
+// privateCoverCache keeps a cover for a day; after that the browser asks again
+// with its ETag. Private because an album's cover can be one user's own.
+const privateCoverCache = "private, max-age=86400"
 
 var remoteCoverHTTPClient = &http.Client{
 	Timeout: 10 * time.Second,
@@ -402,6 +409,12 @@ func (h *Tracks) PublicAlbumCover(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
+	etag, cacheControl := coverETag(u.String()), immutableCacheControl(exp)
+	if holdsCover(r, etag) {
+		setCoverCaching(w, etag, cacheControl)
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
 	data, ct, err := coverCache.fetchCached(u)
 	if err != nil {
 		h.log().Warn("public album cover: remote fetch failed", "album", id, "host", u.Hostname(), "err", err)
@@ -409,15 +422,56 @@ func (h *Tracks) PublicAlbumCover(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", ct)
-	w.Header().Set("Cache-Control", immutableCacheControl(exp))
-	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
-	_, _ = w.Write(data)
+	setCoverCaching(w, etag, cacheControl)
+	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(data))
+}
+
+// coverETag names a cover by its source, a storage key or a remote URL. Storage
+// keys are a hash of the image and TIDAL gives new art a new URL, so a replaced
+// cover gets a new tag without the image being read. The tag is weak: the same
+// cover can be other bytes, as when a thumbnail an older version made is made
+// again, and a client must not join parts of the two.
+func coverETag(source string) string {
+	sum := sha256.Sum256([]byte(source))
+	return `W/"` + hex.EncodeToString(sum[:16]) + `"`
+}
+
+// holdsCover reports whether the client already has the image etag names. The
+// quotes are part of a tag, so searching for it also finds it in a list. A
+// request with If-Match is left to http.ServeContent, which checks that first.
+func holdsCover(r *http.Request, etag string) bool {
+	return r.Header.Get("If-Match") == "" &&
+		slices.ContainsFunc(r.Header.Values("If-None-Match"), func(held string) bool {
+			return strings.Contains(held, strings.TrimPrefix(etag, "W/"))
+		})
+}
+
+// holdsStoredCover is holdsCover for the object at key, which must still be
+// there: a client may not go on using a cover the server no longer has.
+func (h *Tracks) holdsStoredCover(r *http.Request, key, etag string) bool {
+	if !holdsCover(r, etag) {
+		return false
+	}
+	_, err := h.Storage.Stat(r.Context(), key)
+	return err == nil
+}
+
+// setCoverCaching sets what a full response and a 304 both say about caching.
+func setCoverCaching(w http.ResponseWriter, etag, cacheControl string) {
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Cache-Control", cacheControl)
 }
 
 // servePublicStorageObject is the cookie-less variant of serveStorageObject.
 // It emits a *public* Cache-Control so Discord's media proxy keeps the image
 // cached for the lifetime of the signature.
 func (h *Tracks) servePublicStorageObject(w http.ResponseWriter, r *http.Request, key string, exp int64) {
+	etag, cacheControl := coverETag(key), immutableCacheControl(exp)
+	if h.holdsStoredCover(r, key, etag) {
+		setCoverCaching(w, etag, cacheControl)
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
 	body, info, err := h.Storage.Get(r.Context(), key)
 	if err != nil {
 		http.Error(w, "not found", http.StatusNotFound)
@@ -429,11 +483,17 @@ func (h *Tracks) servePublicStorageObject(w http.ResponseWriter, r *http.Request
 		ct = contentTypeForExt(filepath.Ext(key))
 	}
 	w.Header().Set("Content-Type", ct)
-	w.Header().Set("Cache-Control", immutableCacheControl(exp))
+	setCoverCaching(w, etag, cacheControl)
 	http.ServeContent(w, r, filepath.Base(key), time.Time{}, body)
 }
 
 func (h *Tracks) serveStorageObject(w http.ResponseWriter, r *http.Request, key string, maxSize int) {
+	etag := coverETag(strconv.Itoa(maxSize) + ":" + key)
+	if h.holdsStoredCover(r, key, etag) {
+		setCoverCaching(w, etag, privateCoverCache)
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
 	body, info, err := h.Storage.Get(r.Context(), key)
 	if err != nil {
 		http.Error(w, "not found", http.StatusNotFound)
@@ -445,8 +505,15 @@ func (h *Tracks) serveStorageObject(w http.ResponseWriter, r *http.Request, key 
 		ct = contentTypeForExt(filepath.Ext(key))
 	}
 	if maxSize > 0 {
-		if ok := h.serveResizedImage(w, r, body, key, maxSize); ok {
+		served, err := h.serveResizedImage(w, r, body, key, maxSize, etag)
+		if served {
 			return
+		}
+		if err != nil {
+			// The original stands in for a thumbnail that couldn't be made
+			// (a busy server can time out waiting to decode). Without a tag
+			// the client asks for the thumbnail again after a day.
+			etag = ""
 		}
 		if _, err := body.Seek(0, io.SeekStart); err != nil {
 			http.Error(w, "internal error", http.StatusInternalServerError)
@@ -454,8 +521,11 @@ func (h *Tracks) serveStorageObject(w http.ResponseWriter, r *http.Request, key 
 		}
 	}
 	w.Header().Set("Content-Type", ct)
-	w.Header().Set("Cache-Control", "private, max-age=86400")
-	// No modtime from the Storage interface; use zero (disables 304 handling).
+	if etag != "" {
+		w.Header().Set("ETag", etag)
+	}
+	w.Header().Set("Cache-Control", privateCoverCache)
+	// No modtime from the Storage interface; the ETag is the only validator.
 	http.ServeContent(w, r, filepath.Base(key), time.Time{}, body)
 }
 
@@ -569,6 +639,12 @@ func (h *Tracks) serveRemoteCover(w http.ResponseWriter, r *http.Request, rawURL
 	if r.URL.Query().Has("size") {
 		u = remoteCoverVariant(u, parseCoverMaxSize(r))
 	}
+	etag := coverETag(u.String())
+	if holdsCover(r, etag) {
+		setRemoteCoverHeaders(w, etag)
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
 	data, ct, err := coverCache.fetchCached(u)
 	if err != nil {
 		var statusErr *remoteCoverStatusError
@@ -581,17 +657,16 @@ func (h *Tracks) serveRemoteCover(w http.ResponseWriter, r *http.Request, rawURL
 		http.Error(w, "cover fetch failed", http.StatusBadGateway)
 		return
 	}
-	writeRemoteCover(w, data, ct)
+	setRemoteCoverHeaders(w, etag)
+	w.Header().Set("Content-Type", ct)
+	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(data))
 }
 
-func writeRemoteCover(w http.ResponseWriter, data []byte, ct string) {
-	w.Header().Set("Content-Type", ct)
-	w.Header().Set("Cache-Control", "private, max-age=86400")
+func setRemoteCoverHeaders(w http.ResponseWriter, etag string) {
+	setCoverCaching(w, etag, privateCoverCache)
 	// Public artwork; explicit CORS keeps canvas pixel reads clean even when
 	// a client loads the app from a different origin than the API.
 	w.Header().Set("Access-Control-Allow-Origin", "*")
-	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
-	_, _ = w.Write(data)
 }
 
 // remoteCoverStatusError reports a non-2xx upstream response so the serving
@@ -693,20 +768,21 @@ func (h *Tracks) serveResizedImage(
 	body io.ReadSeeker,
 	key string,
 	maxSize int,
-) bool {
+	etag string,
+) (served bool, err error) {
 	thumbKey, thumbType := thumbnailCacheKey(key, maxSize)
 	if cached, _, err := h.Storage.Get(r.Context(), thumbKey); err == nil {
 		defer cached.Close()
 		w.Header().Set("Content-Type", thumbType)
-		w.Header().Set("Cache-Control", "private, max-age=86400")
+		setCoverCaching(w, etag, privateCoverCache)
 		http.ServeContent(w, r, path.Base(thumbKey), time.Time{}, cached)
-		return true
+		return true, nil
 	}
 	// Most stored covers already fit the requested size. Read their header
 	// before allocating and decoding a raster that would just be discarded.
 	cfg, _, err := imagesafe.DecodeConfig(body)
 	if err != nil {
-		return false
+		return false, err
 	}
 	dstW, dstH, needsResize := thumbnailDimensions(cfg.Width, cfg.Height, maxSize)
 	if !needsResize {
@@ -717,27 +793,27 @@ func (h *Tracks) serveResizedImage(
 		// to black, because image.NewRGBA starts zeroed and jpeg.Encode drops
 		// the alpha channel. maxSize defaults to 1024, so this was the default
 		// path for every cover.
-		return false
+		return false, nil
 	}
 	if _, err := body.Seek(0, io.SeekStart); err != nil {
-		return false
+		return false, err
 	}
 	dst, err := scaleImage(r.Context(), body, dstW, dstH)
 	if err != nil {
-		return false
+		return false, err
 	}
 
 	var buf bytes.Buffer
 	if err := jpeg.Encode(&buf, dst, &jpeg.Options{Quality: 82}); err != nil {
-		return false
+		return false, err
 	}
 	// Caching the thumbnail is best-effort: when the Put fails it is served
 	// all the same, and made again next time.
 	_, _ = h.Storage.Put(r.Context(), thumbKey, bytes.NewReader(buf.Bytes()), int64(buf.Len()), thumbType)
 	w.Header().Set("Content-Type", thumbType)
-	w.Header().Set("Cache-Control", "private, max-age=86400")
+	setCoverCaching(w, etag, privateCoverCache)
 	http.ServeContent(w, r, path.Base(thumbKey), time.Time{}, bytes.NewReader(buf.Bytes()))
-	return true
+	return true, nil
 }
 
 // scaleImage decodes r and scales it to w x h. The source raster's share of

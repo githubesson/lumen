@@ -55,7 +55,7 @@ func TestHubListsOnlyAnnouncedDevices(t *testing.T) {
 	phone, cancelPhone := hub.Register(userID, "phone")
 	defer cancelPhone()
 
-	if !hub.Announce(phone, "iPhone", []string{"volume", "playback"}, true) {
+	if !hub.Announce(phone, "iPhone", []string{"volume", "playback"}, true, "") {
 		t.Fatal("announce phone failed")
 	}
 	if hub.IsAnnounced(legacy) {
@@ -83,8 +83,8 @@ func TestHubRoutesAndResolvesCommand(t *testing.T) {
 	defer cancelController()
 	target, cancelTarget := hub.Register(userID, "desktop")
 	defer cancelTarget()
-	hub.Announce(controller, "Phone", []string{"playback"}, true)
-	hub.Announce(target, "Desktop", []string{"playback"}, true)
+	hub.Announce(controller, "Phone", []string{"playback"}, true, "")
+	hub.Announce(target, "Desktop", []string{"playback"}, true, "")
 
 	command := Command{
 		CommandID:          uuid.NewString(),
@@ -130,9 +130,9 @@ func TestHubRejectsOfflineUnsupportedAndCrossUserTargets(t *testing.T) {
 	defer cancelTarget()
 	otherUserTarget, cancelOther := hub.Register(userB, "other")
 	defer cancelOther()
-	hub.Announce(controller, "Phone", []string{"playback"}, true)
-	hub.Announce(target, "Desktop", []string{"playback"}, true)
-	hub.Announce(otherUserTarget, "Other", []string{"volume"}, true)
+	hub.Announce(controller, "Phone", []string{"playback"}, true, "")
+	hub.Announce(target, "Desktop", []string{"playback"}, true, "")
+	hub.Announce(otherUserTarget, "Other", []string{"volume"}, true, "")
 
 	offline := hub.RouteCommand(controller, Command{
 		CommandID:      uuid.NewString(),
@@ -172,8 +172,8 @@ func TestHubTimesOutUnacknowledgedCommand(t *testing.T) {
 	defer cancelController()
 	target, cancelTarget := hub.Register(userID, "desktop")
 	defer cancelTarget()
-	hub.Announce(controller, "Phone", []string{"playback"}, true)
-	hub.Announce(target, "Desktop", []string{"playback"}, true)
+	hub.Announce(controller, "Phone", []string{"playback"}, true, "")
+	hub.Announce(target, "Desktop", []string{"playback"}, true, "")
 
 	commandID := uuid.NewString()
 	if immediate := hub.RouteCommand(controller, Command{
@@ -254,7 +254,7 @@ func TestQueueSnapshotsBelongToUserAndConnection(t *testing.T) {
 	user := uuid.New()
 	old, cancelOld := h.Register(user, "desktop")
 	defer cancelOld()
-	h.Announce(old, "Desktop", []string{"queue"}, true)
+	h.Announce(old, "Desktop", []string{"queue"}, true, "")
 	queue := json.RawMessage(`{"revision":"v1"}`)
 	if !h.UpdateQueue(old, queue) {
 		t.Fatal("queue update failed")
@@ -273,7 +273,7 @@ func TestQueueSnapshotsBelongToUserAndConnection(t *testing.T) {
 	}
 	replacement, cancelReplacement := h.Register(user, "desktop")
 	defer cancelReplacement()
-	h.Announce(replacement, "Desktop", []string{"queue"}, true)
+	h.Announce(replacement, "Desktop", []string{"queue"}, true, "")
 	if h.UpdateQueue(old, json.RawMessage(`{}`)) {
 		t.Fatal("stale connection updated queue")
 	}
@@ -294,8 +294,8 @@ func TestCompletedCommandsExpireInOrder(t *testing.T) {
 		defer cancel()
 		target, disconnect := h.Register(user, "target")
 		defer disconnect()
-		h.Announce(controller, "Controller", nil, true)
-		h.Announce(target, "Target", nil, true)
+		h.Announce(controller, "Controller", nil, true, "")
+		h.Announce(target, "Target", nil, true, "")
 		first := Command{CommandID: "one", TargetDeviceID: "target", Action: "next"}
 		second := Command{CommandID: "two", TargetDeviceID: "target", Action: "next"}
 		complete := func(cmd Command) {
@@ -332,8 +332,8 @@ func BenchmarkHubRetry(b *testing.B) {
 	defer cancel()
 	target, disconnect := h.Register(user, "target")
 	defer disconnect()
-	h.Announce(source, "source", nil, true)
-	h.Announce(target, "target", nil, true)
+	h.Announce(source, "source", nil, true, "")
+	h.Announce(target, "target", nil, true, "")
 	var cmd Command
 	for range 2000 {
 		cmd = Command{CommandID: uuid.NewString(), TargetDeviceID: "target", Action: "next"}
@@ -361,7 +361,7 @@ func TestHubDeviceSnapshotIsolationAndOrdering(t *testing.T) {
 		if id == "c" {
 			name = "Desktop"
 		}
-		h.Announce(sub, name, caps, true)
+		h.Announce(sub, name, caps, true, "")
 	}
 	caps[0] = "changed"
 	devices := h.Devices(user)
@@ -382,7 +382,7 @@ func TestHubDevicesDuringUpdates(t *testing.T) {
 	sub, cancel := h.Register(user, "desktop")
 	defer cancel()
 	publish := func(name string) {
-		h.Announce(sub, name, []string{"queue", name}, true)
+		h.Announce(sub, name, []string{"queue", name}, true, "")
 		h.UpdateQueue(sub, json.RawMessage(`["`+name+`"]`))
 	}
 	publish("a")
@@ -415,8 +415,8 @@ func TestHubDisconnectFailsOnlyThisUsersPendingCommands(t *testing.T) {
 		t.Cleanup(cancel)
 		target, disconnect := h.Register(user, "target")
 		t.Cleanup(disconnect)
-		h.Announce(src, "source", nil, true)
-		h.Announce(target, "target", nil, true)
+		h.Announce(src, "source", nil, true, "")
+		h.Announce(target, "target", nil, true, "")
 		if got := h.RouteCommand(src, Command{CommandID: "cmd", TargetDeviceID: "target", Action: "next"}); got != nil {
 			t.Fatalf("route: %+v", got)
 		}

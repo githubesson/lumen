@@ -94,7 +94,7 @@ func trackMetadata(ctx context.Context, q pgx.Tx, trackID uuid.UUID) (trackState
 // (ranked by full) is fuller than the track's and wasn't edited on purpose:
 // the track takes the copy's tags, and its old title/artists/album are kept
 // as an alias. Normally the copy becomes the track's file too, and the old
-// path is returned for the caller to remove. With keepFile the track keeps
+// path is returned, which the track no longer needs. With keepFile it keeps
 // its file (the caller won't trade a managed copy for one in a read-only
 // root): the copy stays an alias, holding the old tags and marked
 // tags_swapped. adopted is false when nothing changed.
@@ -119,7 +119,7 @@ func AdoptDuplicate(ctx context.Context, q pgx.Tx, trackID uuid.UUID, full Fulln
 	}
 	cur := st.cur
 
-	t.Title = dbtext.Clean(t.Title)
+	t.Title = dbtext.Name(t.Title)
 	t.Genre = dbtext.Clean(t.Genre)
 	t.Composer = dbtext.Clean(t.Composer)
 	t.Comments = dbtext.Clean(t.Comments)
@@ -384,7 +384,7 @@ func adoptAlias(ctx context.Context, tx pgx.Tx, trackID uuid.UUID, aliasID int64
 	if _, err := tx.Exec(ctx, `
 		UPDATE tracks SET title = COALESCE(NULLIF($2, ''), title), album_id = $3,
 			composer = COALESCE(NULLIF($4, ''), composer), updated_at = NOW()
-		WHERE id = $1`, trackID, alias.Title, albumID, composer); err != nil {
+		WHERE id = $1`, trackID, dbtext.Name(alias.Title), albumID, composer); err != nil {
 		return false, err
 	}
 	if _, err := tx.Exec(ctx, `

@@ -78,6 +78,34 @@ export function rescanProgress(
   };
 }
 
+const KEPT_BECAUSE: Record<string, string> = {
+  away: " Its drive doesn't seem to be connected.",
+  empty:
+    " The folder is still there without any of its tracks, as if its drive isn't connected. If they are gone for good, delete the folder and scan again.",
+};
+const MAX_KEPT_SHOWN = 3;
+
+/**
+ * What a finished scan has to say about files that are missing, or may be, but
+ * stay in the library because their drive may only be away.
+ */
+export function rescanKeptLines(status: RescanStatus | null | undefined): string[] {
+  const kept = (!status?.running && status?.kept) || [];
+  const lines = kept
+    .slice(0, MAX_KEPT_SHOWN)
+    .map(({ folder, tracks, reason }) => {
+      const count = pluralize(tracks, "track", undefined, { locale: true });
+      return reason === "unreadable"
+        ? `Not checked: ${count} in ${folder}, which couldn't be read.`
+        : `Not removed: ${count} missing from ${folder}.${KEPT_BECAUSE[reason] ?? ""}`;
+    });
+  const more = kept.length - lines.length;
+  if (more > 0) {
+    lines.push(`The same goes for ${pluralize(more, "more folder", undefined, { locale: true })}.`);
+  }
+  return lines;
+}
+
 export const RESCAN_POLL_MS = 2000;
 export const MAX_RESCAN_POLL_FAILURES = 5;
 

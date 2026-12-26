@@ -219,6 +219,74 @@ func TestServeRemoteCoverServesSecondRequestFromRAMCache(t *testing.T) {
 	}
 }
 
+// A client that still holds a remote cover gets a 304 without a fetch from
+// the CDN, even once the server's own copy is gone. Another size is another
+// image.
+func TestServeRemoteCoverRevalidatesWithoutFetching(t *testing.T) {
+	resetCoverCache(t)
+	oldClient := remoteCoverHTTPClient
+	defer func() { remoteCoverHTTPClient = oldClient }()
+	fetches := 0
+	remoteCoverHTTPClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		fetches++
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"image/jpeg"}}, Body: io.NopCloser(strings.NewReader("jpg")), Request: req}, nil
+	})}
+	get := func(target, size, held string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/api/covers/remote?size="+size, nil)
+		req.Header.Set("If-None-Match", held)
+		rec := httptest.NewRecorder()
+		(&Tracks{}).serveRemoteCover(rec, req, target)
+		return rec
+	}
+	const target = "https://resources.tidal.com/images/aa/bb/1280x1280.jpg"
+	full := get(target, "64", "")
+	tag := full.Header().Get("ETag")
+	if full.Code != http.StatusOK || tag == "" || fetches != 1 {
+		t.Fatalf("first request: status %d, tag %q, %d fetches", full.Code, tag, fetches)
+	}
+
+	resetCoverCache(t)
+	held := get(target, "64", tag)
+	if held.Code != http.StatusNotModified || held.Body.Len() != 0 || fetches != 1 {
+		t.Fatalf("held cover: status %d, %d bytes, %d fetches", held.Code, held.Body.Len(), fetches)
+	}
+	for _, name := range []string{"ETag", "Cache-Control", "Access-Control-Allow-Origin"} {
+		if got, want := held.Header().Get(name), full.Header().Get(name); got == "" || got != want {
+			t.Fatalf("304 has %s %q, a full response %q", name, got, want)
+		}
+	}
+
+	// What only the whole image can answer: any version will do, and failed or
+	// partial requests. A URL's bytes aren't ours to promise, so a client never
+	// gets the rest of a download that broke off.
+	for _, tc := range []struct {
+		header map[string]string
+		status int
+	}{
+		{map[string]string{"If-None-Match": "*"}, http.StatusNotModified},
+		{map[string]string{"If-None-Match": tag, "If-Match": `"wrong"`}, http.StatusPreconditionFailed},
+		{map[string]string{"Range": "bytes=1-", "If-Range": tag}, http.StatusOK},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/api/covers/remote?size=64", nil)
+		for name, value := range tc.header {
+			req.Header.Set(name, value)
+		}
+		rec := httptest.NewRecorder()
+		(&Tracks{}).serveRemoteCover(rec, req, target)
+		if rec.Code != tc.status || (tc.status == http.StatusOK) != (rec.Body.String() == "jpg") {
+			t.Fatalf("%v: status %d, body %q, want %d", tc.header, rec.Code, rec.Body, tc.status)
+		}
+	}
+	for _, rec := range []*httptest.ResponseRecorder{
+		get(target, "1024", tag),
+		get("https://resources.tidal.com/images/cc/dd/1280x1280.jpg", "64", tag),
+	} {
+		if rec.Code != http.StatusOK || rec.Header().Get("ETag") == tag {
+			t.Fatalf("another image: status %d, tag %q", rec.Code, rec.Header().Get("ETag"))
+		}
+	}
+}
+
 func TestServeRemoteCoverFetchesThumbnailVariant(t *testing.T) {
 	resetCoverCache(t)
 	oldClient := remoteCoverHTTPClient

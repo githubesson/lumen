@@ -5,6 +5,7 @@ import { trackAlbumHref } from "../../lib/nowPlayingLinks";
 import { ArtistLinks, PageLink } from "../EntityLinks";
 import { trackCoverUrl } from "../../api";
 import { displayText } from "../../lib/format";
+import { canSetMiniPlayer } from "../../lib/platform";
 import CoverArt from "../CoverArt";
 import PlaybackErrorPopover from "./PlaybackErrorPopover";
 import { usePopoverOpen, type MiniPanelToggle } from "./useMiniPlayerMode";
@@ -33,7 +34,9 @@ export default function NowPlaying({
   links?: boolean;
 }) {
   const linked = useInRouterContext() && links && !!track && !error;
-  const coverSrc = track ? trackCoverUrl(track) : null;
+  // 48px in the player bar. The mini player draws it up to 184px, and changing
+  // the image as the window changes shape would blank it mid-animation.
+  const coverSrc = track ? trackCoverUrl(track, canSetMiniPlayer() ? 384 : 128) : null;
   // Held in state, as in DevicePickerButton: the popover reads them during
   // render.
   const [block, setBlock] = useState<HTMLDivElement | null>(null);

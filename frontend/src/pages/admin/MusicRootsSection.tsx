@@ -3,6 +3,7 @@ import {
   canManageMusicRoot,
   musicRootKey,
   musicRootName,
+  rescanKeptLines,
   rescanProgress,
   rootRemovalChangedLibrary,
 } from "@music-library/core/admin/music-roots";
@@ -151,6 +152,7 @@ export function MusicRootsSection({
   };
 
   const progress = watching ? rescanProgress(rescan) : null;
+  const keptLines = rescanKeptLines(rescan);
 
   return (
     <>
@@ -325,7 +327,7 @@ export function MusicRootsSection({
         )}
       </section>
 
-      {rescan && !rescan.running && ((rescan.processed ?? 0) > 0 || (rescan.pruned ?? 0) > 0) && (
+      {rescan && !rescan.running && ((rescan.processed ?? 0) > 0 || (rescan.pruned ?? 0) > 0 || keptLines.length > 0) && (
         <section className="surface admin-scan">
           <AdminSectionTitle>Last scan</AdminSectionTitle>
           <div className="admin-stats">
@@ -344,6 +346,11 @@ export function MusicRootsSection({
             />
             <Stat label="Removed" value={rescan.pruned ?? 0} />
           </div>
+          {keptLines.map((line) => (
+            <p key={line} className="admin-hint" style={{ overflowWrap: "anywhere" }}>
+              {line}
+            </p>
+          ))}
         </section>
       )}
 

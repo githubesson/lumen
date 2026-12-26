@@ -6,6 +6,7 @@
 package preview
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -13,8 +14,9 @@ import (
 	"image"
 	"image/color"
 	_ "image/jpeg"
-	"image/png"
+	_ "image/png"
 	"io"
+	"log/slog"
 	"math"
 	"os"
 	"os/exec"
@@ -78,13 +80,14 @@ type Builder struct {
 
 // Input describes a single preview build request.
 type Input struct {
-	TrackID     string // used to name the cache file
-	AudioPath   string // absolute path to the source audio file on disk
-	CoverPath   string // absolute path to the album cover image on disk; empty → no image (audio-only MP4, still works)
-	StartSec    int    // seconds into the audio at which the slice begins
-	DurationSec int    // slice length; zero uses DefaultPreviewDuration
-	Title       string // optional; used by story renders
-	Artist      string // optional; used by story renders
+	TrackID     string        // used to name the cache file
+	AudioPath   string        // absolute path to the source audio file on disk
+	AudioStart  time.Duration // where in the track AudioPath begins; zero unless it holds only part of the track
+	CoverPath   string        // absolute path to the album cover image on disk; empty → no image (audio-only MP4, still works)
+	StartSec    int           // seconds into the track at which the slice begins
+	DurationSec int           // slice length; zero uses DefaultPreviewDuration
+	Title       string        // optional; used by story renders
+	Artist      string        // optional; used by story renders
 }
 
 // Crop is a normalized source-image rectangle. Values are fractions of the
@@ -161,6 +164,8 @@ func (b *Builder) CachedAudio(trackID string, startSec, durationSec int) (string
 // EnsureStoryBuilt builds the Instagram-story-shaped MP4 for `in` if it isn't
 // cached. The story variant is 1080x1920 with a textured color background,
 // artwork card, title/artist text, and the same selected audio window.
+// in.AudioPath is the window's preview MP4 (see EnsureBuilt), whose audio is
+// copied, so a story needs neither the source audio nor a second encode of it.
 func (b *Builder) EnsureStoryBuilt(ctx context.Context, in Input) (string, error) {
 	in = normalizeInput(in)
 	return b.ensureBuilt(ctx, in, "story-v12", b.storyCachePath(in.TrackID, in.StartSec, in.DurationSec), b.runStory)
@@ -168,7 +173,8 @@ func (b *Builder) EnsureStoryBuilt(ctx context.Context, in Input) (string, error
 
 // EnsureStoryBackgroundBuilt builds a background-only Instagram story MP4.
 // The mobile app can pass this as backgroundVideo and render the sticker
-// separately so text is not baked into the compressed video.
+// separately so text is not baked into the compressed video. in.AudioPath is
+// the window's preview MP4, as for EnsureStoryBuilt.
 func (b *Builder) EnsureStoryBackgroundBuilt(ctx context.Context, in Input) (string, error) {
 	in = normalizeInput(in)
 	return b.ensureBuilt(ctx, in, "story-bg-v4", b.storyBackgroundCachePath(in.TrackID, in.StartSec, in.DurationSec), b.runStoryBackground)
@@ -349,7 +355,19 @@ func durationCacheSuffix(durationSec int) string {
 // run invokes ffmpeg. Uses a temp file next to the output so readers never
 // see a truncated MP4 if ffmpeg is killed mid-write.
 func (b *Builder) run(parent context.Context, in Input, outPath string) error {
-	return b.runFFmpeg(parent, buildArgs(in, outPath), outPath)
+	err := b.runFFmpeg(parent, buildArgs(in, outPath), outPath)
+	// If ffmpeg gave up by itself (an exit code, not a signal), try without the
+	// cover, in case that is what it can't read.
+	var exit *exec.ExitError
+	if in.CoverPath == "" || !errors.As(err, &exit) || exit.ExitCode() < 0 {
+		return err
+	}
+	in.CoverPath = ""
+	if b.runFFmpeg(parent, buildArgs(in, outPath), outPath) != nil {
+		return err
+	}
+	slog.Warn("preview built without its unreadable cover", "track_id", in.TrackID, "err", err)
+	return nil
 }
 
 func (b *Builder) runAudio(parent context.Context, in Input, outPath string) error {
@@ -357,54 +375,77 @@ func (b *Builder) runAudio(parent context.Context, in Input, outPath string) err
 }
 
 func (b *Builder) runStory(parent context.Context, in Input, outPath string) error {
-	img, err := buildStoryFrame(parent, in)
-	if err != nil {
-		return err
-	}
-	return b.runFrame(parent, in, img, "story frame", outPath)
+	return b.runFrame(parent, in, outPath, func() (*image.RGBA, error) {
+		return buildStoryFrame(parent, in)
+	})
 }
 
 func (b *Builder) runStoryBackground(parent context.Context, in Input, outPath string) error {
-	img, err := buildStoryBackgroundFrame(parent, in)
-	if err != nil {
-		return err
-	}
-	return b.runFrame(parent, in, img, "story background frame", outPath)
+	return b.runFrame(parent, in, outPath, func() (*image.RGBA, error) {
+		return buildStoryBackgroundFrame(parent, in)
+	})
 }
 
 func (b *Builder) runCustomStoryBackground(parent context.Context, in Input, bg CustomBackground, outPath string) error {
-	img, err := buildCustomStoryBackgroundFrame(parent, bg)
-	if err != nil {
+	// No cover: only the audio of this preview is used.
+	in.CoverPath = ""
+	previewPath := outPath + ".preview.mp4"
+	defer os.Remove(previewPath)
+	if err := b.run(parent, in, previewPath); err != nil {
 		return err
 	}
-	return b.runFrame(parent, in, img, "custom story background frame", outPath)
+	in.AudioPath = previewPath
+	return b.runFrame(parent, in, outPath, func() (*image.RGBA, error) {
+		return buildCustomStoryBackgroundFrame(parent, bg)
+	})
 }
 
-// runFrame renders a story video over a still frame, written beside outPath
-// as a PNG for ffmpeg and removed afterwards. what names the frame in errors.
-func (b *Builder) runFrame(parent context.Context, in Input, img image.Image, what, outPath string) error {
-	framePath := outPath + ".frame.png"
-	if err := writePNG(framePath, img, what); err != nil {
-		return err
-	}
-	defer os.Remove(framePath)
-
-	return b.runFFmpeg(parent, buildStoryArgs(in, framePath, outPath), outPath)
+// runFrame renders a story video over the one still frame draw returns, with
+// the audio of the preview MP4 at in.AudioPath. As every frame of the video is
+// the same, only a single group of pictures (GOP) is encoded, beside outPath,
+// and then repeated without encoding for as long as the audio lasts. Drawing is
+// inside the ffmpeg slot because it costs CPU and memory like an encode does.
+func (b *Builder) runFrame(parent context.Context, in Input, outPath string, draw func() (*image.RGBA, error)) error {
+	return withFFmpegSlot(parent, func() error {
+		img, err := draw()
+		if err != nil {
+			return err
+		}
+		gopPath := outPath + ".gop.mp4"
+		defer os.Remove(gopPath)
+		if err := b.ffmpeg(parent, buildStoryGOPArgs(img.Bounds(), in.DurationSec, gopPath), bytes.NewReader(img.Pix), gopPath); err != nil {
+			return err
+		}
+		return b.ffmpeg(parent, buildStoryArgs(in, gopPath, outPath), nil, outPath)
+	})
 }
 
 func (b *Builder) runFFmpeg(parent context.Context, args []string, outPath string) error {
+	return withFFmpegSlot(parent, func() error {
+		return b.ffmpeg(parent, args, nil, outPath)
+	})
+}
+
+func withFFmpegSlot(ctx context.Context, run func() error) error {
 	sem := defaultPreviewFFmpegSemaphore()
-	if err := sem.Acquire(parent, 1); err != nil {
+	if err := sem.Acquire(ctx, 1); err != nil {
 		return err
 	}
 	defer sem.Release(1)
+	return run()
+}
 
+// ffmpeg runs one ffmpeg command writing outPath, feeding it stdin if that
+// isn't nil. Callers hold an ffmpeg slot.
+func (b *Builder) ffmpeg(parent context.Context, args []string, stdin io.Reader, outPath string) error {
 	ctx, cancel := context.WithTimeout(parent, buildTimeout)
 	defer cancel()
 
 	tmp := outPath + ".part"
-	// In case a previous aborted run left a .part behind.
+	// In case a previous run was killed and left a .part behind.
 	_ = os.Remove(tmp)
+	// Once renamed it is gone; after a failure nothing else would remove it.
+	defer os.Remove(tmp)
 	args = rewriteOutputPath(args, outPath, tmp)
 
 	bin := b.FFmpegPath
@@ -415,6 +456,7 @@ func (b *Builder) runFFmpeg(parent context.Context, args []string, outPath strin
 	// Suppress ffmpeg's huge stderr output; we only care about exit code.
 	// Capture a small tail for error reporting if it fails.
 	stderr := ffsafe.NewTail(2048)
+	cmd.Stdin = stdin
 	cmd.Stderr = stderr
 	cmd.Stdout = io.Discard
 
@@ -461,21 +503,13 @@ func buildArgs(in Input, outPath string) []string {
 	}
 	hasCover := in.CoverPath != ""
 	if hasCover {
-		args = append(args,
-			"-loop", "1",
-			"-framerate", "1",
-		)
+		args = append(args, "-framerate", "1")
 		args = append(args, ffsafe.ImageInputArgs()...)
 		args = append(args, "-i", in.CoverPath)
 	}
 	// Fast seek on the audio input via pre-input -ss. Accurate enough for
 	// a short preview and much faster than post-input seeking on long files.
-	args = append(args,
-		"-ss", strconv.Itoa(in.StartSec),
-		"-t", dur,
-	)
-	args = append(args, ffsafe.InputArgs()...)
-	args = append(args, "-i", in.AudioPath)
+	args = append(args, audioInputArgs(in)...)
 	if hasCover {
 		// Video from input 0, audio from input 1.
 		args = append(args,
@@ -485,7 +519,10 @@ func buildArgs(in Input, outPath string) []string {
 			"-pix_fmt", "yuv420p",
 			"-tune", "stillimage",
 			"-preset", "veryfast",
-			"-vf", "scale=720:720:force_original_aspect_ratio=decrease,pad=720:720:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1",
+			"-vf", "scale=720:720:force_original_aspect_ratio=decrease,pad=720:720:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,"+
+				// Repeating the decoded picture, not the input: ffmpeg would
+				// read one it can't decode over and over until buildTimeout.
+				"loop=loop=-1:size=1:start=0",
 			"-r", "1",
 		)
 	} else {
@@ -537,62 +574,79 @@ func buildAudioArgs(previewPath string, outPath string) []string {
 	}
 }
 
-func buildStoryArgs(in Input, framePath string, outPath string) []string {
-	dur := strconv.Itoa(normalizeDurationSec(in.DurationSec))
-	audioIndex := 1
+// audioInputArgs reads the selected window of the source audio.
+func audioInputArgs(in Input) []string {
+	start := time.Duration(in.StartSec)*time.Second - in.AudioStart
 	args := []string{
+		"-ss", strconv.FormatFloat(start.Seconds(), 'f', -1, 64),
+		"-t", strconv.Itoa(normalizeDurationSec(in.DurationSec)),
+	}
+	args = append(args, ffsafe.InputArgs()...)
+	return append(args, "-i", in.AudioPath)
+}
+
+const (
+	storyFPS = 30
+	storyGOP = 250 // frames per keyframe, x264's default
+)
+
+// buildStoryGOPArgs encodes one GOP of a still frame that arrives as raw RGBA
+// on stdin. What shapes the keyframe is set as high as it goes; what looks
+// for motion or a better frame order is off, as there is none to find. The
+// constant quantizer needs no lookahead, which would hold 50 frames in
+// memory, and without B-frames the GOP can be repeated and cut anywhere.
+func buildStoryGOPArgs(frame image.Rectangle, durationSec int, outPath string) []string {
+	return []string{
 		"-y",
 		"-hide_banner",
 		"-loglevel", "error",
-		"-loop", "1",
-		"-framerate", "30",
-		"-i", framePath,
-	}
-	args = append(args,
-		"-ss", strconv.Itoa(in.StartSec),
-		"-t", dur,
-	)
-	args = append(args, ffsafe.InputArgs()...)
-	args = append(args, "-i", in.AudioPath)
-
-	args = append(args,
-		"-map", "0:v:0",
-		"-map", strconv.Itoa(audioIndex)+":a:0",
-		"-r", "30",
-		"-t", dur,
+		"-f", "rawvideo",
+		"-pixel_format", "rgba",
+		"-video_size", strconv.Itoa(frame.Dx()) + "x" + strconv.Itoa(frame.Dy()),
+		"-framerate", strconv.Itoa(storyFPS),
+		"-i", "pipe:0",
+		// Convert the frame once and give the encoder that one every time.
+		"-vf", "format=yuv420p,loop=loop=-1:size=1:start=0",
+		"-frames:v", strconv.Itoa(min(storyGOP, storyFPS*normalizeDurationSec(durationSec))),
 		"-c:v", "libx264",
-		"-pix_fmt", "yuv420p",
 		"-profile:v", "high",
-		"-crf", "10",
-		"-tune", "stillimage",
 		"-preset", "slow",
-		"-c:a", "aac",
-		"-b:a", "128k",
-		"-ac", "2",
+		"-tune", "stillimage",
+		"-qp", "4",
+		"-g", strconv.Itoa(storyGOP),
+		"-bf", "0",
+		"-refs", "1",
+		"-me_method", "dia",
+		"-weightp", "0",
+		"-rc-lookahead", "0",
+		// By default x264's memory grows with the number of cores.
+		"-threads", "4",
+		"-f", "mp4",
+		outPath,
+	}
+}
+
+// buildStoryArgs repeats the GOP in gopPath under the audio of the preview MP4
+// at in.AudioPath. Both are copied, which also keeps them in step as they are
+// read: with audio still to be encoded, ffmpeg can be so far ahead with the
+// video by the time the audio ends that -shortest cuts it too late.
+func buildStoryArgs(in Input, gopPath, outPath string) []string {
+	return []string{
+		"-y",
+		"-hide_banner",
+		"-loglevel", "error",
+		"-i", in.AudioPath,
+		"-stream_loop", "-1",
+		"-i", gopPath,
+		"-map", "1:v:0",
+		"-map", "0:a:0",
+		"-c", "copy",
+		"-t", strconv.Itoa(normalizeDurationSec(in.DurationSec)),
 		"-shortest",
 		"-movflags", "+faststart",
 		"-f", "mp4",
 		outPath,
-	)
-	return args
-}
-
-// writePNG writes img to path, failing on a failed Close too, since that can
-// be where a write error shows up. A partial file is removed.
-func writePNG(path string, img image.Image, what string) error {
-	f, err := os.Create(path)
-	if err != nil {
-		return fmt.Errorf("create %s: %w", what, err)
 	}
-	err = png.Encode(f, img)
-	if cerr := f.Close(); err == nil && cerr != nil {
-		err = cerr
-	}
-	if err != nil {
-		os.Remove(path)
-		return fmt.Errorf("encode %s: %w", what, err)
-	}
-	return nil
 }
 
 func buildStoryFrame(ctx context.Context, in Input) (*image.RGBA, error) {

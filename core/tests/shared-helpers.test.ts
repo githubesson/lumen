@@ -225,9 +225,9 @@ describe("track source predicates", () => {
 describe("favorite toggle transitions", () => {
   it("is idempotent in both directions", () => {
     const ids = new Set(["a"]);
-    expect([...withFavoriteId(ids, "a", true)]).toEqual(["a"]);
-    expect([...withFavoriteId(ids, "b", false)]).toEqual(["a"]);
-    expect([...withFavoriteId(ids, "b", true)]).toEqual(["a", "b"]);
+    expect(withFavoriteId(ids, "a", true)).toBe(ids);
+    expect(withFavoriteId(ids, "b", false)).toBe(ids);
+    expect([...withFavoriteId(ids, "b", true)]).toEqual(["b", "a"]);
     expect([...withFavoriteId(ids, "a", false)]).toEqual([]);
   });
 

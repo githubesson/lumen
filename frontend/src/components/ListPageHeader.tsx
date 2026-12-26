@@ -2,6 +2,8 @@ import type { ReactNode } from "react";
 import { trackCoverUrl, type TrackListItem } from "../api";
 
 const DEFAULT_FALLBACK_BACKGROUND = "var(--muted)";
+// The art is 200px wide; enough for a 2x screen.
+const ART_SIZE = 400;
 
 /**
  * The `.detail-header` hero used by the list pages (Recent / Favorites, and
@@ -33,7 +35,7 @@ export default function ListPageHeader({
   actions?: ReactNode;
   className?: string;
 }) {
-  const cover = heroTrack ? trackCoverUrl(heroTrack) : null;
+  const cover = heroTrack ? trackCoverUrl(heroTrack, ART_SIZE) : null;
   const headerClassName = ["detail-header", className ?? ""].filter(Boolean).join(" ");
   return (
     <header className={headerClassName}>

@@ -11,6 +11,47 @@ import (
 	"github.com/google/uuid"
 )
 
+func TestStalePlaybackActivityIsDeleted(t *testing.T) {
+	url := os.Getenv("LUMEN_REVIEW_TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("set LUMEN_REVIEW_TEST_DATABASE_URL to an isolated PostgreSQL database")
+	}
+	if err := db.Migrate(url); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	pool, err := db.Open(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	userID := uuid.New()
+	if _, err := pool.Exec(ctx, `INSERT INTO users(id,username,password_hash,role) VALUES($1,$2,'test','user')`, userID, "stale-"+userID.String()); err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Exec(ctx, `DELETE FROM users WHERE id=$1`, userID)
+	store := activity.NewStore(pool)
+	for _, device := range []string{"closed-tab", "last-night", "open-tab"} {
+		if _, err := store.Upsert(ctx, activity.UpsertInput{UserID: userID, DeviceID: device, TrackID: "track", Title: "Song"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := pool.Exec(ctx, `UPDATE playback_activity SET updated_at = NOW() - CASE device_id WHEN 'closed-tab' THEN INTERVAL '25 hours' ELSE INTERVAL '9 hours' END
+		WHERE user_id = $1 AND device_id <> 'open-tab'`, userID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DeleteStale(ctx); err != nil {
+		t.Fatal(err)
+	}
+	left, err := store.ListRecent(ctx, userID, 48*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(left) != 2 || left[0].DeviceID != "open-tab" || left[1].DeviceID != "last-night" {
+		t.Fatalf("devices left = %+v, want open-tab and last-night", left)
+	}
+}
+
 // Exercise PostgreSQL parameter inference, which an in-memory store cannot test.
 func TestPlaybackActivityVolumeRoundTrip(t *testing.T) {
 	url := os.Getenv("LUMEN_REVIEW_TEST_DATABASE_URL")

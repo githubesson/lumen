@@ -326,13 +326,15 @@ func lockLinkGroups(ctx context.Context, tx pgx.Tx, groups, ids []uuid.UUID) ([]
 // could deadlock with a link or another delete. FOR NO KEY UPDATE, as in
 // lockLinkGroups, leaves room for a playlist add or a play on the track that
 // survives; the DELETEs that follow take the stronger lock on the rows they
-// remove. errLinkRaced if a group changed while it waited.
+// remove. errLinkRaced if a group changed while it waited. The subqueries are
+// arrays because Postgres can't use an index for an OR with IN (SELECT ...),
+// and every removed file would scan the table.
 func lockTrackGroups(ctx context.Context, tx pgx.Tx, ids []uuid.UUID) error {
 	const group = `
 		SELECT t.id FROM tracks t
 		WHERE t.id = ANY($1)
-		   OR t.id IN (SELECT x.linked_to FROM tracks x WHERE x.id = ANY($1))
-		   OR t.linked_to IN (SELECT COALESCE(x.linked_to, x.id) FROM tracks x WHERE x.id = ANY($1))
+		   OR t.id = ANY(ARRAY(SELECT x.linked_to FROM tracks x WHERE x.id = ANY($1)))
+		   OR t.linked_to = ANY(ARRAY(SELECT COALESCE(x.linked_to, x.id) FROM tracks x WHERE x.id = ANY($1)))
 		ORDER BY t.id`
 	rows, err := tx.Query(ctx, group+` FOR NO KEY UPDATE OF t`, ids)
 	if err != nil {
