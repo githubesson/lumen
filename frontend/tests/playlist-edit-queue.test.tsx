@@ -4,7 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ApiError, type PlaylistTrackEntry } from "../src/api";
 import PlaylistDetail from "../src/pages/PlaylistDetail";
 import { ConfirmProvider } from "../src/context/Confirm";
-import { clearResourceCache, readCache, writeCache } from "../src/lib/resourceCache";
+import { claimResourceCache, clearResourceCache, readCache, writeCache } from "../src/lib/resourceCache";
 
 const mock = vi.hoisted(() => ({
   getPlaylist: vi.fn(),
@@ -157,6 +157,130 @@ it("drops the cached rows when an edit fails after leaving the page", async () =
   unmount();
   await act(async () => { failRemove(new Error("nope")); });
   expect(readCache("playlist:p1")).toBeUndefined();
+});
+
+it("keeps a revisit that verified optimistic rows before the edit response was lost", async () => {
+  let fail!: () => void;
+  mock.removePlaylistTrack.mockImplementationOnce(() => new Promise((_, reject) => {
+    fail = () => reject(new TypeError("fetch failed"));
+  }));
+  await renderPage();
+  await act(async () => { fireEvent.click(screen.getByText("Remove C")); });
+  cleanup();
+
+  mock.listPlaylistTracksIfChanged.mockResolvedValueOnce({ etag: "v2", data: { tracks: rows(["A", "B"]) } });
+  await renderPage();
+  expect(mock.listPlaylistTracksIfChanged.mock.calls[1][1]).toBeUndefined();
+  await act(async () => { fail(); });
+  expect(readCache("playlist:p1")).toMatchObject({ etag: "v2" });
+});
+
+it("replaces a cached snapshot when play counts or hidden positions change", async () => {
+  await renderPage();
+  cleanup();
+  const [a, b, c] = rows(["A", "B", "C"]);
+  mock.listPlaylistTracksIfChanged.mockResolvedValueOnce({
+    etag: "v2", data: { tracks: [{ ...a, play_count: 7 }, b, { ...c, position: 4 }] },
+  });
+  await renderPage();
+  expect(mock.listPlaylistTracksIfChanged.mock.calls[1][1]).toBe("v1");
+  cleanup();
+  mock.listPlaylistTracksIfChanged.mockResolvedValueOnce({ etag: "v2", data: null });
+  await renderPage();
+  expect(mock.listPlaylistTracksIfChanged.mock.calls[2][1]).toBe("v2");
+  expect(readCache("playlist:p1")).toMatchObject({
+    tracks: [{ play_count: 7 }, { title: "B" }, { position: 4 }],
+  });
+  mock.removePlaylistTrack.mockResolvedValueOnce(undefined);
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Remove C" })); });
+  expect(mock.removePlaylistTrack.mock.calls[0][1]).toBe(4);
+});
+
+it("keeps a failed refresh visible, but drops the snapshot when access is lost", async () => {
+  await renderPage();
+  cleanup();
+  mock.listPlaylistTracksIfChanged.mockRejectedValueOnce(new TypeError("fetch failed"));
+  await renderPage();
+  expect(screen.getByText("Failed to load playlist.")).toBeTruthy();
+  expect(screen.getByText("Remove A")).toBeTruthy();
+  cleanup();
+  mock.getPlaylist.mockRejectedValueOnce(new ApiError(404, "Gone"));
+  mock.listPlaylistTracksIfChanged.mockResolvedValueOnce({ data: null });
+  await renderPage();
+  expect(mock.listPlaylistTracksIfChanged.mock.calls[2][1]).toBe("v1");
+  expect(screen.getByText(/no longer have access/)).toBeTruthy();
+  expect(screen.queryByText("Remove A")).toBeNull();
+  expect(readCache("playlist:p1")).toBeUndefined();
+});
+
+it("never validates incomplete or untagged rows and bounds recovery from an unexpected 304", async () => {
+  writeCache("playlist:p1", {
+    playlist: { id: "p1", name: "Mix" }, tracks: rows(["A"]), collabs: [], etag: "incomplete",
+  });
+  mock.listPlaylistTracksIfChanged
+    .mockResolvedValueOnce({ data: null })
+    .mockResolvedValueOnce({ data: { tracks: rows(["B"]) } });
+  await renderPage();
+  expect(screen.getByText("Remove B")).toBeTruthy();
+  cleanup();
+  mock.listPlaylistTracksIfChanged.mockResolvedValue({ data: null });
+  await renderPage();
+  expect(mock.listPlaylistTracksIfChanged.mock.calls.map((call) => call[1])).toEqual([
+    undefined, undefined, undefined, undefined,
+  ]);
+  expect(screen.getByText("Failed to load playlist.")).toBeTruthy();
+  expect(screen.getByText("Remove B")).toBeTruthy();
+});
+
+it("doesn't use a 304 with a different tag to relabel cached rows", async () => {
+  await renderPage();
+  cleanup();
+  mock.listPlaylistTracksIfChanged
+    .mockResolvedValueOnce({ etag: "other", data: null })
+    .mockResolvedValueOnce({ etag: "v2", data: { tracks: rows(["New"]) } });
+  await renderPage();
+  expect(mock.listPlaylistTracksIfChanged.mock.calls[2][1]).toBeUndefined();
+  expect(screen.getByText("Remove New")).toBeTruthy();
+});
+
+it("keeps an old account's late response from evicting the next account's rows", async () => {
+  claimResourceCache("u1");
+  await renderPage();
+  cleanup();
+  let deny!: () => void;
+  mock.getPlaylist.mockImplementationOnce(() => new Promise((_, reject) => {
+    deny = () => reject(new ApiError(404, "Gone"));
+  }));
+  await renderPage();
+  cleanup();
+  claimResourceCache("u2");
+  mock.listPlaylistTracksIfChanged.mockResolvedValueOnce({ etag: "other", data: { tracks: rows(["New"]) } });
+  await renderPage();
+  expect(mock.listPlaylistTracksIfChanged.mock.calls[2][1]).toBeUndefined();
+  await act(async () => { deny(); });
+  expect(readCache("playlist:p1")).toMatchObject({ etag: "other", tracks: [{ title: "New" }] });
+  claimResourceCache(null);
+});
+
+it("ignores a late 304 after an edit and never validates optimistic rows", async () => {
+  await renderPage();
+  cleanup();
+  let finish!: () => void;
+  mock.listPlaylistTracksIfChanged.mockImplementationOnce(() => new Promise((resolve) => {
+    finish = () => resolve({ etag: "v1", data: null });
+  }));
+  await renderPage();
+  mock.removePlaylistTrack.mockResolvedValueOnce(undefined);
+  mock.listPlaylistTracksIfChanged.mockRejectedValueOnce(new TypeError("fetch failed"));
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Remove A" })); });
+  await act(async () => { finish(); });
+  expect(screen.queryByText("Remove A")).toBeNull();
+  cleanup();
+  await renderPage();
+  expect(mock.listPlaylistTracksIfChanged.mock.calls.map((call) => call[1])).toEqual([
+    undefined, "v1", undefined, undefined,
+  ]);
+  expect(screen.getByText("Remove A")).toBeTruthy();
 });
 
 it("reloads details and collaborators when an edit supersedes the mount load", async () => {

@@ -73,19 +73,49 @@ const PLAYLIST_SELECTION_CONTROLS_ID = "playlist-track-selection-controls";
 const HEADER_ART_SIZE = 400;
 const SUBJECT_ART_SIZE = 96;
 
-interface CachedPlaylist {
+// One ETag covers both the visible rows (including positions and play counts)
+// and download progress. Keep the three together through batched renders.
+type DownloadState = Omit<PlaylistTracks, "tracks">;
+interface TrackState {
+  tracks: PlaylistTrackEntry[] | null;
+  download?: DownloadState;
+  etag?: string;
+}
+interface TrackRead extends TrackState {
+  tracks: PlaylistTrackEntry[];
+  download: DownloadState;
+}
+interface CachedPlaylist extends TrackState {
   playlist: Playlist;
   tracks: PlaylistTrackEntry[];
   collabs: Collaborator[];
 }
 const cacheKey = (id: string | undefined) => (id ? `playlist:${id}` : undefined);
-// What the last tracks read said about auto-download, beside its rows.
-type DownloadState = Omit<PlaylistTracks, "tracks">;
-const downloadState = ({ tidal_queued, tidal_retry_at, tidal_quality_check }: PlaylistTracks): DownloadState => ({
-  tidal_quality_check,
-  tidal_queued,
-  tidal_retry_at,
-});
+
+async function readTracks(id: string, seed?: TrackState, signal?: AbortSignal): Promise<TrackRead> {
+  const etag = seed?.download && seed.tracks && seed.etag !== "*" ? seed.etag : undefined;
+  let response = etag || signal
+    ? await api.listPlaylistTracksIfChanged(id, etag, { signal })
+    : await api.listPlaylistTracksIfChanged(id);
+  if (!response.data) {
+    // A proxy can weaken a tag during compression. Never attach a different
+    // tag to these rows, or turn an unexpected 304 into an empty playlist.
+    const tag = response.etag ?? etag;
+    if (etag && seed?.tracks && seed.download && tag?.replace(/^W\//, "") === etag.replace(/^W\//, "")) {
+      return { tracks: seed.tracks, download: seed.download, etag: tag };
+    }
+    response = await api.listPlaylistTracksIfChanged(id, undefined, { signal });
+  }
+  if (!Array.isArray(response.data?.tracks)) throw new Error("Missing playlist tracks");
+  const { tracks, ...download } = response.data;
+  return { tracks, download, etag: response.etag };
+}
+
+function applyRead(previous: TrackState, read: TrackRead): TrackRead {
+  if (!previous.tracks || read.tracks === previous.tracks) return read;
+  return { ...read, tracks: reconcileItems(previous.tracks, read.tracks) };
+}
+
 // Whether the list exists doesn't depend on the viewer's account role.
 const showsCollaborators = (p: Playlist) =>
   playlistPermissions(p, null).canSeeCollaborators;
@@ -147,9 +177,9 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
   useEffect(() => {
     listedRef.current = listed;
   }, [listed]);
-  const [tracks, setTracks] = useState<PlaylistTrackEntry[] | null>(cached?.tracks ?? null);
-  // Null until the server has answered, so cached rows don't count as queued.
-  const [download, setDownload] = useState<DownloadState | null>(null);
+  // Only show or poll cached download progress once the server confirms it.
+  const [trackState, setTrackState] = useState<TrackState>({ tracks: cached?.tracks ?? null });
+  const { tracks, download } = trackState;
   const [collabs, setCollabs] = useState<Collaborator[]>(cached?.collabs ?? []);
   const [error, setError] = useState<string | null>(null);
   const [tab, setTab] = useState<Tab>("tracks");
@@ -183,6 +213,9 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
   // load is out (seeded from the cache or sidebar), so a mutation and its
   // reload can overtake it, and its older rows mustn't land on top.
   const loadGenRef = useRef(0);
+  // Don't start a competing download poll while a foreground read is waiting
+  // for the playlist or collaborators, or reconciling an edit.
+  const foregroundRead = useRef<number>();
   // Track edits (remove, reorder) run one at a time: each one's positions
   // refer to the rows the edit before it left. While any are pending, the
   // table shows the optimistic rows and loads leave them alone.
@@ -194,7 +227,6 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
   // Whether a full load (details, rows, collaborators) has committed since
   // mount. An edit can supersede the mount load; the edit then reloads it.
   const fullLoadDoneRef = useRef(false);
-  const trackEtagRef = useRef<string>();
   const routeIdRef = useRef(id);
   useEffect(() => {
     routeIdRef.current = id;
@@ -202,23 +234,23 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
   }, [id]);
   const invalidateLoads = () => {
     loadGenRef.current += 1;
-    trackEtagRef.current = undefined;
   };
-  const load = useCallback(async () => {
-    if (!id) return;
+  const load = useCallback(async (seed?: CachedPlaylist) => {
+    if (!id || routeIdRef.current !== id) return;
     const gen = ++loadGenRef.current;
-    trackEtagRef.current = undefined;
+    foregroundRead.current = gen;
     try {
       // Fetch collaborators alongside when the row we already have says the
       // tab exists, so its count lands with everything else.
       const known = listedRef.current;
       const [p, t, early] = await Promise.all([
         api.getPlaylist(id),
-        api.listPlaylistTracksIfChanged(id),
+        readTracks(id, seed),
         known && showsCollaborators(known)
           ? api.listCollaborators(id).catch(() => undefined)
           : null,
       ]);
+      if (gen !== loadGenRef.current || routeIdRef.current !== id) return;
       // undefined: that request failed, so keep what's shown (a cached
       // list) rather than committing an empty one over it.
       const c = showsCollaborators(p)
@@ -226,20 +258,18 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
           ? early
           : await api.listCollaborators(id).catch(() => undefined)
         : [];
-      if (gen !== loadGenRef.current) return;
+      if (gen !== loadGenRef.current || routeIdRef.current !== id) return;
       fullLoadDoneRef.current = true;
       setPlaylist(p);
       if (pendingTrackMutationsRef.current === 0) {
-        trackEtagRef.current = t.etag;
-        setTracks((previous) => reconcileItems(previous ?? [], t.data?.tracks ?? []));
-        if (t.data) setDownload(downloadState(t.data));
+        setTrackState((previous) => applyRead(previous, t));
       }
       if (c) setCollabs(c);
       setError(null);
       // Keep the sidebar's row (name, cover) in step without refetching the
       // list. Only when it's out of date: update() drops list reads in flight.
       const row = listedRef.current;
-      const cover = coverFor(t.data?.tracks ?? []);
+      const cover = coverFor(t.tracks);
       if (row && !sameListing(row, p, cover)) {
         // Optional fields are named outright: the response omits cleared
         // ones, and spreading it would keep the row's stale values.
@@ -253,32 +283,37 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
         updatePlaylists((rows) => rows?.map((r) => (r.id === p.id ? fresh : r)) ?? rows);
       }
     } catch (err) {
-      if (gen !== loadGenRef.current) return;
+      if (gen !== loadGenRef.current || routeIdRef.current !== id) return;
       if (err instanceof ApiError && err.status === 404) {
         dropCache(cacheKey(id));
         setGone(true);
         setPlaylist(null);
-        setTracks(null);
+        setTrackState({ tracks: null });
         // Take it out of the sidebar too.
         void reloadPlaylists();
         setError("This playlist was deleted, or you no longer have access to it.");
         return;
       }
       setError(errorMessage(err, "Failed to load playlist."));
+    } finally {
+      if (foregroundRead.current === gen) foregroundRead.current = undefined;
     }
   }, [id, reloadPlaylists, updatePlaylists]);
 
   useEffect(() => {
     // The route id selects an external playlist resource to load.
     // eslint-disable-next-line react-hooks/set-state-in-effect
-    void load();
-  }, [load]);
+    void load(cached);
+  }, [load, cached]);
 
+  const lastWritten = useRef<CachedPlaylist>();
   useEffect(() => {
-    if (loadedPlaylist && tracks) {
-      writeCache(cacheKey(id), { playlist: loadedPlaylist, tracks, collabs } satisfies CachedPlaylist);
+    // While revalidating, keep the complete seed even if the request fails.
+    if (loadedPlaylist && tracks && (download || tracks !== cached?.tracks)) {
+      lastWritten.current = { ...trackState, playlist: loadedPlaylist, tracks, collabs };
+      writeCache(cacheKey(id), lastWritten.current);
     }
-  }, [id, loadedPlaylist, tracks, collabs]);
+  }, [id, loadedPlaylist, trackState, tracks, download, collabs, cached]);
 
   const autoDownload = Boolean(playlist?.tidal_auto_download);
   const snapshot = useMemo(
@@ -303,22 +338,19 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
     };
     const refresh = () => {
       if (disposed || controller) return;
-      if (document.hidden || pendingTrackMutationsRef.current > 0) {
+      if (document.hidden || pendingTrackMutationsRef.current > 0 || foregroundRead.current === loadGenRef.current) {
         schedule();
         return;
       }
       const gen = loadGenRef.current;
       const request = new AbortController();
       controller = request;
-      void api.listPlaylistTracksIfChanged(id, trackEtagRef.current, { signal: request.signal })
-        .then((response) => {
+      void readTracks(id, trackState, request.signal)
+        .then((read) => {
           if (!request.signal.aborted && gen === loadGenRef.current) {
-            trackEtagRef.current = response.etag;
-            const data = response.data;
-            if (data) {
-              setTracks((previous) => reconcileItems(previous ?? [], data.tracks));
-              setDownload(downloadState(data));
-            }
+            // A newer foreground read may already have queued its render.
+            if (read.download === trackState.download && read.etag === trackState.etag) return;
+            setTrackState((previous) => previous === trackState ? applyRead(previous, read) : previous);
           }
         })
         .catch(() => {})
@@ -336,7 +368,7 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
       document.removeEventListener("visibilitychange", refresh);
       controller?.abort();
     };
-  }, [id, autoDownload, snapshot]);
+  }, [id, autoDownload, snapshot, trackState]);
 
   // All hooks must run unconditionally — keep them above every early return so
   // an error/loading state never changes the hook count between renders.
@@ -419,7 +451,7 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
     pendingTrackMutationsRef.current += 1;
     invalidateLoads();
     trackMutationGenRef.current = loadGenRef.current;
-    setTracks(next);
+    setTrackState((previous) => ({ tracks: next, download: previous.download }));
     const run = async () => {
       // Still sent after navigating away: the edit was the user's intent.
       if (epoch !== trackMutationEpochRef.current || trackMutationErrorRef.current !== null) {
@@ -437,9 +469,11 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
       const failure = trackMutationErrorRef.current;
       trackMutationErrorRef.current = null;
       if (routeIdRef.current !== id) {
-        // Left the page: its cache holds the optimistic rows. After a
-        // failure, drop it so a revisit doesn't paint an edit that failed.
-        if (failure !== null) dropCache(cacheKey(id));
+        // Only discard this mount's optimistic write. A revisit may already
+        // have verified the same rows (e.g. the response was lost).
+        if (failure !== null && lastWritten.current?.tracks === next && readCache(cacheKey(id)) === lastWritten.current) {
+          dropCache(cacheKey(id));
+        }
         return;
       }
       if (failure !== null) {
@@ -457,17 +491,17 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
         return;
       }
       const gen = loadGenRef.current;
+      foregroundRead.current = gen;
       try {
-        const fresh = await api.listPlaylistTracksIfChanged(id);
-        if (gen !== loadGenRef.current || pendingTrackMutationsRef.current > 0) return;
-        trackEtagRef.current = fresh.etag;
-        const rows = fresh.data?.tracks ?? next;
-        setTracks((previous) => reconcileItems(previous ?? [], rows));
-        if (fresh.data) setDownload(downloadState(fresh.data));
-        updatePlaylists((listed) => listed?.map((row) => row.id === id ? { ...row, cover: coverFor(rows) } : row) ?? listed);
+        const fresh = await readTracks(id);
+        if (gen !== loadGenRef.current || pendingTrackMutationsRef.current > 0 || routeIdRef.current !== id) return;
+        setTrackState((previous) => applyRead(previous, fresh));
+        updatePlaylists((listed) => listed?.map((row) => row.id === id ? { ...row, cover: coverFor(fresh.tracks) } : row) ?? listed);
         setError(null);
       } catch {
         // The edits went through; the optimistic rows already match them.
+      } finally {
+        if (foregroundRead.current === gen) foregroundRead.current = undefined;
       }
     };
     const job = trackMutationsRef.current.then(run);
@@ -865,7 +899,10 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
           qualityCheck={download?.tidal_quality_check}
           onCheckQuality={async () => {
             const check = await api.checkPlaylistTidalQuality(playlist.id);
-            setDownload((prior) => ({ ...prior, tidal_quality_check: check }));
+            setTrackState((prior) => ({
+              tracks: prior.tracks,
+              download: { ...prior.download, tidal_quality_check: check },
+            }));
             void load();
             return check;
           }}

@@ -4,7 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { PlaylistTrackEntry } from "../src/api";
 import PlaylistDetail from "../src/pages/PlaylistDetail";
 import { ConfirmProvider } from "../src/context/Confirm";
-import { clearResourceCache } from "../src/lib/resourceCache";
+import { clearResourceCache, readCache } from "../src/lib/resourceCache";
 
 const mock = vi.hoisted(() => ({
   getPlaylist: vi.fn(),
@@ -22,7 +22,7 @@ const controls = vi.hoisted(() => ({ play: () => {}, shuffle: false }));
 vi.mock("../src/context/Player", () => ({ usePlayer: () => controls, usePlayerControls: () => controls }));
 const favorites = vi.hoisted(() => ({ isFavorite: () => false, toggle: () => Promise.resolve() }));
 vi.mock("../src/context/Favorites", () => ({ useFavorites: () => favorites }));
-const playlists = vi.hoisted(() => ({ data: null, reload: () => Promise.resolve(), update: () => {} }));
+const playlists = vi.hoisted(() => ({ data: [{ id: "p1" }], reload: () => Promise.resolve(), update: vi.fn() }));
 vi.mock("../src/context/Playlists", () => ({ usePlaylists: () => playlists }));
 vi.mock("../src/lib/keybindings", async (original) => ({
   ...(await original<typeof import("../src/lib/keybindings")>()),
@@ -66,6 +66,94 @@ async function renderPage() {
   );
   await act(async () => {});
 }
+
+it("revalidates tracks separately from the playlist, its cover and collaborators", async () => {
+  const tracks = [{ ...tidalRows[0], db_track_id: "db-A", album_id: "album" }];
+  mock.listPlaylistTracksIfChanged.mockResolvedValueOnce({
+    etag: 'W/"v1"', data: { tracks, tidal_queued: 1 },
+  });
+  await renderPage();
+  cleanup();
+
+  mock.getPlaylist.mockResolvedValueOnce({
+    id: "p1", name: "Renamed", visibility: "collaborative", effective_role: "editor", tidal_auto_download: true,
+  });
+  mock.listCollaborators.mockResolvedValueOnce([{ user_id: "u2", username: "Sam" }]);
+  mock.listPlaylistTracksIfChanged.mockResolvedValueOnce({ etag: '"v1"', data: null });
+  await renderPage();
+  expect(mock.listPlaylistTracksIfChanged.mock.calls[1][1]).toBe('W/"v1"');
+  expect(screen.getByText("Renamed")).toBeTruthy();
+  expect(screen.getByRole("tab", { name: /Collaborators\s*1/ })).toBeTruthy();
+  expect(screen.getByText("1 queued for download")).toBeTruthy();
+  expect(playlists.update.mock.calls.at(-1)?.[0](playlists.data)).toMatchObject([
+    { name: "Renamed", cover: { track_id: "db-A", album_id: "album" } },
+  ]);
+  expect(readCache<{ tracks: unknown }>("playlist:p1")?.tracks).toBe(tracks);
+
+  // Only progress changed. The next visit must confirm the new answer.
+  mock.listPlaylistTracksIfChanged.mockResolvedValueOnce({
+    etag: '"v2"', data: { tracks: [...tracks], tidal_queued: 0 },
+  });
+  await act(async () => { vi.advanceTimersByTime(20_000); });
+  expect(mock.listPlaylistTracksIfChanged.mock.calls[2][1]).toBe('"v1"');
+  cleanup();
+  mock.listPlaylistTracksIfChanged.mockResolvedValueOnce({ data: null });
+  await renderPage();
+  expect(mock.listPlaylistTracksIfChanged.mock.calls[3][1]).toBe('"v2"');
+  expect(screen.queryByText(/queued for download/)).toBeNull();
+  await act(async () => { vi.advanceTimersByTime(60_000); });
+  expect(mock.listPlaylistTracksIfChanged).toHaveBeenCalledTimes(4);
+});
+
+it("waits for confirmation before showing cached progress and resuming quality checks", async () => {
+  const check = { total: 1, pending: 1, upgraded: 0, failed: 0 };
+  mock.listPlaylistTracksIfChanged.mockResolvedValueOnce({
+    etag: "v1", data: { tracks: [], tidal_queued: 0, tidal_quality_check: check },
+  });
+  await renderPage();
+  cleanup();
+  let confirm!: () => void;
+  mock.listPlaylistTracksIfChanged.mockImplementationOnce(() => new Promise((resolve) => {
+    confirm = () => resolve({ data: null });
+  }));
+  await renderPage();
+  fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
+  expect(screen.queryByText("Checking…")).toBeNull();
+  await act(async () => { vi.advanceTimersByTime(60_000); });
+  expect(mock.listPlaylistTracksIfChanged).toHaveBeenCalledTimes(2);
+  await act(async () => { confirm(); });
+  expect(screen.getByRole("button", { name: "Checking…" })).toBeTruthy();
+  mock.listPlaylistTracksIfChanged.mockResolvedValueOnce({
+    etag: "v2", data: { tracks: [], tidal_quality_check: { ...check, pending: 0, upgraded: 1 } },
+  });
+  await act(async () => { vi.advanceTimersByTime(20_000); });
+  expect(screen.getByText(/1 upgraded/)).toBeTruthy();
+});
+
+it("keeps polls out of a foreground reload that is waiting for collaborators", async () => {
+  mock.listPlaylistTracksIfChanged.mockResolvedValueOnce({
+    etag: "v1", data: { tracks: tidalRows, tidal_queued: 1 },
+  });
+  await renderPage();
+  const check = { total: 1, pending: 1, upgraded: 0, failed: 0 };
+  mock.checkPlaylistTidalQuality.mockResolvedValueOnce(check);
+  mock.listPlaylistTracksIfChanged.mockResolvedValueOnce({
+    etag: "v2", data: { tracks: tidalRows, tidal_queued: 0, tidal_quality_check: check },
+  });
+  let finish!: () => void;
+  mock.listCollaborators.mockImplementationOnce(() => new Promise((resolve) => {
+    finish = () => resolve([]);
+  }));
+  fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Check for upgrades" })); });
+  await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+  expect(mock.listPlaylistTracksIfChanged).toHaveBeenCalledTimes(2);
+  expect(readCache<{ etag?: string }>("playlist:p1")?.etag).toBeUndefined();
+  await act(async () => { finish(); });
+  mock.listPlaylistTracksIfChanged.mockResolvedValueOnce({ data: null });
+  await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+  expect(mock.listPlaylistTracksIfChanged.mock.calls[2][1]).toBe("v2");
+});
 
 it("refetches every 20 s while the server has entries queued", async () => {
   mock.listPlaylistTracksIfChanged.mockResolvedValue({
