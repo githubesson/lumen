@@ -76,6 +76,11 @@ Control Center and media keys can play, pause and change tracks. The seek
 control is available once the duration is known. Pausing keeps the entry,
 while signing out or controlling another device removes it.
 
+The Now Playing timer returns to 0:00 each time Repeat One restarts a
+track. The same applies to Repeat All when the queue has one track.
+Lumen sends a fresh playback date so macOS can distinguish consecutive
+starts while keeping the track duration and seek control available.
+
 ## Releases and updates
 
 The in-app updater (`src/desktop/updater.rs`) looks at the repository's GitHub

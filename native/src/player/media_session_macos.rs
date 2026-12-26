@@ -7,7 +7,7 @@ use std::sync::{Arc, OnceLock, mpsc::Sender};
 use block2::RcBlock;
 use objc2::{AnyThread, MainThreadMarker, rc::Retained, runtime::AnyObject};
 use objc2_app_kit::NSImage;
-use objc2_foundation::{NSData, NSMutableDictionary, NSNumber, NSSize, NSString};
+use objc2_foundation::{NSData, NSDate, NSMutableDictionary, NSNumber, NSSize, NSString};
 use objc2_media_player::*;
 
 use super::{Button, NowPlaying, Shown};
@@ -53,9 +53,9 @@ impl Session {
         if self.targets.is_empty() {
             self.register();
         }
-        let info = metadata(track, shown, self.artwork.as_deref());
+        let info = metadata(track, shown, self.artwork.as_deref(), &NSDate::date());
         // SAFETY: this session stays on the main thread. The dictionary uses
-        // MediaPlayer's keys and corresponding NSString, NSNumber and artwork values.
+        // MediaPlayer's keys and corresponding NSString, NSNumber, NSDate and artwork values.
         unsafe {
             let commands = MPRemoteCommandCenter::sharedCommandCenter();
             commands.changePlaybackPositionCommand().setEnabled(shown.duration_us > 0);
@@ -182,6 +182,7 @@ fn metadata(
     track: &NowPlaying,
     shown: &Shown,
     artwork: Option<&MPMediaItemArtwork>,
+    playback_date: &NSDate,
 ) -> Retained<NSMutableDictionary<NSString, AnyObject>> {
     let info = NSMutableDictionary::<NSString, AnyObject>::new();
     // SAFETY: these exported NSString constants are available on all supported Macs.
@@ -208,6 +209,9 @@ fn metadata(
             MPNowPlayingInfoPropertyElapsedPlaybackTime,
             &NSNumber::new_f64(shown.position_us as f64 / 1_000_000.0),
         );
+        // macOS extrapolates between updates and drops identical dictionaries.
+        // The next loop's 0:00 needs a fresh date even when every other field matches.
+        info.insert(MPNowPlayingInfoPropertyCurrentPlaybackDate, playback_date);
         // Buffering keeps the Pause command available but stops extrapolation.
         info.insert(MPNowPlayingInfoPropertyPlaybackRate, &NSNumber::new_f64(if shown.running { 1.0 } else { 0.0 }));
     }
@@ -233,7 +237,7 @@ mod tests {
         };
         // SAFETY: read MediaPlayer's constant keys without touching the shared session.
         unsafe {
-            let waiting = metadata(&track, &shown, None);
+            let waiting = metadata(&track, &shown, None, &NSDate::date());
             let text = |key| waiting.objectForKey(key).unwrap().downcast::<NSString>().unwrap().to_string();
             assert_eq!(text(MPMediaItemPropertyTitle), "Song");
             assert_eq!(text(MPMediaItemPropertyArtist), "Artist");
@@ -244,10 +248,33 @@ mod tests {
 
             shown.running = true;
             shown.duration_us = 180_250_000;
-            let playing = metadata(&track, &shown, None);
+            let playing = metadata(&track, &shown, None, &NSDate::date());
             assert_eq!(number(&playing, MPNowPlayingInfoPropertyElapsedPlaybackTime), 12.5);
             assert_eq!(number(&playing, MPMediaItemPropertyPlaybackDuration), 180.25);
             assert_eq!(number(&playing, MPNowPlayingInfoPropertyPlaybackRate), 1.0);
+        }
+    }
+
+    #[test]
+    fn successive_loops_publish_distinct_starts_for_the_same_track() {
+        let track = NowPlaying {
+            id: "1".into(),
+            title: "Song".into(),
+            artist: None,
+            album: None,
+            artwork: String::new(),
+        };
+        let shown = Shown { playing: true, running: true, duration_us: 152_000_000, ..Default::default() };
+        let start = NSDate::dateWithTimeIntervalSinceReferenceDate(1_000.0);
+        let first = metadata(&track, &shown, None, &start);
+        let repeat = metadata(&track, &shown, None, &start.dateByAddingTimeInterval(152.0));
+        assert!(!first.isEqualToDictionary(&repeat));
+        // SAFETY: these are MediaPlayer's exported metadata keys.
+        unsafe {
+            let elapsed = repeat.objectForKey(MPNowPlayingInfoPropertyElapsedPlaybackTime).unwrap();
+            assert_eq!(elapsed.downcast::<NSNumber>().unwrap().as_f64(), 0.0);
+            let date = repeat.objectForKey(MPNowPlayingInfoPropertyCurrentPlaybackDate).unwrap();
+            assert_eq!(date.downcast::<NSDate>().unwrap().timeIntervalSinceDate(&start), 152.0);
         }
     }
 
