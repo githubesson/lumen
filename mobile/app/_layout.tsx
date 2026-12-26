@@ -122,13 +122,12 @@ onlineManager.setEventListener((setOnline) => {
  * reading the session cookie for native background downloads.
  */
 export default function RootLayout() {
-  const [restoring, setRestoring] = useState(true);
+  const phase = useSyncExternalStore(
+    persistence.subscribeAccount, persistence.getRestorePhase, persistence.getRestorePhase,
+  );
   useEffect(() => {
-    let alive = true;
     const cleanup = setTimeout(() => void expireMediaFiles().catch(() => {}), 5000);
-    void persistence.start().then(() => {
-      if (alive) setRestoring(false);
-    });
+    void persistence.start();
     focusManager.setFocused(AppState.currentState === "active");
     const subscription = AppState.addEventListener("change", (status) => {
       if (status === "background") void persistence.flush();
@@ -136,7 +135,6 @@ export default function RootLayout() {
       focusManager.setFocused(status === "active");
     });
     return () => {
-      alive = false;
       clearTimeout(cleanup);
       persistence.stop();
       subscription.remove();
@@ -146,7 +144,7 @@ export default function RootLayout() {
   return (
     <GestureHandlerRootView style={{ flex: 1 }}>
       <QueryClientProvider client={queryClient}>
-        <IsRestoringProvider value={restoring}>
+        <IsRestoringProvider value={phase !== "ready"}>
           <ThemeProvider>
             <ThemedNavigation>
               <AuthProvider
@@ -158,7 +156,7 @@ export default function RootLayout() {
                 // session lasts, before the account switch clears the cache.
                 beforeLogout={flushPendingFavoriteRemovals}
               >
-                <AccountScopedProviders>
+                <AccountScopedProviders homeReady={phase === "playlists"}>
                   <AuthGate />
                   <ThemedStatusBar />
                   {/* Above every screen and sheet; plays after the playlist
@@ -187,7 +185,7 @@ function ThemedNavigation({ children }: { children: ReactNode }) {
   return <NavThemeProvider value={navTheme}>{children}</NavThemeProvider>;
 }
 
-function AccountScopedProviders({ children }: { children: ReactNode }) {
+function AccountScopedProviders({ children, homeReady }: { children: ReactNode; homeReady: boolean }) {
   const { status, me, confirmed, refresh } = useAuth();
   const restoring = useIsRestoring();
   const accountKey = status === "authed" ? me?.id ?? "authed" : status;
@@ -235,21 +233,20 @@ function AccountScopedProviders({ children }: { children: ReactNode }) {
   // `queryClient` is a module-scoped singleton, so an empty dep array is right.
   useEffect(() => libraryChanged.on((change) => invalidateLibrary(queryClient, change)), []);
 
-  // Before the disk cache is back, the cached user's Home has nothing to show
-  // and would pass for a new account's.
-  if (status === "loading" || (restoring && !confirmed) ||
-      (owner !== undefined && owner !== accountId)) return <LoadingSplash />;
+  // An offline launch or a fast /me can also beat the disk. In particular,
+  // mount Home's legacy favorites fallback only after its full list is back.
+  if (status === "loading" || owner !== accountId ||
+      (restoring && status === "authed" && !homeReady)) return <LoadingSplash />;
 
   return (
     <DownloadsProvider key={`downloads:${accountKey}`} accountId={status === "authed" ? me?.id ?? null : null}>
       <PlayerProvider key={`player:${accountKey}`}>
         {children}
         <RemoteControlIndicator />
-        {/* Renders nothing on the phone; drives the car's templates from the
-            same query cache and player these providers already own. */}
-        <CarPlayBridge />
-        {/* Handles Siri media searches and playback without presenting UI. */}
-        <SiriMediaBridge />
+        {/* Native keeps the connection and pending requests. Both bridges
+            can read playlist tracks directly, outside query observers. */}
+        {!restoring && <CarPlayBridge />}
+        {!restoring && <SiriMediaBridge />}
       </PlayerProvider>
     </DownloadsProvider>
   );
@@ -263,13 +260,18 @@ function AccountScopedProviders({ children }: { children: ReactNode }) {
 function AuthGate() {
   const { status, me } = useAuth();
   const segments = useSegments();
+  const restoring = useIsRestoring();
+  // Only the initial Home route can open early. Keep the navigator mounted
+  // if the listener switches tabs while the remaining files arrive.
+  const [homeLaunch] = useState(() => segments.every((part) => part === "(tabs)" || part === "(library)"));
+  const waiting = restoring && !homeLaunch;
   const router = useRouter();
   // Segments preserve [id] placeholders instead of recording user data.
   const route = segments.join("/");
   useEffect(() => setCrashRoute(route), [route]);
 
   useEffect(() => {
-    if (status === "loading") return;
+    if (status === "loading" || waiting) return;
     const routeSegments = Array.from(segments);
     const inAuthGroup = segments[0] === "(auth)";
     const atResetPassword =
@@ -289,9 +291,9 @@ function AuthGate() {
         return;
       }
     }
-  }, [status, me, segments, router]);
+  }, [status, me, segments, router, waiting]);
 
-  if (status === "loading") {
+  if (status === "loading" || waiting) {
     return <LoadingSplash />;
   }
 

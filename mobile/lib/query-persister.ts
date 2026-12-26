@@ -3,12 +3,15 @@ import * as FileSystem from "expo-file-system/legacy";
 import {
   defaultShouldDehydrateQuery,
   dehydrate,
+  hashKey,
   hydrate,
   type Query,
   type QueryClient,
 } from "@tanstack/react-query";
 import { listTag, tagList } from "./list-tags";
+import { qk } from "./query-keys";
 import { isRefusal } from "./query-policy";
+import type { FavoriteSummary } from "./favorite-data";
 import type { PersistedClient } from "@tanstack/react-query-persist-client";
 
 const CACHE_DIR = "query-cache";
@@ -114,8 +117,41 @@ function isCollection({ queryKey: [root, , kind] }: Entry) {
     (kind === "playlist-tracks" || kind === "favorites" || kind === "favorite-summary");
 }
 
+function isPlaylistTracks({ queryKey: [root, , kind] }: Pick<Entry, "queryKey">) {
+  return root === "user" && kind === "playlist-tracks";
+}
+
 function chunkFile(name: string) {
   return new File(cacheDirectory(), name);
+}
+
+// A query without data looks idle (and empty) to observers while TanStack
+// is restoring. Only open Home early with its two personal lists in hand.
+function hasCachedHome(client: QueryClient, owner: string) {
+  const recent = client.getQueryData<unknown[]>(qk.recent(owner));
+  const summary = client.getQueryData<FavoriteSummary>(qk.favoriteSummary(owner));
+  // Home derives its shelf from the full list on older installations.
+  const favorites = summary?.tracks ?? client.getQueryData<unknown[]>(qk.favorites(owner));
+  return !!recent && !!favorites && (recent.length > 0 || favorites.length > 0);
+}
+
+function usableData(entry: Entry, data: unknown) {
+  if (data === undefined || !Number.isFinite(entry.state?.dataUpdatedAt)) return false;
+  if (entry.queryKey[0] !== "user") return true;
+  switch (entry.queryKey[2]) {
+    case "recent":
+    case "favorites":
+    case "playlists":
+      return Array.isArray(data);
+    case "favorite-summary": {
+      const summary = data as FavoriteSummary;
+      return Array.isArray(summary?.ids) && Array.isArray(summary.tracks);
+    }
+    case "playlist-tracks":
+      return Array.isArray((data as { tracks?: unknown } | null)?.tracks);
+    default:
+      return true;
+  }
 }
 
 async function readManifest(file: File): Promise<Manifest | undefined> {
@@ -135,6 +171,7 @@ function createDiskCache() {
   let serial = 0;
   let sweep = true;
   let accountId: string | null | undefined;
+  let hydrating: string | undefined;
 
   function selectAccount(id: string | null) {
     const changed = accountId !== undefined && accountId !== id;
@@ -142,10 +179,12 @@ function createDiskCache() {
     return changed;
   }
 
-  async function restore(client: QueryClient, buster: string, maxAge: number, current: () => boolean) {
+  async function restore(
+    client: QueryClient, buster: string, maxAge: number, current: () => boolean, onHome: () => void,
+  ) {
     const saved = await readManifest(cacheFile()) ?? await readManifest(tempCacheFile());
     if (!saved || !current()) return;
-    if (!saved.timestamp || Date.now() - saved.timestamp > maxAge || saved.buster !== buster) {
+    if (!Number.isFinite(saved.timestamp) || Date.now() - saved.timestamp > maxAge || saved.buster !== buster) {
       await remove();
       return;
     }
@@ -153,36 +192,50 @@ function createDiskCache() {
     // v3 snapshots predate the explicit owner. Derive it from a user key.
     // Browse and lyrics keys are shared across users, so a mismatch must
     // discard the entire snapshot before any screen can read it.
-    const owner = saved.accountId ?? entries.find((entry) => entry.queryKey[0] === "user")?.queryKey[1];
-    if (accountId === null || (accountId !== undefined && owner !== accountId)) {
+    const owner = saved.accountId ?? entries.find((entry) => entry?.queryKey?.[0] === "user")?.queryKey[1];
+    if (accountId === null || (accountId !== undefined && owner !== accountId) ||
+        (entries.length && typeof owner !== "string") ||
+        entries.some((entry) => !Array.isArray(entry?.queryKey) || entry.queryHash !== hashKey(entry.queryKey) ||
+          (entry.queryKey[0] === "user" && entry.queryKey[1] !== owner))) {
       await remove();
       return;
     }
     if (typeof owner === "string") accountId = owner;
-    else if (entries.length) accountId = null;
     // Unmodified v3 caches contain every query inline. New caches can
     // hydrate Home's small queries immediately, ahead of the long lists.
-    const inline = entries.filter((entry) => !saved.chunks?.[entry.queryHash]);
+    const inline = entries.filter((entry) =>
+      !saved.chunks?.[entry.queryHash] && usableData(entry, entry.state?.data));
     for (const entry of inline) tagList(entry.state.data, saved.tags?.[entry.queryHash]);
     hydrate(client, { queries: inline, mutations: [] });
     const large = entries.filter((entry) => saved.chunks?.[entry.queryHash]);
-    large.sort((a, b) => Number(a.queryKey[2] === "playlist-tracks") -
-      Number(b.queryKey[2] === "playlist-tracks"));
-    for (const entry of large) {
+    const playlists = large.filter(isPlaylistTracks);
+    const other = large.filter((entry) => !isPlaylistTracks(entry));
+    for (const entry of [...other, ...playlists]) {
       if (!current()) return;
+      if (entry === playlists[0] && typeof owner === "string" && hasCachedHome(client, owner)) {
+        onHome();
+        if (!current()) return;
+      }
       const chunk = saved.chunks![entry.queryHash];
       if (!CHUNK.test(chunk.file)) continue;
       try {
         const raw = await FileSystem.readAsStringAsync(chunkFile(chunk.file).uri);
         if (!current()) return;
+        // Auto-download may have refreshed this playlist since Home opened.
+        // A refusal also supersedes the saved copy.
+        const existing = client.getQueryCache().get(entry.queryHash)?.state;
+        if (existing && (existing.data !== undefined || isRefusal(existing.error))) continue;
         const data = JSON.parse(raw);
-        if (!data || typeof data !== "object") continue;
+        if (!data || typeof data !== "object" || !usableData(entry, data)) continue;
         entry.state.data = tagList(data, saved.tags?.[entry.queryHash]);
+        hydrating = entry.queryHash;
         hydrate(client, { queries: [entry], mutations: [] });
         known.set(data, chunk);
         chunks.set(entry.queryHash, chunk);
       } catch {
         // Losing a single collection should not hide the rest of the library.
+      } finally {
+        hydrating = undefined;
       }
     }
   }
@@ -273,7 +326,7 @@ function createDiskCache() {
     chunks.clear();
     await FileSystem.deleteAsync(cacheDirectory().uri, { idempotent: true });
   }
-  return { restore, save, remove, selectAccount, getAccount: () => accountId };
+  return { restore, save, remove, selectAccount, getAccount: () => accountId, getHydrating: () => hydrating };
 }
 
 /** One subscriber per client. TanStack's stock subscription dehydrates on
@@ -294,6 +347,7 @@ export function createQueryPersistence(client: QueryClient, buster: string, maxA
   let timer: ReturnType<typeof setTimeout> | undefined;
   let firstChange: number | undefined;
   let restoring: Promise<void> | undefined;
+  let phase: "restoring" | "playlists" | "ready" = "restoring";
   let running = false;
 
   function cancel() {
@@ -301,8 +355,14 @@ export function createQueryPersistence(client: QueryClient, buster: string, maxA
     timer = firstChange = undefined;
   }
 
-  function flush() {
+  function flush(): Promise<void> {
     if (firstChange === undefined) return chain;
+    // An edit from Home must survive, but a partial snapshot would sweep
+    // the files that haven't been read yet.
+    if (phase === "playlists" && restoring) {
+      const version = epoch;
+      return restoring.then(() => version === epoch ? flush() : chain);
+    }
     cancel();
     const version = epoch;
     chain = chain.then(async () => {
@@ -332,7 +392,13 @@ export function createQueryPersistence(client: QueryClient, buster: string, maxA
         if (old && old.data === state.data && old.dataUpdatedAt === state.dataUpdatedAt &&
             old.status === state.status && old.isInvalidated === state.isInvalidated) return;
         durable.set(queryHash, state);
-      } else if (!durable.delete(queryHash)) return;
+      } else if (!durable.delete(queryHash)) {
+        // A refused playlist may still be on disk, awaiting its first read.
+        if (phase !== "playlists" || !isPlaylistTracks(query) || !isRefusal(state.error)) return;
+      }
+      // Remember the baseline for later edits, without saving a restored
+      // collection as though it had just changed.
+      if (disk.getHydrating() === queryHash) return;
       firstChange ??= Date.now();
       if (timer !== undefined) clearTimeout(timer);
       timer = setTimeout(flush, Math.min(WRITE_DEBOUNCE_MS, firstChange + MAX_WAIT_MS - Date.now()));
@@ -341,12 +407,19 @@ export function createQueryPersistence(client: QueryClient, buster: string, maxA
 
   function start() {
     running = true;
+    if (phase !== "restoring" && !unsubscribe) subscribe();
     const version = epoch;
-    restoring ??= disk.restore(client, buster, maxAge, () => epoch === version)
-      .catch(() => undefined).finally(notifyAccount);
-    return restoring.then(() => {
-      if (running && version === epoch && !unsubscribe) subscribe();
+    restoring ??= disk.restore(client, buster, maxAge, () => epoch === version, () => {
+      if (running && !unsubscribe) subscribe();
+      phase = "playlists";
+      notifyAccount();
+    }).catch(() => undefined).finally(() => {
+      if (epoch !== version) return;
+      if (running && !unsubscribe) subscribe();
+      phase = "ready";
+      notifyAccount();
     });
+    return restoring;
   }
 
   function clear() {
@@ -358,6 +431,8 @@ export function createQueryPersistence(client: QueryClient, buster: string, maxA
     if (running) subscribe();
     // In-flight writes must finish before the purge. Later saves queue after it.
     chain = chain.then(disk.remove).catch(() => undefined);
+    phase = "ready";
+    notifyAccount();
     return chain;
   }
 
@@ -371,9 +446,12 @@ export function createQueryPersistence(client: QueryClient, buster: string, maxA
     if (disk.getAccount() === id) return false;
     const changed = disk.selectAccount(id);
     if (changed) void clear();
-    notifyAccount();
+    else notifyAccount();
     return changed;
   }
 
-  return { start, clear, flush, stop, selectAccount, subscribeAccount, getAccount: disk.getAccount };
+  return {
+    start, clear, flush, stop, selectAccount, subscribeAccount, getAccount: disk.getAccount,
+    getRestorePhase: () => phase,
+  };
 }
