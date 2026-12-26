@@ -6,8 +6,9 @@ import {
   useRef,
   useState,
   type KeyboardEvent,
+  type MouseEvent,
 } from "react";
-import { createPortal } from "react-dom";
+import { createPortal, flushSync } from "react-dom";
 import { useNavigate } from "react-router-dom";
 import {
   Download as ArrowDownTrayIcon,
@@ -255,6 +256,12 @@ export default function TrackContextMenu({
   );
 
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    // A keyboard add advances focus. Holding Enter must not activate
+    // the next playlist (or a footer action) too.
+    if (e.key === "Enter" && e.repeat) {
+      e.preventDefault();
+      return;
+    }
     // Tab leaves the menu: close it, and focus goes back.
     if (e.key === "Tab") {
       e.preventDefault();
@@ -308,8 +315,16 @@ export default function TrackContextMenu({
     selection?.onExport?.();
   };
 
-  const runAddToPlaylist = async (p: Playlist) => {
+  const runAddToPlaylist = async (p: Playlist, event: MouseEvent<HTMLButtonElement>) => {
     if (addingId) return;
+    // Disabling a focused button drops focus onto the page. Keep the keys
+    // in the menu without moving the list under a pointer click.
+    const menu = ref.current;
+    if (menu && document.activeElement === event.currentTarget) {
+      const next = event.detail === 0 ? menuKeyTarget(menu, event.currentTarget, "ArrowDown") : null;
+      if (next) next.focus();
+      else menu.focus({ preventScroll: true });
+    }
     setAddingId(p.id);
     setError(null);
     const prior = landed.current.get(p.id);
@@ -613,46 +628,14 @@ export default function TrackContextMenu({
         <div className="ctx-hint">No playlists you can edit.</div>
       )}
       {editablePlaylists.length > 0 && (
-        <div className="ctx-scroll" role="group" aria-labelledby={playlistsHeadingId}>
-          {editablePlaylists.map((p) => {
-            const added = addedIds.has(p.id);
-            const busy = addingId === p.id;
-            // Your own playlists go unlabelled; a shared one names its owner.
-            const owner = p.effective_role !== "owner" ? p.owner_name : undefined;
-            return (
-              <button
-                key={p.id}
-                type="button"
-                role="menuitem"
-                className="ctx-item ctx-pl"
-                onClick={() => void runAddToPlaylist(p)}
-                disabled={busy || added || !canAddToPlaylists}
-              >
-                <CoverArt
-                  className="ctx-pl-art"
-                  src={playlistArtUrl(p, THUMB_SIZE)}
-                  label={p.name}
-                />
-                <span className="ctx-pl-name">{p.name}</span>
-                {/* Keeps the name and owner apart in the accessible name;
-                    a flex container doesn't render it. */}
-                {" "}
-                <span className="ctx-pl-end">
-                  {busy ? (
-                    <span className="mono">…</span>
-                  ) : added ? (
-                    <CheckIcon className="size-3.5" />
-                  ) : (
-                    <>
-                      {owner && <span className="ctx-pl-owner">{owner}</span>}
-                      <PlusIcon className="ctx-pl-plus size-3.5" />
-                    </>
-                  )}
-                </span>
-              </button>
-            );
-          })}
-        </div>
+        <PlaylistGroup
+          headingId={playlistsHeadingId}
+          playlists={editablePlaylists}
+          canAdd={canAddToPlaylists}
+          addingId={addingId}
+          addedIds={addedIds}
+          onAdd={runAddToPlaylist}
+        />
       )}
       {error && (
         <div
@@ -721,6 +704,113 @@ export default function TrackContextMenu({
       )}
     </div>,
     document.body,
+  );
+}
+
+// A page covers the 220px .ctx-scroll viewport. Single-line buttons use
+// the same fixed height as the gaps left by the unmounted rows.
+const PLAYLIST_HEIGHT = 28;
+const PLAYLIST_PAGE = 8;
+
+function PlaylistGroup({
+  headingId, playlists, canAdd, addingId, addedIds, onAdd,
+}: {
+  headingId: string;
+  playlists: Playlist[];
+  canAdd: boolean;
+  addingId: string | null;
+  addedIds: Set<string>;
+  onAdd: (playlist: Playlist, event: MouseEvent<HTMLButtonElement>) => void;
+}) {
+  const count = playlists.length;
+  const windowed = count > 50;
+  const [first, setFirst] = useState(0);
+  const [focusedId, setFocusedId] = useState<string>();
+  const focused = useMemo(
+    () => focusedId ? playlists.findIndex((p) => p.id === focusedId) : -1,
+    [focusedId, playlists],
+  );
+
+  // Keep the ends for scroll geometry. menuKeyTarget walks the DOM, so
+  // also keep every possible next focus target, even after a scroll jump
+  // or several adds in a row (added and busy buttons are disabled).
+  const wanted = new Set([0, count - 1]);
+  const keepEnabled = (index: number, step: number) => {
+    while (playlists[index] && (playlists[index].id === addingId || addedIds.has(playlists[index].id))) {
+      index += step;
+    }
+    if (playlists[index]) wanted.add(index);
+  };
+  if (windowed && canAdd) {
+    keepEnabled(0, 1);
+    keepEnabled(count - 1, -1);
+    if (focused >= 0) {
+      wanted.add(focused);
+      keepEnabled(focused - 1, -1);
+      keepEnabled(focused + 1, 1);
+    }
+  }
+  const start = windowed ? Math.max(0, Math.min(first, count - PLAYLIST_PAGE) - PLAYLIST_PAGE) : 0;
+  const end = windowed ? Math.min(count, start + PLAYLIST_PAGE * 3) : count;
+  for (let i = start; i < end; i++) wanted.add(i);
+  const indices = [...wanted].sort((a, b) => a - b);
+
+  return (
+    <div
+      className="ctx-scroll"
+      role="group"
+      aria-labelledby={headingId}
+      onScroll={windowed ? (event) => {
+        const top = Math.floor(event.currentTarget.scrollTop / PLAYLIST_HEIGHT);
+        // Fill even a scrollbar jump before the browser paints the gap.
+        if (top !== first) flushSync(() => setFirst(top));
+      } : undefined}
+    >
+      {indices.map((index, i) => {
+        const p = playlists[index];
+        const gap = i === 0 ? 0 : index - indices[i - 1] - 1;
+        const added = addedIds.has(p.id);
+        const busy = addingId === p.id;
+        // Your own playlists go unlabelled; a shared one names its owner.
+        const owner = p.effective_role !== "owner" ? p.owner_name : undefined;
+        return (
+          <button
+            key={p.id}
+            type="button"
+            role="menuitem"
+            className="ctx-item ctx-pl"
+            aria-posinset={windowed ? index + 1 : undefined}
+            aria-setsize={windowed ? count : undefined}
+            style={windowed ? { height: PLAYLIST_HEIGHT, marginTop: gap * PLAYLIST_HEIGHT } : undefined}
+            onFocus={windowed ? () => setFocusedId(p.id) : undefined}
+            onClick={(event) => onAdd(p, event)}
+            disabled={busy || added || !canAdd}
+          >
+            <CoverArt
+              className="ctx-pl-art"
+              src={playlistArtUrl(p, THUMB_SIZE)}
+              label={p.name}
+            />
+            <span className="ctx-pl-name">{p.name}</span>
+            {/* Keeps the name and owner apart in the accessible name;
+                a flex container doesn't render it. */}
+            {" "}
+            <span className="ctx-pl-end">
+              {busy ? (
+                <span className="mono">…</span>
+              ) : added ? (
+                <CheckIcon className="size-3.5" />
+              ) : (
+                <>
+                  {owner && <span className="ctx-pl-owner">{owner}</span>}
+                  <PlusIcon className="ctx-pl-plus size-3.5" />
+                </>
+              )}
+            </span>
+          </button>
+        );
+      })}
+    </div>
   );
 }
 

@@ -1,0 +1,94 @@
+import { expect, test } from "playwright/test";
+import { playlists, tracks } from "./fixtures";
+import { mockApi } from "./mock-api";
+
+const rows = Array.from({ length: 128 }, (_, i) => ({
+  ...playlists[2], id: `mix-${i}`, name: `Mix ${i}`, cover: { track_id: `art-${i}` },
+}));
+
+test.beforeEach(async ({ page }) => {
+  await mockApi(page, { signedIn: true });
+  await page.route("**/api/playlists", (route) => route.fulfill({
+    json: [{ ...playlists[0], effective_role: "viewer" }, ...rows],
+  }));
+  await page.route("**/api/tracks/art-64/cover*", (route) => route.fulfill({ status: 404 }));
+  await page.goto("/library");
+});
+
+test("playlist focus survives scrolling away and crossing the rendered range", async ({ page }) => {
+  const track = page.locator(".table-tracks tbody tr").first();
+  await track.locator(".track-title").click({ button: "right" });
+  const menu = page.getByRole("menu");
+  const list = menu.getByRole("group", { name: "Add to playlist" });
+  const item = (i: number) => list.locator(`[aria-posinset="${i + 1}"]`);
+  await expect(item(0)).toBeEnabled();
+  await expect(item(0)).toHaveAttribute("aria-setsize", "128");
+  await expect(item(0)).toHaveAccessibleName("Mix 0 jonas");
+  expect(await list.getByRole("menuitem").count()).toBeLessThan(50);
+
+  await page.keyboard.press("End");
+  await expect(menu.locator(".ctx-foot button").last()).toBeFocused();
+  await page.keyboard.press("ArrowUp");
+  await expect(item(127)).toBeFocused();
+  await expect(item(127)).toBeInViewport();
+  for (let n = 0; n < 30; n++) await page.keyboard.press("ArrowUp");
+  await expect(item(97)).toBeFocused();
+  await list.evaluate((el) => { el.scrollTop = el.scrollHeight / 2; });
+  await expect(item(64)).toBeInViewport();
+  await expect(item(64).locator(".cover-art-letter")).toHaveText("M");
+  await expect(item(65).locator("img")).toHaveAttribute("data-loaded", "true");
+  await expect(item(97)).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await expect(item(98)).toBeFocused();
+  await expect(item(98)).toBeInViewport();
+  await page.keyboard.press("Home");
+  await expect(menu.getByRole("menuitem", { name: "Play", exact: true })).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(menu).toHaveCount(0);
+  await expect(track.locator(".idx-play")).toBeFocused();
+});
+
+test("multiple adds keep their destinations and skip completed rows after scrolling", async ({ page }) => {
+  const adds: { path: string; ids: string[] }[] = [];
+  await page.route("**/api/playlists/*/tracks", (route) => {
+    const req = route.request();
+    adds.push({ path: new URL(req.url()).pathname, ids: req.postDataJSON().track_ids });
+    return route.fulfill({ status: 204 });
+  });
+  await page.getByRole("button", { name: "Select", exact: true }).click();
+  const titles = page.locator(".table-tracks tbody .track-title");
+  await titles.nth(0).click();
+  await titles.nth(1).click();
+  await titles.nth(0).click({ button: "right" });
+  const list = page.getByRole("group", { name: "Add 2 tracks to playlist" });
+  const item = (i: number) => list.locator(`[aria-posinset="${i + 1}"]`);
+  await expect(item(0)).toBeEnabled();
+  await list.evaluate((el) => { el.scrollTop = el.scrollHeight / 2; });
+  await expect(item(66)).toBeInViewport();
+  const top = await list.evaluate((el) => el.scrollTop);
+  await item(66).click();
+  await expect(item(66).locator(".lucide-check")).toBeVisible();
+  expect(await list.evaluate((el) => el.scrollTop)).toBe(top);
+  await page.keyboard.press("End");
+  await expect(item(127)).toBeFocused();
+  await page.keyboard.down("Enter");
+  await expect(item(127).locator(".lucide-check")).toBeVisible();
+  // Holding Enter after the last row wraps focus must not start playback.
+  await page.keyboard.down("Enter");
+  await page.keyboard.up("Enter");
+  await expect(page.getByRole("menuitem", { name: "Play", exact: true })).toBeFocused();
+  await page.keyboard.press("Home");
+  await page.keyboard.press("ArrowDown");
+  await expect(item(0)).toBeFocused();
+  await page.keyboard.press("End");
+  await expect(item(126)).toBeFocused();
+  await list.evaluate((el) => { el.scrollTop = el.scrollHeight / 2; });
+  await expect(item(66)).toBeDisabled();
+  await item(65).click();
+  await expect(item(65).locator(".lucide-check")).toBeVisible();
+  expect(adds).toEqual([66, 127, 65].map((i) => ({
+    path: `/api/playlists/mix-${i}/tracks`, ids: [tracks[0].id, tracks[1].id],
+  })));
+  await page.keyboard.press("Escape");
+  await expect(list).toHaveCount(0);
+});
