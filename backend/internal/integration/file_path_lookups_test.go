@@ -87,6 +87,39 @@ func TestFilePathLookupsNeverScanTheLibrary(t *testing.T) {
 		return out
 	}
 
+	// A watcher burst should probe the file path index even for a list of
+	// folders. Count only scans of tracks here: for a folder, the planner
+	// can reasonably join the matching tracks to a scan of track_aliases.
+	checkLookup := func(name string, want int, lookup func(i int) (int, error)) {
+		t.Helper()
+		before := scans()["tracks"]
+		for i := range 8 {
+			if got, err := lookup(i * 10); err != nil || got != want {
+				t.Fatalf("%s: got %d rows, %v, want %d", name, got, err, want)
+			}
+		}
+		if n := scans()["tracks"] - before; n != 0 {
+			t.Errorf("%s: %d full scans of tracks in 8 runs, want none", name, n)
+		}
+	}
+	folder := func(i int) string { return fmt.Sprintf("%sd%d/", root, i/10) }
+	checkLookup("OtherCopies: files", 2, func(i int) (int, error) {
+		rows, err := lib.OtherCopies(ctx, []string{path(i), path(i + 1)}, nil)
+		return len(rows), err
+	})
+	checkLookup("OtherCopies: folders", 20, func(i int) (int, error) {
+		rows, err := lib.OtherCopies(ctx, nil, []string{folder(i), folder(i + 10)})
+		return len(rows), err
+	})
+	checkLookup("TrackFilesAt: files", 2, func(i int) (int, error) {
+		rows, err := lib.TrackFilesAt(ctx, []string{path(i), path(i + 1)}, nil)
+		return len(rows), err
+	})
+	checkLookup("TrackFilesAt: files and folders", 11, func(i int) (int, error) {
+		rows, err := lib.TrackFilesAt(ctx, []string{path(i), path(i + 10)}, []string{folder(i)})
+		return len(rows), err
+	})
+
 	next := 0 // each run takes a folder of its own
 	for _, op := range []struct {
 		name string
@@ -100,7 +133,7 @@ func TestFilePathLookupsNeverScanTheLibrary(t *testing.T) {
 			return err
 		}},
 		{"watcher: a folder goes", func(i int) error {
-			n, err := lib.SoftDeleteTracksUnderPath(ctx, fmt.Sprintf("%sd%d/", root, i/10))
+			n, err := lib.SoftDeleteTracksUnderPath(ctx, folder(i))
 			if err == nil && n != 10 {
 				err = fmt.Errorf("soft-deleted %d tracks, want 10", n)
 			}
