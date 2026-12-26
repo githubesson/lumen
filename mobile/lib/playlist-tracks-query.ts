@@ -95,15 +95,18 @@ export function playlistTracksOptions(userId: string | undefined, id: string | u
       if (sessionEnded()) throw new Error("Playlist read superseded.");
       const initial = client.getQueryState<PlaylistSnapshot>(queryKey);
       const started = Date.now();
-      const result = await fetchPlaylistSnapshot(
+      const read = () => fetchPlaylistSnapshot(
         userId, id!, () => client.getQueryData<PlaylistSnapshot>(queryKey), { signal },
       );
-      // Invalidation restarts an observed list, but a CarPlay or download
-      // read can be the only one in flight. Don't clear an intervening edit
-      // by publishing its pre-edit answer as fresh. Hydration replaces data.
-      const latest = client.getQueryState<PlaylistSnapshot>(queryKey);
+      let result = await read();
+      // Invalidation doesn't restart a cold or unobserved query. Recheck
+      // once against the original cache, without installing intermediate
+      // counts. A write during either read still takes precedence below.
+      let latest = client.getQueryState<PlaylistSnapshot>(queryKey);
       if (!initial?.isInvalidated && latest?.isInvalidated && latest.data === initial?.data) {
-        throw new Error("The playlist changed during the request");
+        if (signal.aborted || sessionEnded()) throw new Error("The playlist request was cancelled");
+        result = await read();
+        latest = client.getQueryState<PlaylistSnapshot>(queryKey);
       }
       // A local write during the read wins. Restored data retains the older
       // timestamp of the disk snapshot and must yield to the full answer.

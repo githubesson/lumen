@@ -139,17 +139,37 @@ it("retains a newer complete write during a slow full response", async () => {
   expect(listTag(cached())).toBeUndefined();
 });
 
-it("keeps a background count read from clearing an edit's invalidation", async () => {
+it("rechecks an invalidated count read against the original snapshot", async () => {
   const before = cached();
-  let finish!: (response: Response) => void;
-  send.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+  send.mockResolvedValueOnce(Response.json(update, { headers: { [header]: next } }));
+  send.mockImplementationOnce(async () => {
+    expect(cached()).toBe(before);
+    expect(listTag(before)).toBe(base);
+    expect(client.getQueryState(options.queryKey)?.isInvalidated).toBe(true);
+    return Response.json({ ...data, tracks: [] }, { headers: { ETag: changed, [header]: next } });
+  });
   const pending = read();
   await client.invalidateQueries({ queryKey: options.queryKey });
-  finish(Response.json(update, { headers: { [header]: next } }));
-  await expect(pending).rejects.toThrow("playlist changed");
-  expect(cached()).toBe(before);
-  expect(listTag(cached())).toBe(base);
-  expect(client.getQueryState(options.queryKey)?.isInvalidated).toBe(true);
+  await expect(pending).resolves.toMatchObject({ tracks: [], etag: changed });
+  expect(send).toHaveBeenCalledTimes(2);
+  expect(headers().get(header)).toBe(base);
+  expect(headers().get("If-None-Match")).toBe("W/" + tag);
+  expect(listTag(cached())).toBe(next);
+  expect(client.getQueryState(options.queryKey)?.isInvalidated).toBe(false);
+});
+
+it("retains a newer local write during the post-invalidation read", async () => {
+  send.mockResolvedValueOnce(Response.json(update, { headers: { [header]: next } }));
+  send.mockImplementationOnce(async () => {
+    client.setQueryData(options.queryKey, { ...data, tracks: [], etag: '"newer"' });
+    return Response.json(data, { headers: { ETag: changed, [header]: next } });
+  });
+  const pending = read();
+  await client.invalidateQueries({ queryKey: options.queryKey });
+  await expect(pending).rejects.toThrow("superseded");
+  expect(send).toHaveBeenCalledTimes(2);
+  expect(cached()).toMatchObject({ tracks: [], etag: '"newer"' });
+  expect(listTag(cached())).toBeUndefined();
 });
 
 it("carries a Siri-only refresh's marker to the phone and ignores a vector for replaced rows", async () => {
