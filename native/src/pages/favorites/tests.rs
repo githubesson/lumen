@@ -264,14 +264,42 @@ fn a_changed_reply_racing_a_heart_never_names_the_merged_list() {
 }
 
 #[test]
+fn mismatched_304_rechecks_from_zero_and_switches_to_pages_only_on_success() {
+    let server = MockServer::start(vec![
+        tagged("ab", "\"1-gzip\""),
+        Res::new(304).header("ETag", "\"1\""), Res::new(503),
+        Res::new(304).header("ETag", "\"1\""), reply("bc"),
+        reply("cd"),
+    ]);
+    let mut app = setup(&server);
+    refresh(&mut app);
+    app.settle_sync();
+    assert!(app.pages.favorites.error.is_some());
+    assert_ids(&app, "ab");
+    revisit(&mut app);
+    assert_ids(&app, "bc");
+    revisit(&mut app);
+    assert_ids(&app, "cd");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 6);
+    for i in [1, 3] {
+        assert_eq!(requests[i].header("If-None-Match").as_deref(), Some("\"1-gzip\""));
+    }
+    for i in [2, 4, 5] {
+        assert_eq!(requests[i].path, "/api/favorites?limit=500&offset=0");
+        assert_eq!(requests[i].header("If-None-Match"), None);
+    }
+}
+
+#[test]
 fn a_failed_or_partial_read_never_commits_a_prefix_or_a_new_tag() {
     let server = MockServer::start(vec![
-        tagged("ab", "\"1\""), Res::new(304).header("ETag", "\"other\""),
+        tagged("ab", "\"1\""),
         tagged("a", "\"partial\"").status(206), Res::json("[").header("ETag", "\"broken\""),
         Res::new(401), Res::new(304),
     ]);
     let mut app = setup(&server);
-    for i in 1..=4 {
+    for i in 1..=3 {
         refresh(&mut app);
         app.settle_sync();
         assert!(app.pages.favorites.error.is_some());

@@ -72,10 +72,12 @@ fn snapshot(c: &Client, old: Option<&[TrackListItem]>, etag: Option<&str>, budge
     };
     let first = match c.request("GET", "/api/favorites?limit=all", Body::None, headers.as_slice(), &behavior) {
         Ok(reply) if reply.status == 304 => {
-            if let Some(got) = reply.etag.as_deref() && Some(opaque_tag(got)) != tag.map(opaque_tag) {
-                return Err(ApiError::local(304, "Unexpected favorites validator."));
+            if reply.etag.as_deref().is_none_or(|got| Some(opaque_tag(got)) == tag.map(opaque_tag)) {
+                return Ok(Refresh { rows: None, etag: tag.map(str::to_owned) });
             }
-            return Ok(Refresh { rows: None, etag: tag.map(str::to_owned) });
+            // A proxy can rewrite the tag on just one response. Re-read
+            // from page zero without trusting either validator.
+            None
         }
         Ok(reply) if reply.status == 200 => {
             let rows = reply.json_list()?;
@@ -225,6 +227,7 @@ mod tests {
                 Res::json(&rows(0, 3)).header("ETag", sent),
                 Res::new(304).header("ETag", received),
                 Res::new(304).header("ETag", "W/\"v2\""),
+                Res::json(&rows(0, 3)),
             ]);
             let client = server.client();
             let first = refresh(&client, None, None, false).unwrap();
@@ -232,8 +235,11 @@ mod tests {
             let same = refresh(&client, old, first.etag.as_deref(), false).unwrap();
             assert!(same.rows.is_none());
             assert_eq!(same.etag.as_deref(), Some(sent));
-            assert!(refresh(&client, old, same.etag.as_deref(), false).is_err());
+            let checked = refresh(&client, old, same.etag.as_deref(), false).unwrap();
+            assert!(checked.rows.is_none());
+            assert!(checked.etag.is_none());
             assert_eq!(server.requests()[2].header("If-None-Match").as_deref(), Some(sent));
+            assert_eq!(server.requests()[3].path, "/api/favorites?limit=500&offset=0");
         }
     }
 
