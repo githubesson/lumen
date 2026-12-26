@@ -16,6 +16,7 @@
 mod actions;
 mod view;
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
 use rune::{Icon, Key, KeyEvent};
@@ -76,6 +77,8 @@ pub struct Menu {
     ctx: MenuContext,
     /// Two or more selected tracks: every action applies to all of them.
     many: Option<Vec<TrackListItem>>,
+    /// The selection is fixed for this menu's lifetime.
+    artists: OnceCell<String>,
     /// The keyboard highlight; None until an arrow key moves it.
     highlight: Option<Item>,
     adding: Option<String>,
@@ -116,6 +119,7 @@ pub fn open(app: &mut App, track: TrackListItem, at: [f32; 2], ctx: MenuContext)
         at,
         ctx,
         many,
+        artists: OnceCell::new(),
         highlight: None,
         adding: None,
         added: HashSet::new(),
@@ -400,6 +404,25 @@ pub fn on_key(app: &mut App, ev: &KeyEvent) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selection_header_follows_the_tracks_of_each_open() {
+        use crate::player::core::track;
+
+        let draw = |app: &App, cx: &mut rune::Cx<App>| view(app, &app.theme(), cx).unwrap();
+        let mut rt = rune::Runtime::new(App::for_tests(None), draw, (800.0, 600.0), rune::Env::new(true, 1.0));
+        for artist in ["Ada", "Ben"] {
+            let first = TrackListItem { artist: Some(artist.into()), ..track("1") };
+            let duplicate = TrackListItem { artist: Some("Other".into()), ..track("1") };
+            let tracks = vec![first.clone(), duplicate, track("2")];
+            let selection = MenuSelection { tracks, list: None, export_disabled_reason: None };
+            rt.update(|app, _| open(app, first, [0.0; 2], MenuContext { selection: Some(selection), ..Default::default() }));
+            rt.frame(0.02);
+            let elements = rt.elements();
+            assert!(elements.iter().any(|e| e.text.as_deref() == Some("2 tracks")));
+            assert!(elements.iter().any(|e| e.key.as_deref() == Some("ctx-head-sub") && e.text.as_deref() == Some(artist)));
+        }
+    }
 
     #[test]
     fn song_radio_is_for_one_playable_track_and_preserves_its_reference() {
