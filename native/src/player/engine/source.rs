@@ -188,26 +188,15 @@ pub struct Retry {
 }
 
 impl Retry {
-    /// Move the first scheduled attempt forward once per voice if the
-    /// decoded audio would run out during the wait. Only for a cut body.
+    /// Allow one early GET per voice after a cut body if the decoded
+    /// audio would run out before the first scheduled retry.
     pub fn interrupted(&mut self, voice: &VoiceState, due: bool) -> bool {
         self.delay(0, due.then_some(voice)).is_some_and(|pause| wait(pause, &voice.cancelled))
     }
 
     /// Request failures (including a disconnect before headers) always wait.
     pub fn again(&mut self, status: u16, cancel: &AtomicBool) -> bool {
-        self.request_delay(status).is_some_and(|pause| wait(pause, cancel))
-    }
-
-    fn request_delay(&mut self, status: u16) -> Option<Duration> {
-        // A refused connection or a 5xx on the early GET must leave the
-        // ordinary 300 ms attempt in place. A fresh-socket replay may
-        // already have taken that slot. Keep counting client errors normally.
-        if !self.deferred.is_zero() && (status == 0 || (500..600).contains(&status)) {
-            let pause = self.take_deferred();
-            return (self.since?.elapsed() + pause <= OUTAGE).then_some(pause);
-        }
-        self.delay(status, None)
+        self.delay(status, None).is_some_and(|pause| wait(pause, cancel))
     }
 
     /// If the early attempt fails too, pay its pause before a fresh-socket
@@ -218,9 +207,16 @@ impl Retry {
 
     fn delay(&mut self, status: u16, interrupted: Option<&VoiceState>) -> Option<Duration> {
         let since = *self.since.get_or_insert_with(Instant::now);
+        // A cut body, transport failure or 5xx on the early GET leaves
+        // the ordinary 300 ms attempt in place, unless a fresh-socket
+        // replay already used it. Count client errors normally.
+        let deferred = self.take_deferred();
+        if !deferred.is_zero() && (status == 0 || (500..600).contains(&status)) {
+            return (since.elapsed() + deferred <= OUTAGE).then_some(deferred);
+        }
         self.tries += 1;
         self.refusals += u32::from(status != 0);
-        let pause = FIRST_PAUSE * self.tries.min(5) + self.take_deferred();
+        let pause = FIRST_PAUSE * self.tries.min(5) + deferred;
         if self.refusals > REFUSALS || since.elapsed() + pause > OUTAGE {
             return None;
         }
@@ -438,8 +434,8 @@ mod tests {
         voice.buffered_until.store(4f64.to_bits(), Ordering::Relaxed);
         assert_eq!(cut(), Some(FIRST_PAUSE));
         voice.set_position(3.9);
-        assert_eq!(Retry::default().request_delay(0), Some(FIRST_PAUSE), "no headers");
-        assert_eq!(Retry::default().request_delay(503), Some(FIRST_PAUSE));
+        assert_eq!(Retry::default().delay(0, None), Some(FIRST_PAUSE), "no headers");
+        assert_eq!(Retry::default().delay(503, None), Some(FIRST_PAUSE));
         assert_eq!(cut(), Some(Duration::ZERO));
         assert_eq!(cut(), Some(FIRST_PAUSE), "a new read shares the same allowance");
         voice.set_position(0.0);
@@ -453,27 +449,47 @@ mod tests {
             let voice = VoiceState::default();
             let mut retry = Retry::default();
             assert_eq!(retry.delay(0, Some(&voice)), Some(Duration::ZERO));
-            assert_eq!(retry.request_delay(status), Some(FIRST_PAUSE));
-            assert_eq!(retry.request_delay(status), Some(FIRST_PAUSE * 2));
-            assert_eq!(retry.request_delay(status), Some(FIRST_PAUSE * 3));
-            assert_eq!(retry.request_delay(status), Some(FIRST_PAUSE * 4));
-            if status != 0 { assert_eq!(retry.request_delay(status), None); }
+            assert_eq!(retry.delay(status, None), Some(FIRST_PAUSE));
+            assert_eq!(retry.delay(status, None), Some(FIRST_PAUSE * 2));
+            assert_eq!(retry.delay(status, None), Some(FIRST_PAUSE * 3));
+            assert_eq!(retry.delay(status, None), Some(FIRST_PAUSE * 4));
+            if status != 0 { assert_eq!(retry.delay(status, None), None); }
         }
     }
 
     #[test]
-    fn a_fresh_socket_replay_or_second_cut_already_used_the_first_attempt() {
+    fn a_client_error_on_the_early_get_still_counts_toward_the_refusal_limit() {
         let voice = VoiceState::default();
         let mut retry = Retry::default();
         assert_eq!(retry.delay(0, Some(&voice)), Some(Duration::ZERO));
-        assert_eq!(retry.take_deferred(), FIRST_PAUSE);
-        assert_eq!(retry.request_delay(502), Some(FIRST_PAUSE * 2));
+        for _ in 0..REFUSALS {
+            assert!(retry.delay(403, None).is_some());
+        }
+        assert_eq!(retry.delay(403, None), None);
+    }
 
+    #[test]
+    fn another_cut_before_any_progress_keeps_the_first_scheduled_get() {
+        // HLS discards a partial segment. A file resume can also get
+        // headers but no new bytes. Both stay on the same Retry.
         let voice = VoiceState::default();
         let mut retry = Retry::default();
         assert_eq!(retry.delay(0, Some(&voice)), Some(Duration::ZERO));
-        assert_eq!(retry.delay(0, Some(&voice)), Some(FIRST_PAUSE * 3));
-        assert_eq!(retry.request_delay(0), Some(FIRST_PAUSE * 3));
+        for step in [1, 2, 3, 4, 5, 5] {
+            assert_eq!(retry.delay(0, Some(&voice)), Some(FIRST_PAUSE * step));
+        }
+    }
+
+    #[test]
+    fn a_fresh_socket_replay_uses_the_deferred_attempt_exactly_once() {
+        for status in [0, 502] {
+            let voice = VoiceState::default();
+            let mut retry = Retry::default();
+            assert_eq!(retry.delay(0, Some(&voice)), Some(Duration::ZERO));
+            assert_eq!(retry.take_deferred(), FIRST_PAUSE);
+            assert_eq!(retry.delay(status, (status == 0).then_some(&voice)), Some(FIRST_PAUSE * 2));
+            assert_eq!(retry.delay(0, None), Some(FIRST_PAUSE * 3));
+        }
     }
 
     #[test]
@@ -482,7 +498,7 @@ mod tests {
         let mut retry = Retry::default();
         assert_eq!(retry.delay(0, Some(&voice)), Some(Duration::ZERO));
         retry.since = Some(Instant::now() - OUTAGE);
-        assert_eq!(retry.request_delay(0), None);
+        assert_eq!(retry.delay(0, Some(&voice)), None);
 
         let voice = VoiceState::default();
         let mut retry = Retry::default();
