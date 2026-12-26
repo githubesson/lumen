@@ -197,8 +197,9 @@ func (s *Store) GetForUser(ctx context.Context, id, userID uuid.UUID) (*Playlist
 // playlist is collaborative. With containing set, each row also says whether
 // the playlist holds that track row (ContainsTrack), in the same query.
 func (s *Store) ListForUser(ctx context.Context, userID uuid.UUID, containing *uuid.UUID) ([]PlaylistForUser, error) {
-	// A visible album at position zero always wins. Probe the primary
-	// key first so that common case avoids ranking the entire playlist.
+	// Probe position zero directly. When few tracks have albums, Postgres
+	// may otherwise check every tagged track in the library per playlist.
+	// Order each fallback by position so the primary key scan can stop early.
 	const coverCandidate = `
 		SELECT t.id FROM playlist_tracks pt
 		JOIN tracks t ON t.id = pt.track_id AND t.deleted_at IS NULL
@@ -220,7 +221,8 @@ func (s *Store) ListForUser(ctx context.Context, userID uuid.UUID, containing *u
 			FROM tracks c
 			WHERE c.id = COALESCE(
 				(`+coverCandidate+` AND pt.position = 0 AND t.album_id IS NOT NULL),
-				(`+coverCandidate+` ORDER BY (t.album_id IS NULL), pt.position LIMIT 1)
+				(`+coverCandidate+` AND pt.position <> 0 AND t.album_id IS NOT NULL ORDER BY pt.position LIMIT 1),
+				(`+coverCandidate+` ORDER BY pt.position LIMIT 1)
 			)
 			LIMIT 1
 		) cover ON TRUE
