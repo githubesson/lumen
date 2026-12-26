@@ -232,6 +232,7 @@ func (h *Tracks) List(w http.ResponseWriter, r *http.Request) {
 			out = append(out, makeTrackListItemResp(it, false, false))
 		}
 	}
+	w.Header().Set("X-Total-Count", strconv.FormatInt(total, 10))
 	data, bodyTag, err := contentTag(out)
 	if err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
@@ -239,10 +240,9 @@ func (h *Tracks) List(w http.ResponseWriter, r *http.Request) {
 	}
 	// A change beyond this page can change the total without changing a
 	// single row. Keep the validator private to the viewer even for shared rows.
-	count := strconv.FormatInt(total, 10)
+	count := w.Header().Get("X-Total-Count")
 	tag := `"` + digest([]byte(u.ID.String()+":"+count+":"+bodyTag)) + `"`
 	w.Header().Add("Vary", "Cookie, Authorization")
-	w.Header().Set("X-Total-Count", count)
 	if !notModified(w, r, tag) {
 		writeJSONBytes(w, append(data, '\n')) // match writeJSON's trailing newline
 	}
