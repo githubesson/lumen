@@ -390,6 +390,31 @@ describe("routed player controls: a list still loading", () => {
     expect(rest).not.toHaveBeenCalled();
   });
 
+  it.each([
+    { change: "downloaded", shuffle: false },
+    { change: "removed", shuffle: false },
+    { change: "downloaded", shuffle: true },
+    { change: "removed", shuffle: true },
+  ])("keeps a remote queue when the preview pick was $change (shuffle $shuffle)", async ({ change, shuffle }) => {
+    const { result, options } = setup(device);
+    const picked = { ...track, id: "tidal:77" };
+    const preview = [list[0], picked, ...list.slice(2, 32)];
+    const copy = { ...track, id: "local:copy", tidal_origin: "77" };
+    const full = [list[0], ...(change === "downloaded" ? [copy] : []), ...list.slice(2, 70)];
+    const rest = vi.fn(async () => full);
+    await act(async () => result.current.play(picked, preview, { rest, shuffle }));
+    expect(rest).toHaveBeenCalledOnce();
+    const [action, payload] = vi.mocked(options.sendCommand).mock.calls[0];
+    expect(action).toBe("play_track");
+    const { track: sent, queue } = payload as { track: TrackListItem; queue: TrackListItem[] };
+    expect(queue).toHaveLength(50);
+    const ids = queue.map((item) => item.id);
+    expect(ids.filter((id) => id === picked.id || id === copy.id)).toEqual([sent.id]);
+    expect(sent.id).toBe(change === "downloaded" ? copy.id : picked.id);
+    if (shuffle) expect(ids[0]).toBe(sent.id);
+    else expect(ids[ids.indexOf(sent.id) + 1]).toBe(list[2].id);
+  });
+
   it("waits for the list when the window reaches its end, then sends only the latest pick", async () => {
     const { result, options } = setup(device);
     let finish!: (tracks: TrackListItem[]) => void;

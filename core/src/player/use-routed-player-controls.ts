@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef } from "react";
 import type { TrackListItem } from "../api";
+import { playlistKey } from "../track";
 import type {
   PlaybackDevice,
   RemotePlaybackCommandAction,
@@ -124,11 +125,11 @@ export function useRoutedPlayerControls({
       // The device gets a window of the queue, so shuffle the whole list
       // first; the mode follows once the device has accepted the start.
       const { shuffle, radio, rest } = options ?? {};
-      const send = (list: TrackListItem[] | undefined) => {
-        const source = shuffle && list ? fisherYatesWithAnchor(list, track.id) : list;
-        const nextQueue = buildRemoteQueue(track, source);
+      const send = (list: TrackListItem[] | undefined, selected = track) => {
+        const source = shuffle && list ? fisherYatesWithAnchor(list, selected.id) : list;
+        const nextQueue = buildRemoteQueue(selected, source);
         void sendCommand("play_track", {
-          track: compactRemoteTrack(track),
+          track: compactRemoteTrack(selected),
           queue: nextQueue.map(compactRemoteTrack),
           ...(radio && { radio: { seed: radio.seed, next_page: radio.nextPage, station: radio.station } }),
         }).then((result) => {
@@ -142,10 +143,21 @@ export function useRoutedPlayerControls({
       // past the tracks at hand, the list has to be complete first.
       const loaded = queue?.at(-1)?.id;
       if (rest && (shuffle || !loaded || buildRemoteQueue(track, queue).some((item) => item.id === loaded))) {
-        const sendLatest = (list: TrackListItem[] | undefined) => {
-          if (latestPick.current === pick) send(list);
-        };
-        void rest().then(sendLatest, () => sendLatest(queue));
+        void rest().then((list) => {
+          if (latestPick.current !== pick) return;
+          if (list.some((item) => item.id === track.id)) return send(list);
+          // A download can replace the selected preview row before the full
+          // playlist arrives. Anchor the device window on the playable copy.
+          const key = playlistKey(track);
+          const copy = list.find((item) => !item.unavailable && playlistKey(item) === key);
+          if (copy) return send(list, copy);
+          // If the row disappeared, keep the pick at its preview position
+          // so the device still receives its neighbours for Next and Previous.
+          const at = Math.max(0, queue?.findIndex((item) => item.id === track.id) ?? 0);
+          send([...list.slice(0, at), track, ...list.slice(at)]);
+        }, () => {
+          if (latestPick.current === pick) send(queue);
+        });
       } else {
         send(queue);
       }

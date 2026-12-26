@@ -8,7 +8,7 @@ import {
 import { api, streamUrl, type TrackListItem } from "../api";
 import { ApiError, rawFetch } from "../api-transport";
 import type { Storage } from "../storage";
-import { canonicalTrackId, isTidalTrack, playableTracks } from "../track";
+import { canonicalTrackId, isTidalTrack, playableTracks, playlistKey } from "../track";
 import type { AudioAdapter } from "./audio-adapter";
 import {
   VOLUME_STORAGE_KEY,
@@ -99,12 +99,6 @@ function firstPlayableIndex(
 function trackIndex(queue: TrackListItem[], track: TrackListItem): number {
   const row = queue.indexOf(track);
   return row >= 0 ? row : queue.findIndex((entry) => entry.id === track.id);
-}
-
-// A TIDAL download can replace a playlist entry between the preview and
-// the full read. Only compare by its origin here. Playback still uses id.
-function playlistKey(track: TrackListItem): string {
-  return track.tidal_origin ? `tidal:${track.tidal_origin}` : canonicalTrackId(track.id);
 }
 
 // Skip a prepend only if the list grew enough to explain the gap and at
