@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { TrackInfoDialog } from "../src/components/TrackInfoDialog";
 import { ApiError, type TidalTrackInfo, type TrackDetail } from "../src/api";
@@ -6,7 +6,7 @@ import { ApiError, type TidalTrackInfo, type TrackDetail } from "../src/api";
 const mock = vi.hoisted(() => ({
   getTrack: vi.fn(),
   getTidalTrack: vi.fn(),
-  listTracks: vi.fn(),
+  searchTracks: vi.fn(),
   linkTrack: vi.fn(),
   unlinkTrack: vi.fn(),
 }));
@@ -15,7 +15,7 @@ vi.mock("../../core/src/api", async (original) => ({
   api: {
     getTrack: mock.getTrack,
     getTidalTrack: mock.getTidalTrack,
-    listTracks: mock.listTracks,
+    searchTracks: mock.searchTracks,
     linkTrack: mock.linkTrack,
     unlinkTrack: mock.unlinkTrack,
   },
@@ -54,6 +54,7 @@ beforeEach(() => {
     {} as DOMRect,
   ] as unknown as DOMRectList);
   mock.getTidalTrack.mockReset();
+  mock.searchTracks.mockReset();
   mock.getTrack.mockImplementation((id: string) =>
     Promise.resolve(id === "t1" ? sanfran : track(id, [{ file_name: "Other.mp3" }])),
   );
@@ -398,20 +399,23 @@ it("compares linked files' tags and audio, marking the one that plays", async ()
 
 it("links another library file found by the song's title", async () => {
   mock.getTrack.mockResolvedValueOnce({ ...track("mp3", undefined), title: "Calm Down (v2)" });
-  mock.listTracks.mockResolvedValue([
-    { id: "mp3", title: "Calm Down (v2)", duration_ms: 224052 },
+  mock.searchTracks.mockResolvedValue({ tracks: [
+    { id: "local:mp3", db_track_id: "mp3", title: "Calm Down (v2)", duration_ms: 224052 },
     { id: "mine", title: "Calm Down", duration_ms: 224000, owned: true },
-    { id: "wav", title: "Juice Wrld - calm down gz", album_title: "Others", duration_ms: 224000 },
-  ]);
+    { id: "tidal:1", source: "tidal", title: "Calm Down (stream)", duration_ms: 224000 },
+    { id: "gone", unavailable: true, title: "Calm Down (missing)", duration_ms: 224000 },
+    { id: "local:wav", db_track_id: "wav", source: "local", title: "Juice Wrld - calm down gz", album_title: "Others", duration_ms: 224000 },
+  ] });
   mock.linkTrack.mockResolvedValue(calmDown);
   render(<TrackInfoDialog open trackId="mp3" canManage onClose={() => {}} />);
   // A track without other versions still offers to link one.
   fireEvent.click(await screen.findByRole("button", { name: "Link a file" }));
   const search = screen.getByRole("searchbox", { name: "Find another file of this song" });
   expect((search as HTMLInputElement).value).toBe("Calm Down");
-  await waitFor(() => expect(mock.listTracks).toHaveBeenCalledWith(expect.objectContaining({ q: "Calm Down" })));
-  // The track itself and personal uploads aren't offered.
   const result = await screen.findByRole("button", { name: /Juice Wrld - calm down gz/ });
+  expect(mock.searchTracks).toHaveBeenCalledWith({
+    q: "Calm Down", sources: ["local"], limit: 20, signal: expect.any(AbortSignal),
+  });
   expect(screen.queryByRole("button", { name: /^Calm Down/ })).toBeNull();
 
   fireEvent.click(result);
@@ -419,6 +423,33 @@ it("links another library file found by the song's title", async () => {
   expect(mock.linkTrack).toHaveBeenCalledWith("mp3", "wav");
   expect(screen.queryByRole("searchbox")).toBeNull();
   expect(columns()).toEqual(["1Version 1: Calm Down.mp3Shown", "2Version 2: calm down gz.wavPlaysUnlink"]);
+});
+
+it("ignores a late file search and recovers from a dropped request", async () => {
+  let finish!: () => void;
+  mock.getTrack.mockResolvedValueOnce(calmDown);
+  mock.searchTracks
+    .mockImplementationOnce(() => new Promise((resolve) => { finish = () => resolve({ tracks: [] }); }))
+    .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+    .mockResolvedValueOnce({ tracks: [
+      { id: "local:wav", db_track_id: "wav", title: "Already linked", duration_ms: 224000 },
+      { id: "other", title: "Café", duration_ms: 224000 },
+    ] });
+  render(<TrackInfoDialog open trackId="mp3" canManage onClose={() => {}} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Link a file" }));
+  const search = screen.getByRole("searchbox");
+  const first = mock.searchTracks.mock.calls[0][0].signal as AbortSignal;
+  fireEvent.change(search, { target: { value: "lo" } });
+  expect((await screen.findByRole("alert")).textContent).toBe("Couldn't search the library.");
+  expect(first.aborted).toBe(true);
+
+  fireEvent.change(search, { target: { value: " é " } });
+  await screen.findByText("Café");
+  expect(mock.searchTracks.mock.lastCall?.[0].q).toBe("é");
+  await act(async () => finish());
+  expect(screen.getByText("Café")).toBeTruthy();
+  expect(screen.queryByText("Already linked")).toBeNull();
+  expect(screen.queryByRole("alert")).toBeNull();
 });
 
 it("unlinks a linked file", async () => {
@@ -436,13 +467,14 @@ it("unlinks a linked file", async () => {
 it("cancels the file search on Escape without closing the dialog", async () => {
   const onClose = vi.fn();
   mock.getTrack.mockResolvedValueOnce({ ...track("mp3", undefined), title: "Calm Down" });
-  mock.listTracks.mockResolvedValue([]);
+  mock.searchTracks.mockReturnValue(new Promise(() => {}));
   render(<TrackInfoDialog open trackId="mp3" canManage onClose={onClose} />);
   fireEvent.click(await screen.findByRole("button", { name: "Link a file" }));
   const search = screen.getByRole("searchbox", { name: "Find another file of this song" });
   await waitFor(() => expect(document.activeElement).toBe(search));
   fireEvent.keyDown(search, { key: "Escape" });
   await waitFor(() => expect(screen.queryByRole("searchbox")).toBeNull());
+  expect(mock.searchTracks.mock.calls[0][0].signal.aborted).toBe(true);
   expect(onClose).not.toHaveBeenCalled();
   await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("button", { name: "Link a file" })));
   // Escape anywhere else still closes the dialog.
@@ -453,7 +485,7 @@ it("cancels the file search on Escape without closing the dialog", async () => {
 it("cancels the file search on Escape from its buttons too", async () => {
   const onClose = vi.fn();
   mock.getTrack.mockResolvedValueOnce({ ...track("mp3", undefined), title: "Calm Down" });
-  mock.listTracks.mockResolvedValue([{ id: "wav", title: "Calm Down (studio)", duration_ms: 224000 }]);
+  mock.searchTracks.mockResolvedValue({ tracks: [{ id: "wav", title: "Calm Down (studio)", duration_ms: 224000 }] });
   render(<TrackInfoDialog open trackId="mp3" canManage onClose={onClose} />);
   for (const target of [
     () => screen.getByRole("button", { name: "Cancel" }),
