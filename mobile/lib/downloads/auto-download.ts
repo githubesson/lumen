@@ -1,6 +1,6 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { useSyncExternalStore } from "react";
-import type { QueryClient } from "@tanstack/react-query";
+import { hashKey, type QueryClient, type QueryState } from "@tanstack/react-query";
 import { playlistTracksOptions } from "../playlist-tracks-query";
 import { api, playlistEntryToTrack, type PlaylistTracks, type TrackListItem } from "@music-library/core";
 import { downloadStore, type DownloadStore } from "./download-store";
@@ -196,13 +196,28 @@ class AutoDownloadStore {
     if (this.syncing.has(playlistId)) return;
     this.syncing.set(playlistId, undefined);
     try {
-      const response = this.queryClient
-        ? await this.queryClient.fetchQuery({
-            ...playlistTracksOptions(this.downloads.accountId ?? undefined, playlistId),
-            staleTime: 0,
-            retry: false,
-          })
-        : await api.listPlaylistTracks(playlistId);
+      let response: PlaylistTracks;
+      if (this.queryClient) {
+        const playlist = playlistTracksOptions(this.downloads.accountId ?? undefined, playlistId);
+        const read = this.queryClient.fetchQuery({ ...playlist, staleTime: 0, retry: false });
+        // When the last screen closes, fetchQuery can resolve with reverted
+        // rows. Only a fetch success confirms membership, even on a 304.
+        const cache = this.queryClient.getQueryCache();
+        const query = cache.get<PlaylistTracks>(hashKey(playlist.queryKey));
+        let confirmed: QueryState<PlaylistTracks> | undefined;
+        const stop = cache.subscribe((event) => {
+          if (event.query !== query || event.type !== "updated") return;
+          if (event.action.type === "success" && !event.action.manual && event.action.data === query.state.data) {
+            confirmed = query.state;
+          }
+        });
+        await read.finally(stop);
+        const latest = this.queryClient.getQueryState(playlist.queryKey);
+        if (!confirmed?.data || confirmed.isInvalidated || latest !== confirmed) return;
+        response = confirmed.data;
+      } else {
+        response = await api.listPlaylistTracks(playlistId);
+      }
       if (this.retired || !this.enabled.has(playlistId) || offlineStore.playbackSyncSuspended()) return;
       if (!Array.isArray(response.tracks) || response.tracks.some(
         (track) => !track || typeof track.track_id !== "string" || !track.track_id,

@@ -515,7 +515,7 @@ it.each(["disconnected", "changed", "refused"])("follows a cold preview through 
   expect(h.push).toHaveBeenCalledOnce();
 });
 
-it.each(["changed", "refused", "reopened"])(
+it.each(["changed", "304", "refused", "reopened"])(
   "follows the final result after a manual write retires the visible preview (%s)",
   async (outcome) => {
     vi.useFakeTimers();
@@ -531,6 +531,9 @@ it.each(["changed", "refused", "reopened"])(
     if (outcome === "reopened") await tap("playlist:p");
     if (outcome === "changed") {
       await act(async () => answer.resolve({ data: { tracks: [entry("Final")] }, etag: "v3" }));
+    } else if (outcome === "304") {
+      await act(async () => answer.resolve({ data: null, etag: "v2" }));
+      expect(client.getQueryState(key)).toMatchObject({ isInvalidated: true, data: { etag: "v1" } });
     } else await act(async () => answer.reject(new ApiError(403, "denied")));
 
     const expected = outcome === "changed" ? ["track:Final"]

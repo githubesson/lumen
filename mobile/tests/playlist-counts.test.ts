@@ -140,7 +140,7 @@ it("retains a newer complete write during a slow full response", async () => {
   expect(listTag(cached())).toBeUndefined();
 });
 
-it.each(["unchanged", "counts", "full", "dropped", "edited"])(
+it.each(["unchanged", "counts", "full", "dropped", "edited", "replaced"])(
   "validates an interrupted count update before sharing it (%s)",
   async (response) => {
     const before = cached();
@@ -152,7 +152,10 @@ it.each(["unchanged", "counts", "full", "dropped", "edited"])(
       expect(listTag(before)).toBe(base);
       expect(client.getQueryState(options.queryKey)?.isInvalidated).toBe(true);
       if (response === "dropped") throw new TypeError("fetch failed");
-      if (response === "unchanged") return new Response(null, { status: 304, headers: { ETag: changed } });
+      if (response === "replaced") client.setQueryData(options.queryKey, { ...before });
+      if (response === "unchanged" || response === "replaced") {
+        return new Response(null, { status: 304, headers: { ETag: changed } });
+      }
       if (response === "edited") invalidateLibrary(client);
       if (response === "counts" || response === "edited") {
         return Response.json({ base: next, etag: finalTag, counts: [3, 1, 3] }, { headers: { [header]: finalBase } });
@@ -161,7 +164,7 @@ it.each(["unchanged", "counts", "full", "dropped", "edited"])(
     });
     const pending = read();
     await client.invalidateQueries({ queryKey: options.queryKey });
-    if (response === "dropped" || response === "edited") {
+    if (response === "dropped" || response === "edited" || response === "replaced") {
       await expect(pending).rejects.toThrow();
       expect(cached()).toBe(before);
       expect(listTag(cached())).toBe(base);

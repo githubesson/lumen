@@ -71,6 +71,7 @@ export async function fetchPlaylistSnapshot(
     if (result?.data === null && etag && (!result.etag || strong(result.etag) === strong(etag))) {
       const latest = current();
       if (!latest) throw new Error("The playlist is no longer cached");
+      if (latest !== previous && strong(latest.etag) !== strong(etag)) throw new Error("Playlist read superseded.");
       return latest;
     }
     if (result?.data) {

@@ -1188,6 +1188,70 @@ describe("journal and transfer scheduling", () => {
 });
 
 describe("conditional download reads", () => {
+  it.each(["invalidated", "expired", "manual write", "confirmed 200", "confirmed 304"])(
+    "only reconciles a shared screen read after a server answer (%s)",
+    async (scenario) => {
+      seedDownloads(["a", "removed"], "playlist:p");
+      const store = await freshStore();
+      await store.downloadPlaylist("p", [t("pending")]);
+      h.kv.set(`auto-download.playlists.v1:v2:${store.accountKey}`, JSON.stringify(["p"]));
+      const { setAutoDownloadAccount } = await import("../lib/downloads/auto-download");
+      const { playlistTracksOptions } = await import("../lib/playlist-tracks-query");
+      const { QueryClient, QueryObserver } = await import("@tanstack/react-query");
+      const client = new QueryClient();
+      const auto = setAutoDownloadAccount(store, client);
+      const options = playlistTracksOptions("alice", "p");
+      const { qk } = await import("../lib/query-keys");
+      const key = qk.playlistTracks("alice", "p");
+      const cached = { ...serverTracks(scenario === "confirmed 304" ? ["a"] : []), etag: "v1" };
+      client.setQueryData(key, cached, { updatedAt: 1 });
+      if (scenario === "invalidated") await client.invalidateQueries({ queryKey: key });
+      const gate = deferred<{ etag: string; data: ReturnType<typeof serverTracks> | null }>();
+      h.conditional.mockReturnValueOnce(gate.promise);
+      const sweep = auto.syncAll();
+      await vi.waitFor(() => expect(h.conditional).toHaveBeenCalledWith("p", "v1"));
+      const close = new QueryObserver(client, options).subscribe(() => {});
+      if (scenario === "manual write") client.setQueryData(key, { ...cached, etag: "local" });
+      const confirmed = scenario === "confirmed 200" || scenario === "confirmed 304";
+      if (!confirmed) close();
+      else if (scenario === "confirmed 200") gate.resolve({ data: serverTracks(["a"]), etag: "v2" });
+      else gate.resolve({ data: null, etag: "v1" });
+      await sweep;
+      if (confirmed) close();
+
+      expect(h.conditional).toHaveBeenCalledOnce();
+      expect(store.isDownloaded("a")).toBe(true);
+      expect(store.isDownloaded("removed")).toBe(!confirmed);
+      expect(store.isActive("pending")).toBe(!confirmed);
+      expect(client.getQueryState(key)?.isInvalidated).toBe(scenario === "invalidated");
+      client.clear();
+    },
+  );
+
+  it("reconciles a confirmed count update against the original membership", async () => {
+    seedDownloads(["a", "removed"], "playlist:p");
+    const store = await freshStore();
+    h.kv.set(`auto-download.playlists.v1:v2:${store.accountKey}`, JSON.stringify(["p"]));
+    const { QueryClient } = await import("@tanstack/react-query");
+    const { setAutoDownloadAccount } = await import("../lib/downloads/auto-download");
+    const { tagList, listTag } = await import("../lib/list-tags");
+    const { qk } = await import("../lib/query-keys");
+    const client = new QueryClient();
+    const key = qk.playlistTracks("alice", "p");
+    const base = "a".repeat(64);
+    const next = "b".repeat(64);
+    const etag = `"${"c".repeat(64)}"`;
+    client.setQueryData(key, tagList({ ...serverTracks(["a"]), etag: "v1" }, base));
+    h.conditional.mockResolvedValueOnce({ data: { base, etag, counts: [3] }, base: next });
+    await setAutoDownloadAccount(store, client).syncAll();
+    expect(h.conditional).toHaveBeenCalledOnce();
+    expect(client.getQueryData(key)).toMatchObject({ etag, tracks: [{ track_id: "a", play_count: 3 }] });
+    expect(listTag(client.getQueryData(key))).toBe(next);
+    expect(store.isDownloaded("a")).toBe(true);
+    expect(store.isDownloaded("removed")).toBe(false);
+    client.clear();
+  });
+
   it("keeps a download when an add overtakes the last playlist recheck", async () => {
     seedDownloads(["a"], "playlist:p");
     const store = await freshStore();
