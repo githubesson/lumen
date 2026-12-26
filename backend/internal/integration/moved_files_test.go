@@ -178,6 +178,56 @@ func (m *movedLibrary) wantOnly(id uuid.UUID, path string) {
 	}
 }
 
+// The watcher can see a file and several of its parent folders in one burst.
+// Each track must appear once, including both recordings at a contested path.
+func TestWatcherTrackPathLookups(t *testing.T) {
+	m := newMovedLibrary(t)
+	add := func(path string) uuid.UUID {
+		t.Helper()
+		id := redteamTrack(t, m.ctx, m.pool, nil, nil)
+		m.exec(`UPDATE tracks SET file_path = $2 WHERE id = $1`, id, path)
+		return id
+	}
+	album := m.primary + "/live%_/"
+	disc := album + "disc/"
+	song, upload, single := disc+"song.flac", album+"upload.flac", m.primary+"/single.flac"
+	first, second := add(song), add(song)
+	if first.String() > second.String() {
+		first, second = second, first
+	}
+	personal, deleted, remote := add(upload), add(album+"deleted.flac"), add(album+"remote.flac")
+	m.exec(`UPDATE tracks SET owner_id = $2 WHERE id = $1`, personal, m.user)
+	m.exec(`UPDATE tracks SET deleted_at = NOW() WHERE id = $1`, deleted)
+	m.exec(`UPDATE tracks SET source = 'tidal' WHERE id = $1`, remote)
+	m.exec(`UPDATE tracks SET ingested_file_size = 42, ingested_mtime_ns = 123 WHERE id = $1`, add(single))
+	add(m.primary + "/live12/song.flac") // % and _ in a folder name are literal
+	m.exec(`INSERT INTO track_aliases(track_id, file_path) VALUES
+		($1,'other.flac'), ($2,'z.flac'), ($2,'a.flac'), ($3,'personal.flac'), ($4,'deleted.flac'), ($5,'remote.flac')`,
+		second, first, personal, deleted, remote)
+
+	wantCopies := []library.TrackCopy{
+		{TrackID: first, Path: "z.flac"}, {TrackID: first, Path: "a.flac"}, {TrackID: second, Path: "other.flac"},
+	}
+	wantFiles := []library.TrackFile{
+		{Path: song}, {Path: song}, {Path: upload},
+		{Path: single, Fingerprint: &library.IngestFingerprint{Size: 42, MTimeNS: 123}},
+	}
+	check := func(paths, folders []string, files []library.TrackFile, copies []library.TrackCopy) {
+		t.Helper()
+		if got, err := m.lib.TrackFilesAt(m.ctx, paths, folders); err != nil || !reflect.DeepEqual(got, files) {
+			t.Errorf("TrackFilesAt = %+v, %v, want %+v", got, err, files)
+		}
+		if got, err := m.lib.OtherCopies(m.ctx, paths, folders); err != nil || !reflect.DeepEqual(got, copies) {
+			t.Errorf("OtherCopies = %+v, %v, want %+v", got, err, copies)
+		}
+	}
+	folders := []string{disc, album, disc}
+	check(nil, nil, wantFiles[:0], wantCopies[:0])
+	check([]string{song, song}, nil, wantFiles[:2], wantCopies)
+	check(nil, folders, wantFiles[:3], wantCopies)
+	check([]string{single, song, single}, folders, wantFiles, wantCopies)
+}
+
 // Files moved while the server was off are only seen by the next rescan.
 func TestRescanFollowsAMovedFile(t *testing.T) {
 	for _, tc := range []struct {
