@@ -22,6 +22,22 @@ vi.mock("../src/lib/useWindowedSlice", () => ({ useWindowedSlice: () => ({ start
 
 afterEach(() => { cleanup(); mock.player.current = null; mock.player.isPlaying = false; });
 
+it("shows the initial immediately only for tracks known to have no artwork", () => {
+  const tracks: TrackListItem[] = [
+    { id: "a", title: "Solo", duration_ms: 1000, has_cover: false },
+    { id: "b", title: "Older server", duration_ms: 1000 },
+    { id: "c", title: "Album", duration_ms: 1000, album_id: "record" },
+    { id: "d", title: "Remote", duration_ms: 1000, has_cover: false, cover_url: "/art.jpg" },
+  ];
+  const { container } = render(<TrackList tracks={tracks} selectable={false} />);
+  expect(container.querySelector(".col-art .cover-art-letter")?.textContent).toBe("S");
+  expect([...container.querySelectorAll(".col-art img")].map((img) => img.getAttribute("src"))).toEqual([
+    "/api/tracks/b/cover?size=64",
+    "/api/albums/record/cover?size=64",
+    "/art.jpg",
+  ]);
+});
+
 it("does not activate selection shortcuts on nonselectable lists", () => {
   render(<KeyBindingsProvider><TrackList tracks={[{ id: "a", title: "Song", duration_ms: 1000 }]} selectable={false} /></KeyBindingsProvider>);
   fireEvent.keyDown(window, { key: "v" });

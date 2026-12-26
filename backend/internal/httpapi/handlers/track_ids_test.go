@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/google/uuid"
@@ -24,6 +25,36 @@ func TestTrackListResponseIDs(t *testing.T) {
 		got := makeTrackListItemResp(library.TrackListItem{ID: id, Source: tc.source, ExternalID: "54321"}, true, tc.canonical)
 		if got.ID != tc.wantID || got.DBTrackID != tc.wantDBID || got.SourceID != tc.wantSourceID {
 			t.Errorf("source=%q canonical=%t: %+v", tc.source, tc.canonical, got)
+		}
+	}
+}
+
+func TestBrowseTrackCoverHint(t *testing.T) {
+	album := uuid.New()
+	single := library.TrackListItem{ID: uuid.New(), Source: "local"}
+	rows := trackListItems([]library.TrackListItem{
+		single,
+		{Source: "local", AlbumID: &album},
+		{Source: "local", CoverURL: "/api/covers/remote?url=art"},
+		{Source: "tidal", ExternalID: "123"},
+		{}, // no source, even though the response defaults to local
+	}, map[uuid.UUID]struct{}{single.ID: {}})
+	// A partial row can look identical to a coverless browse result.
+	rows = append(rows, makeTrackListItemResp(single, false, true))
+	data, err := json.Marshal(rows)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []map[string]any
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got[0]["has_cover"] != false || got[0]["favorited"] != true {
+		t.Fatalf("local single = %v", got[0])
+	}
+	for _, row := range got[1:] {
+		if _, ok := row["has_cover"]; ok {
+			t.Errorf("expected unknown cover status for %v", row)
 		}
 	}
 }
