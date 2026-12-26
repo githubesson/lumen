@@ -18,7 +18,7 @@ import type {
   SiriPlayMediaRequest,
 } from "../modules/siri-media";
 import { listTag, tagList } from "./list-tags";
-import { fetchPlaylistSnapshot, type PlaylistSnapshot } from "./playlist-tracks-query";
+import { fetchPlaylistSnapshot, playlistPreview, type PlaylistSnapshot } from "./playlist-tracks-query";
 import { qk } from "./query-keys";
 import { isRefusal } from "./query-policy";
 
@@ -42,8 +42,8 @@ const CACHED_AFTER_MS = 1_000;
 /**
  * Siri's catalog reads for a signed-in user, the way CarPlay reads its lists:
  * from the server when online, falling back to the query cache the screens
- * fill (and persist to disk) under the same keys when the server can't be
- * reached or is slow to answer, and from that cache alone when offline.
+ * fill under the same keys when offline or the server is slow or unreachable.
+ * For playback, a playlist preview can stand in for older or missing rows.
  * Successful reads go into that cache, late ones included; a refusal (see
  * `isRefusal`) drops the cached copy instead. When the session ends, reads
  * fail: the cache isn't the next account's.
@@ -60,14 +60,18 @@ export function cachedSiriCatalog(
   const read = async <T>(
     queryKey: QueryKey,
     fetch: (current: () => T | undefined) => Promise<T>,
+    preview?: () => T | undefined,
   ): Promise<T> => {
     if (sessionEnded()) throw new Error("The session has ended");
     const current = () => queryClient.getQueryData<T>(queryKey);
+    // Only confirmed query data can supply a validator or guard a cache write.
+    const playable = () => preview?.() ?? current();
     const initial = queryClient.getQueryState<T>(queryKey);
     const cached = initial?.data;
     if (isOffline()) {
-      if (cached === undefined) throw new Error("Not available offline");
-      return cached;
+      const available = playable();
+      if (available === undefined) throw new Error("Not available offline");
+      return available;
     }
     const answer = fetch(current).then(
       (data) => {
@@ -87,18 +91,18 @@ export function cachedSiriCatalog(
           throw error;
         }
         if (sessionEnded()) throw error;
-        const fallback = current();
+        const fallback = playable();
         if (fallback === undefined) throw error;
         return fallback;
       },
     );
-    if (cached === undefined) return answer;
+    if (cached === undefined && !preview) return answer;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const standIn = new Promise<T>((resolve, reject) => {
       timer = setTimeout(() => {
         if (sessionEnded()) return reject(new Error("The session has ended"));
         // Gone if another read has since been refused: wait for the server.
-        const latest = current();
+        const latest = playable();
         if (latest !== undefined) resolve(latest);
       }, CACHED_AFTER_MS);
     });
@@ -114,10 +118,14 @@ export function cachedSiriCatalog(
       read(qk.artistTracks(userId, id), () => client.listArtistTracks(id, options)),
     listPlaylists: (options) =>
       read(qk.playlists(userId), () => client.listPlaylists(options)),
-    listPlaylistTracks: (id, options) =>
-      read<PlaylistSnapshot>(qk.playlistTracks(userId, id), (current) =>
-        fetchPlaylistSnapshot(userId, id, current, options, client),
-      ),
+    listPlaylistTracks: (id, options) => {
+      const key = qk.playlistTracks(userId, id);
+      return read<PlaylistSnapshot>(
+        key,
+        (current) => fetchPlaylistSnapshot(userId, id, current, options, client),
+        playlistPreview(queryClient, key)?.current,
+      );
+    },
     listRecent: (limit, options) =>
       read(qk.recent(userId), () => client.listRecent(limit, options)),
   };
