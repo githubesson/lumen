@@ -194,7 +194,17 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
   // Whether a full load (details, rows, collaborators) has committed since
   // mount. An edit can supersede the mount load; the edit then reloads it.
   const fullLoadDoneRef = useRef(false);
-  const trackEtagRef = useRef<string>();
+  // A read can finish before React renders its rows. Only send its ETag
+  // for a removal made against that same array.
+  const trackListRef = useRef<{ rows: PlaylistTrackEntry[] | null; etag?: string }>({ rows: tracks });
+  const showTracks = useCallback((rows: PlaylistTrackEntry[] | null, etag?: string) => {
+    trackListRef.current = { rows, etag };
+    setTracks(rows);
+  }, []);
+  const applyTrackRead = useCallback((data: PlaylistTracks, etag?: string) => {
+    showTracks(reconcileItems(trackListRef.current.rows ?? [], data.tracks ?? []), etag);
+    setDownload(downloadState(data));
+  }, [showTracks]);
   const routeIdRef = useRef(id);
   useEffect(() => {
     routeIdRef.current = id;
@@ -202,12 +212,12 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
   }, [id]);
   const invalidateLoads = () => {
     loadGenRef.current += 1;
-    trackEtagRef.current = undefined;
+    trackListRef.current.etag = undefined;
   };
   const load = useCallback(async () => {
     if (!id) return;
     const gen = ++loadGenRef.current;
-    trackEtagRef.current = undefined;
+    trackListRef.current.etag = undefined;
     try {
       // Fetch collaborators alongside when the row we already have says the
       // tab exists, so its count lands with everything else.
@@ -230,9 +240,8 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
       fullLoadDoneRef.current = true;
       setPlaylist(p);
       if (pendingTrackMutationsRef.current === 0) {
-        trackEtagRef.current = t.etag;
-        setTracks((previous) => reconcileItems(previous ?? [], t.data?.tracks ?? []));
-        if (t.data) setDownload(downloadState(t.data));
+        if (t.data) applyTrackRead(t.data, t.etag);
+        else showTracks([]);
       }
       if (c) setCollabs(c);
       setError(null);
@@ -258,7 +267,7 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
         dropCache(cacheKey(id));
         setGone(true);
         setPlaylist(null);
-        setTracks(null);
+        showTracks(null);
         // Take it out of the sidebar too.
         void reloadPlaylists();
         setError("This playlist was deleted, or you no longer have access to it.");
@@ -266,7 +275,7 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
       }
       setError(errorMessage(err, "Failed to load playlist."));
     }
-  }, [id, reloadPlaylists, updatePlaylists]);
+  }, [id, reloadPlaylists, updatePlaylists, applyTrackRead, showTracks]);
 
   useEffect(() => {
     // The route id selects an external playlist resource to load.
@@ -308,18 +317,14 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
         return;
       }
       const gen = loadGenRef.current;
+      const list = trackListRef.current;
       const request = new AbortController();
       controller = request;
-      void api.listPlaylistTracksIfChanged(id, trackEtagRef.current, { signal: request.signal })
+      void api.listPlaylistTracksIfChanged(id, list.etag, { signal: request.signal })
         .then((response) => {
-          if (!request.signal.aborted && gen === loadGenRef.current) {
-            trackEtagRef.current = response.etag;
-            const data = response.data;
-            if (data) {
-              setTracks((previous) => reconcileItems(previous ?? [], data.tracks));
-              setDownload(downloadState(data));
-            }
-          }
+          if (request.signal.aborted || gen !== loadGenRef.current) return;
+          if (response.data) applyTrackRead(response.data, response.etag);
+          else if (list.etag) list.etag = response.etag;
         })
         .catch(() => {})
         .finally(() => {
@@ -336,7 +341,7 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
       document.removeEventListener("visibilitychange", refresh);
       controller?.abort();
     };
-  }, [id, autoDownload, snapshot]);
+  }, [id, autoDownload, snapshot, applyTrackRead]);
 
   // All hooks must run unconditionally — keep them above every early return so
   // an error/loading state never changes the hook count between renders.
@@ -413,20 +418,21 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
   // of being dropped. If one fails, the edits queued behind it were computed
   // from rows that no longer match the server, so they're discarded and the
   // page reloads once the queue drains.
-  const commitTracks = (next: PlaylistTrackEntry[], mutate: () => Promise<unknown>, fallback: string) => {
+  const commitTracks = (next: PlaylistTrackEntry[], mutate: () => Promise<string | void>, fallback: string) => {
     if (!id) return Promise.resolve();
     const epoch = trackMutationEpochRef.current;
     pendingTrackMutationsRef.current += 1;
     invalidateLoads();
     trackMutationGenRef.current = loadGenRef.current;
-    setTracks(next);
+    showTracks(next);
     const run = async () => {
+      let confirmedEtag: string | void = undefined;
       // Still sent after navigating away: the edit was the user's intent.
       if (epoch !== trackMutationEpochRef.current || trackMutationErrorRef.current !== null) {
         trackMutationErrorRef.current ??= fallback;
       } else {
         try {
-          await mutate();
+          confirmedEtag = await mutate();
         } catch (err) {
           trackMutationEpochRef.current += 1;
           trackMutationErrorRef.current = errorMessage(err, fallback);
@@ -456,19 +462,26 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
         await load();
         return;
       }
-      const gen = loadGenRef.current;
-      try {
-        const fresh = await api.listPlaylistTracksIfChanged(id);
-        if (gen !== loadGenRef.current || pendingTrackMutationsRef.current > 0) return;
-        trackEtagRef.current = fresh.etag;
-        const rows = fresh.data?.tracks ?? next;
-        setTracks((previous) => reconcileItems(previous ?? [], rows));
-        if (fresh.data) setDownload(downloadState(fresh.data));
-        updatePlaylists((listed) => listed?.map((row) => row.id === id ? { ...row, cover: coverFor(rows) } : row) ?? listed);
-        setError(null);
-      } catch {
-        // The edits went through; the optimistic rows already match them.
+      let rows = next;
+      if (confirmedEtag) {
+        // The server confirmed both the edited rows and unchanged download state.
+        trackListRef.current.etag = confirmedEtag;
+      } else {
+        const gen = loadGenRef.current;
+        try {
+          const fresh = await api.listPlaylistTracksIfChanged(id);
+          if (gen !== loadGenRef.current || pendingTrackMutationsRef.current > 0) return;
+          if (fresh.data?.tracks) {
+            applyTrackRead(fresh.data, fresh.etag);
+            rows = fresh.data.tracks;
+          }
+        } catch {
+          // The edits went through. Keep the optimistic rows without an ETag.
+          return;
+        }
       }
+      updatePlaylists((listed) => listed?.map((row) => row.id === id ? { ...row, cover: coverFor(rows) } : row) ?? listed);
+      setError(null);
     };
     const job = trackMutationsRef.current.then(run);
     trackMutationsRef.current = job.catch(() => {});
@@ -479,7 +492,13 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
     const next = removePlaylistEntry(tracks, position);
     // Someone else's edit may have moved the entries since: say which is meant.
     const track = tracks.find((entry) => entry.position === position)?.db_track_id;
-    await commitTracks(next, () => api.removePlaylistTrack(id, position, { track }), "Failed to remove track.");
+    // Capture before the optimistic edit clears the tag. A queued edit is
+    // based on unconfirmed rows, so the queue still ends with one read.
+    const base = track && tracks === trackListRef.current.rows ? trackListRef.current.etag : undefined;
+    await commitTracks(next, async () => {
+      const receipt = await api.removePlaylistTrack(id, position, { base, track });
+      if (base && typeof receipt?.etag === "string") return receipt.etag.trim();
+    }, "Failed to remove track.");
   };
   const onReorder = async (from: number, to: number) => {
     if (!id || !tracks || from === to) return;
