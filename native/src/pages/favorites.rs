@@ -15,6 +15,7 @@ use crate::theme::Theme;
 use crate::ui::blocks::{ListHeader, list_page_header, meta_line};
 use crate::ui::kit::{empty_state, error_banner};
 use crate::ui::track_list::TrackList;
+use crate::ui::track_select::TrackRows;
 use crate::ui::icons as i;
 
 /// A single ordered list serves Home, Favorites and the player. A mutation
@@ -31,6 +32,8 @@ pub struct State {
     /// these in order so overlapping failures can roll back in either order.
     removed: Vec<(usize, TrackListItem)>,
     revision: u64,
+    /// Selection can count IDs directly after a deduplicated full read.
+    deduplicated: bool,
     serial: u64,
     rows_serial: u64,
     refresh_after_writes: bool,
@@ -75,6 +78,7 @@ impl State {
             shown
         });
         self.tracks = Arc::new(rows);
+        self.deduplicated = true;
         self.revision = crate::resource::ticket();
     }
 }
@@ -111,6 +115,7 @@ pub fn refresh(app: &mut App) {
                 Ok(Some((rows, mut ids))) => {
                     if s.pending.is_empty() {
                         s.tracks = Arc::new(rows);
+                        s.deduplicated = true;
                         s.revision = crate::resource::ticket();
                         s.removed.clear();
                     } else {
@@ -161,6 +166,8 @@ fn sync_rows(app: &mut App, added: Option<String>) {
             let ids = &app.pages.favorite_ids;
             match result {
                 Ok(Update::Newest(row)) if ids.contains(&row.id) || s.pending.get(&row.id).is_some_and(|&(_, had)| had) => {
+                    // This read did not check the ID against the rest of the list.
+                    s.deduplicated = false;
                     // A second click can unheart the track while this read
                     // is out. Keep the row for rollback until that write lands.
                     for (rank, _) in &mut s.removed { *rank += 1; }
@@ -235,8 +242,10 @@ pub fn enter(app: &mut App, loc: &Location) {
     refresh(app);
 }
 
-fn tracks(app: &App) -> &[TrackListItem] {
-    &app.pages.favorites.tracks
+fn selection_rows(app: &App) -> TrackRows<'_> {
+    let s = &app.pages.favorites;
+    let rows = TrackRows::new(&s.tracks).versioned(s.revision);
+    if s.deduplicated { rows.unique_ids() } else { rows }
 }
 
 pub fn view(app: &App, t: &Theme, cx: &mut Cx<App>) -> El {
@@ -267,7 +276,7 @@ pub fn view(app: &App, t: &Theme, cx: &mut Cx<App>) -> El {
     if !known {
         return col().w_full().padding(t.pad()).child(head);
     }
-    TrackList::new("favorites", |a| crate::ui::track_select::TrackRows::new(tracks(a)).versioned(a.pages.favorites.revision))
+    TrackList::new("favorites", selection_rows)
         .queue(queue)
         .view_gap(18.0)
         .empty(empty_state(t, None, "No favorites yet.", Some("Click the heart next to any track to add it here."), None))

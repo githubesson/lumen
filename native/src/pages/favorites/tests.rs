@@ -126,6 +126,23 @@ fn concurrent_adds_fetch_a_single_complete_snapshot() {
 }
 
 #[test]
+fn selection_counts_visible_copies_when_a_refresh_overlaps_new_hearts() {
+    use crate::ui::track_select::toggle_row;
+
+    // The refresh can already include the row the newest read returns.
+    let server = MockServer::start(vec![reply(""), reply("c"), Res::new(204), Res::new(204), reply("c")]);
+    let mut app = setup(&server);
+    refresh(&mut app);
+    toggle(&mut app, "b");
+    toggle(&mut app, "c");
+    app.settle_sync();
+    toggle_row(&mut app, "favorites", selection_rows, "c", 0, false);
+    let s = app.widgets.lists.selection("favorites");
+    let rows = selection_rows(&app);
+    assert_eq!(s.all_some(rows), (s.selected(rows).len() == rows.len(), true));
+}
+
+#[test]
 fn a_refresh_cannot_roll_back_a_pending_heart_or_leak_across_sessions() {
     let server = MockServer::start(vec![reply("ab"), reply("ab"), Res::new(204), reply("c"), Res::new(500)]);
     let mut app = setup(&server);

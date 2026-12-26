@@ -34,8 +34,8 @@ pub struct Selection {
     pub last_index: Option<usize>,
     pub exporting: bool,
     pub notice: Option<String>,
-    /// After selecting every row of a versioned list with unique IDs, all
-    /// IDs are known to be visible. A toggle can update counts in O(1).
+    /// Each selected ID matches exactly one row in this revision.
+    /// A toggle can update counts in O(1).
     totals: Option<Totals>,
     /// All selected IDs were visible in this revision (duplicates allowed).
     validated: Option<u64>,
@@ -80,6 +80,24 @@ impl Selection {
     pub fn all_some(&self, items: TrackRows<'_>) -> (bool, bool) {
         let (n, _) = self.totals(items);
         (n > 0 && n == items.len(), n > 0)
+    }
+
+    /// A new selection starts at zero. After a refresh, keep the IDs still
+    /// present and count their local rows once, even if the order changed.
+    fn revalidate_unique(&mut self, items: TrackRows<'_>, revision: u64) {
+        let mut local = 0;
+        if !self.ids.is_empty() {
+            let mut kept = HashSet::with_capacity(self.ids.len());
+            for row in items.rows() {
+                if let Some(id) = self.ids.take(row.id) {
+                    kept.insert(id);
+                    local += usize::from(row.local);
+                    if self.ids.is_empty() { break; }
+                }
+            }
+            self.ids = kept;
+        }
+        self.totals = Some(Totals { revision, local });
     }
 }
 
@@ -184,7 +202,9 @@ pub fn toggle_row(app: &mut App, key: &str, source: Source, id: &str, index: usi
     let revision = items.revision.filter(|_| items.row(index).is_some_and(|row| row.id == id));
     s.visible.take();
     s.totals = s.totals.filter(|t| Some(t.revision) == revision);
-    if revision.is_none() || revision != s.validated {
+    if let Some(revision) = revision && items.unique_ids && s.totals.is_none() {
+        s.revalidate_unique(items, revision);
+    } else if revision.is_none() || revision != s.validated {
         if s.ids.len() <= 4 {
             s.ids.retain(|id| items.rows().any(|t| t.id == id));
         } else {
@@ -490,6 +510,54 @@ mod tests {
         select_all(&mut app, "list", items);
         let s = app.widgets.lists.selection("list");
         assert!(s.mode && s.ids.is_empty() && s.last_index.is_none());
+    }
+
+    #[test]
+    fn unique_partial_selection_tracks_local_rows_across_ranges_and_refreshes() {
+        let mut app = App::for_tests(None);
+        let remote = |id| TrackListItem { source: Some(crate::api::TrackSource::Tidal), ..track(id) };
+        app.pages.favorites.tracks = vec![remote("a"), track("b"), remote("c")].into();
+        let first: Source = |a| items(a).versioned(1).unique_ids();
+        let check = |app: &App, source: Source, count, local| {
+            let s = app.widgets.lists.selection("list");
+            assert_eq!(s.totals(source(app)), (count, local != 0));
+            assert_eq!(s.totals.unwrap().local, local);
+            assert!(s.visible.get().is_none());
+        };
+        toggle_row(&mut app, "list", first, "c", 2, false);
+        check(&app, first, 1, 0);
+        toggle_row(&mut app, "list", first, "a", 0, true);
+        check(&app, first, 3, 1);
+        toggle_row(&mut app, "list", first, "b", 1, false);
+        check(&app, first, 2, 0);
+
+        app.pages.favorites.tracks = vec![track("c"), remote("b"), track("d")].into();
+        let next: Source = |a| items(a).versioned(2).unique_ids();
+        assert_eq!(app.widgets.lists.selection("list").totals(next(&app)), (1, true));
+        toggle_row(&mut app, "list", next, "b", 1, false);
+        check(&app, next, 2, 1);
+        toggle_row(&mut app, "list", next, "c", 0, false);
+        check(&app, next, 1, 0);
+        toggle_row(&mut app, "list", next, "b", 1, false);
+        check(&app, next, 0, 0);
+        assert!(app.widgets.lists.selection("list").last_index.is_none());
+    }
+
+    #[test]
+    fn unique_rows_still_require_a_matching_click_and_revision() {
+        let mut app = App::for_tests(None);
+        app.pages.favorites.tracks = vec![track("a")].into();
+        let source: Source = |a| items(a).versioned(1).unique_ids();
+        toggle_row(&mut app, "list", source, "gone", 0, false);
+        let s = app.widgets.lists.selection("list");
+        assert!(s.totals.is_none());
+        assert_eq!(s.totals(source(&app)), (0, false));
+        toggle_row(&mut app, "list", source, "a", 0, false);
+        assert_eq!(app.widgets.lists.selection("list").totals(source(&app)), (1, true));
+        clear(&mut app, "list");
+        let unknown: Source = |a| items(a).versioned(0).unique_ids();
+        toggle_row(&mut app, "list", unknown, "a", 0, false);
+        assert!(app.widgets.lists.selection("list").totals.is_none());
     }
 
     #[test]
