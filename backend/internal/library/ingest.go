@@ -101,3 +101,34 @@ func (s *Store) IngestFingerprints(ctx context.Context, roots []string) (map[str
 	}
 	return out, rows.Err()
 }
+
+// IngestedAlias identifies a copy whose audio and tags have been read.
+type IngestedAlias struct {
+	TrackID      uuid.UUID
+	OriginalPath string
+	AudioSHA256  []byte
+	Full         Fullness
+	HasISRC      bool
+}
+
+// AliasCurrent checks a single remembered copy at its turn in a rescan.
+// Both paths must still belong to this track alone. Leave tag swaps, old
+// unranked aliases and copies that could now supply missing metadata to ingest.
+func (s *Store) AliasCurrent(ctx context.Context, path string, a IngestedAlias, fp IngestFingerprint) (bool, error) {
+	var current bool
+	err := s.db.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM tracks t JOIN track_aliases al ON al.track_id = t.id
+			WHERE t.id = $1 AND t.file_path = $2 AND al.file_path = $3
+			  AND t.deleted_at IS NULL AND t.source = 'local' AND t.owner_id IS NULL
+			  AND t.audio_sha256 = $4 AND t.duration_ms > 0
+			  AND t.ingested_file_path = t.file_path AND t.ingested_file_size = $5 AND t.ingested_mtime_ns = $6
+			  AND NOT al.tags_swapped AND NOT al.unranked
+			  AND (t.metadata_edited_at IS NOT NULL OR ROW($7::boolean, $8::boolean) <= ROW(`+trackHasArtists+`, `+trackHasAlbum+`))
+			  AND (NOT $9::boolean OR COALESCE(t.isrc, '') <> '')
+			  AND NOT EXISTS (SELECT 1 FROM ingest_errors WHERE file_path IN ($2, $3))
+			  AND NOT EXISTS (SELECT 1 FROM tracks WHERE file_path IN ($2, $3) AND id <> $1)
+			  AND NOT EXISTS (SELECT 1 FROM track_aliases WHERE file_path IN ($2, $3) AND track_id <> $1)
+		)`, a.TrackID, a.OriginalPath, path, a.AudioSHA256, fp.Size, fp.MTimeNS, a.Full.HasArtists, a.Full.HasAlbum, a.HasISRC).Scan(&current)
+	return current, err
+}
