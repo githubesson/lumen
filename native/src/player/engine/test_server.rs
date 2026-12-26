@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[derive(Clone)]
 pub struct Route {
@@ -21,6 +22,14 @@ pub struct Server {
     pub routes: Arc<Mutex<HashMap<String, Route>>>,
     /// Each request: its path and Cookie header.
     pub log: Arc<Mutex<Vec<(String, Option<String>)>>>,
+    /// See [`Server::cut`].
+    outage: Arc<Mutex<Outage>>,
+}
+
+#[derive(Default)]
+struct Outage {
+    next: Option<(usize, Duration)>,
+    until: Option<Instant>,
 }
 
 impl Server {
@@ -43,11 +52,20 @@ impl Server {
         self.routes.lock().unwrap().insert(path.into(), route);
     }
 
+    /// Break off the next answer after `bytes` of its body, and hang up on
+    /// everyone for as long as `away`.
+    pub fn cut(&self, bytes: usize, away: Duration) {
+        self.outage.lock().unwrap().next = Some((bytes, away));
+    }
+
     pub fn url(&self, path: &str) -> String {
         format!("{}{path}", self.base)
     }
 
     fn answer(&self, stream: std::net::TcpStream) {
+        if self.outage.lock().unwrap().until.is_some_and(|until| Instant::now() < until) {
+            return;
+        }
         let mut reader = BufReader::new(stream.try_clone().unwrap());
         let mut line = String::new();
         if reader.read_line(&mut line).is_err() {
@@ -97,8 +115,14 @@ impl Server {
             head.push_str(&format!("{k}: {v}\r\n"));
         }
         head.push_str(&format!("Content-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", route.ty, body.len()));
+        let mut outage = self.outage.lock().unwrap();
+        let cut = outage.next.take().map(|(bytes, away)| {
+            outage.until = Some(Instant::now() + away);
+            bytes
+        });
+        drop(outage);
         let _ = out.write_all(head.as_bytes());
-        let _ = out.write_all(body);
+        let _ = out.write_all(&body[..cut.unwrap_or(body.len())]);
     }
 }
 

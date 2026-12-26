@@ -460,18 +460,31 @@ impl Client {
         let accept = headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("accept"));
         let mut response = match (method, body) {
             ("GET" | "HEAD", _) | ("DELETE", Body::None) => {
-                let mut r = match method {
-                    "GET" => config(agent.get(&url)),
-                    "HEAD" => config(agent.head(&url)),
-                    _ => config(agent.delete(&url)),
+                let send = |new_connection: bool| {
+                    let mut r = match method {
+                        "GET" => config(agent.get(&url)),
+                        "HEAD" => config(agent.head(&url)),
+                        _ => config(agent.delete(&url)),
+                    };
+                    if !accept {
+                        r = r.header("Accept", "application/json");
+                    }
+                    for (k, v) in headers {
+                        r = r.header(*k, *v);
+                    }
+                    if new_connection {
+                        r = r.config().max_idle_age(Duration::ZERO).build();
+                    }
+                    r.call()
                 };
-                if !accept {
-                    r = r.header("Accept", "application/json");
-                }
-                for (k, v) in headers {
-                    r = r.header(*k, *v);
-                }
-                r.call()
+                send(false).or_else(|e| {
+                    let same_session = generation == self.inner.auth_generation.load(Ordering::Acquire);
+                    if crate::net::hung_up(&e) && may_repeat(method, path) && same_session {
+                        send(true)
+                    } else {
+                        Err(e)
+                    }
+                })
             }
             (m, body) => {
                 let builder = match m {
@@ -751,6 +764,14 @@ fn retry_after_seconds(value: Option<&str>) -> Option<u64> {
         return None;
     }
     v.parse().ok()
+}
+
+/// Whether a request can go out twice: a read, except for the two that change
+/// something on the server too (a radio station is saved, a TIDAL sign-in
+/// completed).
+fn may_repeat(method: &str, path: &str) -> bool {
+    matches!(method, "GET" | "HEAD")
+        && !["/api/discovery/radio", "/api/admin/tidal/auth/"].iter().any(|p| path.contains(p))
 }
 
 fn transport_error(e: &ureq::Error) -> ApiError {

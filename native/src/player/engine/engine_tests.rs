@@ -181,6 +181,26 @@ fn a_wav_plays_through_to_its_end() {
 }
 
 #[test]
+fn a_song_carries_on_where_it_was_after_an_outage() {
+    let mut r = rig();
+    let frames = 48_000 * 3;
+    let ramp = wav(48_000, frames, |i| ((i + 1) as f32 / frames as f32 * 0.9, 0.0));
+    r.server.route("/api/tracks/a/stream", ramp, "audio/wav", true);
+    // One second arrives, then nobody answers for three.
+    r.server.cut(192_000, Duration::from_secs(3));
+    r.start(&r.server.url("/api/tracks/a/stream"));
+    r.render(3.5);
+    assert!(!r.has(AdapterEvent::Error), "{:?}", r.events);
+    assert_eq!(r.events.iter().filter(|e| **e == AdapterEvent::Ended).count(), 1, "{:?}", r.events);
+    // Silence while there was nothing to play, but no part missing or repeated.
+    let heard: Vec<f32> = r.played.iter().copied().filter(|s| *s != 0.0).collect();
+    assert!(heard.len().abs_diff(frames) < 10, "{} of {frames} frames", heard.len());
+    for (i, s) in heard.iter().enumerate() {
+        assert!((s - (i + 1) as f32 / frames as f32 * 0.9).abs() < 1e-3, "frame {i}: {s}");
+    }
+}
+
+#[test]
 fn the_prepared_track_follows_without_a_gap() {
     let mut r = rig();
     r.server.route("/a", wav(48_000, 24_000, |_| (0.25, 0.0)), "audio/wav", true);
