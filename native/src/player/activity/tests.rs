@@ -5,6 +5,12 @@ use crate::player::adapter::NullAdapter;
 use crate::player::core::track;
 use crate::player::local::SystemClock;
 
+fn read_message(rx: &Receiver<Out>) -> Value {
+    let Out::Send(text) = rx.try_recv().unwrap() else { panic!("no socket message") };
+    assert!(text.len() <= PLAYBACK_SOCKET_MAX_BYTES);
+    serde_json::from_str(&text).unwrap()
+}
+
 fn local_with(ids: &[&str]) -> LocalPlayer {
     let mut p = LocalPlayer::new(Box::new(NullAdapter::default()), Box::new(SystemClock::default()), 0.8);
     let list: Vec<_> = ids.iter().map(|i| track(i)).collect();
@@ -145,7 +151,7 @@ fn paused_publication_falls_back_when_the_socket_worker_stops_draining() {
     s.socket = Some(SocketHandle { out, stop: Arc::default(), poller: None });
     s.connected = true;
     let queue = crate::player::Queue::from(vec![track("a")]);
-    let p = Published {
+    let mut p = Published {
         track: queue.get(0), playing: false, volume: 0.9, muted: false, time: (12.7, 199.6), queue: &queue,
         queue_rev: 1, index: 0, shuffle: false, repeat: Repeat::Off,
     };
@@ -156,8 +162,29 @@ fn paused_publication_falls_back_when_the_socket_worker_stops_draining() {
         }
     }
     assert_eq!(s.rest.pop(), Some(Rest::Upsert(s.payload(&p).unwrap())));
-    assert!(matches!(rx.try_recv(), Ok(Out::Send(_))));
+    // Neither a failed change nor a failed clear may suppress the retry.
+    p.repeat = Repeat::One;
     s.publish(&p);
+    assert_eq!(s.rest.pop(), Some(Rest::Upsert(s.payload(&p).unwrap())));
+    assert!(rx.try_iter().count() > 0);
+    s.publish(&p);
+    assert_eq!(read_message(&rx)["queue"]["repeat"], "one");
+    s.publish(&p);
+    assert!(read_message(&rx).get("queue").is_none());
+    for _ in 0..64 {
+        if !s.send(&json!({})) { break; }
+    }
+    s.publish(&Published { track: None, ..p });
+    assert_eq!(s.rest.pop(), Some(Rest::Clear("desk".into())));
+    assert!(rx.try_iter().count() > 0);
+    assert!(s.next_heartbeat.is_some());
+    s.next_heartbeat = Some(Instant::now());
+    assert!(matches!(s.poll()[..], [SessionWork::Publish]));
+    s.publish(&Published { track: None, ..p });
+    assert_eq!(read_message(&rx)["type"], "activity.clear");
+    assert!(s.next_heartbeat.is_none());
+    s.publish(&p);
+    assert_eq!(read_message(&rx)["queue"]["tracks"][0]["id"], "a");
     assert!(s.rest.is_empty());
 }
 
@@ -169,11 +196,7 @@ fn activity_messages_reuse_only_the_right_queue_and_preserve_json() {
     s.server = Some("http://h".into());
     s.socket = Some(SocketHandle { out, stop: Arc::default(), poller: None });
     s.connected = true;
-    let read = || {
-        let Out::Send(text) = rx.try_recv().unwrap() else { panic!("no activity") };
-        assert!(text.len() <= PLAYBACK_SOCKET_MAX_BYTES);
-        serde_json::from_str::<Value>(&text).unwrap()
-    };
+    let read = || read_message(&rx);
     let mut t = track("a");
     t.title = "Été\n\\\"🎼".into();
     let queue = Queue::from(vec![t.clone(), track("b"), track("c")]);
@@ -186,36 +209,87 @@ fn activity_messages_reuse_only_the_right_queue_and_preserve_json() {
     let initial = read();
     assert_eq!(initial["activity"], s.payload(&p).unwrap());
     assert_eq!(initial["queue"]["tracks"][0]["title"], t.title);
-    let ptr = s.encoded_window.as_ref().unwrap().json.as_ptr();
     p.time.0 = 91.1;
+    p.playing = false;
+    p.volume = 0.3;
+    p.muted = true;
     s.publish(&p);
     let seek = read();
     assert_eq!(seek["activity"]["position_sec"], 91);
-    assert_eq!(seek["queue"], initial["queue"]);
-    assert_eq!(s.encoded_window.as_ref().unwrap().json.as_ptr(), ptr);
+    assert_eq!(seek["activity"], s.payload(&p).unwrap());
+    assert_eq!(seek["revision"], 2);
+    assert!(seek.get("queue").is_none());
     p.index = 1;
     p.track = queue.get(1);
-    p.repeat = Repeat::All;
-    p.shuffle = true;
     s.publish(&p);
     let next = read();
     assert_eq!(next["queue"]["index"], 1);
-    assert_eq!(next["queue"]["repeat"], "all");
-    assert_eq!(next["queue"]["shuffle"], true);
+    assert_eq!(next["queue"]["revision"], initial["queue"]["revision"]);
+    p.repeat = Repeat::All;
+    s.publish(&p);
+    assert_eq!(read()["queue"]["repeat"], "all");
+    p.shuffle = true;
+    s.publish(&p);
+    assert_eq!(read()["queue"]["shuffle"], true);
     p.queue_rev += 1;
     p.queue = &changed;
     s.publish(&p);
     let replaced = read();
     assert_ne!(replaced["queue"]["revision"], initial["queue"]["revision"]);
     assert_eq!(replaced["queue"]["tracks"][2]["id"], "d");
+    s.publish(&Published { track: None, ..p });
+    assert_eq!(read()["type"], "activity.clear");
+    s.publish(&p);
+    assert_eq!(read()["queue"], replaced["queue"]);
     assert!(s.rest.is_empty());
     drop(rx);
     s.publish(&p);
     assert_eq!(s.rest, [Rest::Upsert(s.payload(&p).unwrap())]);
+    assert!(s.sent_window.is_none());
 }
 
 #[test]
-fn a_smaller_socket_budget_trims_a_cached_window_or_falls_back_to_rest() {
+fn each_socket_open_republishes_the_current_window() {
+    let mut s = Session::new("desk".into(), LateWaker::default());
+    let queue = crate::player::Queue::from((0..100).map(|i| track(&format!("t{i}"))).collect::<Vec<_>>());
+    let mut p = Published {
+        track: queue.get(0), playing: true, volume: 0.9, muted: false, time: (12.7, 199.6), queue: &queue,
+        queue_rev: 1, index: 0, shuffle: false, repeat: Repeat::Off,
+    };
+    let (out, rx) = socket::outgoing();
+    s.server = Some("http://h".into());
+    s.socket = Some(SocketHandle { out, stop: Arc::default(), poller: None });
+    let (events, incoming) = channel();
+    s.events = incoming;
+    events.send(SocketEvent::Open).unwrap();
+    assert!(matches!(s.poll()[..], [SessionWork::Publish]));
+    assert_eq!(read_message(&rx)["type"], "device.hello");
+    s.publish(&p);
+    assert_eq!(read_message(&rx)["queue"]["offset"], 0);
+    p.index = 70;
+    p.track = queue.get(70);
+    s.publish(&p);
+    let moved = read_message(&rx);
+    assert_eq!(moved["queue"]["offset"], 46);
+    assert_eq!(moved["queue"]["tracks"][24]["id"], "t70");
+
+    // The writer can drop everything enqueued on the broken connection.
+    events.send(SocketEvent::Closed).unwrap();
+    events.send(SocketEvent::Open).unwrap();
+    assert!(matches!(s.poll()[..], [SessionWork::Changed, SessionWork::Publish]));
+    assert_eq!(read_message(&rx)["type"], "device.hello");
+    s.publish(&p);
+    assert_eq!(read_message(&rx)["queue"], moved["queue"]);
+    s.publish(&p);
+    assert!(read_message(&rx).get("queue").is_none());
+    s.set_server(None);
+    assert_eq!(read_message(&rx)["type"], "activity.clear");
+    assert!(events.send(SocketEvent::Closed).is_err());
+    assert!(!s.connected && s.sent_window.is_none());
+}
+
+#[test]
+fn the_queue_follows_the_socket_budget_in_both_directions() {
     use crate::player::Queue;
     let mut s = Session::new("me".into(), LateWaker::default());
     let (out, rx) = socket::outgoing();
@@ -228,18 +302,24 @@ fn a_smaller_socket_budget_trims_a_cached_window_or_falls_back_to_rest() {
         queue_rev: 1, index: 24, shuffle: false, repeat: Repeat::Off,
     };
     s.publish(&p);
-    let Out::Send(_) = rx.try_recv().unwrap() else { panic!() };
-    assert!(s.encoded_window.is_some());
+    let full = read_message(&rx);
+    assert_eq!(full["queue"]["tracks"].as_array().unwrap().len(), 50);
     s.device_name = "x".repeat(PLAYBACK_SOCKET_MAX_BYTES - 1024);
     s.publish(&p);
-    let Out::Send(text) = rx.try_recv().unwrap() else { panic!() };
-    assert!(text.len() <= PLAYBACK_SOCKET_MAX_BYTES);
-    let v: Value = serde_json::from_str(&text).unwrap();
+    let v = read_message(&rx);
     let tracks = v["queue"]["tracks"].as_array().unwrap();
     assert!(tracks.len() < 50);
     assert_eq!(tracks[v["queue"]["index"].as_u64().unwrap() as usize]["id"], "t24");
+    s.publish(&p);
+    assert!(read_message(&rx).get("queue").is_none());
+    s.device_name = "Desktop".into();
+    s.publish(&p);
+    assert_eq!(read_message(&rx)["queue"], full["queue"]);
     s.device_name = "x".repeat(PLAYBACK_SOCKET_MAX_BYTES);
     s.publish(&p);
     assert!(rx.try_recv().is_err());
     assert_eq!(s.rest, [Rest::Upsert(s.payload(&p).unwrap())]);
+    s.device_name = "Desktop".into();
+    s.publish(&p);
+    assert_eq!(read_message(&rx)["queue"], full["queue"]);
 }

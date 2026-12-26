@@ -5,9 +5,10 @@
 //! times the socket is down.
 
 use std::collections::{HashMap, VecDeque};
+use std::fmt::Write;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -62,18 +63,16 @@ pub struct Published<'a> {
     pub repeat: Repeat,
 }
 
-/// Only an untrimmed window is independent of the current envelope size.
-/// The queue revision is invalidated alongside this cached serialization.
-struct EncodedWindow {
+/// The last queue enqueued on this connection, invalidated with queue_version.
+struct SentWindow {
     key: (usize, bool, Repeat),
-    json: String,
+    budgets: std::ops::Range<usize>,
 }
 
 pub struct Session {
     pub device_id: String,
     pub device_name: String,
     socket: Option<SocketHandle>,
-    events_tx: Sender<SocketEvent>,
     events: Receiver<SocketEvent>,
     waker: LateWaker,
     /// The server the socket is for.
@@ -86,7 +85,7 @@ pub struct Session {
     revision: u64,
     published: bool,
     queue_version: Option<(u64, String)>,
-    encoded_window: Option<EncodedWindow>,
+    sent_window: Option<SentWindow>,
     processed: VecDeque<(String, (String, Option<String>))>,
     pending: HashMap<String, Pending>,
     /// Results of this device's commands, for the remote controller.
@@ -100,13 +99,11 @@ pub struct Session {
 
 impl Session {
     pub fn new(device_id: String, waker: LateWaker) -> Session {
-        let (events_tx, events) = channel();
         Session {
             device_id,
             device_name: "Desktop".into(),
             socket: None,
-            events_tx,
-            events,
+            events: channel().1,
             waker,
             server: None,
             connected: false,
@@ -116,7 +113,7 @@ impl Session {
             revision: 0,
             published: false,
             queue_version: None,
-            encoded_window: None,
+            sent_window: None,
             processed: VecDeque::new(),
             pending: HashMap::new(),
             results: Vec::new(),
@@ -150,12 +147,15 @@ impl Session {
         }
         self.disconnected();
         self.server = base;
+        // A late close from a signed-out worker must not disconnect the next login.
+        let (events, rx) = channel();
+        self.events = rx;
         let Some((base, cookie)) = server else { return };
         let Some(url) = socket_url(base, &self.device_id) else { return };
         let (out, out_rx) = socket::outgoing();
         let stop = Arc::new(AtomicBool::new(false));
         let poller = polling::Poller::new().ok().map(Arc::new);
-        let (events, waker, stop2, poller2) = (self.events_tx.clone(), self.waker.clone(), stop.clone(), poller.clone());
+        let (waker, stop2, poller2) = (self.waker.clone(), stop.clone(), poller.clone());
         let _ = std::thread::Builder::new()
             .name("lumen-activity".into())
             .spawn(move || run_socket(url, cookie, out_rx, events, waker, stop2, poller2));
@@ -202,7 +202,7 @@ impl Session {
     }
 
     fn disconnected(&mut self) {
-        self.encoded_window = None;
+        self.sent_window = None;
         self.connected = false;
         self.devices_ready = false;
         self.devices.clear();
@@ -254,15 +254,22 @@ impl Session {
                 return;
             }
             self.published = false;
-            self.encoded_window = None;
+            self.sent_window = None;
+            self.next_heartbeat = None;
             if !self.send(&self.clear_message(revision)) {
                 self.rest.push(Rest::Clear(self.device_id.clone()));
+                // REST deletes activity but cannot clear a live socket's
+                // queue. Retry after backpressure, unless playback resumes.
+                if self.connected {
+                    self.published = true;
+                    self.next_heartbeat = Some(Instant::now() + PLAYING_HEARTBEAT);
+                }
             }
             return;
         };
         if self.queue_version.as_ref().is_none_or(|(rev, _)| *rev != p.queue_rev) {
             self.queue_version = Some((p.queue_rev, uuid::Uuid::new_v4().to_string()));
-            self.encoded_window = None;
+            self.sent_window = None;
         }
         self.published = true;
         if !self.send_activity(p, revision, &payload) {
@@ -275,25 +282,26 @@ impl Session {
         // REST has no queue field. Don't construct one while disconnected.
         let Some(socket) = self.socket.as_ref().filter(|_| self.connected) else { return false };
         let Some((_, queue_revision)) = &self.queue_version else { return false };
-        // Both dynamic JSON values are serialized by serde_json. Account
-        // for every byte including the final brace before choosing a window.
-        let mut text = format!(r#"{{"type":"activity.update","protocol":{PROTOCOL},"revision":{revision},"activity":{payload},"queue":"#);
-        let budget = PLAYBACK_SOCKET_MAX_BYTES.saturating_sub(text.len() + 1);
+        let mut text = format!(r#"{{"type":"activity.update","protocol":{PROTOCOL},"revision":{revision},"activity":{payload}"#);
+        const QUEUE: &str = r#","queue":"#;
+        let budget = PLAYBACK_SOCKET_MAX_BYTES.saturating_sub(text.len() + QUEUE.len() + 1);
         let key = (p.index, p.shuffle, p.repeat);
-        if let Some(cached) = self.encoded_window.as_ref().filter(|c| c.key == key && c.json.len() <= budget) {
-            text.push_str(&cached.json);
-        } else {
-            let Some(queue) = build_snapshot(p.queue, p.index, p.shuffle, p.repeat, queue_revision, budget) else { return false };
-            let json = queue.to_string();
-            text.push_str(&json);
-            let count = queue["tracks"].as_array().map_or(0, Vec::len);
-            // A one-track result may have had optional metadata stripped.
-            if count > 1 && count == p.queue.len().min(super::queue_sync::WINDOW_LEN) {
-                self.encoded_window = Some(EncodedWindow { key, json });
+        // The server keeps an omitted queue. Restore the marker only after
+        // enqueueing so any failed update forces a full retry.
+        let window = match self.sent_window.take() {
+            Some(sent) if sent.key == key && sent.budgets.contains(&budget) => sent,
+            _ => {
+                let Some((queue, budgets)) = build_snapshot(p.queue, p.index, p.shuffle, p.repeat, queue_revision, budget) else { return false };
+                write!(text, "{QUEUE}{queue}").unwrap();
+                SentWindow { key, budgets }
             }
-        }
+        };
         text.push('}');
-        text.len() <= PLAYBACK_SOCKET_MAX_BYTES && socket.send(Out::Send(text))
+        if text.len() > PLAYBACK_SOCKET_MAX_BYTES || !socket.send(Out::Send(text)) {
+            return false;
+        }
+        self.sent_window = Some(window);
+        true
     }
 
     /// The queue revision remote jumps must name, while the queue is the one published.
@@ -338,6 +346,7 @@ impl Session {
         while let Ok(event) = self.events.try_recv() {
             match event {
                 SocketEvent::Open => {
+                    self.sent_window = None;
                     self.connected = true;
                     self.devices_ready = false;
                     let hello = json!({
