@@ -185,8 +185,10 @@ vi.mock("@preeternal/react-native-cookie-manager", () => ({
 vi.mock("../lib/offline-mode", () => ({ offlineStore: { playbackSyncSuspended: () => h.suspended } }));
 
 vi.mock("@music-library/core", () => ({
+  ApiError: class extends Error {},
   watchSession: () => () => false,
   api: {
+    addPlaylistTracks: async () => {},
     listPlaylistTracks: (id: string) => h.listPlaylistTracks(id),
     playlistTracksUpdate: (id: string, _userId: string, etag?: string) => h.conditional(id, etag),
   },
@@ -1186,6 +1188,48 @@ describe("journal and transfer scheduling", () => {
 });
 
 describe("conditional download reads", () => {
+  it("keeps a download when an add overtakes the last playlist recheck", async () => {
+    seedDownloads(["a"], "playlist:p");
+    const store = await freshStore();
+    await store.hydrate();
+    h.kv.set(`auto-download.playlists.v1:v2:${store.accountKey}`, JSON.stringify(["p"]));
+    const { QueryClient } = await import("@tanstack/react-query");
+    const { setAutoDownloadAccount } = await import("../lib/downloads/auto-download");
+    const { addTrackToPlaylist } = await import("../lib/add-to-playlist");
+    const { invalidateLibrary, qk } = await import("../lib/query-keys");
+    const client = new QueryClient();
+    const key = qk.playlistTracks("alice", "p");
+    const auto = setAutoDownloadAccount(store, client);
+    const recheck = deferred<{ data: null }>();
+    h.conditional.mockImplementationOnce(async () => {
+      invalidateLibrary(client);
+      return { data: serverTracks([]), etag: "empty" };
+    }).mockReturnValueOnce(recheck.promise);
+
+    const sweep = auto.syncAll();
+    await vi.waitFor(() => expect(h.conditional).toHaveBeenLastCalledWith("p", "empty"));
+    await expect(addTrackToPlaylist({
+      queryClient: client, userId: "alice", trackId: "a",
+      target: { kind: "existing", playlist: {
+        id: "p", name: "Mix", owner_id: "alice", visibility: "private", is_smart: false,
+        effective_role: "owner", created_at: "", updated_at: "",
+      } },
+    })).resolves.toEqual({ ok: true });
+    recheck.resolve({ data: null });
+    await sweep;
+
+    expect(h.conditional).toHaveBeenCalledTimes(2);
+    expect(store.isDownloaded("a")).toBe(true);
+    expect(client.getQueryData(key)).toBeUndefined();
+    expect(client.getQueryState(key)?.isInvalidated).toBe(true);
+    h.conditional.mockResolvedValueOnce({ data: serverTracks(["a"]), etag: "added" });
+    await auto.syncAll();
+    expect(h.conditional).toHaveBeenLastCalledWith("p", undefined);
+    expect(client.getQueryData(key)).toMatchObject({ etag: "added" });
+    expect(store.isDownloaded("a")).toBe(true);
+    client.clear();
+  });
+
   it("withholds transfers and sweep reads during account revalidation", async () => {
     const { setDownloadAccount } = await import("../lib/downloads/download-store");
     const store = setDownloadAccount("alice", () => h.suspended);

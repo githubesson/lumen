@@ -4,7 +4,7 @@ import {
 import { useSyncExternalStore } from "react";
 import { hashKey, queryOptions, replaceEqualDeep, type Query, type QueryClient, type QueryKey } from "@tanstack/react-query";
 import { listTag, tagList } from "./list-tags";
-import { qk } from "./query-keys";
+import { invalidatePlaylistTracks, qk, watchPlaylistEdits } from "./query-keys";
 import { isRefusal } from "./query-policy";
 
 export type PlaylistSnapshot = PlaylistTracks & { etag?: string };
@@ -160,23 +160,31 @@ export function playlistTracksOptions(userId: string | undefined, id: string | u
       const startedAt = Date.now();
       const initial = client.getQueryState<PlaylistSnapshot>(queryKey);
       const current = () => client.getQueryData<PlaylistSnapshot>(queryKey);
-      let result = await fetchPlaylistSnapshot(userId, id!, current, { signal });
-      // Validate a cold or unobserved query invalidated during the first read.
-      // Keep that answer display-only until the recheck has confirmed it.
-      const state = client.getQueryState<PlaylistSnapshot>(queryKey);
-      if (!initial?.isInvalidated && state?.isInvalidated && state.data === initial?.data) {
-        if (signal.aborted || sessionEnded()) throw new Error("The playlist request was cancelled");
-        const preview = playlistPreview(client, queryKey)!;
-        preview.show(result, sessionEnded, startedAt);
-        result = await fetchPlaylistSnapshot(userId, id!, () => preview.current() ?? current(), { signal });
-      }
       // A local write during either read wins. A disk restore retains the
       // older snapshot timestamp and must yield to the server's answer.
-      const latest = client.getQueryState<PlaylistSnapshot>(queryKey);
-      if (latest && latest.data !== initial?.data && latest.data !== result && latest.dataUpdatedAt >= startedAt) {
-        throw new Error("Playlist read superseded.");
-      }
-      return result;
+      const checkWrite = (result: PlaylistSnapshot) => {
+        const latest = client.getQueryState<PlaylistSnapshot>(queryKey);
+        if (latest && latest.data !== initial?.data && latest.data !== result && latest.dataUpdatedAt >= startedAt) {
+          throw new Error("Playlist read superseded.");
+        }
+        return latest;
+      };
+
+      const edited = watchPlaylistEdits(client, queryKey);
+      const result = await fetchPlaylistSnapshot(userId, id!, current, { signal });
+      const latest = checkWrite(result);
+      const invalidated = !initial?.isInvalidated && latest?.isInvalidated && latest.data === initial?.data;
+      if (!edited() && !invalidated) return result;
+      if (signal.aborted || sessionEnded()) throw new Error("The playlist request was cancelled");
+
+      // Keep the first answer display-only until a single recheck confirms it.
+      const preview = playlistPreview(client, queryKey)!;
+      preview.show(result, sessionEnded, startedAt);
+      const editedAgain = watchPlaylistEdits(client, queryKey);
+      const checked = await fetchPlaylistSnapshot(userId, id!, () => preview.current() ?? current(), { signal });
+      if (editedAgain()) throw new Error("Playlist changed during recheck.");
+      checkWrite(checked);
+      return checked;
     },
   });
 }
@@ -191,14 +199,16 @@ async function editEntries<T>(
     return await edit;
   } catch (error) {
     if (error instanceof ApiError && [400, 404, 409].includes(error.status)) {
-      await client.invalidateQueries({ queryKey: qk.playlistTracks(userId, id) });
+      await invalidatePlaylistTracks(client, qk.playlistTracks(userId, id));
     }
     throw error;
   }
 }
 
-export function reorderPlaylist(client: QueryClient, userId: string | undefined, id: string, trackIds: string[]) {
-  return editEntries(client, userId, id, api.reorderPlaylist(id, trackIds));
+export async function reorderPlaylist(client: QueryClient, userId: string | undefined, id: string, trackIds: string[]) {
+  await editEntries(client, userId, id, api.reorderPlaylist(id, trackIds));
+  void client.invalidateQueries({ queryKey: qk.playlists(userId) });
+  return invalidatePlaylistTracks(client, qk.playlistTracks(userId, id));
 }
 
 /** Removes the entry at `position` of `shown`. The same edit to the cached
@@ -218,7 +228,7 @@ export async function removeFromPlaylist(
   const queryKey = qk.playlistTracks(userId, id);
   const cached = client.getQueryState<PlaylistSnapshot>(queryKey);
   if (!receipt || cached?.data !== shown || cached.fetchStatus !== "idle") {
-    return client.invalidateQueries({ queryKey });
+    return invalidatePlaylistTracks(client, queryKey);
   }
   client.setQueryData<PlaylistSnapshot>(queryKey, {
     ...shown,

@@ -315,6 +315,23 @@ describe("favorites", () => {
 });
 
 describe("playlist reads during library changes", () => {
+  it.each(["cold", "invalidated"])("doesn't let a late %s Siri read hide a library edit", async (start) => {
+    const key = qk.playlistTracks("user", "p");
+    if (start === "invalidated") {
+      state.client.setQueryData(key, server.playlist);
+      invalidateLibrary(state.client);
+    }
+    const initial = state.client.getQueryState(key);
+    const arrive = hold("GET playlists/p/tracks");
+    const pending = cachedSiriCatalog(state.client, "user", () => false).listPlaylistTracks("p");
+    await vi.advanceTimersByTimeAsync(1);
+    server.playlist = without(server.playlist, 1);
+    invalidateLibrary(state.client, { kind: "album", id: "album" });
+    arrive();
+    await pending;
+    expect(state.client.getQueryState(key)).toBe(initial);
+  });
+
   it.each(["unchanged", "restore", "newer edit", "legacy"])(
     "validates the first cold answer without publishing it early (%s)",
     async (scenario) => {
@@ -572,6 +589,46 @@ describe("playlist tracks", () => {
     expect((await pending).tracks).toEqual(server.playlist.tracks);
     expect((await state.client.fetchQuery(options)).tracks).toEqual(server.playlist.tracks);
     expect(server.log).toEqual([`GET playlists/p/tracks ${status}`, "GET playlists/p/tracks 200"]);
+  });
+
+  it("rechecks an already invalidated read overtaken by a removal", async () => {
+    close();
+    invalidateLibrary(state.client);
+    const options = { ...playlistTracksOptions("user", "p"), staleTime: 120_000 };
+    const arrive = hold("GET playlists/p/tracks");
+    const pending = state.client.fetchQuery(options);
+    await vi.advanceTimersByTimeAsync(1);
+    await remove(1);
+    arrive();
+
+    expect((await pending).tracks).toEqual(server.playlist.tracks);
+    expect((await state.client.fetchQuery(options)).tracks).toEqual(server.playlist.tracks);
+    expect(server.log).toEqual([
+      "GET playlists/p/tracks 304", "DELETE playlists/p/tracks/1 200", "GET playlists/p/tracks 200",
+    ]);
+  });
+
+  it("leaves a warm playlist stale when a reorder overtakes the recheck", async () => {
+    close();
+    const before = shown();
+    const options = playlistTracksOptions("user", "p");
+    const arrive = hold("GET playlists/p/tracks");
+    const pending = state.client.fetchQuery(options);
+    await vi.advanceTimersByTimeAsync(1);
+    server.playlist = without(server.playlist, 1);
+    invalidateLibrary(state.client);
+    const finish = hold("GET playlists/p/tracks");
+    arrive();
+    await vi.advanceTimersByTimeAsync(1);
+    await reorderPlaylist(state.client, "user", "p", ["c", "a"]);
+    finish();
+
+    await expect(pending).rejects.toThrow("changed during recheck");
+    expect(shown()).toBe(before);
+    expect(state.client.getQueryState(key)?.isInvalidated).toBe(true);
+    expect(server.log).toEqual(["GET playlists/p/tracks 304", "GET playlists/p/tracks 200", "PUT playlists/p/order 204"]);
+    const fresh = await state.client.fetchQuery({ ...options, staleTime: 120_000 });
+    expect(fresh.tracks).toEqual(server.playlist.tracks);
   });
 
   it("keeps the playlist validator across Siri playback, changes and the next screen read", async () => {

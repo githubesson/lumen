@@ -1,6 +1,7 @@
 import { QueryClient } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { listTag } from "../lib/list-tags";
+import { invalidateLibrary } from "../lib/query-keys";
 import { cachedSiriCatalog } from "../lib/siri-media";
 import { playlistTracksOptions, removeFromPlaylist, type PlaylistSnapshot } from "../lib/playlist-tracks-query";
 
@@ -139,7 +140,7 @@ it("retains a newer complete write during a slow full response", async () => {
   expect(listTag(cached())).toBeUndefined();
 });
 
-it.each(["unchanged", "counts", "full", "dropped"])(
+it.each(["unchanged", "counts", "full", "dropped", "edited"])(
   "validates an interrupted count update before sharing it (%s)",
   async (response) => {
     const before = cached();
@@ -152,14 +153,15 @@ it.each(["unchanged", "counts", "full", "dropped"])(
       expect(client.getQueryState(options.queryKey)?.isInvalidated).toBe(true);
       if (response === "dropped") throw new TypeError("fetch failed");
       if (response === "unchanged") return new Response(null, { status: 304, headers: { ETag: changed } });
-      if (response === "counts") {
+      if (response === "edited") invalidateLibrary(client);
+      if (response === "counts" || response === "edited") {
         return Response.json({ base: next, etag: finalTag, counts: [3, 1, 3] }, { headers: { [header]: finalBase } });
       }
       return Response.json({ ...data, tracks: [] }, { headers: { ETag: finalTag, [header]: finalBase } });
     });
     const pending = read();
     await client.invalidateQueries({ queryKey: options.queryKey });
-    if (response === "dropped") {
+    if (response === "dropped" || response === "edited") {
       await expect(pending).rejects.toThrow();
       expect(cached()).toBe(before);
       expect(listTag(cached())).toBe(base);

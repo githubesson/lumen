@@ -19,7 +19,7 @@ import type {
 } from "../modules/siri-media";
 import { listTag, tagList } from "./list-tags";
 import { fetchPlaylistSnapshot, playlistPreview, type PlaylistSnapshot } from "./playlist-tracks-query";
-import { qk } from "./query-keys";
+import { qk, watchPlaylistEdits } from "./query-keys";
 import { isRefusal } from "./query-policy";
 
 type SiriCatalogApi = Pick<
@@ -73,12 +73,13 @@ export function cachedSiriCatalog(
       if (available === undefined) throw new Error("Not available offline");
       return available;
     }
+    const edited = preview && watchPlaylistEdits(queryClient, queryKey);
     const answer = fetch(current).then(
       (data) => {
         if (sessionEnded()) throw new Error("The session has ended");
-        // An edit can invalidate a list without changing its rows. Only
-        // write if the query was idle and its state hasn't changed since.
-        if ((!initial || initial.fetchStatus === "idle") && queryClient.getQueryState(queryKey) === initial) {
+        // A playlist edit can leave even the query state unchanged.
+        const idle = !initial || initial.fetchStatus === "idle";
+        if (idle && !edited?.() && queryClient.getQueryState(queryKey) === initial) {
           // A Siri-only query can use default structural sharing, which
           // assembles a new object from the response and unchanged rows.
           tagList(queryClient.setQueryData(queryKey, data), listTag(data));

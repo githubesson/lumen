@@ -495,7 +495,7 @@ it.each(["replacement", "eviction", "session"])("retires a retained preview on %
   expect(rows(h.push.mock.calls.at(-1)![0])).toEqual(expected);
 });
 
-it("shows a newer local edit while a recheck is still silent", async () => {
+it.each(["disconnected", "changed", "refused"])("follows a cold preview through a local edit and %s recheck", async (outcome) => {
   vi.useFakeTimers();
   const cold = await interruptColdRead();
   await advance(1_000);
@@ -503,7 +503,44 @@ it("shows a newer local edit while a recheck is still silent", async () => {
     client.setQueryData(cold, { tracks: [entry("Edited")], etag: "v2" });
   });
   expect(rows(updated()!)).toEqual(["track:Edited"]);
-  await failRead();
-  expect(rows(updated()!)).toEqual(["track:Edited"]);
+  if (outcome === "disconnected") await failRead();
+  if (outcome === "refused") await act(async () => answer.reject(new ApiError(403, "denied")));
+  if (outcome === "changed") await act(async () => answer.resolve({ data: { tracks: [entry("Final")] }, etag: "v3" }));
+  // A newer local snapshot supersedes an earlier full response. A refusal
+  // still clears the displayed rows without deleting that newer snapshot.
+  expect(rows(updated()!)).toEqual(outcome === "refused" ? [] : ["track:Edited"]);
+  expect(client.getQueryData(cold)).toMatchObject({ etag: "v2" });
+  await tap("track:Edited", opened().id);
+  expect(h.play).toHaveBeenCalledTimes(outcome === "refused" ? 0 : 1);
   expect(h.push).toHaveBeenCalledOnce();
 });
+
+it.each(["changed", "refused", "reopened"])(
+  "follows the final result after a manual write retires the visible preview (%s)",
+  async (outcome) => {
+    vi.useFakeTimers();
+    await tap("playlist:p");
+    await act(async () => invalidateLibrary(client));
+    await act(async () => answer.resolve({ data: { tracks: [entry("First")] }, etag: "v2" }));
+    await advance(1_000);
+    expect(rows(updated()!)).toEqual(["track:First"]);
+    // A manual write can share the original cached object while retiring
+    // the preview. The in-flight full answer can still change those rows.
+    await act(async () => { client.setQueryData(key, { tracks: [entry("Old A"), entry("Old B")], etag: "v1" }); });
+    expect(rows(updated()!)).toEqual(["track:Old A", "track:Old B"]);
+    if (outcome === "reopened") await tap("playlist:p");
+    if (outcome === "changed") {
+      await act(async () => answer.resolve({ data: { tracks: [entry("Final")] }, etag: "v3" }));
+    } else await act(async () => answer.reject(new ApiError(403, "denied")));
+
+    const expected = outcome === "changed" ? ["track:Final"]
+      : outcome === "refused" ? [] : ["track:Old A", "track:Old B"];
+    expect(rows(updated()!)).toEqual(expected);
+    await tap("track:Old A", opened().id);
+    expect(h.play).toHaveBeenCalledTimes(expected.length === 2 ? 1 : 0);
+    if (outcome === "changed") {
+      await tap("track:Final", opened().id);
+      expect(h.play).toHaveBeenCalledOnce();
+    }
+  },
+);

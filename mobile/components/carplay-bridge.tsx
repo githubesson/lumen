@@ -495,9 +495,10 @@ function ConnectedCarPlayBridge({ protectedDataReady }: { protectedDataReady: bo
               update(next);
             });
             opened.stop = stop;
-          } else if (final !== first) {
-            update(await final);
           }
+          // A manual cache write can retire the preview before the read
+          // finishes. Still apply its final rows or refusal to this open.
+          if (final !== first) update(await final);
         };
         void refresh();
       }
