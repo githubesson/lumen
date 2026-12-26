@@ -425,13 +425,16 @@ func writePlaylistTracks(w http.ResponseWriter, r *http.Request, tracks []playli
 	// The tag covers visible track metadata: auto-downloads and edits can
 	// change rows without changing the playlist's own updated_at timestamp.
 	list := makeTracksResp(tracks, queue)
-	if !writeTagged(w, r, list) {
-		return
+	if writeTagged(w, r, list) {
+		list.warmCovers(r.Context(), tracks)
 	}
-	// Only a client receiving rows needs their covers. Revalidation and
-	// removal receipts also build this list just to hash it.
+}
+
+// Only warm covers for rows sent to the client. Revalidations and removal
+// receipts also build a response to hash, but send no tracks.
+func (list tracksResp) warmCovers(ctx context.Context, tracks []playlists.TrackDetail) {
 	for i := range tracks {
-		if r.Context().Err() != nil {
+		if ctx.Err() != nil {
 			return
 		}
 		raw := tracks[i].CoverURL

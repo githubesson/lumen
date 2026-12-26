@@ -22,8 +22,16 @@ func (h *Playlists) trackPreview(w http.ResponseWriter, r *http.Request, id, vie
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	writeTagged(w, r, struct {
+	writePlaylistPreview(w, r, tracks, total)
+}
+
+func writePlaylistPreview(w http.ResponseWriter, r *http.Request, tracks []playlists.TrackDetail, total int) {
+	list := makeTracksResp(tracks, playlists.TIDALQueue{})
+	preview := struct {
 		Tracks []trackItem `json:"tracks"`
 		Total  int         `json:"total"`
-	}{makeTracksResp(tracks, playlists.TIDALQueue{}).Tracks, total})
+	}{list.Tracks, total}
+	if writeTagged(w, r, preview) {
+		list.warmCovers(r.Context(), tracks)
+	}
 }
