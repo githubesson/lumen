@@ -62,6 +62,7 @@ func newFakeTIDAL(t *testing.T) *fakeTIDAL {
 			return
 		}
 		if r.URL.Path != "/trackManifests/" {
+			f.requests[r.URL.Path]++
 			http.NotFound(w, r)
 			return
 		}
@@ -184,6 +185,7 @@ func tidalRoutes(tracks *Tracks) http.Handler {
 	r := chi.NewRouter()
 	r.Use(middleware.Authenticate(userSessions{}))
 	r.Get("/api/tracks/{id}/stream", tracks.Stream)
+	r.Head("/api/tracks/{id}/stream", tracks.Stream)
 	r.Get("/api/tracks/{id}/hls", tracks.TIDALHLS)
 	return r
 }

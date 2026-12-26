@@ -24,7 +24,7 @@ import (
 // media segments, less any that trim drops from the media playlist. onRefused
 // runs when TIDAL's media host refuses a segment after the response has
 // started, too late to report as an error.
-func (c *Client) assembleHLSFile(ctx context.Context, rawURL string, trim func(*parsedPlaylist), onRefused func()) (*http.Response, error) {
+func (c *Client) assembleHLSFile(ctx context.Context, rawURL string, head bool, trim func(*parsedPlaylist), onRefused func()) (*http.Response, error) {
 	if err := validateTIDALMediaURL(rawURL); err != nil {
 		slog.Warn("tidal hls file url rejected", "url", logSafeURL(rawURL), "err", err)
 		return nil, err
@@ -83,6 +83,21 @@ func (c *Client) assembleHLSFile(ctx context.Context, rawURL string, trim func(*
 	if len(keyByURL) > maxHLSKeys {
 		return nil, fmt.Errorf("tidal hls playlist has more than %d keys", maxHLSKeys)
 	}
+
+	header := http.Header{}
+	header.Set("Content-Type", hlsContentType(parsed, base))
+	header.Set("Cache-Control", "private, max-age=0")
+	resp := &http.Response{
+		StatusCode:    http.StatusOK,
+		Status:        "200 OK",
+		Header:        header,
+		Body:          http.NoBody,
+		ContentLength: -1,
+	}
+	if head {
+		return resp, nil
+	}
+
 	keys := make([][]byte, len(parsed.keys))
 	for i, keyURL := range keyURLs {
 		if keyURL == "" {
@@ -98,7 +113,6 @@ func (c *Client) assembleHLSFile(ctx context.Context, rawURL string, trim func(*
 		keys[i] = keyByURL[keyURL]
 	}
 
-	contentType := hlsContentType(parsed, base)
 	pr, pw := io.Pipe()
 	go func() {
 		// Outside chi's Recoverer: a panic in segment parsing would otherwise
@@ -121,17 +135,9 @@ func (c *Client) assembleHLSFile(ctx context.Context, rawURL string, trim func(*
 		_ = pw.Close()
 	}()
 
-	header := http.Header{}
-	header.Set("Content-Type", contentType)
 	header.Set("Accept-Ranges", "none")
-	header.Set("Cache-Control", "private, max-age=0")
-	return &http.Response{
-		StatusCode:    http.StatusOK,
-		Status:        "200 OK",
-		Header:        header,
-		Body:          pr,
-		ContentLength: -1,
-	}, nil
+	resp.Body = pr
+	return resp, nil
 }
 
 // fetchAndParsePlaylist GETs rawURL and parses the body as an HLS playlist.
