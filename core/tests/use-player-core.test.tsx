@@ -606,6 +606,30 @@ describe("usePlayerCore", () => {
       expect(adapter.load).toHaveBeenCalledOnce();
     });
 
+    it("keeps repeated playlist entries beyond the preview without losing intervening tracks", async () => {
+      const { result, play, finish } = await playStart();
+      play();
+      act(() => { result.current.controls.playNext([t("x")]); });
+      await finish([t("a"), t("b"), t("c"), t("a"), t("x"), t("d"), t("b")]);
+      expect(ids(result.current.state.queue)).toEqual(["a", "x", "b", "c", "a", "d", "b"]);
+    });
+
+    it("follows the current track in the new order when the preview changed during the fetch", async () => {
+      const { result, play, finish, adapter } = await playStart();
+      play();
+      await finish([t("new"), t("a"), t("c"), t("b"), t("d")]);
+      expect(ids(result.current.state.queue)).toEqual(["a", "c", "b", "d"]);
+      expect(adapter.play).toHaveBeenCalledOnce();
+    });
+
+    it("drops preview rows no longer visible without interrupting the current song", async () => {
+      const { result, play, finish } = await playStart();
+      play();
+      await finish([]);
+      expect(ids(result.current.state.queue)).toEqual(["a"]);
+      expect(result.current.state.isPlaying).toBe(true);
+    });
+
     it("mixes it into what's still to play when shuffled, behind Play Next", async () => {
       const { result, play, finish } = await playStart();
       act(() => result.current.controls.setShuffle(true));

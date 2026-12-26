@@ -312,9 +312,14 @@ export function apiRoutes(signedIn: boolean): [string, RegExp, Handler][] {
     })],
     ["GET", /^\/api\/playlists$/, () => ({ json: data.playlists })],
     ["GET", /^\/api\/playlists\/invites$/, () => ({ json: data.pendingInvites })],
-    ["GET", new RegExp(`^/api/playlists/${id}/tracks$`), (m) => {
+    ["GET", new RegExp(`^/api/playlists/${id}/tracks$`), (m, url) => {
       if (!playlist(m[1])) return notFound;
-      return { json: { tracks: data.playlistTracks(m[1]), tidal_queued: 0 }, headers: { ETag: `"${m[1]}-v1"` } };
+      const tracks = data.playlistTracks(m[1]);
+      if (url.searchParams.get("preview") === "1") {
+        const limit = Number(url.searchParams.get("limit"));
+        return { json: { tracks: tracks.slice(0, limit), total: tracks.length } };
+      }
+      return { json: { tracks, tidal_queued: 0 }, headers: { ETag: `"${m[1]}-v1"` } };
     }],
     ["GET", new RegExp(`^/api/playlists/${id}/collaborators$`), (m) => ({ json: data.collaborators[m[1]] ?? [] })],
     ["GET", new RegExp(`^/api/playlists/${id}/cover$`), (m) => cover(m[1])],

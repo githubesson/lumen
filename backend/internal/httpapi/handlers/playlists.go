@@ -409,6 +409,10 @@ func (h *Playlists) ListTracks(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if r.URL.Query().Get("preview") == "1" {
+		h.trackPreview(w, r, pid, u.ID)
+		return
+	}
 	tracks, queue, err := h.Store.TracksWithQueue(r.Context(), pid, u.ID)
 	if err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)

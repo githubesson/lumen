@@ -417,9 +417,40 @@ func tidalQueue(ctx context.Context, db queryer, playlistID uuid.UUID) (TIDALQue
 }
 
 // TrackPage reads only the visible page requested by an already authorized
-// viewer. No auto-download statistics or full playlist are needed for MCP.
-func (s *Store) TrackPage(ctx context.Context, id, viewerID uuid.UUID, limit, offset int) ([]TrackDetail, error) {
-	return tracksDetailed(ctx, s.db, id, viewerID, limit, offset)
+// viewer. Home also asks for the visible total from the same snapshot. MCP
+// needs neither a count nor a transaction.
+func (s *Store) TrackPage(ctx context.Context, id, viewerID uuid.UUID, limit, offset int, total *int) ([]TrackDetail, error) {
+	if total == nil {
+		return tracksDetailed(ctx, s.db, id, viewerID, limit, offset)
+	}
+	tx, err := s.db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	tracks, err := tracksDetailed(ctx, tx, id, viewerID, limit, offset)
+	if err != nil {
+		return nil, err
+	}
+	if offset == 0 && len(tracks) < limit {
+		*total = len(tracks)
+	} else {
+		// Count up to the full read's cap. Look up visibility by track ID:
+		// right after an import, stale planner statistics can otherwise
+		// cause a scan of all visible tracks for every playlist entry.
+		err = tx.QueryRow(ctx, `
+			SELECT COUNT(*) FROM (
+				SELECT 1 FROM playlist_tracks pt
+				WHERE pt.playlist_id = $1 AND (
+					SELECT `+visiblePlaylistTrack+` FROM tracks t WHERE t.id = pt.track_id
+				)
+				LIMIT $3
+			) visible`, id, viewerID, maxPlaylistTrackRows).Scan(total)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return tracks, tx.Commit(ctx)
 }
 
 // EntryIDs resolves the visible rows exactly as returned by TrackPage. A
@@ -469,6 +500,8 @@ func (s *Store) EntryIDs(ctx context.Context, id, viewerID uuid.UUID, refs []tra
 	return ids, nil
 }
 
+const visiblePlaylistTrack = `t.deleted_at IS NULL AND (t.owner_id IS NULL OR t.owner_id = $2)`
+
 // tracksDetailed returns tracks in a playlist visible to viewerID (global
 // tracks + viewer's own personal tracks). Other users' personal tracks are
 // silently omitted.
@@ -492,12 +525,11 @@ func tracksDetailed(ctx context.Context, db queryer, id, viewerID uuid.UUID, lim
 			pt.added_at,
 			COALESCE(uts.play_count, 0)
 		FROM playlist_tracks pt
-		JOIN tracks t ON t.id = pt.track_id AND t.deleted_at IS NULL
+		JOIN tracks t ON t.id = pt.track_id
 		LEFT JOIN albums a ON a.id = t.album_id
 		LEFT JOIN users u ON u.id = pt.added_by
 		LEFT JOIN user_track_stats uts ON uts.track_id = t.id AND uts.user_id = $2
-		WHERE pt.playlist_id = $1
-		  AND (t.owner_id IS NULL OR t.owner_id = $2)
+		WHERE pt.playlist_id = $1 AND `+visiblePlaylistTrack+`
 		ORDER BY pt.position ASC
 		LIMIT $3 OFFSET $4`, id, viewerID, limit, offset)
 	if err != nil {

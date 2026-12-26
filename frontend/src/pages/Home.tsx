@@ -22,6 +22,7 @@ import {
   replayError,
   replayRequest,
   type PanelContext,
+  type PlaylistPreview,
   type SourceState,
 } from "../components/home/HomePanels";
 import { DEFAULT_PERIOD, PANEL_KINDS, type PanelKind } from "../components/home/panelKinds";
@@ -43,6 +44,8 @@ const EMPTY_TRACKS: TrackListItem[] = [];
 // Recently played is asked for in steps of this many, enough to fill its
 // panel; so is Recently added, from the newest tracks.
 const RECENT_STEP = 20;
+// Leave room for tall, two-column panels without loading a whole playlist.
+const PLAYLIST_PREVIEW = 32;
 // The newest tracks, per six album covers: usually enough to find them.
 const TRACKS_PER_SIX_ALBUMS = 80;
 // The most tracks the server sends in one page.
@@ -51,7 +54,7 @@ const MAX_TRACKS = 500;
 /** A source not loaded yet: its panels show placeholders until it reports. */
 const UNKNOWN: SourceState<never> = { data: null, loading: true, error: null, reload: () => {} };
 /** A deleted playlist's tracks: none, and none coming. */
-const GONE: SourceState<TrackListItem[]> = { data: [], loading: false, error: null, reload: () => {} };
+const GONE: SourceState<PlaylistPreview> = { data: { tracks: [], total: 0 }, loading: false, error: null, reload: () => {} };
 
 const replaySource = (period: Period | undefined) => `replay:${periodKey(period ?? DEFAULT_PERIOD)}`;
 const playlistSource = (id: string | undefined) => `playlist:${id ?? ""}`;
@@ -157,7 +160,7 @@ export default function Home() {
     (sources[replaySource(period)] as ApiResource<ReplayData> | undefined) ?? UNKNOWN;
   const gone = (id: string | undefined) => !!playlistData && !playlistData.some((p) => p.id === id);
   const playlistOf = (id: string | undefined) =>
-    gone(id) ? GONE : ((id ? (sources[playlistSource(id)] as ApiResource<TrackListItem[]> | undefined) : undefined) ?? UNKNOWN);
+    gone(id) ? GONE : ((id ? (sources[playlistSource(id)] as ApiResource<PlaylistPreview> | undefined) : undefined) ?? UNKNOWN);
 
   const recent = recentResource.data ?? EMPTY_TRACKS;
   const tracks = tracksResource.data ?? EMPTY_TRACKS;
@@ -215,7 +218,7 @@ export default function Home() {
         const source = playlistOf(panel.playlist);
         return {
           source: playlistSource(panel.playlist),
-          count: source.data?.length ?? 0,
+          count: source.data?.total ?? 0,
           known: source.data !== null,
           loading: source.loading,
           error: source.error,
@@ -479,7 +482,10 @@ function PlaylistSource({ id, publish }: { id: string; publish: Publish }) {
       publish={publish}
       fallback="Could not load the playlist."
       cacheKey={`home:playlist:${id}`}
-      load={async (signal) => (await api.listPlaylistTracks(id, { signal })).tracks.map(playlistEntryToTrack)}
+      load={async (signal) => {
+        const { tracks, total } = await api.previewPlaylistTracks(id, PLAYLIST_PREVIEW, { signal });
+        return { tracks: tracks.map(playlistEntryToTrack), total: total ?? tracks.length };
+      }}
     />
   );
 }

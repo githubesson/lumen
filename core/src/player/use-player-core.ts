@@ -511,10 +511,27 @@ export function usePlayerCore({
   // picks.
   const addRest = useCallback((list: TrackListItem[], start: TrackListItem[]) => {
     const state = queueStateRef.current;
+    // A playlist can repeat a track past the preview. Match the prefix by
+    // position, so a later repeat doesn't swallow the intervening tracks.
+    const sameStart = start.every((track, i) => track.id === list[i]?.id);
+    // If the list was edited, keep what played and follow the current track
+    // in the new order (or take the new list from the top if it disappeared).
+    // Never replace a queue the listener has rearranged.
+    if (!sameStart && state.queue === start && state.current) {
+      const at = list.findIndex((track) => track.id === state.current?.id);
+      const queue = start.slice(0, state.index + 1).concat(playableTracks(list.slice(at + 1)));
+      notePick();
+      setQueue(queue);
+      setSourceQueue(queue);
+      queueStateRef.current = { ...state, queue, sourceQueue: queue };
+      return;
+    }
     const queued = new Set(state.queue.map((track) => track.id));
     const started = new Set(start.map((track) => track.id));
-    const end = list.findLastIndex((track) => started.has(track.id)) + 1;
-    const extra = playableTracks(list.slice(end)).filter((track) => !queued.has(track.id));
+    const end = sameStart ? start.length : list.findLastIndex((track) => started.has(track.id)) + 1;
+    const extra = playableTracks(list.slice(end)).filter(
+      (track) => !queued.has(track.id) || (sameStart && started.has(track.id)),
+    );
     if (!extra.length) return;
     let nextQueue = state.queue.concat(extra);
     if (state.shuffle) {
@@ -543,16 +560,16 @@ export function usePlayerCore({
       const rest = options?.rest?.();
       restRef.current = rest;
       waitingRef.current = false;
-      const settle = (list: TrackListItem[]) => {
+      const settle = (list: TrackListItem[] | null) => {
         if (restRef.current !== rest) return;
         restRef.current = undefined;
-        addRest(list, base);
+        if (list) addRest(list, base);
         if (!waitingRef.current) return;
         waitingRef.current = false;
         advanceRef.current();
       };
       // Failed: the queue stays what it is.
-      rest?.then(settle, () => settle([]));
+      rest?.then(settle, () => settle(null));
       station.current = options?.radio;
       setRadio(options?.radio);
       // Set here, with the queue, rather than through setShuffle: that

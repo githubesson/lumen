@@ -160,7 +160,7 @@ func TestAHiddenSongStaysInAPlaylistThatIsReordered(t *testing.T) {
 	}
 	m.write(m.primary, "album/B.flac", "B")
 	m.rescan()
-	tracks, err := store.TrackPage(m.ctx, list.ID, m.user, 10, 0)
+	tracks, err := store.TrackPage(m.ctx, list.ID, m.user, 10, 0, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

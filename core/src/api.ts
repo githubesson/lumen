@@ -793,6 +793,11 @@ export const api = {
 
   listPlaylistTracks: (id: string, options: RequestOptions = {}) =>
     request<PlaylistTracks>(`/api/playlists/${pathID(id)}/tracks`, options),
+  /** Older servers ignore the preview request and return every row without a total. */
+  previewPlaylistTracks: (id: string, limit: number, options: RequestOptions = {}) =>
+    request<{ tracks: PlaylistTrackEntry[]; total?: number }>(
+      `/api/playlists/${pathID(id)}/tracks${buildQuery({ preview: 1, limit })}`, options,
+    ),
   /**
    * `listPlaylistTracks`, sent with the ETag of the last read so an unchanged
    * list costs a 304. `data` is null when nothing changed since `etag`.
