@@ -17,7 +17,7 @@ pub struct MenuContext {
 
 /// Open the track context menu for `track` at the pointer.
 pub fn open_track_menu(app: &mut App, track: &TrackListItem, at: PointerPress, ctx: MenuContext) {
-    let menu = crate::overlays::track_menu::MenuContext { queue: ctx.queue.unwrap_or_default(), ..Default::default() };
+    let menu = crate::overlays::track_menu::MenuContext { queue: ctx.queue.unwrap_or_default().into(), ..Default::default() };
     crate::overlays::track_menu::open(app, track.clone(), [at.x, at.y], menu);
 }
 

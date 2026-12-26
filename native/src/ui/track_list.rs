@@ -379,14 +379,14 @@ impl TrackList {
 /// the row is part of one of two or more.
 pub fn menu_selection(app: &App, list: &str, source: Source, tr: &TrackListItem) -> Option<crate::overlays::track_menu::MenuSelection> {
     let sel = app.widgets.lists.selection(list);
-    if !sel.mode || !sel.ids.contains(&tr.id) {
+    // Repeated rows of one ID still play as a single track.
+    if !sel.mode || sel.ids.len() < 2 || !sel.ids.contains(&tr.id) {
         return None;
     }
-    let selected = sel.selected(source(app));
-    if selected.len() < 2 {
+    let tracks = sel.selected(source(app));
+    if tracks.len() < 2 {
         return None;
     }
-    let tracks: Vec<TrackListItem> = selected.into_iter().cloned().collect();
     let local = tracks.iter().any(track_row::is_local);
     Some(crate::overlays::track_menu::MenuSelection {
         tracks,
@@ -455,7 +455,7 @@ pub fn open_menu(app: &mut App, list: &str, source: Source, queue: track_row::Pl
     let is_admin = app.me().is_some_and(|m| m.is_admin());
     let acts = track_row::actions(tr, is_admin);
     let ctx = MenuContext {
-        queue: crate::player::Queue::new(queue.read(app)),
+        queue: crate::player::Queue::new(queue.read(app)).into(),
         play,
         edit: acts.edit_metadata,
         move_to_album: acts.move_to_album,

@@ -18,6 +18,8 @@ use crate::ui::kit::{error_banner, loading_state};
 use crate::ui::icons as i;
 
 use crate::overlays::confirm::{self, Art, ConfirmSpec, Subject};
+use crate::overlays::track_menu::MenuQueue;
+use crate::player::Queue;
 use super::logic::{self, Details, SortKey, error_message, pluralize};
 use crate::api::{Collaborator, PlaylistTracks, PlaylistTracksIfChanged, TidalQualityCheck};
 use super::edits::pending;
@@ -47,6 +49,20 @@ pub struct Download {
     pub queued: Option<u32>,
     pub retry_at: Option<String>,
     pub quality: Option<TidalQualityCheck>,
+}
+
+/// Each sort has its own queue cache. An open menu can keep this order
+/// and its matching rows even if the page re-sorts or replaces them.
+#[derive(Clone, Default)]
+struct PlayOrder {
+    indices: Vec<usize>,
+    items: OnceCell<Arc<Vec<TrackListItem>>>,
+}
+
+impl PlayOrder {
+    fn queue(&self, rows: &[PlaylistTrackEntry]) -> &Arc<Vec<TrackListItem>> {
+        self.items.get_or_init(|| Arc::new(self.indices.iter().map(|&i| rows[i].as_track()).collect()))
+    }
 }
 
 /// One visit to a playlist (`PlaylistDetailView`, keyed on the id).
@@ -87,11 +103,9 @@ pub struct Detail {
     poll: u64,
     pub table: tracks::State,
     /// Rows in play order, and the subset matching the current search.
-    order: Vec<usize>,
+    order: Rc<PlayOrder>,
     pub shown_idx: Vec<usize>,
-    /// The table and selection borrow entries directly. Playback and menu
-    /// actions can request converted tracks. A search never changes playback.
-    queue_items: OnceCell<Arc<Vec<TrackListItem>>>,
+    /// A search never changes playback.
     filtered_items: OnceCell<Arc<Vec<TrackListItem>>>,
     /// Indexed by saved position, independent of the display order.
     search_keys: crate::pages::search_keys::SearchKeys,
@@ -162,9 +176,8 @@ impl Detail {
             etag: None,
             poll: 0,
             table: tracks::State::default(),
-            order: Vec::new(),
+            order: Default::default(),
             shown_idx: Vec::new(),
-            queue_items: OnceCell::new(),
             filtered_items: OnceCell::new(),
             search_keys: Default::default(),
             search_input: String::new(),
@@ -230,18 +243,20 @@ impl Detail {
         if reordered {
             if self.sort != SortKey::Custom && self.sorted_of == Some((self.tracks_rev, self.sort, !self.sort_asc)) {
                 // Descending is exactly the reverse, including tied rows.
-                self.order.reverse();
+                let order = Rc::make_mut(&mut self.order);
+                order.indices.reverse();
+                order.items.take();
             } else {
-                self.order = logic::sort_for_display(rows, self.sort, self.sort_asc);
+                let indices = logic::sort_for_display(rows, self.sort, self.sort_asc);
+                self.order = Rc::new(PlayOrder { indices, ..Default::default() });
             }
-            self.queue_items.take();
             self.sorted_of = Some(sorted);
         } else if self.shown_query == q {
             return false;
         }
         self.filtered_items.take();
         if q.is_empty() {
-            self.shown_idx.clone_from(&self.order);
+            self.shown_idx.clone_from(&self.order.indices);
         } else if !reordered && !self.shown_query.is_empty() && q.starts_with(&self.shown_query) {
             self.shown_idx.retain(|&i| self.search_keys[i].contains(&q));
         } else {
@@ -249,7 +264,7 @@ impl Detail {
             if self.search_keys.is_empty() {
                 self.search_keys.build(rows, logic::search_key);
             }
-            self.shown_idx.extend(self.order.iter().copied().filter(|&i| self.search_keys[i].contains(&q)));
+            self.shown_idx.extend(self.order.indices.iter().copied().filter(|&i| self.search_keys[i].contains(&q)));
         }
         self.shown_rev = crate::resource::ticket();
         self.shown_query = q;
@@ -265,14 +280,11 @@ impl Detail {
     }
 
     fn queue(&self) -> &Arc<Vec<TrackListItem>> {
-        self.queue_items.get_or_init(|| {
-            let rows = self.rows();
-            Arc::new(self.order.iter().map(|&i| rows[i].as_track()).collect())
-        })
+        self.order.queue(self.rows())
     }
 
     fn shown_items(&self) -> crate::ui::track_select::TrackRows<'_> {
-        let cache = if self.shown_query.is_empty() { &self.queue_items } else { &self.filtered_items };
+        let cache = if self.shown_query.is_empty() { &self.order.items } else { &self.filtered_items };
         crate::ui::track_select::TrackRows::playlist(self.rows(), &self.shown_idx, cache).versioned(self.shown_rev)
     }
 }
@@ -288,6 +300,18 @@ pub fn shown_source(app: &App) -> crate::ui::track_select::TrackRows<'_> {
 /// The whole play queue, sorted as the table is.
 pub fn queue_source(app: &App) -> Arc<Vec<TrackListItem>> {
     detail(app).map(|d| d.queue().clone()).unwrap_or_default()
+}
+
+/// Snapshot at secondary press, never when rendering a row or later when
+/// choosing Play. Once converted, the queue alone is enough to keep.
+pub(super) fn menu_queue(app: &App) -> MenuQueue {
+    let Some(d) = detail(app) else { return MenuQueue::Empty };
+    if let Some(items) = d.order.items.get() {
+        return MenuQueue::Ready(Queue::new(items.clone()));
+    }
+    let Some(rows) = d.tracks.clone() else { return MenuQueue::Empty };
+    let order = d.order.clone();
+    MenuQueue::Deferred(Rc::new(move || Queue::new(order.queue(&rows).clone())))
 }
 
 /// Only a change to the input needs a new lowercase query. Row and sort
