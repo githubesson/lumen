@@ -81,8 +81,11 @@ interface TrackState {
   tracks: PlaylistTrackEntry[] | null;
   download?: DownloadState;
   etag?: string;
-  optimistic?: boolean;
+  // Shared by edits derived from the same unconfirmed rows across visits.
+  optimistic?: object;
 }
+const failedEdits = new WeakSet<object>();
+
 interface TrackRead extends TrackState {
   tracks: PlaylistTrackEntry[];
   download: DownloadState;
@@ -186,7 +189,10 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
     listedRef.current = listed;
   }, [listed]);
   // Only show or poll cached download progress once the server confirms it.
-  const [trackState, setTrackState] = useState<TrackState>({ tracks: cached?.tracks ?? null });
+  const [trackState, setTrackState] = useState<TrackState>({
+    tracks: cached?.tracks ?? null,
+    optimistic: cached?.optimistic,
+  });
   const { tracks, download } = trackState;
   const [collabs, setCollabs] = useState<Collaborator[]>(cached?.collabs ?? []);
   const [error, setError] = useState<string | null>(null);
@@ -342,7 +348,10 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
     // the details, preserving the cached rows and their exact validator.
     const seed = !download && tracks === cached?.tracks;
     if (seed && loadedPlaylist === cached.playlist && collabs === cached.collabs) return;
-    const rows = seed ? readCache<CachedPlaylist>(cacheKey(id)) ?? { tracks: null } : trackState;
+    // A previous visit may have failed while this one was checking quality
+    // or saving details. Never put its discarded rows back into the cache.
+    const discarded = trackState.optimistic && failedEdits.has(trackState.optimistic);
+    const rows = seed || discarded ? readCache<CachedPlaylist>(cacheKey(id)) ?? { tracks: null } : trackState;
     cacheEntry.current = { ...rows, playlist: loadedPlaylist, collabs, detailsRead: detailsRead.current };
     writeCache(cacheKey(id), cacheEntry.current);
   }, [id, loadedPlaylist, trackState, tracks, download, collabs, cached]);
@@ -491,7 +500,8 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
     pendingTrackMutationsRef.current += 1;
     invalidateLoads();
     trackMutationGenRef.current = loadGenRef.current;
-    setTrackState((previous) => ({ tracks: next, download: previous.download, optimistic: true }));
+    const optimistic = trackState.optimistic ?? {};
+    setTrackState((previous) => ({ tracks: next, download: previous.download, optimistic }));
     const run = async () => {
       let confirmedEtag: string | void = undefined;
       // Still sent after navigating away: the edit was the user's intent.
@@ -510,11 +520,12 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
       const failure = trackMutationErrorRef.current;
       trackMutationErrorRef.current = null;
       if (routeIdRef.current !== id) {
-        // Only discard this mount's optimistic write. A revisit may already
-        // have verified the same rows (e.g. the response was lost).
+        // A revisit may have edited these rows again. Invalidate those
+        // edits too, but keep any independent or verified snapshot.
         if (failure === null) return;
+        failedEdits.add(optimistic);
         const current = readCache<CachedPlaylist>(cacheKey(id));
-        if (current?.tracks !== next || !current.optimistic) return;
+        if (current?.optimistic !== optimistic) return;
         if (current === cacheEntry.current) {
           dropCache(cacheKey(id));
         } else {
@@ -541,7 +552,7 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
       let rows = next;
       if (confirmedEtag) {
         const etag = confirmedEtag;
-        setTrackState((previous) => previous.tracks === next ? { ...previous, etag, optimistic: false } : previous);
+        setTrackState((previous) => previous.tracks === next ? { ...previous, etag, optimistic: undefined } : previous);
       } else {
         const gen = loadGenRef.current;
         foregroundRead.current = gen;

@@ -222,6 +222,37 @@ it("discards a failed removal after leaving even if a quality check updated the 
   expect(readCache("playlist:p1")).toBeUndefined();
 });
 
+it.each(["quality check", "second removal", "late quality check"])(
+  "does not recache failed rows through a %s on a revisit",
+  async (change) => {
+    await renderPage();
+    let fail!: () => void;
+    mock.removePlaylistTrack.mockImplementationOnce(() => new Promise((_, reject) => {
+      fail = () => reject(new TypeError("fetch failed"));
+    }));
+    const remove = () => act(async () => { fireEvent.click(screen.getByText("Remove first track")); });
+    await remove();
+    cleanup();
+    mock.listPlaylistTracksIfChanged.mockImplementationOnce(() => new Promise(() => {}));
+    await renderPage();
+    mock.listPlaylistTracksIfChanged.mockRejectedValue(new TypeError("fetch failed"));
+    if (change === "late quality check") await act(async () => { fail(); });
+    if (change === "second removal") {
+      mock.removePlaylistTrack.mockResolvedValueOnce(undefined);
+      await remove();
+      expect(mock.removePlaylistTrack).toHaveBeenCalledTimes(2);
+    } else {
+      mock.checkPlaylistTidalQuality.mockResolvedValueOnce({ total: 2, pending: 0, upgraded: 0, failed: 0 });
+      fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
+      await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Check for upgrades" })); });
+      expect(mock.checkPlaylistTidalQuality).toHaveBeenCalledOnce();
+    }
+    cleanup();
+    if (change !== "late quality check") await act(async () => { fail(); });
+    expect(readCache<{ tracks: unknown }>("playlist:p1")?.tracks ?? null).toBeNull();
+  },
+);
+
 it("can still load after an unsuccessful sign-out leaves the same page mounted", async () => {
   await renderPage();
   advanceAuthGeneration();
