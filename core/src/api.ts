@@ -6,6 +6,7 @@ import {
   readJson,
   request,
   requestVoid,
+  untilAborted,
 } from "./api-transport";
 import type { PageParams, RequestOptions, SearchOffsets } from "./api-transport";
 import { markAlbumCoverChanged, type LyricsResult, type ReplayBucket, type ReplayData } from "./api-media";
@@ -83,6 +84,22 @@ export function isSearchType(value: string | null): value is SearchType {
 /** How long typing pauses before a search box fires its query. */
 export const SEARCH_DEBOUNCE_MS = 250;
 /**
+ * The same pause for asking TIDAL, which is slower and rate-limits: long
+ * enough that steady typing doesn't send it a search per letter.
+ */
+export const TIDAL_SEARCH_DEBOUNCE_MS = 350;
+let typedAt = 0;
+/** Search boxes call this on every edit: `searchLocalFirst` asks TIDAL once they stop. */
+export function searchTyped(): void {
+  typedAt = Date.now();
+}
+/** Milliseconds until typing has paused for long enough to ask TIDAL. */
+function typingLeft(): number {
+  const since = Date.now() - typedAt;
+  // Below zero the clock was set back: don't wait for it to catch up.
+  return since < 0 ? 0 : TIDAL_SEARCH_DEBOUNCE_MS - since;
+}
+/**
  * Warnings to show for a search after another page lands: the ones already
  * shown plus the new page's, each once. Pass no `previous` for a first page.
  */
@@ -98,6 +115,35 @@ export type SearchParams = PageParams & {
   type?: SearchType;
   sources?: TrackSource[];
 };
+
+/** A page of mixed search results. */
+export type SearchPage = Page<SearchResult> & {
+  warnings?: string[];
+  /** Lacks TIDAL's results: they're still on their way, or never made it here. */
+  partial?: boolean;
+};
+
+function searchPage(result: LocalFirstResponse, offset = 0): SearchPage {
+  const items: SearchResult[] = [
+    ...(result.artists ?? []).map((item): SearchResult => ({ type: "artist", item })),
+    ...(result.albums ?? []).map((item): SearchResult => ({ type: "album", item })),
+    ...(result.tracks ?? []).map((item): SearchResult => ({ type: "track", item })),
+  ];
+  return {
+    items,
+    total: offset + items.length,
+    nextOffsets: result.next_offsets ?? {},
+    warnings: result.warnings,
+    partial: result.partial,
+  };
+}
+
+// Whether the server last said it can search TIDAL; false until a search has
+// answered. While false, a search hears the library's answer before it asks.
+let serverHasTidal = false;
+// What servers that don't report `tidal` answer an explicit TIDAL search with
+// when they have none. A search that never named a source isn't told.
+const TIDAL_NOT_CONFIGURED = "TIDAL is not configured.";
 
 /**
  * Percent-encode a value destined for a URL *path* segment.
@@ -345,14 +391,66 @@ export const api = {
     const streams = params.searchOffsets === undefined ? "" : `&streams=${encodeURIComponent(Object.keys(params.searchOffsets).join(","))}`;
     return request<SearchResponse>(`/api/search${query}${streams}`, { signal: params.signal });
   },
-  searchPage: async (params: SearchParams = {}): Promise<Page<SearchResult> & { warnings?: string[] }> => {
-    const result = await api.search({ ...params, limit: Math.min(params.limit ?? 25, 50) });
-    const items: SearchResult[] = [
-      ...(result.artists ?? []).map((item): SearchResult => ({ type: "artist", item })),
-      ...(result.albums ?? []).map((item): SearchResult => ({ type: "album", item })),
-      ...(result.tracks ?? []).map((item): SearchResult => ({ type: "track", item })),
-    ];
-    return { items, total: (params.offset ?? 0) + items.length, nextOffsets: result.next_offsets ?? {}, warnings: result.warnings };
+  /**
+   * The first page of `search`, without the library's results waiting for
+   * TIDAL's: `onLocal` gets them once they are in, unless there are none, and
+   * the promise resolves with the same lists in the same order as `search`.
+   * TIDAL failing adds a warning; the library failing rejects. TIDAL is asked
+   * once typing has paused (see `searchTyped`).
+   */
+  searchLocalFirst: async (
+    params: Omit<SearchParams, "sources" | "offset" | "searchOffsets">,
+    onLocal: (local: LocalFirstResponse) => void,
+  ): Promise<LocalFirstResponse> => {
+    const abandoned = new AbortController();
+    const localSearch = api.search({ ...params, sources: ["local"] }).then((result) => {
+      serverHasTidal = result.tidal !== false;
+      return result;
+    });
+    const askTidal = async (): Promise<Partial<LocalFirstResponse>> => {
+      while (!abandoned.signal.aborted && typingLeft() > 0) {
+        await new Promise((resolve) => setTimeout(resolve, typingLeft()));
+      }
+      if (!serverHasTidal) await localSearch;
+      if (!serverHasTidal || abandoned.signal.aborted) return {};
+      return api.search({ ...params, sources: ["tidal"], signal: abandoned.signal });
+    };
+    const tidalSearch = askTidal().catch((): Partial<LocalFirstResponse> => ({
+      warnings: ["TIDAL search is unavailable. Try again later."],
+      partial: true,
+    }));
+    try {
+      const local = await localSearch;
+      if (local.tidal === false) return local;
+      if (local.tracks?.length || local.albums?.length || local.artists?.length) onLocal({ ...local, partial: true });
+      const tidal = await (params.signal ? untilAborted(params.signal, tidalSearch) : tidalSearch);
+      return {
+        tracks: [...(local.tracks ?? []), ...(tidal.tracks ?? [])],
+        albums: [...(local.albums ?? []), ...(tidal.albums ?? [])],
+        artists: [...(local.artists ?? []), ...(tidal.artists ?? [])],
+        sources: [...(local.sources ?? []), ...(tidal.sources ?? [])],
+        next_offsets: { ...local.next_offsets, ...tidal.next_offsets },
+        warnings: mergeSearchWarnings(local.warnings, tidal.warnings).filter((warning) => warning !== TIDAL_NOT_CONFIGURED),
+        partial: tidal.partial,
+      };
+    } finally {
+      // The library failed or the caller has gone: nobody is left to show
+      // TIDAL's results to.
+      abandoned.abort();
+    }
+  },
+  /**
+   * With `onLocal`, a first page from every source brings the library's
+   * results ahead of TIDAL's (see `searchLocalFirst`); others come whole.
+   */
+  searchPage: async (
+    { onLocal, ...params }: SearchParams & { onLocal?: (page: SearchPage) => void } = {},
+  ): Promise<SearchPage> => {
+    const limited = { ...params, limit: Math.min(params.limit ?? 25, 50) };
+    const result = onLocal && params.searchOffsets === undefined && params.sources === undefined
+      ? await api.searchLocalFirst(limited, (local) => onLocal({ ...searchPage(local), nextOffsets: {} }))
+      : await api.search(limited);
+    return searchPage(result, params.offset);
   },
   // Song-only callers (playlist pickers, Siri, etc.) never receive other types.
   searchTracks: (params: Omit<SearchParams, "type"> = {}) => {
@@ -862,7 +960,14 @@ export interface SearchResponse {
   next_offsets?: SearchOffsets;
   tracks: TrackListItem[];
   sources: TrackSource[];
+  /** Whether the server can search TIDAL; older servers don't say. */
+  tidal?: boolean;
   warnings?: string[];
+}
+
+/** `partial`: see `SearchPage`. */
+export interface LocalFirstResponse extends SearchResponse {
+  partial?: boolean;
 }
 
 export interface TrackArtist {

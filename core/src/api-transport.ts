@@ -120,7 +120,7 @@ function abortReason(signal: AbortSignal): unknown {
 }
 
 /** Settle with `work`, or reject as soon as `signal` aborts. */
-function untilAborted<T>(signal: AbortSignal, work: Promise<T>): Promise<T> {
+export function untilAborted<T>(signal: AbortSignal, work: Promise<T>): Promise<T> {
   if (signal.aborted) {
     work.catch(() => {});
     return Promise.reject(abortReason(signal));
