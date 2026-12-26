@@ -21,7 +21,10 @@ import (
 	tlsclient "github.com/bogdanfinn/tls-client"
 	"github.com/bogdanfinn/tls-client/profiles"
 	"golang.org/x/net/html"
-	"golang.org/x/text/unicode/norm"
+	"golang.org/x/sync/singleflight"
+
+	"github.com/githubesson/lumen/internal/safego"
+	"github.com/githubesson/lumen/internal/songmatch"
 )
 
 const (
@@ -29,7 +32,13 @@ const (
 	defaultGeniusBase = "https://genius.com"
 	maxLyricsBody     = 4 << 20
 	lrclibMaxAttempts = 3
-	geniusUserAgent   = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36"
+	// Plain lyrics from Genius wait this long for LRCLIB, whose lyrics are
+	// usually timed, if the client takes provisional ones.
+	lrclibGrace = 2 * time.Second
+	// A lookup outlives the requests that wait for it, but not by more than
+	// one of them may take.
+	lrclibTimeout   = 30 * time.Second
+	geniusUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36"
 )
 
 var errLyricsNotFound = errors.New("lyrics not found")
@@ -51,7 +60,8 @@ type Lyrics struct {
 	LyricsPlusBaseURL string
 	Client            *http.Client
 
-	words wordLyricsCache
+	cache  lyricsCache
+	lrclib singleflight.Group
 }
 
 type lyricsResponse struct {
@@ -91,6 +101,9 @@ type geniusLyricsResult struct {
 	Instrumental bool    `json:"instrumental"`
 	TrackName    string  `json:"trackName"`
 	ArtistName   string  `json:"artistName"`
+	// Provisional tells clients that LRCLIB hadn't answered yet, so that they
+	// ask again, without provisional=1, rather than keep these.
+	Provisional bool `json:"provisional,omitempty"`
 }
 
 type geniusSong struct {
@@ -166,7 +179,8 @@ func (h *Lyrics) Handle(w http.ResponseWriter, r *http.Request) {
 // lookup asks every provider at once and returns the best answer: word-timed
 // lyrics (when words is set), then LRCLIB, which can provide synced lyrics,
 // then Genius. A completed result is held until every better provider has
-// definitively failed.
+// definitively failed, or LRCLIB has used up its grace period. Only clients that
+// ask with provisional=1 are answered that early: others would keep the result.
 func (h *Lyrics) lookup(ctx context.Context, q url.Values, words bool) (lyricsResponse, bool) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -196,10 +210,22 @@ func (h *Lyrics) lookup(ctx context.Context, q url.Values, words bool) (lyricsRe
 	}
 
 	var failures []error
+	var grace <-chan time.Time
+	early := q.Get("provisional") == "1" && !h.isSearch(q)
 	done := make(map[string]lyricsResponse, len(providers))
 	for range providers {
-		result := <-results
+		var result lyricsResponse
+		select {
+		case result = <-results:
+		case <-grace:
+			return provisionalLyrics(done["genius"]), true
+		}
 		done[result.provider] = result
+		if _, answered := done["lrclib"]; answered {
+			grace = nil
+		} else if early && result.provider == "genius" && result.err == nil {
+			grace = time.After(lrclibGrace)
+		}
 		if result.err != nil && !errors.Is(result.err, context.Canceled) {
 			failures = append(failures, fmt.Errorf("%s: %w", result.provider, result.err))
 		}
@@ -220,6 +246,19 @@ func (h *Lyrics) lookup(ctx context.Context, q url.Values, words bool) (lyricsRe
 	return lyricsResponse{}, false
 }
 
+// provisionalLyrics marks a Genius result as one to ask about again.
+func provisionalLyrics(result lyricsResponse) lyricsResponse {
+	var lyrics geniusLyricsResult
+	if json.Unmarshal(result.body, &lyrics) != nil {
+		return result
+	}
+	lyrics.Provisional = true
+	if body, err := json.Marshal(lyrics); err == nil {
+		result.body = body
+	}
+	return result
+}
+
 func writeLyricsResponse(w http.ResponseWriter, result lyricsResponse) {
 	copyLyricsHeaders(w.Header(), result.header)
 	w.Header().Set("X-Lyrics-Provider", result.provider)
@@ -230,7 +269,43 @@ func writeLyricsResponse(w http.ResponseWriter, result lyricsResponse) {
 	slog.Debug("lyrics proxy: request completed", "provider", result.provider, "status", result.status, "bytes", len(result.body))
 }
 
+// fetchLRCLib shares one lookup between requests for the same song. It goes on
+// without them, so that a client that got provisional lyrics can wait for it.
 func (h *Lyrics) fetchLRCLib(ctx context.Context, query url.Values) lyricsResponse {
+	if h.isSearch(query) {
+		return h.requestLRCLib(ctx, query)
+	}
+	result := lyricsResponse{provider: "lrclib"}
+	key := lyricsCacheKey(result.provider, query)
+	lookup := h.lrclib.DoChan(key, func() (any, error) {
+		return safego.Call("lrclib lookup", func() (lyricsResponse, error) {
+			if body, ok := h.cache.get(key); ok {
+				return cachedLyrics(result, body), nil
+			}
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), lrclibTimeout)
+			defer cancel()
+			start := time.Now()
+			found := h.requestLRCLib(ctx, query)
+			// Someone may have been answered without it, and be about to ask again.
+			if found.err == nil && time.Since(start) >= lrclibGrace {
+				h.cache.put(key, found.body)
+			}
+			return found, found.err
+		})
+	})
+	select {
+	case found := <-lookup:
+		if found.Err == nil {
+			return found.Val.(lyricsResponse)
+		}
+		result.err = found.Err
+	case <-ctx.Done():
+		result.err = ctx.Err()
+	}
+	return result
+}
+
+func (h *Lyrics) requestLRCLib(ctx context.Context, query url.Values) lyricsResponse {
 	result := lyricsResponse{provider: "lrclib"}
 
 	values := url.Values{}
@@ -558,29 +633,7 @@ func comparableLyricsTitle(value string) string {
 }
 
 func comparableLyricsMetadata(value string) string {
-	return comparableText(cleanLyricsSearchTerm(value))
-}
-
-// comparableText reduces a value to its lowercase letters and digits, without
-// accents, so that spellings and punctuation don't matter.
-func comparableText(value string) string {
-	var comparable strings.Builder
-	space := false
-	for _, r := range norm.NFKD.String(strings.ToLower(value)) {
-		switch {
-		case unicode.Is(unicode.Mn, r):
-			continue
-		case unicode.IsLetter(r) || unicode.IsDigit(r):
-			if space && comparable.Len() > 0 {
-				comparable.WriteByte(' ')
-			}
-			comparable.WriteRune(r)
-			space = false
-		default:
-			space = true
-		}
-	}
-	return comparable.String()
+	return songmatch.Comparable(cleanLyricsSearchTerm(value))
 }
 
 func (h *Lyrics) newGeniusSession() (*geniusSession, error) {

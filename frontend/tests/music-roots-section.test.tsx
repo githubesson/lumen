@@ -108,6 +108,18 @@ it("refreshes the library after a scan that only pruned files", async () => {
   expect(changed).toHaveBeenCalledOnce();
 });
 
+it("says which missing files a scan left in the library", async () => {
+  vi.mocked(api.rescanStatus).mockResolvedValue({
+    running: false,
+    processed: 0,
+    kept: [{ folder: "/music/flac", tracks: 12, reason: "away" }],
+  });
+  renderSection();
+  expect(
+    await screen.findByText("Not removed: 12 tracks missing from /music/flac. Its drive doesn't seem to be connected."),
+  ).toBeTruthy();
+});
+
 it("leaves the library alone after a scan that found nothing", async () => {
   renderSection();
   await rescanFinishingWith({ running: false, processed: 0, pruned: 0 });

@@ -3,6 +3,7 @@ package ingest
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -13,9 +14,11 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -49,10 +52,14 @@ type Service struct {
 	Roots     RootsProvider // all roots including MusicRoot, in order; used for scan/watch/path validation
 	Logger    *slog.Logger
 
+	gone    goneFiles
+	deleted atomic.Pointer[library.DeletedTracks] // set during a rescan
+
 	// coverMu orders cover writes against the orphan sweep: StoreCoverImage
 	// writes under the read lock, and the sweep re-checks an object's age and
 	// deletes it under the write lock, so a rewrite can't land between them.
 	coverMu sync.RWMutex
+	covers  coverCache
 }
 
 // log returns the service logger, falling back to the slog default so call
@@ -85,7 +92,7 @@ type Outcome struct {
 	// audio (an admin's shared upload). The row and its id predate this
 	// ingest, so whoever undoes "what this upload added" must leave it.
 	Promoted bool
-	Skipped  bool // true = not a supported audio file, or source file gone (hard-deleted)
+	Skipped  bool // true = not a supported audio file, or source file gone
 	Err      error
 }
 
@@ -113,12 +120,25 @@ func (s *Service) dropIfVanished(ctx context.Context, path string) bool {
 // (admin) entry — the fsnotify watcher and admin rescan use this path.
 // Use IngestFileAs for per-user ingestion.
 func (s *Service) IngestFile(ctx context.Context, path string) Outcome {
-	return s.IngestFileAs(ctx, path, nil)
+	return s.IngestFileAs(ctx, path, nil, false)
 }
 
 // IngestFileAs ingests a file owned by the given user. Pass nil for global
 // (admin-added) ingestion. Safe to call concurrently on different paths.
-func (s *Service) IngestFileAs(ctx context.Context, path string, ownerID *uuid.UUID) Outcome {
+//
+// written says that the server has just written the file itself, such as an
+// upload or a download. If the library has its audio already, it is deleted
+// again. No other file ever is: a duplicate that turned up on disk may be the
+// one that is left once a move to another drive is over, and nothing tells how
+// long that takes.
+func (s *Service) IngestFileAs(ctx context.Context, path string, ownerID *uuid.UUID, written bool) Outcome {
+	return s.ingestFile(ctx, path, ownerID, written, nil)
+}
+
+// ingestFile ingests a file. src is what a rescan already read from it, used
+// only if the file is still the same one and turns out to be a new track; nil
+// reads it here.
+func (s *Service) ingestFile(ctx context.Context, path string, ownerID *uuid.UUID, written bool, src *source) Outcome {
 	out := Outcome{Path: path}
 	if !IsSupported(path) {
 		out.Skipped = true
@@ -128,15 +148,18 @@ func (s *Service) IngestFileAs(ctx context.Context, path string, ownerID *uuid.U
 		path = fixed
 		out.Path = path
 	}
+	roots := s.AllRoots(ctx) // before the transaction: it may need a connection too
 	stat, err := os.Stat(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			// File is gone (deleted between enumeration and ingest, or a
-			// stale debounced event). Purge any DB trace so a future
-			// reappearance ingests fresh — don't surface as an error.
+			// stale debounced event) — don't surface as an error. Its track
+			// stays for now: the file may have been moved, and the new one
+			// not seen yet. The watcher or the rescan's prune, whichever
+			// this came from, removes the track if it doesn't turn up.
 			if s.Library != nil {
-				if derr := s.Library.HardDeleteByPath(ctx, path); derr != nil {
-					s.log().Warn("hard delete of missing file failed", "path", path, "err", derr)
+				if cerr := s.Library.ClearIngestErrorsForPath(ctx, path); cerr != nil {
+					s.log().Warn("clearing ingest errors failed", "path", path, "err", cerr)
 				}
 			}
 			out.Skipped = true
@@ -146,58 +169,34 @@ func (s *Service) IngestFileAs(ctx context.Context, path string, ownerID *uuid.U
 		s.recordErr(ctx, path, err)
 		return out
 	}
-	md, err := ParseFile(path)
-	if err != nil {
-		out.Err = err
-		s.recordErr(ctx, path, err)
+	readAhead := src != nil && src.path == path && sameFile(src.stat, stat) && sameChangeTime(src.stat, stat)
+	if !readAhead {
+		src = readSource(ctx, path, stat)
+		// Write the cover to storage *before* opening the transaction. A storage
+		// Put can be a network or S3 round-trip; doing it mid-transaction pinned a
+		// pool connection plus row locks for its duration, so a bulk upload of N
+		// files with covers serialized on the pool and could exhaust it.
+		src.coverPath, src.coverErr = s.saveCover(ctx, src, normalizeCoverBytes)
+	}
+	if src.err != nil {
+		out.Err = src.err
+		s.recordErr(ctx, path, src.err)
 		return out
 	}
-	shaHex, err := AudioSHA256(ctx, path)
-	if err != nil {
-		out.Err = err
-		s.recordErr(ctx, path, err)
-		return out
+	md, shaHex := src.md, src.audioSHA
+	info, perr := src.info, src.probeErr
+	coverPath, coverErr := src.coverPath, src.coverErr
+	if perr != nil && !errors.Is(perr, ErrProbeUnsupported) {
+		s.log().Debug("probe failed", "path", path, "err", perr)
+	}
+	if coverErr != nil {
+		s.log().Warn("cover save failed", "path", path, "err", coverErr)
 	}
 	shaBytes, err := hex.DecodeString(shaHex)
 	if err != nil {
 		out.Err = err
 		s.recordErr(ctx, path, err)
 		return out
-	}
-
-	// Probe the audio stream for duration / bitrate / bit depth / sample rate / channels.
-	// A failure here is non-fatal: the track still ingests, we just record
-	// zeros and log — users can see the title, play it, etc. ErrProbeUnsupported
-	// (formats without a native parser) is silently accepted.
-	info, perr := ProbeAudio(ctx, path)
-	if info == nil {
-		info = &AudioInfo{}
-	}
-	if perr != nil && !errors.Is(perr, ErrProbeUnsupported) {
-		s.log().Debug("probe failed", "path", path, "err", perr)
-	}
-
-	// Catch-all: tracks that arrive with no artist metadata AND no album tag
-	// get filed under an "Others" album so they don't vanish from the albums
-	// view. Users can still re-tag them later via the track edit dialog.
-	if len(md.Artists) == 0 && md.Album == "" {
-		md.Album = library.CatchAllAlbum
-	}
-
-	// Write the cover to storage *before* opening the transaction. A storage
-	// Put can be a network or S3 round-trip; doing it mid-transaction pinned a
-	// pool connection plus row locks for its duration, so a bulk upload of N
-	// files with covers serialized on the pool and could exhaust it.
-	var coverPath string
-	var coverErr error
-	if md.Album != "" {
-		saved, cerr := s.saveCover(ctx, md)
-		if cerr != nil {
-			coverErr = cerr
-			s.log().Warn("cover save failed", "path", path, "err", cerr)
-		} else {
-			coverPath = saved
-		}
 	}
 
 	tx, err := s.DB.BeginTx(ctx, pgx.TxOptions{})
@@ -207,15 +206,22 @@ func (s *Service) IngestFileAs(ctx context.Context, path string, ownerID *uuid.U
 		return out
 	}
 	defer tx.Rollback(ctx)
+	// fail ends the ingest with err. It rolls back before recording the error,
+	// which needs a connection of its own: concurrent ingests that kept theirs
+	// while waiting for a second one could hold the whole pool forever.
+	fail := func(err error) Outcome {
+		_ = tx.Rollback(ctx)
+		out.Err = err
+		s.recordErr(ctx, path, err)
+		return out
+	}
 
 	artistIDs := make([]uuid.UUID, 0, len(md.Artists))
 	artistRoles := make([]string, 0, len(md.Artists))
 	for _, a := range md.Artists {
 		id, err := library.UpsertArtist(ctx, tx, a.Name)
 		if err != nil {
-			out.Err = fmt.Errorf("upsert artist %q: %w", a.Name, err)
-			s.recordErr(ctx, path, out.Err)
-			return out
+			return fail(fmt.Errorf("upsert artist %q: %w", a.Name, err))
 		}
 		artistIDs = append(artistIDs, id)
 		artistRoles = append(artistRoles, a.Role)
@@ -228,9 +234,7 @@ func (s *Service) IngestFileAs(ctx context.Context, path string, ownerID *uuid.U
 		if albumArtistName != "" && !isCompilation {
 			aid, err := library.UpsertArtist(ctx, tx, albumArtistName)
 			if err != nil {
-				out.Err = fmt.Errorf("upsert album artist: %w", err)
-				s.recordErr(ctx, path, out.Err)
-				return out
+				return fail(fmt.Errorf("upsert album artist: %w", err))
 			}
 			albumArtistID = &aid
 		}
@@ -243,25 +247,22 @@ func (s *Service) IngestFileAs(ctx context.Context, path string, ownerID *uuid.U
 
 		aid, err := library.UpsertAlbum(ctx, tx, md.Album, albumArtistID, md.Year, isCompilation, coverPath, ownerID)
 		if err != nil {
-			out.Err = fmt.Errorf("upsert album: %w", err)
-			s.recordErr(ctx, path, out.Err)
-			return out
+			return fail(fmt.Errorf("upsert album: %w", err))
 		}
 		albumID = &aid
 	}
 
+	// Performers only, as the stored ranking counts them.
+	performers := 0
+	for _, role := range artistRoles {
+		if role != "composer" {
+			performers++
+		}
+	}
 	trackInsert := library.TrackInsert{
 		OwnerID:     ownerID,
 		AlbumID:     albumID,
-		Title:       md.Title,
-		TrackNo:     md.TrackNo,
-		DiscNo:      md.DiscNo,
 		DurationMS:  info.DurationMS,
-		Genre:       md.Genre,
-		Year:        md.Year,
-		Composer:    md.Composer,
-		ISRC:        md.ISRC,
-		Comments:    md.Comment,
 		FilePath:    path,
 		FileSize:    stat.Size(),
 		Format:      md.Format,
@@ -270,33 +271,51 @@ func (s *Service) IngestFileAs(ctx context.Context, path string, ownerID *uuid.U
 		SampleRate:  info.SampleRate,
 		Channels:    info.Channels,
 		AudioSHA256: shaBytes,
+		Fingerprint: &library.IngestFingerprint{Size: stat.Size(), MTimeNS: stat.ModTime().UnixNano()},
+		Full: library.Fullness{
+			HasArtists: performers > 0,
+			HasAlbum:   albumID != nil && !library.IsCatchAll(md.Album, albumArtistID, performers),
+		},
+		ArtistIDs: artistIDs,
+	}
+	setTags(&trackInsert, md)
+	if ownerID == nil {
+		trackInsert.Deleted = s.deleted.Load()
+		trackInsert.TakeOver = written
 	}
 	trackID, inserted, replacedPath, err := library.InsertTrack(ctx, tx, trackInsert)
 	if err != nil {
-		out.Err = fmt.Errorf("insert track: %w", err)
-		s.recordErr(ctx, path, out.Err)
-		return out
+		return fail(fmt.Errorf("insert track: %w", err))
 	}
 
-	// dropPath is the copy removed after commit: normally the incoming
+	// When the library already has this audio, one of the two files is removed
+	// below. That must not rest on what a rescan read a while ago: where change
+	// times aren't kept, the file may have been overwritten since unnoticed.
+	reread := func() Outcome {
+		tx.Rollback(ctx)
+		return s.ingestFile(ctx, path, ownerID, written, nil)
+	}
+
+	// dropPath is the copy the track doesn't need: normally the incoming
 	// duplicate, but the old canonical file when the duplicate replaces it,
 	// and none when the duplicate only lends its tags.
 	canonicalPath, dropPath := "", path
 	adopted := false
+	retagged := false // took tags that changed in a file it had already
+	movedFrom, ownFile := "", ownFileThere
 	if inserted && len(artistIDs) > 0 {
 		if err := library.LinkTrackArtists(ctx, tx, trackID, artistIDs, artistRoles); err != nil {
-			out.Err = fmt.Errorf("link artists: %w", err)
-			s.recordErr(ctx, path, out.Err)
-			return out
+			return fail(fmt.Errorf("link artists: %w", err))
 		}
 	}
 
 	if !inserted {
 		var canonicalOwner *uuid.UUID
 		if err := tx.QueryRow(ctx, `SELECT file_path, owner_id FROM tracks WHERE id = $1`, trackID).Scan(&canonicalPath, &canonicalOwner); err != nil {
-			out.Err = fmt.Errorf("lookup canonical track path: %w", err)
-			s.recordErr(ctx, path, out.Err)
-			return out
+			return fail(fmt.Errorf("lookup canonical track path: %w", err))
+		}
+		if readAhead && !sameCleanPath(canonicalPath, path) {
+			return reread()
 		}
 		// A dedup hit folded this file into an existing track. If its tags
 		// identify the track better (an untagged original arrived first),
@@ -305,7 +324,27 @@ func (s *Service) IngestFileAs(ctx context.Context, path string, ownerID *uuid.U
 		// searchable by recording them as an alias. Aliases are shown to
 		// everyone who can see the track, so a personal upload only touches
 		// its owner's own track — never a global one.
-		if ownerID == nil || (canonicalOwner != nil && *canonicalOwner == *ownerID) {
+		own := ownerID == nil || (canonicalOwner != nil && *canonicalOwner == *ownerID)
+		var ferr error
+		if !sameCleanPath(canonicalPath, path) {
+			ownFile, ferr = s.findOwnFile(ctx, tx, roots, trackID, canonicalPath, shaHex)
+			if ferr == nil && own && ownFile == ownFileMoved && unchangedSince(path, stat) {
+				// This is the track's file under its new name. From here on
+				// it is handled as the track's own file, ingested again.
+				retagged, ferr = library.MoveTrack(ctx, tx, trackID, trackInsert)
+				movedFrom, canonicalPath = canonicalPath, path
+			}
+		} else if own && unchangedSince(path, stat) {
+			// The track's own file again, maybe with other tags.
+			retagged, ferr = library.MoveTrack(ctx, tx, trackID, trackInsert)
+		}
+		if ferr != nil {
+			_ = tx.Rollback(ctx) // recordErr needs a connection of its own
+			out.Err = fmt.Errorf("follow moved file: %w", ferr)
+			s.recordErr(ctx, path, out.Err)
+			return out
+		}
+		if own {
 			// Only a file still as it was read may replace the canonical
 			// one, whose copy is then removed. A managed copy under the
 			// primary root isn't traded for one in a read-only root, which
@@ -313,31 +352,25 @@ func (s *Service) IngestFileAs(ctx context.Context, path string, ownerID *uuid.U
 			oldPath := ""
 			if unchangedSince(path, stat) {
 				keepFile := s.inPrimaryRoot(canonicalPath) && !s.inPrimaryRoot(path)
-				// Performers only, as the stored ranking counts them.
-				performers := 0
-				for _, role := range artistRoles {
-					if role != "composer" {
-						performers++
-					}
-				}
 				var aerr error
 				oldPath, adopted, aerr = library.AdoptDuplicate(ctx, tx, trackID,
-					library.Fullness{
-						HasArtists: performers > 0,
-						HasAlbum:   albumID != nil && !library.IsCatchAll(md.Album, albumArtistID, performers),
-					},
-					trackInsert, artistIDs, artistRoles, keepFile)
+					trackInsert.Full, trackInsert, artistIDs, artistRoles, keepFile)
 				if aerr != nil {
-					out.Err = fmt.Errorf("adopt duplicate: %w", aerr)
-					s.recordErr(ctx, path, out.Err)
-					return out
+					return fail(fmt.Errorf("adopt duplicate: %w", aerr))
 				}
 			}
 			// A duplicate's ISRC still identifies the track's audio, if the
 			// file is still the one whose tags and audio were read.
 			if unchangedSince(path, stat) {
 				if err := library.FillTrackISRC(ctx, tx, trackID, md.ISRC); err != nil {
-					out.Err = fmt.Errorf("fill isrc: %w", err)
+					return fail(fmt.Errorf("fill isrc: %w", err))
+				}
+			}
+			if !adopted && !sameCleanPath(canonicalPath, path) && unchangedSince(path, stat) {
+				var err error
+				if retagged, err = library.FollowCopy(ctx, tx, trackID, trackInsert); err != nil {
+					_ = tx.Rollback(ctx) // recordErr needs a connection of its own
+					out.Err = fmt.Errorf("follow duplicate: %w", err)
 					s.recordErr(ctx, path, out.Err)
 					return out
 				}
@@ -351,18 +384,14 @@ func (s *Service) IngestFileAs(ctx context.Context, path string, ownerID *uuid.U
 				ArtistNames: joinArtistNames(md.Artists),
 				AlbumTitle:  md.Album,
 			}); err != nil {
-				out.Err = fmt.Errorf("record alias: %w", err)
-				s.recordErr(ctx, path, out.Err)
-				return out
+				return fail(fmt.Errorf("record alias: %w", err))
 			}
 		}
 		// Backfill audio info on the canonical row if it's still missing
 		// (e.g. the row was first written before native probing landed).
 		if err := library.UpdateTrackAudioInfoIfMissing(ctx, tx, trackID,
 			info.DurationMS, info.Bitrate, info.SampleRate, info.Channels, info.BitDepth); err != nil {
-			out.Err = fmt.Errorf("backfill audio info: %w", err)
-			s.recordErr(ctx, path, out.Err)
-			return out
+			return fail(fmt.Errorf("backfill audio info: %w", err))
 		}
 	}
 
@@ -371,19 +400,15 @@ func (s *Service) IngestFileAs(ctx context.Context, path string, ownerID *uuid.U
 		// Do not remember an incomplete probe/cover or a file replaced while
 		// reading it. A later rescan must retry these even without a new mtime.
 		if perr == nil && coverErr == nil && info.DurationMS > 0 && unchangedSince(path, stat) {
-			fingerprint = &library.IngestFingerprint{Size: stat.Size(), MTimeNS: stat.ModTime().UnixNano()}
+			fingerprint = trackInsert.Fingerprint
 		}
 		if err := library.SetIngestFingerprint(ctx, tx, trackID, path, fingerprint); err != nil {
-			out.Err = fmt.Errorf("record ingest fingerprint: %w", err)
-			s.recordErr(ctx, path, out.Err)
-			return out
+			return fail(fmt.Errorf("record ingest fingerprint: %w", err))
 		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {
-		out.Err = err
-		s.recordErr(ctx, path, err)
-		return out
+		return fail(err)
 	}
 	if inserted && replacedPath == "" && s.dropIfVanished(ctx, path) {
 		out.Skipped = true
@@ -391,19 +416,21 @@ func (s *Service) IngestFileAs(ctx context.Context, path string, ownerID *uuid.U
 	}
 
 	switch {
-	case inserted, dropPath == "":
-	case adopted:
-		// The replaced copy goes only while it still holds the track's audio
-		// and the adopted file is still the one that was read; otherwise
-		// the track still lists it as an alias.
-		s.removeDedupFile(ctx, dropPath, canonicalPath, trackID, &replacedCheck{adopted: stat, audio: shaHex})
-	default:
-		s.removeDedupFile(ctx, dropPath, canonicalPath, trackID, nil)
-	}
-	if replacedPath != "" {
+	case !written:
+		// Kept, whatever it is: see above.
+	case inserted:
 		// A personal upload was promoted to global and now points at this
 		// file; its old copy under .users/ is redundant.
-		s.removeDedupFile(ctx, replacedPath, path, trackID, nil)
+		s.removeDuplicate(ctx, replacedPath, path, trackID, shaHex)
+	case adopted && ownerID == nil:
+		// The replaced copy stays, as an alias: it may not be the server's.
+	case movedFrom != "", !adopted && ownFile != ownFileThere:
+		// Kept: it's the track's only file, as far as can be told.
+	case !adopted && ownerID == nil && !s.inPrimaryRoot(canonicalPath):
+		// Kept, though the track plays another copy: that one is in a
+		// read-only root, which may be unmounted or removed.
+	default:
+		s.removeDuplicate(ctx, dropPath, canonicalPath, trackID, shaHex)
 	}
 
 	out.TrackID = trackID
@@ -420,6 +447,10 @@ func (s *Service) IngestFileAs(ctx context.Context, path string, ownerID *uuid.U
 	switch {
 	case inserted:
 		s.log().Info("ingested", "path", path, "track", trackID, "title", md.Title)
+	case retagged && movedFrom == "":
+		s.log().Info("tags changed in the file, now shown", "path", path, "track", trackID, "title", md.Title)
+	case movedFrom != "":
+		s.log().Info("file moved, its track follows", "path", path, "from", movedFrom, "track", trackID)
 	case adopted && dropPath == "":
 		s.log().Info("dedup hit has fuller metadata, now shown; both files kept", "path", path, "track", trackID, "title", md.Title)
 	case adopted:
@@ -430,90 +461,49 @@ func (s *Service) IngestFileAs(ctx context.Context, path string, ownerID *uuid.U
 	return out
 }
 
-// replacedCheck guards removing the file an adopted duplicate replaced.
-type replacedCheck struct {
-	adopted os.FileInfo // the adopted, now canonical, file as it was read
-	audio   string      // hex audio hash the replaced file must still carry
-}
-
-// removeDedupFile unlinks a duplicate audio file after the DB transaction has
-// safely recorded its alias metadata. The canonical track row's file_path is
-// the file we serve, so it is never removed. With check, the duplicate must
-// also still carry the track's audio and the canonical file must still be the
-// one that was read, the latter checked last, right before the unlink.
-func (s *Service) removeDedupFile(ctx context.Context, duplicatePath, canonicalPath string, trackID uuid.UUID, check *replacedCheck) {
-	dupAbs, err := filepath.Abs(duplicatePath)
-	if err != nil {
-		s.log().Warn("dedup cleanup skipped: duplicate path could not be resolved",
-			"path", duplicatePath, "track", trackID, "err", err)
-		return
-	}
-	canonAbs, err := filepath.Abs(canonicalPath)
-	if err != nil {
-		s.log().Warn("dedup cleanup skipped: canonical path could not be resolved",
-			"path", canonicalPath, "track", trackID, "err", err)
-		return
-	}
-	if sameCleanPath(dupAbs, canonAbs) {
-		return
-	}
-
+// removeDuplicate unlinks one of two files with the same audio, which the
+// server wrote itself, once the transaction that lets the track play the other
+// one is through. That one, kept, is read again right before: it may have
+// been replaced or gone away since.
+func (s *Service) removeDuplicate(ctx context.Context, duplicate, kept string, trackID uuid.UUID, audio string) {
 	// Only the primary root is ours to delete from. Admin-added roots are
 	// read-only scan locations and may point at backups or other trees the
 	// operator never meant Lumen to modify, so duplicates there stay on disk.
-	if strings.TrimSpace(s.MusicRoot) == "" {
+	if duplicate == "" || sameCleanPath(duplicate, kept) || !s.inPrimaryRoot(duplicate) {
 		return
 	}
-	if inPrimary, _ := pathsafe.WithinRoot(s.MusicRoot, dupAbs); !inPrimary {
-		s.log().Debug("dedup cleanup skipped: duplicate path is outside the primary music root",
-			"path", dupAbs, "canonical_path", canonAbs, "track", trackID)
+	log := s.log().With("path", duplicate, "kept", kept, "track", trackID)
+	dup, err := os.Lstat(duplicate)
+	if err != nil || !dup.Mode().IsRegular() {
+		log.Warn("duplicate file left in place: it is no regular file", "err", err)
 		return
 	}
-
-	canonInfo, err := os.Stat(canonAbs)
-	if err != nil {
-		s.log().Warn("dedup cleanup skipped: canonical file is unavailable",
-			"path", dupAbs, "canonical_path", canonAbs, "track", trackID, "err", err)
+	other, err := os.Stat(kept)
+	if err != nil || !other.Mode().IsRegular() {
+		log.Warn("duplicate file left in place: the other one is no regular file", "err", err)
 		return
 	}
-	if !canonInfo.Mode().IsRegular() {
-		s.log().Warn("dedup cleanup skipped: canonical path is not a regular file",
-			"path", dupAbs, "canonical_path", canonAbs, "track", trackID)
-		return
-	}
-
-	info, err := os.Lstat(dupAbs)
-	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			s.log().Warn("dedup cleanup skipped: duplicate file stat failed",
-				"path", dupAbs, "track", trackID, "err", err)
-		}
-		return
-	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		s.log().Warn("dedup cleanup skipped: duplicate path is not a regular file",
-			"path", dupAbs, "track", trackID)
-		return
-	}
-	if check != nil {
-		if sum, err := AudioSHA256(ctx, dupAbs); err != nil || sum != check.audio {
-			s.log().Warn("dedup cleanup skipped: replaced file no longer holds the track's audio",
-				"path", dupAbs, "canonical_path", canonAbs, "track", trackID, "err", err)
-			return
-		}
-		if !unchangedSince(canonAbs, check.adopted) {
-			s.log().Warn("dedup cleanup skipped: canonical file changed since it was read",
-				"path", dupAbs, "canonical_path", canonAbs, "track", trackID)
+	for _, path := range []string{duplicate, kept} {
+		if sum, err := AudioSHA256(ctx, path); err != nil || sum != audio {
+			log.Warn("duplicate file left in place: one of the two no longer holds the track's audio", "changed", path, "err", err)
 			return
 		}
 	}
-	if err := os.Remove(dupAbs); err != nil && !errors.Is(err, os.ErrNotExist) {
-		s.log().Warn("dedup cleanup failed",
-			"path", dupAbs, "canonical_path", canonAbs, "track", trackID, "err", err)
+	if !unchangedSince(duplicate, dup) || !unchangedSince(kept, other) {
+		log.Warn("duplicate file left in place: one of the two was replaced just now")
 		return
 	}
-	s.log().Info("dedup duplicate file removed",
-		"path", dupAbs, "canonical_path", canonAbs, "track", trackID)
+	// One file can have two names: a link, a folder mounted twice, a drive
+	// that ignores case. When a network share is mounted twice, only the size
+	// and the time tell.
+	if os.SameFile(dup, other) || dup.Size() == other.Size() && dup.ModTime().Equal(other.ModTime()) {
+		return
+	}
+	if err := os.Remove(duplicate); err != nil && !errors.Is(err, os.ErrNotExist) {
+		log.Warn("removing a duplicate file failed", "err", err)
+		return
+	}
+	log.Info("duplicate file removed")
 }
 
 // inPrimaryRoot reports whether p lies under the primary music root, the only
@@ -534,7 +524,11 @@ func (s *Service) inPrimaryRoot(p string) bool {
 // same file, size and modification time, as the rescan fingerprint assumes.
 func unchangedSince(path string, before os.FileInfo) bool {
 	after, err := os.Stat(path)
-	return err == nil && os.SameFile(before, after) &&
+	return err == nil && sameFile(before, after)
+}
+
+func sameFile(before, after os.FileInfo) bool {
+	return os.SameFile(before, after) &&
 		before.Size() == after.Size() && before.ModTime().Equal(after.ModTime())
 }
 
@@ -549,11 +543,11 @@ func sameCleanPath(a, b string) bool {
 
 // saveCover writes embedded cover art to the storage backend under
 // covers/<sha>.jpg. Returns a storage key suitable for streaming back.
-func (s *Service) saveCover(ctx context.Context, md *Metadata) (string, error) {
-	if md.Picture == nil || len(md.Picture.Data) == 0 {
+func (s *Service) saveCover(ctx context.Context, src *source, normalize normalizeFunc) (string, error) {
+	if src.err != nil || src.md.Album == "" || src.md.Picture == nil {
 		return "", nil
 	}
-	return s.StoreCoverImage(ctx, md.Picture.Data, md.Picture.MIMEType)
+	return s.storeCover(ctx, src.md.Picture.Data, normalize)
 }
 
 // StoreCoverImage normalizes raw image bytes (decode → resize → re-encode as
@@ -564,32 +558,55 @@ func (s *Service) saveCover(ctx context.Context, md *Metadata) (string, error) {
 // let admins replace album artwork with an uploaded image. Returns "" for
 // empty input.
 func (s *Service) StoreCoverImage(ctx context.Context, data []byte, _ string) (string, error) {
+	return s.storeCover(ctx, data, normalizeCoverBytes)
+}
+
+type normalizeFunc func(ctx context.Context, data []byte) ([]byte, error)
+
+func (s *Service) storeCover(ctx context.Context, data []byte, normalize normalizeFunc) (string, error) {
 	if len(data) == 0 {
 		return "", nil
 	}
-	coverBytes, err := normalizeCoverBytes(ctx, data)
+	source := sha256.Sum256(data)
+	release, err := s.covers.claim(ctx, source)
+	if err != nil {
+		return "", fmt.Errorf("cover image: %w", err)
+	}
+	defer release()
+	if key, ok := s.covers.get(source); ok && s.refreshCover(ctx, key) {
+		return key, nil
+	}
+	coverBytes, err := normalize(ctx, data)
 	if err != nil {
 		return "", fmt.Errorf("cover image: %w", err)
 	}
 	// Key by SHA of the cover bytes so identical art across an album is shared.
-	key := "covers/" + coverKey(coverBytes) + ".jpg"
-	// Always rewrite, even when the key exists: the write refreshes the
-	// object's mtime, which is what keeps SweepOrphanCovers from deleting a
-	// cover an in-flight ingest is about to reference.
+	sum := sha256.Sum256(coverBytes)
+	key := coverKey(sum[:])
+	// Rewrite even when the key exists: the write refreshes the object's
+	// mtime, which is what keeps SweepOrphanCovers from deleting a cover an
+	// in-flight ingest is about to reference.
 	s.coverMu.RLock()
 	_, err = s.Storage.Put(ctx, key, byteReader(coverBytes), int64(len(coverBytes)), "image/jpeg")
 	s.coverMu.RUnlock()
 	if err != nil {
 		return "", err
 	}
+	s.covers.add(source, key)
 	return key, nil
 }
+
+// storedCover is the key of a cover StoreCoverImage saved (see coverKey), some
+// of which had other extensions in earlier versions.
+var storedCover = regexp.MustCompile(`^covers/[0-9a-f]{32}\.[a-z]+$`)
 
 // SweepOrphanCovers deletes objects under covers/ that no album or playlist
 // row references and that were last written more than grace ago. Covers are
 // written before the ingest transaction commits and are never removed when a
 // track or album goes away, so without this sweep repeated upload/delete
 // cycles grow covers/ without bound. It returns the number of objects removed.
+// The storage is the music folder, where covers/ may well be someone's folder
+// of songs or scans, so only what has the name of a cover is one.
 func (s *Service) SweepOrphanCovers(ctx context.Context, grace time.Duration) (int, error) {
 	walker, ok := s.Storage.(storage.Walker)
 	if !ok || s.DB == nil {
@@ -662,7 +679,7 @@ func (s *Service) SweepOrphanCovers(ctx context.Context, grace time.Duration) (i
 		removed++
 	}
 	err = walker.Walk(ctx, "covers", func(key string, modTime time.Time) error {
-		if _, ok := referenced[key]; !ok && modTime.Before(cutoff) {
+		if _, ok := referenced[key]; !ok && storedCover.MatchString(key) && modTime.Before(cutoff) {
 			remove(key)
 		}
 		return nil
@@ -677,7 +694,7 @@ func (s *Service) SweepOrphanCovers(ctx context.Context, grace time.Duration) (i
 			return nil
 		}
 		source := strings.TrimSuffix(parts[2], path.Ext(parts[2]))
-		if _, ok := referencedThumbs[source]; !ok && modTime.Before(cutoff) {
+		if _, ok := referencedThumbs[source]; !ok && storedCover.MatchString(source+".jpg") && modTime.Before(cutoff) {
 			remove(key)
 		}
 		return nil

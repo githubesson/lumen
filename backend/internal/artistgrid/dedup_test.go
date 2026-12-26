@@ -211,6 +211,15 @@ func TestIngestPathAppliesTrackerMetadataToAdoptedDownload(t *testing.T) {
 	if got := title(); got != "og" {
 		t.Fatalf("title after a non-adopted download = %q", got)
 	}
+	if _, err := os.Stat(bare); !os.IsNotExist(err) {
+		t.Fatalf("the duplicate download is still on disk: %v", err)
+	}
+	// One that a scan finds on disk may be anyone's.
+	writeTestFLAC(t, bare, audio)
+	scanner.ingestPath(ctx, bare, TrackContext{}, false)
+	if _, err := os.Stat(bare); err != nil {
+		t.Fatalf("a file that was there already was removed: %v", err)
+	}
 
 	tagged := filepath.Join(root, "dl", "tagged.flac")
 	writeTestFLAC(t, tagged, audio, "TITLE=Tagged", "ARTIST="+artist, "ALBUM="+album)

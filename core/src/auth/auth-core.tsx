@@ -9,12 +9,15 @@ import {
   type ReactNode,
 } from "react";
 import { api, ApiError, setUnauthorizedHandler, type Me } from "../api";
-import { advanceAuthGeneration } from "../api-transport";
+import { advanceAuthGeneration, holdRequests } from "../api-transport";
 import type { Storage } from "../storage";
 
 export interface AuthState {
   status: "loading" | "guest" | "authed";
   me: Me | null;
+  /** False while `me` is the user saved by an earlier launch and the server
+   *  hasn't answered for them yet (see `onCachedSession`). */
+  confirmed: boolean;
   /** A failed session check is distinct from the server rejecting a session. */
   refreshError: string | null;
   refresh: () => Promise<void>;
@@ -47,6 +50,7 @@ export function AuthProvider({
   clearSession,
   beforeLogout,
   isOffline,
+  onCachedSession,
 }: {
   children: ReactNode;
   sessionCache?: Storage;
@@ -60,10 +64,18 @@ export function AuthProvider({
    * on Undo). A failure doesn't stop the logout.
    */
   beforeLogout?: () => Promise<unknown>;
+  /**
+   * Opts in to showing the cached user at launch while `/me` is still out,
+   * rather than once it answers or times out. Runs just before they're shown,
+   * to stop what doesn't go through `api` (sockets, native downloads) until
+   * `confirmed`; requests that do are held here.
+   */
+  onCachedSession?: () => void;
 }) {
   const [me, setMeState] = useState<Me | null>(null);
   const [status, setStatus] = useState<AuthState["status"]>("loading");
   const [refreshError, setRefreshError] = useState<string | null>(null);
+  const [confirmed, setConfirmed] = useState(true);
 
   const writes = useRef(Promise.resolve());
   const persistMe = useCallback((m: Me | null) => {
@@ -76,7 +88,16 @@ export function AuthProvider({
   const transitioning = useRef(false);
   const pendingLogout = useRef<Promise<void> | null>(null);
   const mutations = useRef(Promise.resolve());
+  const launching = useRef(true);
+  const releaseRequests = useRef<((confirmed: boolean) => void) | null>(null);
 
+  // The cached user on screen was confirmed (`answered`), rejected or
+  // replaced, or stays because the server couldn't be asked.
+  const settle = useCallback((answered = false) => {
+    releaseRequests.current?.(answered);
+    releaseRequests.current = null;
+    setConfirmed(true);
+  }, []);
 
   // A refresh already in flight is shared rather than duplicated, and every
   // result is checked against the latest token before it writes state — two
@@ -115,10 +136,14 @@ export function AuthProvider({
 
   const runRefresh = useCallback(async () => {
     if (transitioning.current) return;
+    const launch = launching.current;
+    launching.current = false;
     setRefreshError(null);
     setStatus((current) => current === "authed" ? current : "loading");
     const token = ++refreshTokenRef.current;
     const isCurrent = () => mountedRef.current && token === refreshTokenRef.current;
+    let shown: Me | null = null;
+    let answered = false;
     let intent: string | null | undefined;
     try {
       await writes.current;
@@ -152,8 +177,24 @@ export function AuthProvider({
         }
       }
       if (!isCurrent()) return;
+      if (launch && onCachedSession) {
+        const cached = await readCachedMe();
+        if (!isCurrent()) return;
+        // A required password reset has nothing to show early.
+        if (cached && !cached.must_reset_password) {
+          shown = cached;
+          releaseRequests.current = holdRequests();
+          onCachedSession();
+          setConfirmed(false);
+          setMeState(cached);
+          setStatus("authed");
+        }
+      }
       const m = await api.me();
       if (!isCurrent()) return;
+      // Requests held for the cached user must not go out as this one.
+      if (shown && shown.id !== m.id) advanceAuthGeneration();
+      answered = true;
       setMeState(m);
       setStatus("authed");
       persistMe(m);
@@ -163,6 +204,7 @@ export function AuthProvider({
         // registration established a newer session. Only the current refresh
         // can prove that the current session is dead.
         if (!isCurrent()) return;
+        if (shown) advanceAuthGeneration();
         persistMe(null);
         setMeState(null);
         setStatus("guest");
@@ -171,7 +213,7 @@ export function AuthProvider({
       if (!isCurrent()) return;
       // Network error, proxy 5xx, timeout: fall back to the cached session so
       // an offline cold launch stays signed in.
-      const cached = await readCachedMe();
+      const cached = shown ?? await readCachedMe();
       if (!isCurrent()) return;
       if (cached) {
         setMeState(cached);
@@ -181,8 +223,11 @@ export function AuthProvider({
         setStatus("guest");
         setRefreshError("Could not connect to your server. Check your connection and try again.");
       }
+    } finally {
+      // A login or logout that overtook this check settles it instead.
+      if (token === refreshTokenRef.current) settle(answered);
     }
-  }, [persistMe, readCachedMe, intentStorage, isOffline]);
+  }, [persistMe, readCachedMe, intentStorage, isOffline, onCachedSession, settle]);
 
   const refresh = useCallback(async () => {
     if (inFlightRef.current) return inFlightRef.current;
@@ -204,13 +249,14 @@ export function AuthProvider({
       persistMe(null);
       invalidate();
       transitioning.current = false;
+      settle();
       if (!mountedRef.current) return;
       setRefreshError(null);
       setMeState(null);
       setStatus("guest");
     });
     return () => setUnauthorizedHandler(null);
-  }, [persistMe, invalidate]);
+  }, [persistMe, invalidate, settle]);
 
   // Serialize cookie-changing requests as well as guarding React state:
   // an older login response must never install a cookie after logout finishes.
@@ -230,11 +276,13 @@ export function AuthProvider({
       persistMe(m);
       return m;
     }).finally(() => {
-      if (token === refreshTokenRef.current) transitioning.current = false;
+      if (token !== refreshTokenRef.current) return;
+      transitioning.current = false;
+      settle();
     });
     mutations.current = pending.then(() => {}, () => {});
     return pending;
-  }, [persistMe, intentStorage, invalidate]);
+  }, [persistMe, intentStorage, invalidate, settle]);
 
   const logout = useCallback(() => {
     if (pendingLogout.current) return pendingLogout.current;
@@ -258,18 +306,22 @@ export function AuthProvider({
       signedOut.current = true;
       try { await clearSession?.(); } catch { /* Revocation or durable intent still protects the session. */ }
       if (token !== refreshTokenRef.current || !mountedRef.current) return;
+      // Drop what `beforeLogout` sent too, if the session was never confirmed.
+      if (releaseRequests.current) advanceAuthGeneration();
       setRefreshError(null);
       setMeState(null);
       setStatus("guest");
       persistMe(null);
     }).finally(() => {
       if (pendingLogout.current === pending) pendingLogout.current = null;
-      if (token === refreshTokenRef.current) transitioning.current = false;
+      if (token !== refreshTokenRef.current) return;
+      transitioning.current = false;
+      settle();
     });
     pendingLogout.current = pending;
     mutations.current = pending.catch(() => {});
     return pending;
-  }, [persistMe, intentStorage, clearSession, beforeLogout, invalidate]);
+  }, [persistMe, intentStorage, clearSession, beforeLogout, invalidate, settle]);
 
   // Adopt a user returned by a request that also established the session (for
   // example registration). Keep identity, status, and the offline cache atomic
@@ -288,14 +340,15 @@ export function AuthProvider({
       }).catch(() => {});
       setMeState(m);
       setStatus(m ? "authed" : "guest");
+      settle();
       persistMe(m);
     },
-    [persistMe, intentStorage, invalidate],
+    [persistMe, intentStorage, invalidate, settle],
   );
 
   const value = useMemo<AuthState>(
-    () => ({ status, me, refreshError, refresh, login, logout, setMe }),
-    [status, me, refreshError, refresh, login, logout, setMe],
+    () => ({ status, me, confirmed, refreshError, refresh, login, logout, setMe }),
+    [status, me, confirmed, refreshError, refresh, login, logout, setMe],
   );
 
   return <AuthCtx.Provider value={value}>{children}</AuthCtx.Provider>;

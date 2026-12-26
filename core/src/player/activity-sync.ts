@@ -124,6 +124,8 @@ interface PlaybackSyncHelloMessage {
   protocol: number;
   revision: number;
   device_name: string;
+  /** Shared by the tabs of one browser, which the server lists as one device. */
+  browser_id?: string;
   capabilities: PlaybackCapability[];
   control_enabled: boolean;
 }
@@ -169,6 +171,8 @@ interface PlaybackSyncDevicesMessage {
     connected_at: string;
     activity: PlaybackActivity | null;
     queue?: PlaybackQueueSnapshot | null;
+    /** Sent instead of `queue` when it is the one last sent on this connection. */
+    queue_unchanged?: boolean;
   }>;
 }
 
@@ -224,7 +228,13 @@ const pendingCommandResults = new Map<
 export interface PlaybackActivityPublisherOptions {
   state: PlayerState;
   time: TimeState;
+  /** Keeps this player's device ID. */
   storage: Storage;
+  /**
+   * Storage that all tabs of this browser share, when `storage` is one tab's.
+   * Its ID lets the server list idle tabs as one device.
+   */
+  browserStorage?: Storage;
   deviceName: string;
   adapter?: Pick<AudioAdapter, "on" | "currentTime" | "duration">;
   controls?: PlayerControls;
@@ -336,6 +346,7 @@ export function usePlaybackActivityPublisher({
   state,
   time,
   storage,
+  browserStorage,
   deviceName,
   adapter,
   controls,
@@ -345,6 +356,7 @@ export function usePlaybackActivityPublisher({
   isOffline,
 }: PlaybackActivityPublisherOptions): string | null {
   const [deviceId, setDeviceId] = useState<string | null>(null);
+  const browserIdRef = useRef<string | undefined>(undefined);
   // Stable identity for the capability list, so the socket effect below can
   // depend on the *contents* rather than the array reference.
   const capabilitiesKey = capabilities.join(",");
@@ -381,8 +393,12 @@ export function usePlaybackActivityPublisher({
   useEffect(() => {
     if (!enabled) return;
     let cancelled = false;
-    void getOrCreateActivityDeviceId(storage).then((id) => {
+    void Promise.all([
+      getOrCreateActivityDeviceId(storage),
+      browserStorage && getOrCreateActivityDeviceId(browserStorage),
+    ]).then(([id, browserId]) => {
       if (!cancelled) {
+        browserIdRef.current = browserId;
         setDeviceId(id);
         updateRemoteSession({ deviceId: id });
       }
@@ -390,7 +406,7 @@ export function usePlaybackActivityPublisher({
     return () => {
       cancelled = true;
     };
-  }, [enabled, storage]);
+  }, [browserStorage, enabled, storage]);
 
   const publish = useCallback(() => {
     if (!enabled || !deviceId || isOffline?.()) return;
@@ -499,6 +515,7 @@ export function usePlaybackActivityPublisher({
             protocol: PLAYBACK_SYNC_PROTOCOL,
             revision: ++revisionRef.current,
             device_name: deviceName,
+            browser_id: browserIdRef.current,
             capabilities: capabilitiesRef.current,
             control_enabled: controlEnabled,
           });
@@ -544,7 +561,7 @@ export function usePlaybackActivityPublisher({
           // list) identical so views only re-render for real changes.
           const devices = reuseUnchangedDevices(
             remoteSessionSnapshot.devices,
-            normalizeDevices(message.devices),
+            normalizeDevices(message.devices, remoteSessionSnapshot.devices),
           );
           if (devices !== remoteSessionSnapshot.devices || !remoteSessionSnapshot.devicesReady) {
             updateRemoteSession({ devices, devicesReady: true });
@@ -759,6 +776,7 @@ function parseServerMessage(data: unknown): PlaybackSyncIncomingMessage | null {
 
 function normalizeDevices(
   devices: PlaybackSyncDevicesMessage["devices"],
+  previous: PlaybackDevice[],
 ): PlaybackDevice[] {
   return devices
     .filter(
@@ -775,7 +793,9 @@ function normalizeDevices(
       capabilities: device.capabilities.filter(isPlaybackCapability),
       connectedAt:
         typeof device.connected_at === "string" ? device.connected_at : "",
-      queue: Array.isArray(device.queue?.tracks) ? device.queue : null,
+      queue: device.queue_unchanged
+        ? previous.find((old) => old.deviceId === device.device_id)?.queue ?? null
+        : Array.isArray(device.queue?.tracks) ? device.queue : null,
       activity:
         device.activity && typeof device.activity === "object"
           ? device.activity
@@ -1124,6 +1144,7 @@ function playbackSocketURL(deviceId: string): string | null {
     else if (endpoint.protocol === "http:") endpoint.protocol = "ws:";
     else return null;
     endpoint.searchParams.set("device_id", deviceId);
+    endpoint.searchParams.set("queue_delta", "1");
     return endpoint.toString();
   } catch {
     return null;

@@ -86,6 +86,9 @@ type Config struct {
 	Quality     string
 	HifiAPIURL  string
 	Background  context.Context
+	// MediaClient fetches playlists and audio. Without one it's the shared
+	// client that only reaches public addresses.
+	MediaClient *http.Client
 }
 
 type Status struct {
@@ -103,10 +106,14 @@ type Client struct {
 	api    *http.Client
 	stream *http.Client
 	ctx    context.Context
+	names  hlsNames
 
 	mu          sync.Mutex
 	streamCache map[string]cachedStream
 	streamGroup singleflight.Group
+
+	recentMu sync.Mutex
+	recent   map[string]recentTrack
 }
 
 type cachedStream struct {
@@ -130,12 +137,16 @@ func NewClient(cfg Config) *Client {
 	cfg.CountryCode = defaultCountry(cfg.CountryCode)
 	cfg.Quality = defaultQuality(cfg.Quality)
 	cfg.HifiAPIURL = strings.TrimRight(strings.TrimSpace(cfg.HifiAPIURL), "/")
+	if cfg.MediaClient == nil {
+		cfg.MediaClient = httpx.DefaultDownloadClient()
+	}
 	return &Client{
 		cfg:         cfg,
 		api:         &http.Client{Timeout: 30 * time.Second},
-		stream:      httpx.DefaultDownloadClient(),
+		stream:      cfg.MediaClient,
 		ctx:         backgroundContext(cfg.Background),
 		streamCache: map[string]cachedStream{},
+		recent:      map[string]recentTrack{},
 	}
 }
 
@@ -259,6 +270,9 @@ type Album struct {
 	// an id or title, which makes the listing incomplete.
 	pageItems       int
 	incompleteItems int
+	// listed is Tracks without what album filled in, as a lookup of each
+	// track would describe it.
+	listed []Track
 }
 
 func (t Track) Metadata() map[string]any {
@@ -307,6 +321,7 @@ func (c *Client) SearchTracks(ctx context.Context, query string, limit, offset i
 			tracks = append(tracks, track)
 		}
 	}
+	c.remember(tracks)
 	slog.Debug("tidal hifi search response", "query", query, "count", len(tracks), "version", out.Version)
 	return tracks, nil
 }
@@ -343,6 +358,7 @@ func (c *Client) Album(ctx context.Context, id string, limit, offset int) (Album
 	if album.ID == "" {
 		return Album{}, errors.New("hifi-api album response did not include an album")
 	}
+	c.remember(album.listed)
 	slog.Debug("tidal hifi album response", "album", id, "title", album.Title, "tracks", len(album.Tracks), "version", out.Version)
 	return album, nil
 }
@@ -453,10 +469,17 @@ func (c *Client) Track(ctx context.Context, id string) (Track, error) {
 }
 
 func (c *Client) HLSResponse(ctx context.Context, id string, incoming *http.Request, proxyURL func(string) string) (*http.Response, error) {
+	return c.trackPlaylist(ctx, id, func(streamURL string) (*http.Response, error) {
+		return c.HLSProxyResponse(ctx, streamURL, incoming, proxyURL)
+	})
+}
+
+// trackPlaylist opens a track's stream URL with open.
+func (c *Client) trackPlaylist(ctx context.Context, id string, open func(streamURL string) (*http.Response, error)) (*http.Response, error) {
 	slog.Debug("tidal hifi stream resolve start", "track", id)
 	resp, err := c.withStreamURL(ctx, id, func(streamURL string) (*http.Response, error) {
 		slog.Debug("tidal hifi stream resolved", "track", id, "url", logSafeURL(streamURL))
-		resp, err := c.HLSProxyResponse(ctx, streamURL, incoming, proxyURL)
+		resp, err := open(streamURL)
 		if err == nil && resp.StatusCode == http.StatusForbidden {
 			resp.Body.Close()
 			return nil, mediaRefusal(streamURL, resp.Status)
@@ -471,6 +494,14 @@ func (c *Client) HLSResponse(ctx context.Context, id string, incoming *http.Requ
 }
 
 func (c *Client) HLSProxyResponse(ctx context.Context, rawURL string, incoming *http.Request, proxyURL func(string) string) (*http.Response, error) {
+	return c.hlsResponse(ctx, rawURL, incoming, func(playlist string) string {
+		return rewriteHLSPlaylist(playlist, rawURL, proxyURL)
+	})
+}
+
+// hlsResponse fetches rawURL, a playlist or something a playlist points at,
+// and rewrites the first.
+func (c *Client) hlsResponse(ctx context.Context, rawURL string, incoming *http.Request, rewrite func(playlist string) string) (*http.Response, error) {
 	start := time.Now()
 	if err := validateTIDALMediaURL(rawURL); err != nil {
 		slog.Warn("tidal hls proxy url rejected", "url", logSafeURL(rawURL), "err", err)
@@ -501,7 +532,7 @@ func (c *Client) HLSProxyResponse(ctx context.Context, rawURL string, incoming *
 		slog.Warn("tidal hls playlist read failed", "url", logSafeURL(rawURL), "err", err)
 		return nil, err
 	}
-	rewritten := rewriteHLSPlaylist(string(body), rawURL, proxyURL)
+	rewritten := rewrite(string(body))
 	slog.Debug("tidal hls playlist rewritten",
 		"url", logSafeURL(rawURL),
 		"bytes_in", len(body),
@@ -538,7 +569,12 @@ func (c *Client) openStream(ctx context.Context, streamURL string, incoming *htt
 			}
 		}
 	}
-	return tidalMediaClient(c.stream).Do(req)
+	resp, err := tidalMediaClient(c.stream).Do(req)
+	if err != nil {
+		return nil, err
+	}
+	reportMediaProgress(ctx, resp)
+	return resp, nil
 }
 
 // maxTIDALMediaRedirects mirrors net/http's default, which a custom
@@ -582,16 +618,24 @@ func tidalMediaClient(base *http.Client) *http.Client {
 // The incoming request's Range/If-Range headers are intentionally not
 // forwarded to segment or playlist fetches.
 func (c *Client) FileResponse(ctx context.Context, id string, incoming *http.Request) (*http.Response, error) {
+	resp, _, err := c.fileResponse(ctx, id, trackWindow{})
+	return resp, err
+}
+
+// fileResponse is FileResponse for the segments that cover win.
+func (c *Client) fileResponse(ctx context.Context, id string, win trackWindow) (*http.Response, windowCut, error) {
 	slog.Debug("tidal hifi file resolve start", "track", id)
+	var cut windowCut
+	trim := func(p *parsedPlaylist) { cut = p.cut(win) }
 	resp, err := c.withStreamURL(ctx, id, func(streamURL string) (*http.Response, error) {
 		slog.Debug("tidal hifi file resolved", "track", id, "url", logSafeURL(streamURL))
-		return c.assembleHLSFile(ctx, streamURL, func() { c.ForgetStreamURL(id) })
+		return c.assembleHLSFile(ctx, streamURL, trim, func() { c.ForgetStreamURL(id) })
 	})
 	if err != nil {
 		slog.Warn("tidal hifi file resolve failed", "track", id, "err", err)
-		return nil, err
+		return nil, windowCut{}, err
 	}
-	return resp, nil
+	return resp, cut, nil
 }
 
 const maxCoverBytes = 10 << 20
@@ -990,6 +1034,7 @@ func (a apiAlbum) album() Album {
 			album.incompleteItems++
 			continue
 		}
+		album.listed = append(album.listed, track)
 		if track.AlbumID == "" {
 			track.AlbumID = album.ID
 		}

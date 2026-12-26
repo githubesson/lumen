@@ -73,6 +73,12 @@ Migrations run automatically on boot. `COOKIE_SECURE=false` is needed over
 plain HTTP so the session cookie isn't dropped. All knobs are listed in
 [.env.example](./.env.example).
 
+The backend opens at most as many database connections as it has CPU cores,
+with a minimum of 4. On a small server with several listeners, raise this by
+adding `pool_max_conns` to `DATABASE_URL`, for example
+`?sslmode=disable&pool_max_conns=20`. Keep it below the `max_connections`
+setting in Postgres (100 by default).
+
 Configuration is validated strictly at startup: booleans must be accepted by
 Go's `strconv.ParseBool`, durations must parse and be greater than zero, and
 `TRUSTED_PROXIES` entries must be IP literals or CIDR ranges. Invalid values
@@ -103,6 +109,55 @@ example after replacing a file while preserving its size and modification
 time, or to retry artwork processing. Both routes require an admin session.
 `GET /api/admin/library/rescan` reports `unchanged` alongside the existing
 progress counters; unchanged files also count toward `dedup` and `processed`.
+
+Tags that change in a file show once it is read again, and tags it lost go. A
+track that was edited in the app, or that shows fuller tags than the file has,
+stays as it is, and so does an album that was renamed in the app or comes from
+TIDAL. To tell a change in the file from one in the app, Lumen keeps a hash of
+each tag it read (in `tracks.external_meta`). Files added by earlier versions,
+which kept none, are read once in the background after upgrading.
+
+Those versions also ignored most corrections. A forced rescan makes up for it
+where the difference can't be an edit made in the app: the file was written to
+after the track was added, and the track was added after the first edit marked
+in `tracks.metadata_edited_at`, which edits have only been since migration
+0030. An album follows only if nothing but its songs changed it, and tags the
+file lacks stay. Otherwise the track shows what it did until the file's tag
+changes once more.
+
+A file that is written over with another recording of the same song, such as a
+better rip, gets a new track in place of the old one, with its playlists,
+favorites, plays, history and links. Same song means the same title and
+performers, not counting remarks like "2011 Remaster"; a live version, a remix
+or a file without a title tag is another one, and then the old track leaves
+the library. This is settled at the end of a rescan, or about four seconds
+after the watcher read the new file, because the old recording may have moved:
+then its track follows it. The old track stays as a hidden row with
+`external_meta.replaced_by`, so that links to it lead to the new one. Nothing
+made from the old audio, such as shared clips, is used for it.
+
+A moved or renamed file is recognized by its audio and keeps its track, with
+playlists, favorites, plays and history: while the server runs, or at the next
+rescan if it was off. If its tags were rewritten as well, the new ones show,
+unless the track was edited in the app or already shows fuller ones. A track
+whose file is gone leaves the library about four seconds after the file did. It
+is only hidden and comes back, with everything, whenever the file turns up.
+
+Several files with the same audio are one track. It plays one of them, and
+another one if that is deleted. The server only deletes such a duplicate if it
+has just written the file itself, for an upload or a download: any other may be
+what is left once files are moved to another drive. Duplicates that stay are
+read again at every rescan.
+
+Missing files stay in the library while their drive may be away: when a music
+root, or a drive mounted below one, isn't there, can't be read or isn't the
+one the last rescan saw, when a folder is still there with none of its songs
+left, and when a link leads nowhere. The status lists these folders in `kept`,
+each with its number of tracks and a `reason` (`away`, `unreadable` or
+`empty`), and the admin page shows them. For files that are gone for good,
+delete the emptied folder or the link and rescan, remove the root, or rescan
+with `?gone=<folder>`, which can be repeated and takes any folder in a music
+root.
 
 Migration 0023 repairs listening timestamps from play history and temporarily
 locks play-write tables. Migration 0024 adds the nullable ingestion fingerprint
@@ -161,6 +216,12 @@ return up to six times `limit`. A source failure leaves successful results in
 the response and adds a warning; retry the search to retry failed sources.
 Unconfigured TIDAL is skipped by default; an explicit TIDAL source request
 returns a configuration warning.
+
+One response waits for every source, so a slow TIDAL holds back the library's
+results. The apps send `sources=local` and `sources=tidal` as two requests and
+show the first at once (`api.searchLocalFirst`). `tidal` in every response says
+whether the server has TIDAL configured, so they skip the second when it's
+`false`.
 
 `next_offsets` contains only streams that may have more results. Track streams
 retain the `local` / `tidal` keys; album and artist streams use `local_album`,

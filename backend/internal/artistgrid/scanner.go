@@ -452,18 +452,20 @@ func (s *Scanner) downloadClient() *http.Client {
 	return httpx.NewDownloadClient(s.downloadURLPolicy, net.DefaultResolver)
 }
 
-func (s *Scanner) ingestPath(ctx context.Context, p string, trackCtx TrackContext, applyTrackerMetadata bool) (*uuid.UUID, bool) {
+// ingestPath ingests a file of the library. written says that this scan saved
+// it, so that the tracker's metadata is about it and nothing else uses it yet.
+func (s *Scanner) ingestPath(ctx context.Context, p string, trackCtx TrackContext, written bool) (*uuid.UUID, bool) {
 	if s.Ingest == nil || !ingest.IsSupported(p) {
 		return nil, false
 	}
-	out := s.Ingest.IngestFile(ctx, p)
+	out := s.Ingest.IngestFileAs(ctx, p, nil, written)
 	if out.Err != nil || out.TrackID == uuid.Nil {
 		return nil, false
 	}
 	// Ownership, not out.Inserted: a download whose tags beat an existing
 	// copy's becomes that track's file on a dedup hit, and the tracker's
 	// metadata then belongs on it too.
-	if applyTrackerMetadata && s.Library != nil {
+	if written && s.Library != nil {
 		owns := out.Inserted
 		if !owns {
 			var err error

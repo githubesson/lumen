@@ -232,9 +232,32 @@ test("queue popover", async ({ page }, testInfo) => {
   await checkUI(page, testInfo);
 });
 
+// Rows are placed by a fixed height (ROW_HEIGHT in QueuePopover.tsx) that the
+// CSS has to agree with, or they overlap or leave gaps.
+test("queue rows sit edge to edge", async ({ page }) => {
+  await page.locator(".player-bar").getByRole("button", { name: "Queue", exact: true }).dispatchEvent("click");
+  const rows = page.locator(".queue-pop-list .queue-pop-row");
+  await ready(page, rows);
+  await settle(page);
+  const [first, second] = [await rows.nth(0).boundingBox(), await rows.nth(1).boundingBox()];
+  expect(first!.height).toBe(40);
+  expect(second!.y).toBe(first!.y + first!.height);
+});
+
 test("command palette", async ({ page }, testInfo) => {
   await page.keyboard.press("ControlOrMeta+k");
   await ready(page, page.locator(".cmdk-list [cmdk-item]"));
+  await checkUI(page, testInfo);
+});
+
+test("command palette results with TIDAL down", async ({ page }, testInfo) => {
+  const warnings = ["track", "album", "artist"].map((kind) => `TIDAL ${kind} search is unavailable. Try again later.`);
+  await page.route(/\/api\/search\?.*sources=tidal/, (route) =>
+    route.fulfill({ json: { tracks: [], albums: [], artists: [], sources: ["tidal"], next_offsets: {}, tidal: true, warnings } }));
+  await page.keyboard.press("ControlOrMeta+k");
+  await page.getByRole("dialog").getByRole("combobox").fill("night");
+  await ready(page, page.locator(".cmdk-notice"));
+  await expect(page.locator('.cmdk-list [cmdk-item][data-value^="track "]').first()).toBeVisible();
   await checkUI(page, testInfo);
 });
 

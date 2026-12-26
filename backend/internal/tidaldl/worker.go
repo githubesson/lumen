@@ -22,6 +22,7 @@ import (
 	"github.com/githubesson/lumen/internal/mediaembed"
 	"github.com/githubesson/lumen/internal/musicroots"
 	"github.com/githubesson/lumen/internal/pinscan"
+	"github.com/githubesson/lumen/internal/storage"
 	"github.com/githubesson/lumen/internal/tidal"
 )
 
@@ -55,7 +56,7 @@ type Worker struct {
 	kick     chan struct{}
 
 	// Test seams; nil means TIDAL, mediaembed.Embed, mediaembed.Available,
-	// and freeBytes. saved runs after a download lands on disk.
+	// and storage.FreeBytes. saved runs after a download lands on disk.
 	source source
 	tag    tagFunc
 	ffmpeg func() bool
@@ -318,7 +319,7 @@ func (w *Worker) process(ctx context.Context, c Candidate, dest func() (string, 
 	if w.beforeIngest != nil {
 		w.beforeIngest(path)
 	}
-	out := w.Ingest.IngestFile(ctx, path)
+	out := w.Ingest.IngestFileAs(ctx, path, nil, true)
 	if out.Err != nil || out.TrackID == uuid.Nil {
 		// The file is ours and unused. SaveNew picks a fresh name on every
 		// retry, so leaving it would stack up a copy per attempt.
@@ -457,7 +458,7 @@ func (w *Worker) checkFreeSpace(dir string) error {
 	}
 	measure := w.free
 	if measure == nil {
-		measure = freeBytes
+		measure = storage.FreeBytes
 	}
 	p := dir
 	for {

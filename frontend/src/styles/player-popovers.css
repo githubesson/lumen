@@ -368,7 +368,11 @@
   --queue-inset: 4px;
   flex: 1 1 auto;
   min-height: 0;
+  /* UpNextList measures its rows' offset from the list, and keeps the rows in
+     view in place itself. */
+  position: relative;
   overflow-y: auto;
+  overflow-anchor: none;
   padding: 0 var(--queue-inset) var(--queue-inset);
 }
 .queue-pop-heading {

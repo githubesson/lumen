@@ -131,7 +131,7 @@ func TestLinkedTracksShowTheFullestTagsAndPlayTheBestFile(t *testing.T) {
 	}
 	ingestNew := func(path string) uuid.UUID {
 		t.Helper()
-		out := svc.IngestFileAs(ctx, path, nil)
+		out := svc.IngestFile(ctx, path)
 		if out.Err != nil || !out.Inserted {
 			t.Fatalf("ingest %s = %+v", path, out)
 		}
@@ -300,7 +300,7 @@ func TestLinkedTrackGroups(t *testing.T) {
 		t.Helper()
 		p := filepath.Join(root, name)
 		writeFLAC(t, p, "group-"+name+"-"+sfx, tags...)
-		out := svc.IngestFileAs(ctx, p, nil)
+		out := svc.IngestFile(ctx, p)
 		if out.Err != nil || !out.Inserted {
 			t.Fatalf("ingest %s = %+v", p, out)
 		}
@@ -1076,7 +1076,7 @@ func TestAdminDeleteHandlerRemovesTheRightFiles(t *testing.T) {
 		if _, err := os.Stat(p); err != nil {
 			writeFLAC(t, p, "removal-"+name+"-"+sfx, tags...)
 		}
-		out := svc.IngestFileAs(ctx, p, nil)
+		out := svc.IngestFile(ctx, p)
 		if out.Err != nil || !out.Inserted {
 			t.Fatalf("ingest %s = %+v", p, out)
 		}
@@ -1111,19 +1111,21 @@ func TestAdminDeleteHandlerRemovesTheRightFiles(t *testing.T) {
 		return err == nil
 	}
 
-	// A plain track whose file was rewritten in place: the watcher
-	// soft-deleted its row and ingest filed the file again.
+	// A plain track whose file was replaced by another recording: the watcher
+	// soft-deleted its row and ingest filed the new file.
 	_, plain := ingestNew("plain.flac")
 	if err := lib.SoftDeleteByPath(ctx, plain); err != nil {
 		t.Fatal(err)
 	}
+	writeFLAC(t, plain, "removal-other-"+sfx)
 	again, _ := ingestNew("plain.flac")
 	adminDelete(again)
 	if exists(plain) {
 		t.Fatal("the plain track's file survived its delete")
 	}
 
-	// A song whose hidden file went and came back as a track of its own.
+	// A song whose hidden file went and came back as a track of its own,
+	// another recording.
 	shown, shownPath := ingestNew("shown.flac", "TITLE=Shown "+sfx, "ARTIST="+artist)
 	hidden, hiddenPath := ingestNew("hidden.flac")
 	if _, err := lib.LinkTracks(ctx, shown, hidden); err != nil {
@@ -1132,6 +1134,7 @@ func TestAdminDeleteHandlerRemovesTheRightFiles(t *testing.T) {
 	if err := lib.SoftDeleteByPath(ctx, hiddenPath); err != nil {
 		t.Fatal(err)
 	}
+	writeFLAC(t, hiddenPath, "removal-returned-"+sfx)
 	ingestNew("hidden.flac")
 	adminDelete(shown)
 	if exists(shownPath) || !exists(hiddenPath) {

@@ -173,10 +173,8 @@ func (h *Library) uploadFiles(ctx context.Context, u *models.User, scope string,
 
 	// Tracks this request added, undone if the client goes away mid-request.
 	// A failed shared upload keeps its file, cancelled or not: the watcher
-	// ingests it a moment later and may promote a user's personal copy of the
-	// same audio onto it, which removing the file under it would leave
-	// pointing at nothing (ingest's dropIfVanished covers new rows only). A
-	// cancel doesn't cut a shared ingest short (below), so this is rare.
+	// ingests it a moment later. A cancel doesn't cut a shared ingest short
+	// (below), so this is rare.
 	var added []uuid.UUID
 	for _, fh := range files {
 		if ctx.Err() != nil {
@@ -244,7 +242,7 @@ func (h *Library) uploadFiles(ctx context.Context, u *models.User, scope string,
 		if ownerID == nil {
 			ingestCtx, stop = context.WithTimeout(context.WithoutCancel(ctx), sharedIngestTimeout)
 		}
-		res := h.Ingest.IngestFileAs(ingestCtx, dst, ownerID)
+		res := h.Ingest.IngestFileAs(ingestCtx, dst, ownerID, true)
 		stop()
 		// res.Skipped must be honoured: a file that vanished between write and
 		// stat comes back Inserted=false, Err=nil, and was reported as
@@ -310,9 +308,17 @@ func (h *Library) uploadFiles(ctx context.Context, u *models.User, scope string,
 }
 
 // Rescan starts a background scan, optionally forcing unchanged files to be read.
+// Missing files in a folder whose drive seems to be away stay in the library;
+// gone=<folder>, which can be repeated, says that they are gone for good.
 // Calling it while a scan is in progress returns 409.
 func (h *Library) Rescan(w http.ResponseWriter, r *http.Request) {
-	var options ingest.RescanOptions
+	options := ingest.RescanOptions{Gone: r.URL.Query()["gone"]}
+	for _, folder := range options.Gone {
+		if !pathsafe.WithinAnyRoot(h.Ingest.AllRoots(r.Context()), folder) {
+			http.Error(w, "gone must be a music folder", http.StatusBadRequest)
+			return
+		}
+	}
 	if raw := r.URL.Query().Get("force"); raw != "" {
 		var err error
 		options.Force, err = strconv.ParseBool(raw)
@@ -374,6 +380,9 @@ func (h *Library) RescanStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	if msg := p.FailureMessage(); msg != "" {
 		status["error"] = msg
+	}
+	if kept := p.Kept.Load(); kept != nil && len(*kept) > 0 {
+		status["kept"] = *kept
 	}
 	writeJSON(w, http.StatusOK, status)
 }

@@ -218,6 +218,14 @@ func (s *Store) Delete(ctx context.Context, userID uuid.UUID, deviceID string) e
 	return err
 }
 
+// DeleteStale removes rows of devices that have been gone for a day; readers
+// stop looking after a minute. Every browser tab is a device of its own, so
+// without this each one that ever played would leave a row behind.
+func (s *Store) DeleteStale(ctx context.Context) error {
+	_, err := s.db.Exec(ctx, `DELETE FROM playback_activity WHERE updated_at < NOW() - INTERVAL '1 day'`)
+	return err
+}
+
 func clean(s string) string {
 	return strings.TrimSpace(s)
 }

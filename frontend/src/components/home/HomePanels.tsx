@@ -448,6 +448,7 @@ function TrackRowsPanel({
   reload,
   usual = LIST_ROWS,
   paged,
+  rest,
   footer,
 }: PanelProps & {
   sub: string;
@@ -459,11 +460,13 @@ function TrackRowsPanel({
   usual?: number;
   /** Home asks for as many as its room wants. */
   paged?: boolean;
+  /** Fetches the whole list to play, when `tracks` is only the start of it. */
+  rest?: () => Promise<TrackListItem[]>;
   footer?: (shown: TrackListItem[]) => ReactNode;
 }) {
   const fill = useBoardFill(usual);
   useWant(ctx, panel.id, paged ? fill.count : null);
-  const player = usePlayFromList(ctx.play, tracks);
+  const player = usePlayFromList(ctx.play, tracks, rest);
   const title = panelTitle(panel, ctx.playlists.data);
   const shown = tracks.slice(0, fill.count);
   const placeholders = ctx.pending(tracks.length, loading, error);
@@ -483,7 +486,7 @@ function TrackRowsPanel({
             tracks={shown}
             meta={(t) => fmtDurationMs(t.duration_ms)}
             onPlay={player.playTrack}
-            onContextMenu={(t) => ctx.bindCtx(t, { queue: tracks })}
+            onContextMenu={(t) => ctx.bindCtx(t, { queue: tracks, onPlay: () => player.playTrack(t) })}
           />
         )}
       </div>
@@ -520,6 +523,7 @@ function FavoritesPanel({ panel, ctx }: PanelProps) {
       loading={favorites.loading}
       error={favorites.error}
       reload={() => void favorites.refresh()}
+      rest={favorites.hasMore ? favorites.loadAll : undefined}
     />
   );
 }
@@ -782,7 +786,7 @@ function HeroAlbum({
     <div className="hero board-resume">
       <div className="board-resume-head">
         <PageLink className="hero-art-link" named label={`Go to ${displayText(track.album_title ?? track.title)}`} href={() => trackAlbumHref(track)}>
-          <CoverArt className="hero-art" src={trackCoverUrl(track)} label={track.album_title ?? track.title} />
+          <CoverArt className="hero-art" src={trackCoverUrl(track, 400)} label={track.album_title ?? track.title} />
         </PageLink>
         <div className="hero-body">
           <div className="hero-eyebrow">{title ?? (fromRecent ? "Jump back in" : "From your library")}</div>

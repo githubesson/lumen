@@ -105,7 +105,7 @@ scripts want:
 | --- | --- |
 | You | `GET /api/auth/me` |
 | Library | `GET /api/tracks?sort=recent\|title\|artist\|album\|duration&limit=&offset=&q=`, `GET /api/tracks/{id}` |
-| Audio | `GET /api/tracks/{id}/stream` (supports `Range`), `GET /api/tracks/{id}/cover` |
+| Audio | `GET /api/tracks/{id}/stream` (supports `Range`; `?download=1` for a tagged copy, `?download=raw` for the file as stored), `GET /api/tracks/{id}/cover` |
 | Albums, artists | `GET /api/albums`, `/api/albums/{id}`, `/api/albums/{id}/tracks`, `GET /api/artists`, `/api/artists/{id}`, `/api/artists/{id}/tracks` |
 | Search | `GET /api/search?q=&type=all\|track\|album\|artist` (see the README) |
 | Favorites, history | `GET /api/favorites`, `POST\|DELETE /api/tracks/{id}/favorite`, `GET /api/recent`, `POST /api/tracks/{id}/play` |

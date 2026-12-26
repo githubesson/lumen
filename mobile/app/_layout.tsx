@@ -17,6 +17,7 @@ import {
   QueryClientProvider,
   IsRestoringProvider,
   onlineManager,
+  useIsRestoring,
 } from "@tanstack/react-query";
 import { clearAlbumCovers } from "../lib/album-cover-revisions";
 import {
@@ -106,8 +107,8 @@ const persistence = createQueryPersistence(queryClient, CACHE_BUSTER, CACHE_MAX_
 offlineStore.start();
 setOfflineCheck(offlineStore.isForced);
 onlineManager.setEventListener((setOnline) => {
-  setOnline(!offlineStore.playbackSyncSuspended());
-  return offlineStore.subscribe(() => setOnline(!offlineStore.playbackSyncSuspended()));
+  setOnline(!offlineStore.queriesPaused());
+  return offlineStore.subscribe(() => setOnline(!offlineStore.queriesPaused()));
 });
 
 /**
@@ -151,6 +152,7 @@ export default function RootLayout() {
               <AuthProvider
                 isOffline={offlineStore.isOfflineAfterHydration}
                 sessionCache={asyncStorageAdapter}
+                onCachedSession={holdPlaybackSync}
                 clearSession={clearSessionCookies}
                 // Favorites swiped away still wait on Undo: send them while the
                 // session lasts, before the account switch clears the cache.
@@ -172,6 +174,11 @@ export default function RootLayout() {
   );
 }
 
+/** The cached user is about to show; the account's commit releases it. */
+function holdPlaybackSync() {
+  offlineStore.setSessionConfirmed(false);
+}
+
 /** Keep React Navigation's UIKit-owned headers on the app's resolved theme,
  * including a persisted override that differs from the device setting. */
 function ThemedNavigation({ children }: { children: ReactNode }) {
@@ -181,7 +188,8 @@ function ThemedNavigation({ children }: { children: ReactNode }) {
 }
 
 function AccountScopedProviders({ children }: { children: ReactNode }) {
-  const { status, me, refresh } = useAuth();
+  const { status, me, confirmed, refresh } = useAuth();
+  const restoring = useIsRestoring();
   const accountKey = status === "authed" ? me?.id ?? "authed" : status;
   // Auth and disk restore run concurrently. Select the owner before mounting
   // observers. Clearing a query after mounting it can leave an observer
@@ -205,6 +213,11 @@ function AccountScopedProviders({ children }: { children: ReactNode }) {
     await new Promise<void>((release) => setChecked({ release }));
   }), [refresh]);
   useEffect(() => { checked?.release(); }, [checked]);
+  // Likewise once the server has answered for the user shown at launch. It can
+  // answer before they're ever committed as unconfirmed, hence the other deps.
+  useEffect(() => {
+    if (confirmed) offlineStore.setSessionConfirmed(true);
+  }, [confirmed, me, status]);
   useEffect(() => {
     let previous = offlineStore.isOffline();
     return offlineStore.subscribe(() => {
@@ -222,7 +235,10 @@ function AccountScopedProviders({ children }: { children: ReactNode }) {
   // `queryClient` is a module-scoped singleton, so an empty dep array is right.
   useEffect(() => libraryChanged.on((change) => invalidateLibrary(queryClient, change)), []);
 
-  if (status === "loading" || (owner !== undefined && owner !== accountId)) return <LoadingSplash />;
+  // Before the disk cache is back, the cached user's Home has nothing to show
+  // and would pass for a new account's.
+  if (status === "loading" || (restoring && !confirmed) ||
+      (owner !== undefined && owner !== accountId)) return <LoadingSplash />;
 
   return (
     <DownloadsProvider key={`downloads:${accountKey}`} accountId={status === "authed" ? me?.id ?? null : null}>

@@ -10,17 +10,45 @@ func TestPlaylistTracksValidator(t *testing.T) {
 	rows := tracksResp{Tracks: []trackItem{{TrackID: "track", Title: "Original"}}}
 	request := httptest.NewRequest(http.MethodGet, "/", nil)
 	first := httptest.NewRecorder()
-	writePlaylistTracks(first, request, rows)
+	writeTagged(first, request, rows)
 	request.Header.Set("If-None-Match", first.Header().Get("ETag"))
 	unchanged := httptest.NewRecorder()
-	writePlaylistTracks(unchanged, request, rows)
+	writeTagged(unchanged, request, rows)
 	if unchanged.Code != http.StatusNotModified || unchanged.Body.Len() != 0 {
 		t.Fatalf("unchanged rows: status %d, body %q", unchanged.Code, unchanged.Body.String())
 	}
 	rows.Tracks[0].Title = "Edited"
 	edited := httptest.NewRecorder()
-	writePlaylistTracks(edited, request, rows)
+	writeTagged(edited, request, rows)
 	if edited.Code != http.StatusOK || edited.Header().Get("ETag") == first.Header().Get("ETag") {
 		t.Fatal("track metadata changes must invalidate the response")
+	}
+}
+
+func TestClientHas(t *testing.T) {
+	for _, test := range []struct {
+		sent string
+		want bool
+	}{
+		{`"tag"`, true},
+		{`W/"tag"`, true},
+		{`"old", W/"tag"`, true},
+		{`"old","tag","older"`, true},
+		{`*`, true},
+		{``, false},
+		{`"old"`, false},
+		{`tag`, false},
+		// Commas belong to a tag as much as anything between its quotes.
+		{`"old,*,tag"`, false},
+		{`"old,", "tag"`, true},
+		{`"old, W/"`, false},
+		{`"old", *`, false},
+		{`"tag`, false},
+	} {
+		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		r.Header.Set("If-None-Match", test.sent)
+		if got := clientHas(r, `"tag"`); got != test.want {
+			t.Errorf("If-None-Match: %s has it: %t, want %t", test.sent, got, test.want)
+		}
 	}
 }

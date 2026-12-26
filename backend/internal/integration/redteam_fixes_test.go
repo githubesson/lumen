@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -160,17 +161,17 @@ func TestSweepOrphanCovers(t *testing.T) {
 	root := t.TempDir()
 	svc := &ingest.Service{DB: pool, Storage: storage.NewLocal(root), MusicRoot: root}
 
-	referenced := "covers/redteam-ref-" + uuid.NewString() + ".jpg"
-	orphan := "covers/redteam-orphan-" + uuid.NewString() + ".jpg"
-	fresh := "covers/redteam-fresh-" + uuid.NewString() + ".jpg"
-	playlistCover := "covers/redteam-playlist-" + uuid.NewString() + ".jpg"
+	cover := func() string { return "covers/" + strings.ReplaceAll(uuid.NewString(), "-", "") + ".jpg" }
+	referenced, orphan, fresh, playlistCover := cover(), cover(), cover(), cover()
 	orphanThumb := "cover-thumbs/512/" + orphan[:len(orphan)-len(".jpg")] + ".jpg"
 	refThumb := "cover-thumbs/512/" + referenced[:len(referenced)-len(".jpg")] + ".jpg"
 	playlistThumb := "cover-thumbs/512/" + playlistCover[:len(playlistCover)-len(".jpg")] + ".jpg"
 	redteamAlbum(t, ctx, pool, referenced, nil)
+	// The storage is the music folder. These are someone's own.
+	own := []string{"covers/Band/song.flac", "covers/song.mp3", "covers/front.jpg", "covers/" + strings.Repeat("a", 32) + "/1.mp3", "cover-thumbs/512/covers/me.jpg"}
 
 	old := time.Now().Add(-2 * time.Hour)
-	for _, key := range []string{referenced, orphan, fresh, playlistCover, orphanThumb, refThumb, playlistThumb} {
+	for _, key := range append([]string{referenced, orphan, fresh, playlistCover, orphanThumb, refThumb, playlistThumb}, own...) {
 		p := filepath.Join(root, filepath.FromSlash(key))
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 			t.Fatal(err)
@@ -213,7 +214,11 @@ func TestSweepOrphanCovers(t *testing.T) {
 	if deadRow {
 		t.Fatal("personal cover row without a surviving track was kept")
 	}
-	for key, want := range map[string]bool{referenced: true, fresh: true, refThumb: true, playlistCover: true, playlistThumb: true, orphan: false, orphanThumb: false} {
+	keep := map[string]bool{referenced: true, fresh: true, refThumb: true, playlistCover: true, playlistThumb: true, orphan: false, orphanThumb: false}
+	for _, key := range own {
+		keep[key] = true
+	}
+	for key, want := range keep {
 		_, err := os.Stat(filepath.Join(root, filepath.FromSlash(key)))
 		if exists := err == nil; exists != want {
 			t.Fatalf("%s exists=%v, want %v", key, exists, want)

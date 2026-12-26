@@ -18,29 +18,55 @@ type TrackRow struct {
 }
 
 // VisibleTrackRows omits missing, removed and other users' personal tracks.
-// A hidden linked file or a TIDAL row can still be referenced by its UUID.
+// A hidden linked file or a TIDAL row can still be referenced by its UUID, and
+// a replaced track stands for the one that took its place.
 func (s *Store) VisibleTrackRows(ctx context.Context, viewer uuid.UUID, ids []uuid.UUID) (map[uuid.UUID]TrackRow, error) {
 	if len(ids) == 0 {
 		return nil, nil
 	}
 	rows, err := s.db.Query(ctx, `
-		SELECT t.id, COALESCE(h.id, t.id), CASE WHEN t.source = 'tidal' THEN t.external_id ELSE '' END
+		SELECT t.id, COALESCE(h.id, t.id), CASE WHEN t.source = 'tidal' THEN t.external_id ELSE '' END, t.deleted_at IS NOT NULL
 		FROM tracks t
 		LEFT JOIN tracks h ON h.id = t.linked_to AND h.deleted_at IS NULL
-		WHERE t.id = ANY($2::uuid[]) AND t.deleted_at IS NULL AND `+trackVisibleP1, viewer, ids)
+		WHERE t.id = ANY($2::uuid[]) AND `+liveOrReplaced+` AND `+trackVisibleP1, viewer, ids)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	out := make(map[uuid.UUID]TrackRow, len(ids))
+	var replaced []uuid.UUID
 	for rows.Next() {
 		var row TrackRow
-		if err := rows.Scan(&row.ID, &row.ShownID, &row.TIDALID); err != nil {
+		var gone bool
+		if err := rows.Scan(&row.ID, &row.ShownID, &row.TIDALID, &gone); err != nil {
 			return nil, err
 		}
-		out[row.ID] = row
+		if gone {
+			replaced = append(replaced, row.ID)
+		} else {
+			out[row.ID] = row
+		}
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for _, id := range replaced {
+		now, err := s.CurrentTrack(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if now == id {
+			continue
+		}
+		found, err := s.VisibleTrackRows(ctx, viewer, []uuid.UUID{now})
+		if err != nil {
+			return nil, err
+		}
+		if row, ok := found[now]; ok {
+			out[id] = row
+		}
+	}
+	return out, nil
 }
 
 // TIDALTrackRows looks up existing references without materializing tracks.
