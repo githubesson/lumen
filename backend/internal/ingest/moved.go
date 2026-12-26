@@ -27,39 +27,40 @@ const (
 
 // findOwnFile looks for a track's own file at path. audio is the track's audio
 // hash; roots are the music roots, passed in because loading them may need a
-// database connection and q holds one.
-func (s *Service) findOwnFile(ctx context.Context, q pgx.Tx, roots []string, trackID uuid.UUID, path, audio string) (ownFile, error) {
+// database connection and q holds one. Return the original's stat only when
+// it matched its successful ingest fingerprint.
+func (s *Service) findOwnFile(ctx context.Context, q pgx.Tx, roots []string, trackID uuid.UUID, path, audio string) (ownFile, os.FileInfo, error) {
 	if !pathsafe.WithinAnyRoot(roots, path) {
 		// The root was removed or is reachable by another name now. Nothing is
 		// played from there, whether the file still exists or not.
-		return ownFileMoved, nil
+		return ownFileMoved, nil, nil
 	}
 	if _, err := os.Lstat(path); errors.Is(err, fs.ErrNotExist) {
 		if s.gone.has(path) || !mayBeUnmounted(roots, path) {
-			return ownFileMoved, nil
+			return ownFileMoved, nil, nil
 		}
-		return ownFileUnknown, nil
+		return ownFileUnknown, nil, nil
 	}
 	info, err := os.Stat(path)
 	if err != nil || !info.Mode().IsRegular() {
-		return ownFileUnknown, nil
+		return ownFileUnknown, nil, nil
 	}
 	// A path that still exists isn't enough: when files swap names, or an
 	// album is renumbered, it holds the audio of another track.
 	fingerprint, err := library.TrackFingerprint(ctx, q, trackID)
 	if err != nil {
-		return ownFileUnknown, err
+		return ownFileUnknown, nil, err
 	}
 	if fingerprint != nil && info.Size() == fingerprint.Size && info.ModTime().UnixNano() == fingerprint.MTimeNS {
-		return ownFileThere, nil
+		return ownFileThere, info, nil
 	}
 	switch sum, err := AudioSHA256(ctx, path); {
 	case err != nil:
-		return ownFileUnknown, nil
+		return ownFileUnknown, nil, nil
 	case sum == audio:
-		return ownFileThere, nil
+		return ownFileThere, nil, nil
 	}
-	return ownFileMoved, nil
+	return ownFileMoved, nil, nil
 }
 
 // mayBeUnmounted reports whether a missing file may be there again once its

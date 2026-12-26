@@ -306,11 +306,11 @@ func TestUnwatchedFileIsReadOnceItStoppedChanging(t *testing.T) {
 	reads("made", "made/copy.flac")
 }
 
-// Duplicates and files that can't be read have no fingerprint in the library,
-// so a rescan reads them every time. A check does it once.
+// Duplicates and files that can't be read have no fingerprint in the
+// database. A check reads them once, even before a rescan.
 func TestUnwatchedDuplicatesAndBrokenFilesAreReadOnce(t *testing.T) {
 	l := newCatchUpLibrary(t)
-	l.svc.MusicRoot = t.TempDir() // elsewhere, or ingest would remove the duplicate
+	l.svc.MusicRoot = t.TempDir()
 	l.svc.Roots = func(context.Context) []string { return []string{l.root} }
 	l.write("album/song.flac", "song")
 	l.rescan()
@@ -335,6 +335,11 @@ func TestUnwatchedDuplicatesAndBrokenFilesAreReadOnce(t *testing.T) {
 	check(5)
 	if want := map[string]int{files[0]: 1, files[1]: 1}; !maps.Equal(read, want) {
 		t.Fatalf("5 checks read %v, want %v", read, want)
+	}
+	// Restart without the in-memory record of the successful duplicate.
+	l.svc = &Service{
+		DB: l.pool, Library: l.svc.Library, Storage: l.svc.Storage,
+		MusicRoot: l.svc.MusicRoot, Roots: l.svc.Roots, Logger: l.svc.Logger,
 	}
 	if p := l.rescan(); p.Processed.Load()-p.Unchanged.Load() != 2 {
 		t.Fatalf("a rescan reads %d files: this test needs both without a fingerprint", p.Processed.Load()-p.Unchanged.Load())

@@ -170,8 +170,9 @@ const (
 
 // scanFile is one file on its way through a rescan.
 type scanFile struct {
-	path string
-	src  *source // nil when it could not be read ahead
+	path  string
+	src   *source     // nil when it could not be read ahead
+	alias *knownAlias // check both files at the writer instead of reading ahead
 	// ready is closed once src's cover is stored.
 	ready chan struct{}
 }
@@ -210,9 +211,25 @@ func (s *Service) rescanRoot(ctx context.Context, root string, p *RescanProgress
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if file.alias != nil {
+			if s.unchangedAlias(ctx, file.path, file.alias, fingerprints) {
+				p.unchanged()
+				continue
+			}
+			// Cancellation during the lookup isn't a reason to start a read.
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
 		p.count(s.ingestFile(ctx, file.path, nil, false, file.src))
 	}
 	return walkErr
+}
+
+func (p *RescanProgress) unchanged() {
+	p.Processed.Add(1)
+	p.Dedup.Add(1)
+	p.Unchanged.Add(1)
 }
 
 // count adds a file that was ingested to the progress.
@@ -295,16 +312,19 @@ func (s *Service) readAhead(ctx context.Context, root string, p *RescanProgress,
 		abs, absErr := filepath.Abs(path)
 		if fingerprint, ok := fingerprints[abs]; absErr == nil && ok {
 			if matchesFingerprint(d, fingerprint) {
-				p.Processed.Add(1)
-				p.Dedup.Add(1)
-				p.Unchanged.Add(1)
+				p.unchanged()
 				return nil
 			}
 		}
 
 		file := scanFile{path: path, ready: make(chan struct{})}
-		if file.src, err = read(path); err != nil {
-			return err
+		if fingerprints != nil { // never shortcut a forced rescan
+			file.alias = s.aliases.get(path)
+		}
+		if file.alias == nil {
+			if file.src, err = read(path); err != nil {
+				return err
+			}
 		}
 		if src := file.src; src != nil && src.err == nil && src.md.Picture != nil {
 			held := min(int64(len(src.md.Picture.Data)), scanAheadPictures)
