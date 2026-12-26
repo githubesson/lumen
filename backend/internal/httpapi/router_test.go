@@ -45,3 +45,13 @@ func TestRouterRefusesCrossOriginWrites(t *testing.T) {
 		})
 	}
 }
+
+func TestStreamProbeRequiresSignIn(t *testing.T) {
+	h := NewRouter(Deps{Sessions: auth.NewSessionStore(nil, "mlsession", true, time.Hour)})
+	req := httptest.NewRequest(http.MethodHead, "/api/tracks/tidal:123/stream?download=1", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("HEAD stream = %d, want 401", rec.Code)
+	}
+}

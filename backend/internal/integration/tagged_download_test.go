@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -31,7 +32,7 @@ import (
 )
 
 // A downloaded local track carries the library's metadata and album cover,
-// while playback, raw downloads and HEAD probes get the file as stored.
+// while playback and raw downloads get the file as stored.
 func TestLocalDownloadCarriesLibraryMetadata(t *testing.T) {
 	if !mediaembed.Available() {
 		t.Skip("ffmpeg not available")
@@ -202,21 +203,27 @@ func TestLocalDownloadCarriesLibraryMetadata(t *testing.T) {
 	}
 	id = out.TrackID
 
-	// Playback, raw downloads and HEAD probes: the file as stored.
+	// Playback and raw downloads use the stored file, even for HEAD.
 	for _, query := range []string{"", "?download=raw"} {
 		if body := fetch(http.MethodGet, query).Body.Bytes(); !bytes.Equal(body, original) {
 			t.Fatalf("%q didn't serve the file as stored", query)
 		}
+		if n := fetch(http.MethodHead, query).Header().Get("Content-Length"); n != strconv.Itoa(len(original)) {
+			t.Errorf("HEAD %q length %q, want %d", query, n, len(original))
+		}
 	}
-	if n := fetch(http.MethodHead, "?download=1").Header().Get("Content-Length"); n != strings.TrimSpace(itoa(len(original))) {
-		t.Fatalf("HEAD Content-Length %s; want the stored file's %d (no remux)", n, len(original))
+	// The tagged file does not exist until GET. A probe cannot promise
+	// the stored file's size, range support or validators for that response.
+	head := fetch(http.MethodHead, "?download=1")
+	if head.Body.Len() != 0 || head.Header().Get("Content-Type") != rec.Header().Get("Content-Type") {
+		t.Errorf("unexpected download probe: %v, %d body bytes", head.Header(), head.Body.Len())
+	}
+	for _, name := range []string{"Content-Length", "Accept-Ranges", "Last-Modified", "ETag"} {
+		if head.Header().Get(name) != "" {
+			t.Errorf("tagged HEAD returned %s %q (stored %d bytes, download %d)", name, head.Header().Get(name), len(original), rec.Body.Len())
+		}
 	}
 	if after, _ := os.ReadFile(path); !bytes.Equal(after, original) {
 		t.Fatal("the library file was modified")
 	}
-}
-
-func itoa(n int) string {
-	b, _ := json.Marshal(n)
-	return string(b)
 }

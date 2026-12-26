@@ -116,8 +116,8 @@ func (h *Tracks) Stream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// A download gets the library's metadata written in, as TIDAL downloads
-	// get TIDAL's; playback and HEAD probes get the file as stored.
-	if download && !raw && r.Method != http.MethodHead && h.serveTaggedLocal(w, r, t.ID, u.ID, t.FilePath) {
+	// get TIDAL's. Playback and raw downloads use the stored file.
+	if download && !raw && h.serveTaggedLocal(w, r, t.ID, u.ID, t.FilePath) {
 		return
 	}
 	w.Header().Set("Content-Type", audioContentType(t.Format, t.FilePath))
@@ -189,6 +189,11 @@ func (h *Tracks) streamTIDAL(w http.ResponseWriter, r *http.Request, tidalID str
 		h.writeTIDALStreamError(w, "stream", tidalID, err)
 		return
 	}
+	if r.Method == http.MethodHead {
+		defer resp.Body.Close()
+		writeTIDALProxyHeaders(w, resp)
+		return
+	}
 	h.log().Info("stream: tidal track started playing",
 		"tidal_track", tidalID,
 		"status", resp.StatusCode,
@@ -221,12 +226,26 @@ func (h *Tracks) streamTIDALDownload(w http.ResponseWriter, r *http.Request, tid
 	var meta mediaembed.Metadata
 	var cover []byte
 	tag := mediaembed.Available()
-	if tag && !raw {
+	if tag && !raw && r.Method != http.MethodHead {
 		meta, cover, tag = h.tidalDownloadTags(ctx, tidalID)
 	}
 	resp, err := h.TIDAL.FileResponse(ctx, tidalID, r)
 	if err != nil {
 		h.writeTIDALStreamError(w, "download", tidalID, err)
+		return
+	}
+	if r.Method == http.MethodHead {
+		defer resp.Body.Close()
+		contentType := resp.Header.Get("Content-Type")
+		// If remuxing can change the container (e.g. TS to MP4), only a
+		// GET can tell whether it succeeded or we served the original.
+		// Let the client's existing range probe decide in that case.
+		if tag && mediaembed.ContentType(mediaembed.HintFromContentType(contentType)) != contentType {
+			w.Header().Set("Allow", http.MethodGet)
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		writeTIDALProxyHeaders(w, resp)
 		return
 	}
 	if !tag {
@@ -474,6 +493,11 @@ func (h *Tracks) relayTIDALHLS(w http.ResponseWriter, tidalID string, forget fun
 
 func writeTIDALProxyResponse(w http.ResponseWriter, resp *http.Response) {
 	defer resp.Body.Close()
+	writeTIDALProxyHeaders(w, resp)
+	_, _ = io.Copy(w, resp.Body)
+}
+
+func writeTIDALProxyHeaders(w http.ResponseWriter, resp *http.Response) {
 	for _, name := range []string{
 		"Content-Length", "Content-Range", "Accept-Ranges",
 		"ETag", "Last-Modified",
@@ -488,7 +512,6 @@ func writeTIDALProxyResponse(w http.ResponseWriter, resp *http.Response) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "private, max-age=0")
 	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, resp.Body)
 }
 
 // tidalProxyContentType passes through media and HLS playlist types and maps

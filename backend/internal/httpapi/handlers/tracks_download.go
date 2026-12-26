@@ -38,6 +38,14 @@ func (h *Tracks) serveTaggedLocal(w http.ResponseWriter, r *http.Request, trackI
 	if !ok || !mediaembed.Available() {
 		return false
 	}
+	if r.Method == http.MethodHead {
+		// The tagged file is built on GET. Its length and validators
+		// cannot be inferred from the file on disk.
+		w.Header().Set("Content-Type", mediaembed.ContentType(hint))
+		w.Header().Set("Cache-Control", "private, max-age=0")
+		w.WriteHeader(http.StatusOK)
+		return true
+	}
 	ctx := r.Context()
 	tags, err := h.Library.TrackTags(ctx, trackID, viewerID)
 	if err != nil {
