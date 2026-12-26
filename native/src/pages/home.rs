@@ -85,12 +85,8 @@ impl<'a, T> Source<'a, T> {
 }
 
 impl<'a, T> Source<'a, [T]> {
-    pub fn list(r: &'a Res<Vec<T>>) -> Self {
+    pub fn list(r: &'a Res<impl std::ops::Deref<Target = [T]>>) -> Self {
         Source { data: r.data.as_deref(), loading: r.loading || !r.started(), error: r.error.as_deref() }
-    }
-
-    fn shared_list(r: &'a Res<Arc<Vec<T>>>) -> Self {
-        Source { data: r.data.as_deref().map(Vec::as_slice), loading: r.loading || !r.started(), error: r.error.as_deref() }
     }
 
     /// A deleted playlist's tracks: none, and none coming.
@@ -101,6 +97,27 @@ impl<'a, T> Source<'a, [T]> {
     /// The rows, none while unknown.
     pub fn rows(&self) -> &'a [T] {
         self.data.unwrap_or(&[])
+    }
+}
+
+/// A pinned panel and the player share the rows. Only the panel keeps the
+/// validator, for the session that read this exact snapshot.
+pub struct PinnedTracks {
+    rows: Arc<Vec<TrackListItem>>,
+    validation: Option<(Client, String)>,
+}
+
+impl From<Vec<TrackListItem>> for PinnedTracks {
+    fn from(rows: Vec<TrackListItem>) -> Self {
+        Self { rows: Arc::new(rows), validation: None }
+    }
+}
+
+impl std::ops::Deref for PinnedTracks {
+    type Target = [TrackListItem];
+
+    fn deref(&self) -> &Self::Target {
+        &self.rows
     }
 }
 
@@ -127,7 +144,7 @@ pub struct State {
     pub list_failed: bool,
     /// Replay periods by key, playlists' tracks by id.
     pub replay: HashMap<String, Res<ReplayData>>,
-    pub playlist_tracks: HashMap<String, Res<Arc<Vec<TrackListItem>>>>,
+    pub playlist_tracks: HashMap<String, Res<PinnedTracks>>,
     pub hero_album: HashMap<String, Res<Album>>,
     pub hero_tracks: HashMap<String, Res<Vec<TrackListItem>>>,
     /// Past years with plays, as the periods said (`REPLAY_YEARS_KEY`).
@@ -174,7 +191,7 @@ impl State {
         {
             return None;
         }
-        Some(id.and_then(|id| self.playlist_tracks.get(id)).map_or_else(Source::pending, Source::shared_list))
+        Some(id.and_then(|id| self.playlist_tracks.get(id)).map_or_else(Source::pending, Source::list))
     }
 }
 
