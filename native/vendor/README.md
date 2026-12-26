@@ -206,6 +206,18 @@ targets. Motion and new commits start a fresh deadline. Low memory can shorten i
 report a nonzero client area when minimising a frameless window. That event releases
 offscreen resources and suspends drawing until the window returns.
 
+#### Idle pointer motion on Linux X11
+
+In `src/window/host/events.rs`, a focused X11 window can keep its last presentation
+for an ordinary pointer move. `src/runtime/input/hover.rs` checks the drawn hit regions,
+links, help targets and hover styles at both points. Capture, moving layout and
+pending work keep the usual redraw path. The host still delivers the move, checks
+again for queued handlers, updates and due timers, and applies the cursor. Only the
+move's own redraw request can be omitted. Exposure events and scheduled wakes still
+run independently. Wayland keeps its existing frame callback and stall handling.
+
+Run `bash tools/test-rune.sh idle_pointer_tests` from `native/` for the focused tests.
+
 #### Unchanged pointer frames on Windows
 
 In `src/window/host/events.rs` and `src/window/surface/pacing.rs`, pointer motion in a
