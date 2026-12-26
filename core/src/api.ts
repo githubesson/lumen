@@ -7,6 +7,7 @@ import {
   request,
   requestVoid,
   untilAborted,
+  watchSession,
 } from "./api-transport";
 import type { PageParams, RequestOptions, SearchOffsets } from "./api-transport";
 import { markAlbumCoverChanged, type LyricsResult, type ReplayBucket, type ReplayData } from "./api-media";
@@ -39,6 +40,7 @@ export {
   setFormFetch,
   setOfflineCheck,
   setUnauthorizedHandler,
+  watchSession,
 } from "./api-transport";
 export * from "./api-media";
 export { isValidPinID } from "./api-integration-helpers";
@@ -659,9 +661,10 @@ export const api = {
     etag?: string,
     options: RequestOptions = {},
   ): Promise<IfChanged<TrackListItem[]>> => {
+    const sessionEnded = watchSession();
     const all = await readIfChanged<TrackListItem[]>("/api/favorites?limit=all", etag, options)
       .catch((error: Error) => {
-        if (error.name === "AbortError" && !options.signal?.aborted) return null;
+        if (error.name === "AbortError" && !options.signal?.aborted && !sessionEnded()) return null;
         throw error;
       });
     // Servers from before `limit=all` answer it with their default page of

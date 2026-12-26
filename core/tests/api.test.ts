@@ -1,5 +1,5 @@
-import { advanceAuthGeneration } from "../src/api-transport";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { advanceAuthGeneration, holdRequests, watchSession } from "../src/api-transport";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ApiError,
   albumCoverUrl,
@@ -590,6 +590,92 @@ describe("offline mode", () => {
     offline = false;
     await api.favorite("a");
     expect(send).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("requests held for an unconfirmed session", () => {
+  let release: (confirmed: boolean) => void;
+  const send = vi.fn(async (_path: RequestInfo | URL) => Response.json({}));
+  beforeEach(() => {
+    send.mockClear();
+    vi.stubGlobal("fetch", send);
+    release = holdRequests();
+  });
+  afterEach(() => {
+    release(true);
+    setOfflineCheck(null);
+    setFormFetch(null);
+    vi.unstubAllGlobals();
+  });
+
+  it("sends reads, writes and uploads only once released, and auth's own at once", async () => {
+    setFormFetch(send);
+    const held = Promise.all([
+      api.getTrack("a"),
+      api.favorite("a"),
+      api.removeAlbumCover("a"),
+      api.uploadMusic([], "personal"),
+    ]);
+    await api.me();
+    await api.logout();
+    expect(send.mock.calls.map(([path]) => path)).toEqual(["/api/auth/me", "/api/auth/logout"]);
+    release(true);
+    await held;
+    expect(send).toHaveBeenCalledTimes(6);
+    await api.favorite("b");
+    expect(send).toHaveBeenCalledTimes(7);
+  });
+
+  it("drops what the previous user asked for when the user changes", async () => {
+    const held = api.favorite("a");
+    advanceAuthGeneration();
+    release(true);
+    await expect(held).rejects.toMatchObject({ name: "AbortError" });
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("doesn't ask for favorites by pages once their user is gone", async () => {
+    const held = api.listFavoritesIfChanged('"all"');
+    advanceAuthGeneration();
+    release(true);
+    await expect(held).rejects.toMatchObject({ name: "AbortError" });
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("fails held writes, not reads, when released without the server's answer", async () => {
+    setFormFetch(send);
+    const read = api.getTrack("a");
+    const writes = [api.favorite("a"), api.unfavorite("a"), api.uploadMusic([], "personal")]
+      .map((write) => expect(write).rejects.toMatchObject({ status: 0, message: "Couldn't reach the server. Try again." }));
+    release(false);
+    await Promise.all([read, ...writes]);
+    expect(send.mock.calls.map(([path]) => path)).toEqual(["/api/tracks/a"]);
+    // The user asking again is their call to make, as after any failed check.
+    await api.favorite("a");
+    expect(send).toHaveBeenCalledTimes(2);
+  });
+
+  it("tells work begun before the user changed that its session is over", () => {
+    const ended = watchSession();
+    release(true);
+    expect(ended()).toBe(false);
+    advanceAuthGeneration();
+    expect(ended()).toBe(true);
+    expect(watchSession()()).toBe(false);
+  });
+
+  it("still honors a cancelled caller and a switch to offline mode", async () => {
+    const caller = new AbortController();
+    const cancelled = api.getTrack("a", { signal: caller.signal });
+    caller.abort();
+    await expect(cancelled).rejects.toMatchObject({ name: "AbortError" });
+
+    const held = api.favorite("a");
+    setOfflineCheck(() => true);
+    await expect(api.favorite("b")).rejects.toMatchObject({ status: 0 });
+    release(true);
+    await expect(held).rejects.toMatchObject({ status: 0 });
+    expect(send).not.toHaveBeenCalled();
   });
 });
 
