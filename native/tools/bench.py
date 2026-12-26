@@ -30,7 +30,7 @@ BUDGETS = {
     "perf_file_seeks": dict(requests=2),
     "perf_hls_seeks": dict(requests=7, response_bytes=1_600_000),
     "perf_audio_start_and_mix": dict(requests=1),
-    "perf_activity_updates": dict(socket_bytes=1_600_000),
+    "perf_activity_updates": dict(socket_bytes=100_000),
 }
 if sys.platform == "linux":
     BUDGETS.update(perf_download=dict(peak_bytes=64 << 20),
