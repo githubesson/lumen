@@ -303,7 +303,7 @@ function TracksView({
           />
         )}
         {items && items.length > 0 && displayMode === "grid" && (
-          <TracksGrid tracks={sorted} />
+          <TracksGrid tracks={sorted} error={error} />
         )}
         <LoadMoreSentinel
           innerRef={sentinelRef}
@@ -353,11 +353,13 @@ function ArtistsView({
 
 const TracksGrid = memo(function TracksGrid({
   tracks,
+  error,
 }: {
   tracks: TrackListItem[];
+  error: string | null;
 }) {
   const { bind, menu } = useTrackContextMenu();
-  const { ref, cards, hold, measuring, windowed } = useTrackGrid(tracks);
+  const { ref, cards, hold, measuring, windowed } = useTrackGrid(tracks, error);
   return (
     <div
       ref={ref}

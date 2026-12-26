@@ -55,12 +55,32 @@ function rowAt(offsets: number[], y: number) {
   return lo;
 }
 
-export function useTrackGrid(tracks: TrackListItem[]) {
+interface ScrollAnchor {
+  tracks: TrackListItem[];
+  index: number;
+  rowY: number;
+  viewportTop: number;
+}
+
+// Follow a group shifted by insertions or removals above the viewport.
+// If an edit moved just this song away from both neighbours, stay at the
+// old position with the surrounding songs.
+function anchorIndex({ tracks: previous, index }: ScrollAnchor, tracks: TrackListItem[]) {
+  const id = previous[index].id;
+  if (tracks[index]?.id === id) return index;
+  const moved = tracks.findIndex(t => t.id === id);
+  if (moved < 0) return index;
+  const sameBefore = index > 0 && previous[index - 1].id === tracks[moved - 1]?.id;
+  const sameAfter = index + 1 < previous.length && previous[index + 1].id === tracks[moved + 1]?.id;
+  return sameBefore || sameAfter ? moved : index;
+}
+
+export function useTrackGrid(tracks: TrackListItem[], error: string | null) {
   const ref = useRef<HTMLDivElement>(null);
   const whole = tracks.length <= WHOLE_GRID_MAX || typeof ResizeObserver === "undefined";
   const [size, setSize] = useState<GridSize | null>(null);
   const [viewportHeight, setViewportHeight] = useState(0);
-  const anchor = useRef<{ id: string; rowY: number; viewportTop: number } | null>(null);
+  const anchor = useRef<ScrollAnchor | null>(null);
   const [range, setRange] = useState({ start: 0, end: 0 });
   const [held, hold] = useState<string>();
   const firstId = tracks[0]?.id;
@@ -68,9 +88,12 @@ export function useTrackGrid(tracks: TrackListItem[]) {
   const focused = useMemo(() => held ? tracks.findIndex(t => t.id === held) : -1, [tracks, held]);
   const offsets = useMemo(() => size && !whole ? rowOffsets(tracks, size) : null, [tracks, size, whole]);
 
+  // Start measuring only for long grids. Keep the measurements current
+  // when a sort temporarily takes us back to one page.
+  const needsMeasurement = !whole || size !== null;
   useLayoutEffect(() => {
     const grid = ref.current;
-    if (whole || !grid) return;
+    if (!needsMeasurement || !grid) return;
     const scroller = findScrollParent(grid);
     const update = () => {
       setViewportHeight(scroller?.clientHeight ?? window.innerHeight);
@@ -97,7 +120,7 @@ export function useTrackGrid(tracks: TrackListItem[]) {
       observer.disconnect();
       density.disconnect();
     };
-  }, [whole, firstBadge, firstId]);
+  }, [needsMeasurement, firstBadge, firstId]);
 
   useLayoutEffect(() => {
     const grid = ref.current;
@@ -110,13 +133,14 @@ export function useTrackGrid(tracks: TrackListItem[]) {
     const scroller = findScrollParent(grid);
     const columns = size.strides.length;
     const viewportTop = () => (scroller?.getBoundingClientRect().top ?? 0) - grid.getBoundingClientRect().top;
+    // The error banner above the grid can move it even with unchanged data.
     const saved = anchor.current;
     if (scroller && saved) {
-      const index = tracks.findIndex(t => t.id === saved.id);
-      if (index >= 0) {
+      const index = anchorIndex(saved, tracks);
+      if (index < tracks.length) {
         const rowY = offsets[Math.floor(index / columns)] - viewportTop();
         if (rowY !== saved.rowY) scroller.scrollTop += rowY - saved.rowY;
-        saved.viewportTop = viewportTop();
+        anchor.current = { tracks, index, rowY: saved.rowY, viewportTop: viewportTop() };
       } else {
         anchor.current = null;
       }
@@ -130,7 +154,7 @@ export function useTrackGrid(tracks: TrackListItem[]) {
       if (scroller && top !== anchor.current?.viewportTop) {
         const row = rowAt(offsets, top + size.gap);
         anchor.current = top > 0
-          ? { id: tracks[row * columns].id, rowY: offsets[row] - top, viewportTop: top }
+          ? { tracks, index: row * columns, rowY: offsets[row] - top, viewportTop: top }
           : null;
       }
       const bottom = top + viewportHeight;
@@ -144,7 +168,7 @@ export function useTrackGrid(tracks: TrackListItem[]) {
     const target = scroller ?? window;
     target.addEventListener("scroll", scroll, { passive: true });
     return () => target.removeEventListener("scroll", scroll);
-  }, [offsets, size, tracks, viewportHeight]);
+  }, [offsets, size, tracks, viewportHeight, error]);
 
   // When paging through Grid, leave the first page in place for measurement.
   // Switching from List only needs a sample and enough space to keep its

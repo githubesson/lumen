@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "playwright/test";
+import { expect, test, type Locator, type Page } from "playwright/test";
 import { listItem, tracks } from "./fixtures";
 import { expectAllMocked, mockApi } from "./mock-api";
 
@@ -15,8 +15,9 @@ async function loadGrid(page: Page) {
   await page.route(/\/api\/tracks\?/, route => {
     const params = new URL(route.request().url()).searchParams;
     const start = Number(params.get("offset"));
+    const sorted = params.get("sort") === "title" ? [...items].reverse() : items;
     return route.fulfill({
-      json: items.slice(start, start + Number(params.get("limit"))),
+      json: sorted.slice(start, start + Number(params.get("limit"))),
       headers: { "X-Total-Count": String(items.length) },
     });
   });
@@ -82,9 +83,7 @@ test("the track grid pages through mixed rows and keeps Tab and playback in libr
   expectAllMocked(page, testInfo);
 });
 
-test("the track grid keeps the same song in place before each resize paints", async ({ page }, testInfo) => {
-  const { items, grid, scroller, play } = await loadGrid(page);
-  const target = play(150);
+async function scrollToMiddleRow(scroller: Locator, target: Locator) {
   await scroller.evaluate(el => { el.scrollTop = el.scrollHeight / 2; });
   await target.evaluate(async button => {
     const scroller = button.closest(".content")!;
@@ -92,6 +91,19 @@ test("the track grid keeps the same song in place before each resize paints", as
     scroller.scrollTop += card.getBoundingClientRect().top - scroller.getBoundingClientRect().top + 40;
     await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
   });
+}
+
+async function expectRowInPlace(target: Locator) {
+  const y = await target.evaluate(button =>
+    button.closest(".card")!.getBoundingClientRect().top - button.closest(".content")!.getBoundingClientRect().top,
+  );
+  expect(Math.abs(y + 40)).toBeLessThan(2);
+}
+
+test("the track grid keeps the same song in place before each resize paints", async ({ page }, testInfo) => {
+  const { items, grid, scroller, play } = await loadGrid(page);
+  const target = play(150);
+  await scrollToMiddleRow(scroller, target);
 
   // Registered after the grid's observer, this sees the layout left for
   // paint. Waiting for the resize to settle would miss a blank frame.
@@ -130,10 +142,50 @@ test("the track grid keeps the same song in place before each resize paints", as
   await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
   await expect(grid.getByText("New 0", { exact: true })).toBeAttached();
   await expect(target).toBeInViewport();
-  const y = await target.evaluate(button =>
-    button.closest(".card")!.getBoundingClientRect().top - button.closest(".content")!.getBoundingClientRect().top,
-  );
-  expect(Math.abs(y + 40)).toBeLessThan(2);
+  await expectRowInPlace(target);
   expect(await log.evaluate(({ errors }) => errors)).toEqual([]);
+  expectAllMocked(page, testInfo);
+});
+
+test("the track grid uses the new width when paging after a sort", async ({ page }, testInfo) => {
+  const { cards, scroller } = await loadGrid(page);
+  await scroller.evaluate(el => { el.scrollTop = 0; });
+  await page.getByRole("combobox", { name: "Sort" }).click();
+  await page.getByRole("option", { name: "Title", exact: true }).click();
+  await expect(cards.first()).toHaveAttribute("aria-setsize", "100");
+  await expect(cards.first()).toContainText("Song 302");
+
+  await page.setViewportSize({ width: 1000, height: 829 });
+  const top = await scroller.evaluate(el => {
+    el.scrollTop = el.scrollHeight - el.clientHeight - 350;
+    return el.scrollTop;
+  });
+  await expect(cards.first()).toHaveAttribute("aria-setsize", "200");
+  expect(await scroller.evaluate(el => el.scrollTop)).toBe(top);
+  expectAllMocked(page, testInfo);
+});
+
+test("the track grid stays with nearby songs when an edit moves the first visible song", async ({ page }, testInfo) => {
+  const { items, cards, scroller, play } = await loadGrid(page);
+  await scrollToMiddleRow(scroller, play(150));
+  const [edited] = items.splice(150, 1);
+  items.splice(275, 0, { ...edited, title: "Zed" });
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await expect(cards.filter({ hasText: "Song 151" })).toHaveAttribute("aria-posinset", "151");
+  await expectRowInPlace(play(151));
+  expectAllMocked(page, testInfo);
+});
+
+test("the track grid holds its position while a refresh error appears and clears", async ({ page }, testInfo) => {
+  const { scroller, play } = await loadGrid(page);
+  await scrollToMiddleRow(scroller, play(150));
+  await page.route(/\/api\/tracks\?/, route =>
+    route.fulfill({ status: 503, json: { error: "Server unavailable" } }), { times: 1 });
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await expect(page.locator(".error-banner")).toBeVisible();
+  await expectRowInPlace(play(150));
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await expect(page.locator(".error-banner")).toBeHidden();
+  await expectRowInPlace(play(150));
   expectAllMocked(page, testInfo);
 });
