@@ -15,7 +15,7 @@ class Socket {
   onclose = () => {};
   onmessage = (_event: { data: string }) => {};
   sent: Array<Record<string, unknown>> = [];
-  constructor() { Socket.instances.push(this); }
+  constructor(readonly url: string) { Socket.instances.push(this); }
   send(data: string) { this.sent.push(JSON.parse(data)); }
   close() { this.readyState = 3; this.onclose(); }
   open() { this.readyState = 1; this.onopen(); }
@@ -403,4 +403,26 @@ it("retains remote queue and track references across position updates and replac
   expect(result.current.devices[0].queue?.tracks[24]).toBe(first.tracks[24]);
   send(14, { ...queue, offset: queue.offset + 1, tracks: queue.tracks.slice(1) });
   expect(result.current.devices[0].queue?.tracks[23]).toBe(first.tracks[24]);
+});
+
+it("keeps a device's queue while the server marks it unchanged", async () => {
+  const { result, socket } = await setup();
+  expect(new URL(socket.url).searchParams.get("queue_delta")).toBe("1");
+  const queue = socket.queue();
+  const send = (position: number, fields: object) => act(() => socket.receive({
+    type: "devices.snapshot",
+    devices: [{
+      device_id: "desktop", device_name: "Desktop", online: true, control_enabled: true,
+      capabilities: ["queue"], activity: { position_sec: position, is_playing: true }, ...fields,
+    }],
+  }));
+  send(1, { queue });
+  const first = result.current.devices[0].queue;
+  expect(first).toEqual(queue);
+  send(11, { queue_unchanged: true });
+  expect(result.current.devices[0].queue).toBe(first);
+  expect(result.current.devices[0].activity?.position_sec).toBe(11);
+  // Neither field: the device stopped, or the server predates queue_unchanged.
+  send(21, {});
+  expect(result.current.devices[0].queue).toBeNull();
 });

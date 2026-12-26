@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -114,6 +116,7 @@ type playbackSocketClientMessage struct {
 	Revision       uint64               `json:"revision"`
 	DeviceID       string               `json:"device_id,omitempty"`
 	DeviceName     string               `json:"device_name,omitempty"`
+	BrowserID      string               `json:"browser_id,omitempty"`
 	Capabilities   []string             `json:"capabilities,omitempty"`
 	ControlEnabled bool                 `json:"control_enabled,omitempty"`
 	Activity       *playbackActivityReq `json:"activity,omitempty"`
@@ -141,6 +144,7 @@ type playbackSocketServerMessage struct {
 
 type playbackDeviceResp struct {
 	Queue          json.RawMessage       `json:"queue,omitempty"`
+	QueueUnchanged bool                  `json:"queue_unchanged,omitempty"`
 	DeviceID       string                `json:"device_id"`
 	DeviceName     string                `json:"device_name"`
 	Online         bool                  `json:"online"`
@@ -259,6 +263,7 @@ func (h *Activity) Socket(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "valid device_id required", http.StatusBadRequest)
 		return
 	}
+	queueDelta := r.URL.Query().Get("queue_delta") == "1"
 
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		CompressionMode: websocket.CompressionDisabled,
@@ -298,7 +303,7 @@ func (h *Activity) Socket(w http.ResponseWriter, r *http.Request) {
 				writerDone <- errors.New("write pump panicked")
 			}
 		}()
-		writerDone <- h.writePlaybackSocket(ctx, conn, subscription, sessionToken)
+		writerDone <- h.writePlaybackSocket(ctx, conn, subscription, sessionToken, queueDelta)
 	}()
 
 	var firstErr error
@@ -343,11 +348,15 @@ func (h *Activity) readPlaybackSocket(
 			if err != nil {
 				return err
 			}
+			if len(msg.BrowserID) > 200 {
+				return errors.New("browser_id too long")
+			}
 			if !h.Hub.Announce(
 				subscription,
 				deviceName,
 				capabilities,
 				msg.ControlEnabled,
+				msg.BrowserID,
 			) {
 				return errors.New("device connection is no longer current")
 			}
@@ -442,7 +451,14 @@ func (h *Activity) writePlaybackSocket(
 	conn *websocket.Conn,
 	subscription *activity.Subscription,
 	sessionToken string,
+	queueDelta bool,
 ) error {
+	// The queue version this connection last received per device; nil for
+	// clients that read a missing queue as an empty one.
+	var sentQueues map[string]uint64
+	if queueDelta {
+		sentQueues = make(map[string]uint64)
+	}
 	if err := h.writePlaybackSnapshot(
 		ctx,
 		conn,
@@ -474,7 +490,7 @@ func (h *Activity) writePlaybackSocket(
 			}
 		case <-subscription.DeviceChanges:
 			if h.Hub.IsAnnounced(subscription) {
-				if err := h.writeDeviceSnapshot(ctx, conn, subscription.UserID); err != nil {
+				if err := h.writeDeviceSnapshot(ctx, conn, subscription, sentQueues); err != nil {
 					return err
 				}
 			}
@@ -504,7 +520,7 @@ func (h *Activity) writePlaybackSocket(
 				return err
 			}
 			if h.Hub.IsAnnounced(subscription) {
-				if err := h.writeDeviceSnapshot(ctx, conn, subscription.UserID); err != nil {
+				if err := h.writeDeviceSnapshot(ctx, conn, subscription, sentQueues); err != nil {
 					return err
 				}
 			}
@@ -550,9 +566,10 @@ func (h *Activity) writePlaybackSnapshot(
 func (h *Activity) writeDeviceSnapshot(
 	ctx context.Context,
 	conn *websocket.Conn,
-	userID uuid.UUID,
+	subscription *activity.Subscription,
+	sentQueues map[string]uint64,
 ) error {
-	recent, err := h.recentPlayback(ctx, userID)
+	recent, err := h.recentPlayback(ctx, subscription.UserID)
 	if err != nil {
 		return err
 	}
@@ -564,9 +581,20 @@ func (h *Activity) writeDeviceSnapshot(
 		}
 	}
 
-	devices := h.Hub.Devices(userID)
+	devices := foldBrowserTabs(h.Hub.Devices(subscription.UserID), subscription.DeviceID, activityByDevice)
 	response := make([]playbackDeviceResp, 0, len(devices))
 	for _, device := range devices {
+		queueUnchanged := false
+		if device.DeviceID == subscription.DeviceID {
+			// No client reads its own queue back.
+			device.Queue = nil
+		} else if sentQueues != nil && len(device.Queue) > 0 {
+			queueUnchanged = sentQueues[device.DeviceID] == device.QueueVersion
+			if queueUnchanged {
+				device.Queue = nil
+			}
+			sentQueues[device.DeviceID] = device.QueueVersion
+		}
 		response = append(response, playbackDeviceResp{
 			DeviceID:       device.DeviceID,
 			DeviceName:     device.DeviceName,
@@ -576,6 +604,7 @@ func (h *Activity) writeDeviceSnapshot(
 			ConnectedAt:    device.ConnectedAt.Format(time.RFC3339Nano),
 			Activity:       activityByDevice[device.DeviceID],
 			Queue:          device.Queue,
+			QueueUnchanged: queueUnchanged,
 		})
 	}
 
@@ -585,6 +614,49 @@ func (h *Activity) writeDeviceSnapshot(
 		Type:     "devices.snapshot",
 		Protocol: playbackSocketProtocolVersion,
 		Devices:  response,
+	})
+}
+
+// foldBrowserTabs lists a browser once instead of once per tab. A tab with a
+// track always stays, because someone may be controlling it. The others share one
+// row, and only while none of that browser's tabs has a track. For the receiving
+// tab that row is itself, which clients show as "This device".
+func foldBrowserTabs(
+	devices []activity.Device,
+	receiverID string,
+	activityByDevice map[string]*playbackActivityResp,
+) []activity.Device {
+	// The queue also covers a paused background tab: browsers slow its heartbeat
+	// down to about as long as its activity lasts.
+	hasTrack := func(device activity.Device) bool {
+		return len(device.Queue) > 0 || activityByDevice[device.DeviceID] != nil
+	}
+	rank := func(device activity.Device) int {
+		switch {
+		case device.DeviceID == receiverID:
+			return 2
+		case hasTrack(device):
+			return 1
+		}
+		return 0
+	}
+	// Between idle tabs the one that last had a track stays, then the oldest
+	// connection, so opening or closing another one does not change the row.
+	compare := func(a, b activity.Device) int {
+		return cmp.Or(
+			cmp.Compare(rank(a), rank(b)),
+			cmp.Compare(a.QueueVersion, b.QueueVersion),
+			b.ConnectedAt.Compare(a.ConnectedAt),
+		)
+	}
+	rows := make(map[string]activity.Device)
+	for _, device := range devices {
+		if row, ok := rows[device.BrowserID]; !ok || compare(device, row) > 0 {
+			rows[device.BrowserID] = device
+		}
+	}
+	return slices.DeleteFunc(devices, func(device activity.Device) bool {
+		return rows[device.BrowserID].DeviceID != device.DeviceID && !hasTrack(device)
 	})
 }
 
