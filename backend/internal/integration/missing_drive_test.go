@@ -180,7 +180,7 @@ func TestHiddenUploadsComeBack(t *testing.T) {
 	upload := func(user uuid.UUID, name string) (string, uuid.UUID) {
 		t.Helper()
 		path := m.write(m.primary, ".users/"+user.String()+"/"+name+".flac", name)
-		out := m.svc.IngestFileAs(m.ctx, path, &user)
+		out := m.svc.IngestFileAs(m.ctx, path, &user, true)
 		if out.Err != nil || !out.Inserted {
 			t.Fatalf("upload = %+v", out)
 		}

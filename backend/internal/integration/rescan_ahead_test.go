@@ -277,7 +277,7 @@ func TestRescanKeepsAudioReplacedWhileQueued(t *testing.T) {
 	upload := write(".users/"+user.String()+"/upload.flac", "promote")
 	svc := scanService(pool, root, storage.NewLocal(root))
 	for path, owner := range map[string]*uuid.UUID{untagged: nil, upload: &user} {
-		if out := svc.IngestFileAs(ctx, path, owner); out.Err != nil || !out.Inserted {
+		if out := svc.IngestFileAs(ctx, path, owner, false); out.Err != nil || !out.Inserted {
 			t.Fatalf("%s = %+v", path, out)
 		}
 	}

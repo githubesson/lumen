@@ -319,7 +319,7 @@ func (w *Worker) process(ctx context.Context, c Candidate, dest func() (string, 
 	if w.beforeIngest != nil {
 		w.beforeIngest(path)
 	}
-	out := w.Ingest.IngestFile(ctx, path)
+	out := w.Ingest.IngestFileAs(ctx, path, nil, true)
 	if out.Err != nil || out.TrackID == uuid.Nil {
 		// The file is ours and unused. SaveNew picks a fresh name on every
 		// retry, so leaving it would stack up a copy per attempt.

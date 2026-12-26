@@ -209,7 +209,7 @@ func (s *Service) rescanRoot(ctx context.Context, root string, p *RescanProgress
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		p.count(s.ingestFile(ctx, file.path, nil, file.src))
+		p.count(s.ingestFile(ctx, file.path, nil, false, file.src))
 	}
 	return walkErr
 }
@@ -384,7 +384,7 @@ func (s *Service) findUploads(ctx context.Context, roots []string, p *RescanProg
 		}
 		if _, err := os.Stat(u.Path); err == nil && pathsafe.WithinAnyRoot(roots, u.Path) {
 			p.Total.Add(1)
-			p.count(s.IngestFileAs(ctx, u.Path, &u.OwnerID))
+			p.count(s.IngestFileAs(ctx, u.Path, &u.OwnerID, false))
 		}
 	}
 	return nil

@@ -82,7 +82,7 @@ func TestStaleReadAheadIsDropped(t *testing.T) {
 
 	kept := filepath.Join(root, "kept.wav")
 	src := read(kept)
-	if got := title(svc.ingestFile(ctx, kept, nil, src)); got != "read ahead" {
+	if got := title(svc.ingestFile(ctx, kept, nil, false, src)); got != "read ahead" {
 		t.Fatalf("unchanged file was read again: %q", got)
 	}
 
@@ -91,7 +91,7 @@ func TestStaleReadAheadIsDropped(t *testing.T) {
 	if err := os.WriteFile(replaced, []byte(strings.Repeat(uuid.NewString(), 11)), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got := title(svc.ingestFile(ctx, replaced, nil, src)); got != "replaced" {
+	if got := title(svc.ingestFile(ctx, replaced, nil, false, src)); got != "replaced" {
 		t.Fatalf("replaced file kept what was read before: %q", got)
 	}
 
@@ -104,7 +104,7 @@ func TestStaleReadAheadIsDropped(t *testing.T) {
 	if err := os.Chtimes(hidden, time.Time{}, src.stat.ModTime()); err != nil {
 		t.Fatal(err)
 	}
-	if got := title(svc.ingestFile(ctx, hidden, nil, src)); got != "hidden" && runtime.GOOS == "linux" {
+	if got := title(svc.ingestFile(ctx, hidden, nil, false, src)); got != "hidden" && runtime.GOOS == "linux" {
 		t.Fatalf("overwritten file kept what was read before: %q", got)
 	}
 
@@ -113,7 +113,7 @@ func TestStaleReadAheadIsDropped(t *testing.T) {
 	if err := os.Remove(removed); err != nil {
 		t.Fatal(err)
 	}
-	if out := svc.ingestFile(ctx, removed, nil, src); !out.Skipped || out.Err != nil {
+	if out := svc.ingestFile(ctx, removed, nil, false, src); !out.Skipped || out.Err != nil {
 		t.Fatalf("removed file = %+v", out)
 	}
 	var n int
@@ -162,7 +162,7 @@ func TestDuplicateIsReadAgainBeforeRemoval(t *testing.T) {
 			}
 			audio := uuid.NewString()
 			known, queued := write("known.flac", audio), write("queued.flac", audio, tc.tags...)
-			if out := svc.IngestFileAs(ctx, known, tc.owner); !out.Inserted {
+			if out := svc.IngestFileAs(ctx, known, tc.owner, false); !out.Inserted {
 				t.Fatalf("known file = %+v", out)
 			}
 			stat, err := os.Stat(queued)
@@ -175,7 +175,7 @@ func TestDuplicateIsReadAgainBeforeRemoval(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			if out := svc.ingestFile(ctx, queued, nil, src); !out.Inserted || out.Promoted {
+			if out := svc.ingestFile(ctx, queued, nil, false, src); !out.Inserted || out.Promoted {
 				t.Errorf("queued file = %+v", out)
 			}
 			for _, path := range []string{known, queued} {

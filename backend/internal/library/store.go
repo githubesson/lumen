@@ -171,6 +171,7 @@ type TrackInsert struct {
 	Channels    int
 	AudioSHA256 []byte
 	Deleted     *DeletedTracks // the soft-deleted tracks, when already loaded
+	TakeOver    bool           // a shared track may take over a user's own: see InsertTrack
 
 	// What a track needs to take over this file with its tags (MoveTrack).
 	Fingerprint *IngestFingerprint // nil keeps the track's tags
@@ -483,13 +484,14 @@ func (s *Store) ResolveSavedTIDAL(ctx context.Context, id uuid.UUID) (uuid.UUID,
 // InsertTrack inserts a track honoring the ownership rules:
 //
 //   - Ingest with OwnerID=nil (global): if a global row already exists for the
-//     SHA, return that row (no-op). If only personal rows exist, promote the
-//     oldest one to global (keeping its id, so favorites and playlists
-//     survive) and overwrite its metadata and file_path with the incoming
-//     global file. The personal copy must not win: its tags, artists and
-//     aliases are uploader-controlled and would become visible to everyone.
-//     The superseded personal path is returned as replacedPath so the caller
-//     can remove it. Otherwise insert new global.
+//     SHA, return that row (no-op). If only personal rows exist, and the
+//     incoming file is there to stay (TakeOver), promote the oldest one to
+//     global (keeping its id, so favorites and playlists survive) and
+//     overwrite its metadata and file_path with the incoming global file.
+//     The personal copy must not win: its tags, artists and aliases are
+//     uploader-controlled and would become visible to everyone. The superseded
+//     personal path is returned as replacedPath so the caller can remove it.
+//     Otherwise insert new global.
 //   - Ingest with OwnerID=user: if a global row exists for the SHA, return
 //     it (user already "sees" it through global). If the user already has a
 //     personal row for the SHA, return that. Otherwise insert new personal.
@@ -534,6 +536,10 @@ func InsertTrack(ctx context.Context, q pgx.Tx, t TrackInsert) (id uuid.UUID, in
 			personalID   uuid.UUID
 			personalPath string
 		)
+		// A file that turned up on disk may go again as it came. It gets a
+		// track of its own, and the upload stays its user's: were it to stand
+		// in for the file, everyone would get its private name and tags.
+		//
 		// ORDER BY created_at: without it the promoted row was whichever the
 		// planner happened to return. The partial indexes in
 		// 0013_track_sha_ignore_deleted permit several live personal rows for the
@@ -543,9 +549,9 @@ func InsertTrack(ctx context.Context, q pgx.Tx, t TrackInsert) (id uuid.UUID, in
 		// tracks_personal_sha_uniq instead of reading the whole table.
 		err = q.QueryRow(ctx, `
 			SELECT t.id, t.file_path FROM tracks t JOIN users u ON u.id = t.owner_id
-			WHERE t.audio_sha256 = $1 AND t.deleted_at IS NULL
+			WHERE t.audio_sha256 = $1 AND t.deleted_at IS NULL AND $2
 			ORDER BY t.created_at ASC, t.id ASC
-			LIMIT 1`, t.AudioSHA256).Scan(&personalID, &personalPath)
+			LIMIT 1`, t.AudioSHA256, t.TakeOver).Scan(&personalID, &personalPath)
 		switch {
 		case err == nil:
 			if err := cleanTrackFilePath(&t); err != nil {
@@ -1329,14 +1335,17 @@ func (s *Store) DeleteGlobalTrack(ctx context.Context, trackID uuid.UUID) ([]str
 		}
 
 		// Collect alias paths before the cascade drops the track_aliases rows,
-		// for this track and the live tracks linked to it.
+		// for this track and the live tracks linked to it. A duplicate that
+		// was removed or replaced left its path to be taken, by now maybe by
+		// another track's file, which stays.
 		paths = []string{filePath}
 		rows, err := tx.Query(ctx, `
 			SELECT file_path FROM tracks WHERE linked_to = $1 AND deleted_at IS NULL
 			UNION ALL
 			SELECT al.file_path FROM track_aliases al
-			WHERE al.track_id = $1
-			   OR al.track_id = ANY(ARRAY(SELECT id FROM tracks WHERE linked_to = $1 AND deleted_at IS NULL))`, trackID)
+			WHERE (al.track_id = $1
+			       OR al.track_id = ANY(ARRAY(SELECT id FROM tracks WHERE linked_to = $1 AND deleted_at IS NULL)))
+			  AND NOT EXISTS (SELECT 1 FROM tracks t WHERE t.file_path = al.file_path AND t.deleted_at IS NULL)`, trackID)
 		if err != nil {
 			return err
 		}

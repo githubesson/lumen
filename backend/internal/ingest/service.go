@@ -120,19 +120,25 @@ func (s *Service) dropIfVanished(ctx context.Context, path string) bool {
 // (admin) entry — the fsnotify watcher and admin rescan use this path.
 // Use IngestFileAs for per-user ingestion.
 func (s *Service) IngestFile(ctx context.Context, path string) Outcome {
-	return s.IngestFileAs(ctx, path, nil)
+	return s.IngestFileAs(ctx, path, nil, false)
 }
 
 // IngestFileAs ingests a file owned by the given user. Pass nil for global
 // (admin-added) ingestion. Safe to call concurrently on different paths.
-func (s *Service) IngestFileAs(ctx context.Context, path string, ownerID *uuid.UUID) Outcome {
-	return s.ingestFile(ctx, path, ownerID, nil)
+//
+// written says that the server has just written the file itself, such as an
+// upload or a download. If the library has its audio already, it is deleted
+// again. No other file ever is: a duplicate that turned up on disk may be the
+// one that is left once a move to another drive is over, and nothing tells how
+// long that takes.
+func (s *Service) IngestFileAs(ctx context.Context, path string, ownerID *uuid.UUID, written bool) Outcome {
+	return s.ingestFile(ctx, path, ownerID, written, nil)
 }
 
 // ingestFile ingests a file. src is what a rescan already read from it, used
 // only if the file is still the same one and turns out to be a new track; nil
 // reads it here.
-func (s *Service) ingestFile(ctx context.Context, path string, ownerID *uuid.UUID, src *source) Outcome {
+func (s *Service) ingestFile(ctx context.Context, path string, ownerID *uuid.UUID, written bool, src *source) Outcome {
 	out := Outcome{Path: path}
 	if !IsSupported(path) {
 		out.Skipped = true
@@ -283,6 +289,7 @@ func (s *Service) ingestFile(ctx context.Context, path string, ownerID *uuid.UUI
 	}
 	if ownerID == nil {
 		trackInsert.Deleted = s.deleted.Load()
+		trackInsert.TakeOver = written
 	}
 	trackID, inserted, replacedPath, err := library.InsertTrack(ctx, tx, trackInsert)
 	if err != nil {
@@ -294,13 +301,10 @@ func (s *Service) ingestFile(ctx context.Context, path string, ownerID *uuid.UUI
 	// times aren't kept, the file may have been overwritten since unnoticed.
 	reread := func() Outcome {
 		tx.Rollback(ctx)
-		return s.ingestFile(ctx, path, ownerID, nil)
-	}
-	if readAhead && replacedPath != "" {
-		return reread()
+		return s.ingestFile(ctx, path, ownerID, written, nil)
 	}
 
-	// dropPath is the copy removed after commit: normally the incoming
+	// dropPath is the copy the track doesn't need: normally the incoming
 	// duplicate, but the old canonical file when the duplicate replaces it,
 	// and none when the duplicate only lends its tags.
 	canonicalPath, dropPath := "", path
@@ -410,25 +414,21 @@ func (s *Service) ingestFile(ctx context.Context, path string, ownerID *uuid.UUI
 	}
 
 	switch {
-	case inserted, dropPath == "":
+	case !written:
+		// Kept, whatever it is: see above.
+	case inserted:
+		// A personal upload was promoted to global and now points at this
+		// file; its old copy under .users/ is redundant.
+		s.removeDuplicate(ctx, replacedPath, path, trackID, shaHex)
+	case adopted && ownerID == nil:
+		// The replaced copy stays, as an alias: it may not be the server's.
 	case movedFrom != "", !adopted && ownFile != ownFileThere:
 		// Kept: it's the track's only file, as far as can be told.
 	case !adopted && ownerID == nil && !s.inPrimaryRoot(canonicalPath):
 		// Kept, though the track plays another copy: that one is in a
-		// read-only root, which may be unmounted or removed, or is about to
-		// go because the file is being moved here from another drive.
-	case adopted:
-		// The replaced copy goes only while it still holds the track's audio
-		// and the adopted file is still the one that was read; otherwise
-		// the track still lists it as an alias.
-		s.removeDedupFile(ctx, dropPath, canonicalPath, trackID, &replacedCheck{adopted: stat, audio: shaHex})
+		// read-only root, which may be unmounted or removed.
 	default:
-		s.removeDedupFile(ctx, dropPath, canonicalPath, trackID, &replacedCheck{canonical: shaHex})
-	}
-	if replacedPath != "" {
-		// A personal upload was promoted to global and now points at this
-		// file; its old copy under .users/ is redundant.
-		s.removeDedupFile(ctx, replacedPath, path, trackID, nil)
+		s.removeDuplicate(ctx, dropPath, canonicalPath, trackID, shaHex)
 	}
 
 	out.TrackID = trackID
@@ -457,103 +457,49 @@ func (s *Service) ingestFile(ctx context.Context, path string, ownerID *uuid.UUI
 	return out
 }
 
-// replacedCheck guards removing one of two files with the same audio: the file
-// an adopted duplicate replaced (adopted, audio), or a duplicate (canonical).
-type replacedCheck struct {
-	adopted   os.FileInfo // the adopted, now canonical, file as it was read
-	audio     string      // hex audio hash the replaced file must still carry
-	canonical string      // hex audio hash the canonical file must still carry
-}
-
-// removeDedupFile unlinks a duplicate audio file after the DB transaction has
-// safely recorded its alias metadata. The canonical track row's file_path is
-// the file we serve, so it is never removed. With check, the duplicate must
-// also still carry the track's audio and the canonical file must still be the
-// one that was read, the latter checked last, right before the unlink; or,
-// for a duplicate that was just read, the canonical file must carry its audio.
-func (s *Service) removeDedupFile(ctx context.Context, duplicatePath, canonicalPath string, trackID uuid.UUID, check *replacedCheck) {
-	dupAbs, err := filepath.Abs(duplicatePath)
-	if err != nil {
-		s.log().Warn("dedup cleanup skipped: duplicate path could not be resolved",
-			"path", duplicatePath, "track", trackID, "err", err)
-		return
-	}
-	canonAbs, err := filepath.Abs(canonicalPath)
-	if err != nil {
-		s.log().Warn("dedup cleanup skipped: canonical path could not be resolved",
-			"path", canonicalPath, "track", trackID, "err", err)
-		return
-	}
-	if sameCleanPath(dupAbs, canonAbs) {
-		return
-	}
-
+// removeDuplicate unlinks one of two files with the same audio, which the
+// server wrote itself, once the transaction that lets the track play the other
+// one is through. That one, kept, is read again right before: it may have
+// been replaced or gone away since.
+func (s *Service) removeDuplicate(ctx context.Context, duplicate, kept string, trackID uuid.UUID, audio string) {
 	// Only the primary root is ours to delete from. Admin-added roots are
 	// read-only scan locations and may point at backups or other trees the
 	// operator never meant Lumen to modify, so duplicates there stay on disk.
-	if strings.TrimSpace(s.MusicRoot) == "" {
+	if duplicate == "" || sameCleanPath(duplicate, kept) || !s.inPrimaryRoot(duplicate) {
 		return
 	}
-	if inPrimary, _ := pathsafe.WithinRoot(s.MusicRoot, dupAbs); !inPrimary {
-		s.log().Debug("dedup cleanup skipped: duplicate path is outside the primary music root",
-			"path", dupAbs, "canonical_path", canonAbs, "track", trackID)
+	log := s.log().With("path", duplicate, "kept", kept, "track", trackID)
+	dup, err := os.Lstat(duplicate)
+	if err != nil || !dup.Mode().IsRegular() {
+		log.Warn("duplicate file left in place: it is no regular file", "err", err)
 		return
 	}
-
-	canonInfo, err := os.Stat(canonAbs)
-	if err != nil {
-		s.log().Warn("dedup cleanup skipped: canonical file is unavailable",
-			"path", dupAbs, "canonical_path", canonAbs, "track", trackID, "err", err)
+	other, err := os.Stat(kept)
+	if err != nil || !other.Mode().IsRegular() {
+		log.Warn("duplicate file left in place: the other one is no regular file", "err", err)
 		return
 	}
-	if !canonInfo.Mode().IsRegular() {
-		s.log().Warn("dedup cleanup skipped: canonical path is not a regular file",
-			"path", dupAbs, "canonical_path", canonAbs, "track", trackID)
-		return
-	}
-
-	info, err := os.Lstat(dupAbs)
-	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			s.log().Warn("dedup cleanup skipped: duplicate file stat failed",
-				"path", dupAbs, "track", trackID, "err", err)
-		}
-		return
-	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		s.log().Warn("dedup cleanup skipped: duplicate path is not a regular file",
-			"path", dupAbs, "track", trackID)
-		return
-	}
-	if os.SameFile(canonInfo, info) {
-		return // one file under two names, as on a case-insensitive drive
-	}
-	if check != nil && check.canonical != "" {
-		sum, err := AudioSHA256(ctx, canonAbs)
-		if err != nil || sum != check.canonical || !unchangedSince(canonAbs, canonInfo) {
-			s.log().Warn("dedup cleanup skipped: canonical file no longer holds the track's audio",
-				"path", dupAbs, "canonical_path", canonAbs, "track", trackID, "err", err)
-			return
-		}
-	} else if check != nil {
-		if sum, err := AudioSHA256(ctx, dupAbs); err != nil || sum != check.audio {
-			s.log().Warn("dedup cleanup skipped: replaced file no longer holds the track's audio",
-				"path", dupAbs, "canonical_path", canonAbs, "track", trackID, "err", err)
-			return
-		}
-		if !unchangedSince(canonAbs, check.adopted) {
-			s.log().Warn("dedup cleanup skipped: canonical file changed since it was read",
-				"path", dupAbs, "canonical_path", canonAbs, "track", trackID)
+	for _, path := range []string{duplicate, kept} {
+		if sum, err := AudioSHA256(ctx, path); err != nil || sum != audio {
+			log.Warn("duplicate file left in place: one of the two no longer holds the track's audio", "changed", path, "err", err)
 			return
 		}
 	}
-	if err := os.Remove(dupAbs); err != nil && !errors.Is(err, os.ErrNotExist) {
-		s.log().Warn("dedup cleanup failed",
-			"path", dupAbs, "canonical_path", canonAbs, "track", trackID, "err", err)
+	if !unchangedSince(duplicate, dup) || !unchangedSince(kept, other) {
+		log.Warn("duplicate file left in place: one of the two was replaced just now")
 		return
 	}
-	s.log().Info("dedup duplicate file removed",
-		"path", dupAbs, "canonical_path", canonAbs, "track", trackID)
+	// One file can have two names: a link, a folder mounted twice, a drive
+	// that ignores case. When a network share is mounted twice, only the size
+	// and the time tell.
+	if os.SameFile(dup, other) || dup.Size() == other.Size() && dup.ModTime().Equal(other.ModTime()) {
+		return
+	}
+	if err := os.Remove(duplicate); err != nil && !errors.Is(err, os.ErrNotExist) {
+		log.Warn("removing a duplicate file failed", "err", err)
+		return
+	}
+	log.Info("duplicate file removed")
 }
 
 // inPrimaryRoot reports whether p lies under the primary music root, the only

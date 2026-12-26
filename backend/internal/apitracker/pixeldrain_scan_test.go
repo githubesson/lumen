@@ -173,7 +173,7 @@ func TestScanPinDownloadsPixeldrainLinks(t *testing.T) {
 	}
 	songs := filepath.Join(root, downloadfile.SanitizeName(era), "Unreleased") // the rows' type
 	pageTrack := recordPagesFromBeforeSupport(t, songs, func(path string) *uuid.UUID {
-		id, _ := scanner.ingestPath(ctx, path)
+		id, _ := scanner.ingestPath(ctx, path, false)
 		return id
 	}, func(in DownloadInput) error {
 		in.PinID = pin.ID
@@ -324,6 +324,43 @@ func checkOldLinksFetchedOnce(t *testing.T, pd *fakePixeldrain, songs string) {
 	}
 	if b, err := os.ReadFile(filepath.Join(songs, "Old Page.mp3")); err != nil || !strings.HasPrefix(string(b), "<!doctype html>") {
 		t.Errorf("the old page file holds %.20q, %v", b, err)
+	}
+}
+
+// A download of a song the library has goes again. A file that a scan finds
+// on disk may be anyone's.
+func TestOnlyADuplicateDownloadIsRemoved(t *testing.T) {
+	url := os.Getenv("LUMEN_REVIEW_TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("set LUMEN_REVIEW_TEST_DATABASE_URL to an isolated PostgreSQL database")
+	}
+	if err := db.Migrate(url); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	pool, err := db.Open(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	root := t.TempDir()
+	t.Cleanup(func() { pool.Exec(context.Background(), `DELETE FROM tracks WHERE starts_with(file_path,$1)`, root) })
+	lib := library.NewStore(pool)
+	scanner := Scanner{Library: lib, Ingest: &ingest.Service{
+		DB: pool, Library: lib, Storage: storage.NewLocal(root), MusicRoot: root,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}}
+	song, again, audio := filepath.Join(root, "song.flac"), filepath.Join(root, "again.flac"), "again-"+uuid.NewString()
+	writeTestFLAC(t, song, audio)
+	first, _ := scanner.ingestPath(ctx, song, true)
+	for _, written := range []bool{false, true} {
+		writeTestFLAC(t, again, audio)
+		if id, inserted := scanner.ingestPath(ctx, again, written); id == nil || first == nil || *id != *first || inserted {
+			t.Fatalf("duplicate = %v, %v; want %v", id, inserted, first)
+		}
+		if _, err := os.Stat(again); os.IsNotExist(err) != written {
+			t.Errorf("written by this scan: %v; the duplicate: %v", written, err)
+		}
 	}
 }
 
