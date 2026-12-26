@@ -101,11 +101,19 @@ export function playlistArtUrl(
   );
 }
 
+// TIDAL has album covers at 80, 640 and 1280px only (tidalCoverSize in
+// tracks_covers.go), and links the 640px one. Every size it stands in for uses
+// the linked URL, so the image cache holds that file once.
+const TIDAL_ALBUM_COVER = /^\/api\/covers\/remote\?url=[^&#]*(?:%2F|\/)640x640\.jpg$/i;
+
 const RESIZABLE_COVER = /^\/api\/(?:covers\/remote|tidal\/cover|(?:albums|playlists|tracks)\/[^/?#]+\/cover)(?:[?#]|$)/;
 
 export function resolveCoverUrl(coverURL: string, size?: number): string {
   // Our cover endpoints support resizing. Leave signed and external URLs intact.
   const pixels = coverRequestSize(size);
+  if (pixels && pixels > 64 && pixels <= 512 && TIDAL_ALBUM_COVER.test(coverURL)) {
+    return apiUrl(coverURL);
+  }
   if (pixels && RESIZABLE_COVER.test(coverURL) && !coverURL.includes("sig=")) {
     const url = new URL(coverURL, "https://lumen.invalid");
     url.searchParams.set("size", String(pixels));

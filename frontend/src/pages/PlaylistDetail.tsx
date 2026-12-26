@@ -673,7 +673,7 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
               playlist.custom_cover
                 ? playlistCoverUrl(playlist.id, playlist.custom_cover, HEADER_ART_SIZE)
                 : firstCoverTrack
-                  ? trackCoverUrl(firstCoverTrack)
+                  ? trackCoverUrl(firstCoverTrack, HEADER_ART_SIZE)
                   : null
             }
             // Plain art until the tracks say whether there's a cover, rather
