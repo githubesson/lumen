@@ -338,13 +338,11 @@ func (h *Browse) ListArtistTracks(w http.ResponseWriter, r *http.Request) {
 // remote ID can resolve to a saved copy with its own artwork.
 func trackListItems(items []library.TrackListItem, favs map[uuid.UUID]struct{}) []trackListItemResp {
 	out := make([]trackListItemResp, 0, len(items))
-	noCover := false
 	for _, it := range items {
 		_, favorited := favs[it.ID]
 		row := makeTrackListItemResp(it, favorited, false)
-		if it.Source == trackref.SourceLocal && it.AlbumID == nil && it.CoverURL == "" {
-			row.HasCover = &noCover
-		}
+		// The same row can outlive an artwork edit in the playback queue.
+		row.SkipListCover = it.Source == trackref.SourceLocal && it.AlbumID == nil && it.CoverURL == ""
 		out = append(out, row)
 	}
 	return out

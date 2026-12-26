@@ -39,7 +39,7 @@ function TrackRowImpl({ track, onPress, inFavorites = false, peekable = true }: 
           accessibilityValue={swipe.accessibilityValue}
           accessibilityActions={swipe.accessibilityActions}
           onAccessibilityAction={swipe.onAccessibilityAction}
-          leading={<CoverArt track={track} size={40} transitionMs={0} priority="low" />}
+          leading={<CoverArt track={track} listRow size={40} transitionMs={0} priority="low" />}
           title={presentation.title}
           subtitle={presentation.subtitle}
           trailing={formatDurationMs(track.duration_ms)}

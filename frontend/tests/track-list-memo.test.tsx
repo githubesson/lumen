@@ -24,7 +24,7 @@ afterEach(() => { cleanup(); mock.player.current = null; mock.player.isPlaying =
 
 it("shows the initial immediately only for tracks known to have no artwork", () => {
   const tracks: TrackListItem[] = [
-    { id: "a", title: "Solo", duration_ms: 1000, has_cover: false },
+    { id: "a", title: "Solo", duration_ms: 1000, skip_list_cover: true },
     { id: "b", title: "Older server", duration_ms: 1000 },
     { id: "c", title: "Album", duration_ms: 1000, album_id: "record" },
     { id: "d", title: "Remote", duration_ms: 1000, has_cover: false, cover_url: "/art.jpg" },

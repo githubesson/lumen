@@ -15,7 +15,7 @@ vi.mock("expo-image", () => ({
 }));
 vi.mock("@music-library/core", async () => {
   const media = await import("@music-library/core/api");
-  return { albumArtUrl: media.albumArtUrl, trackArtUrl: media.trackArtUrl };
+  return { albumArtUrl: media.albumArtUrl, trackArtUrl: media.trackArtUrl, trackListArtUrl: media.trackListArtUrl };
 });
 vi.mock("../theme/theme", () => ({
   useTheme: () => ({ color: { bgElev2: "black" }, radius: { sm: 4 } }),
@@ -26,6 +26,12 @@ vi.mock("../lib/album-cover-revisions", () => ({ useAlbumCoverRevision: () => st
 vi.mock("../lib/downloads", () => ({
   downloadStore: { subscribe: () => () => {}, coverUriFor: () => undefined, albumCoverUriFor: (id: string) => id === "downloaded" ? "file:///local.jpg" : undefined },
 }));
+
+it("skips a missing thumbnail in the list but lets the player look up a later cover", () => {
+  const track = { id: "single", skip_list_cover: true };
+  expect(renderToStaticMarkup(<CoverArt track={track} size={40} listRow />)).not.toContain("<img");
+  expect(renderToStaticMarkup(<CoverArt track={track} size={40} />)).toContain("/api/tracks/single/cover?size=128");
+});
 
 it("renders remote search artwork without a local cover flag", () => {
   const markup = renderToStaticMarkup(

@@ -118,7 +118,7 @@ type trackListItemResp struct {
 	Favorited     bool   `json:"favorited,omitempty"`
 	Owned         bool   `json:"owned,omitempty"` // true = the viewer's own personal upload (deletable)
 	CoverURL      string `json:"cover_url,omitempty"`
-	HasCover      *bool  `json:"has_cover,omitempty"` // omitted when the row can't rule out art
+	SkipListCover bool   `json:"skip_list_cover,omitempty"` // only for thumbnails in this listing
 	// Unavailable marks a TIDAL release entry TIDAL no longer lists and the
 	// library has no copy of: shown for completeness, not playable.
 	Unavailable bool `json:"unavailable,omitempty"`
