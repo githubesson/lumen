@@ -13,7 +13,8 @@ use std::sync::mpsc::{Receiver, sync_channel};
 
 use symphonia::core::io::MediaSource;
 
-use super::source::{Http, HttpError, Retry};
+use super::VoiceState;
+use super::source::{FIRST_PAUSE, Http, HttpError, Retry};
 
 mod cache;
 use cache::{Cache, Chunk};
@@ -217,8 +218,7 @@ pub struct HlsStream {
     pub url: String,
     pub playlist: Arc<MediaPlaylist>,
     http: Http,
-    /// The voice was dropped: nobody needs the rest.
-    cancel: Arc<AtomicBool>,
+    voice: Arc<VoiceState>,
     keys: Arc<Mutex<HashMap<String, KeySlot>>>,
     chunks: Arc<Cache>,
 }
@@ -226,13 +226,15 @@ pub struct HlsStream {
 impl HlsStream {
     /// From the playlist at `url` (already fetched as `body`): descend into
     /// the best variant of a master playlist.
-    pub fn open(http: Http, url: &str, body: &str, cancel: Arc<AtomicBool>) -> Result<HlsStream, String> {
+    pub fn open(http: Http, url: &str, body: &str, voice: Arc<VoiceState>) -> Result<HlsStream, String> {
         let mut url = url.to_string();
         let mut parsed = parse(body)?;
         if let Playlist::Master(variants) = &parsed {
             let best = variants.iter().max_by_key(|v| v.1).ok_or("HLS master playlist has no variants")?;
             url = resolve(&url, &best.0);
-            let (body, _) = http.get_bytes(&url, 4 << 20, &cancel).map_err(|e| format!("HLS playlist: {e}"))?;
+            let body = http.get(&url, &voice.cancelled)
+                .and_then(|r| Http::read_bytes(r, 4 << 20, &voice.cancelled))
+                .map_err(|e| format!("HLS playlist: {e}"))?;
             parsed = parse(&String::from_utf8_lossy(&body))?;
         }
         let Playlist::Media(playlist) = parsed else { return Err("HLS variant is itself a master playlist".into()) };
@@ -244,7 +246,7 @@ impl HlsStream {
                 return Err(format!("HLS key method {} isn't supported", key.method));
             }
         }
-        Ok(HlsStream { url, playlist: Arc::new(playlist), http, cancel, keys: Default::default(), chunks: Default::default() })
+        Ok(HlsStream { url, playlist: Arc::new(playlist), http, voice, keys: Default::default(), chunks: Default::default() })
     }
 
     fn key(&self, index: usize) -> Result<[u8; 16], HttpError> {
@@ -258,21 +260,34 @@ impl HlsStream {
         if let Some(k) = *cached {
             return Ok(k);
         }
-        let bytes = self.get(&uri, 64)?;
+        let bytes = self.get(&uri, 64, None)?;
         let k: [u8; 16] = bytes.as_slice().try_into().map_err(|_| HttpError { status: 0, message: format!("HLS key has {} bytes", bytes.len()) })?;
         *cached = Some(k);
         Ok(k)
     }
 
     /// GET a part of the stream, through an outage if there is one.
-    fn get(&self, url: &str, limit: u64) -> Result<Vec<u8>, HttpError> {
+    fn get(&self, url: &str, limit: u64, segment: Option<usize>) -> Result<Vec<u8>, HttpError> {
         let mut retry = Retry::default();
+        let cancel = &self.voice.cancelled;
         loop {
-            match self.http.get_bytes(url, limit, &self.cancel) {
-                Ok((body, _)) => return Ok(body),
+            let response = match self.http.request(url, None, cancel, &mut retry) {
+                Ok(response) => response,
                 // A refused part (an expired address, say) won't load again.
-                Err(e) if (400..500).contains(&e.status) || !retry.again(e.status, &self.cancel) => return Err(e),
-                Err(_) => {}
+                Err(e) if (400..500).contains(&e.status) || !retry.again(e.status, cancel) => return Err(e),
+                Err(_) => continue,
+            };
+            match Http::read_bytes(response, limit, cancel) {
+                Ok(body) => return Ok(body),
+                Err(e) => {
+                    // The worker can prefetch later segments before the
+                    // decoder has even probed the first one.
+                    let due = segment.is_some_and(|i| {
+                        i <= self.playlist.segment_at(self.voice.position() + FIRST_PAUSE.as_secs_f64()).0
+                    });
+                    let again = if due { retry.interrupted(&self.voice) } else { retry.again(0, cancel) };
+                    if !again { return Err(e); }
+                }
             }
         }
     }
@@ -295,7 +310,7 @@ impl HlsStream {
         };
         let url = resolve(&self.url, &uri);
         let what = if index.is_none() { "HLS init section".to_string() } else { format!("HLS segment {}", index.unwrap_or(0) + 1) };
-        let body = self.get(&url, 64 << 20).map_err(|e| format!("{what}: {e}"))?;
+        let body = self.get(&url, 64 << 20, index).map_err(|e| format!("{what}: {e}"))?;
         match key {
             None => Ok(body),
             Some(k) => {
@@ -313,7 +328,7 @@ impl HlsStream {
         const AHEAD: usize = 4;
         let (tx, rx) = sync_channel(AHEAD);
         let reader = HlsReader { rx: std::sync::Mutex::new(rx), chunk: Arc::default(), at: 0, pos: 0, done: false, dropped: Arc::default() };
-        if self.cancel.load(Ordering::Relaxed) { return reader; }
+        if self.voice.cancelled.load(Ordering::Relaxed) { return reader; }
 
         // Send the already buffered prefix directly. A seek near the end
         // often needs neither a fetch nor a worker.
@@ -330,7 +345,7 @@ impl HlsStream {
         let stream = self.clone();
         let dropped = reader.dropped.clone();
         let _ = std::thread::Builder::new().name("lumen-hls".into()).spawn(move || {
-            let stopped = || stream.cancel.load(Ordering::Relaxed) || dropped.load(Ordering::Relaxed);
+            let stopped = || stream.voice.cancelled.load(Ordering::Relaxed) || dropped.load(Ordering::Relaxed);
             let send = |chunk: Result<Chunk, String>| {
                 let success = chunk.is_ok();
                 !stopped() && tx.send(chunk).is_ok() && success
@@ -517,6 +532,33 @@ mod startup_tests {
     use super::super::test_server::Server;
 
     #[test]
+    fn only_a_due_segment_can_use_the_early_attempt() {
+        let server = Server::start();
+        let voice = Arc::<VoiceState>::default();
+        let list = "#EXTM3U\n#EXTINF:4,\na\n#EXTINF:4,\nb\n#EXTINF:4,\nc\n#EXT-X-ENDLIST\n";
+        let stream = HlsStream::open(Http::new(None), &server.url("/list.m3u8"), list, voice.clone()).unwrap();
+
+        assert!(stream.fetch(Some(0)).unwrap_err().contains("404"));
+        assert_eq!(server.log.lock().unwrap().len(), 1);
+        assert!(!voice.retried_early.load(Ordering::Relaxed));
+
+        // Prefetch may already be fetching the second segment before any
+        // decoded samples reach the ring. It can afford the ordinary wait.
+        server.route("/b", vec![2; 10], "video/mp4", false);
+        server.cut(5, Duration::ZERO);
+        assert_eq!(&**stream.fetch(Some(1)).unwrap(), &[2; 10]);
+        assert!(!voice.retried_early.load(Ordering::Relaxed));
+
+        voice.set_position(7.9);
+        voice.buffered_until.store(8f64.to_bits(), Ordering::Relaxed);
+        server.route("/c", vec![3; 10], "video/mp4", false);
+        server.cut(5, Duration::ZERO);
+        assert_eq!(&**stream.fetch(Some(2)).unwrap(), &[3; 10]);
+        assert!(voice.retried_early.load(Ordering::Relaxed));
+        assert_eq!(server.log.lock().unwrap().len(), 5);
+    }
+
+    #[test]
     fn a_slow_key_does_not_block_an_unrelated_seek_and_failures_can_retry() {
         use crate::api::testing::{MockServer, Res};
         let (seen_tx, seen_rx) = std::sync::mpsc::channel();
@@ -645,11 +687,11 @@ mod startup_tests {
             }
             start.elapsed()
         });
-        let cancel = Arc::new(AtomicBool::new(false));
-        let stream = HlsStream::open(Http::new(None), &base, "#EXTM3U\n#EXTINF:4,\na\n#EXT-X-ENDLIST\n", cancel.clone()).unwrap();
+        let voice = Arc::<VoiceState>::default();
+        let stream = HlsStream::open(Http::new(None), &base, "#EXTM3U\n#EXTINF:4,\na\n#EXT-X-ENDLIST\n", voice.clone()).unwrap();
         let reader = stream.reader(0);
         std::thread::sleep(Duration::from_millis(500));
-        cancel.store(true, Ordering::Relaxed);
+        voice.cancelled.store(true, Ordering::Relaxed);
         drop(reader);
         let sent_for = server.join().unwrap();
         assert!(sent_for < Duration::from_secs(2), "{sent_for:?}");

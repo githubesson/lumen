@@ -83,6 +83,7 @@ struct Writer {
     tx: rtrb::Producer<f32>,
     done: Arc<AtomicBool>,
     channels: usize,
+    end: f64,
 }
 
 impl Worker {
@@ -160,7 +161,8 @@ impl Worker {
         let done = Arc::new(AtomicBool::new(false));
         let feed = Feed { rx, done: done.clone(), start, epoch: self.epoch, format, low_water: cap * 3 / 4 };
         let _ = self.ctx.mixer.send(MixerCmd::Feed { id: self.ctx.voice.id, feed });
-        Writer { tx, done, channels: format.channels }
+        self.ctx.voice.buffered_until.store(start.to_bits(), Ordering::Relaxed);
+        Writer { tx, done, channels: format.channels, end: start }
     }
 
     /// Decode into `writer` until the end of the stream (Ok) or a command.
@@ -267,6 +269,8 @@ impl Worker {
             // The producer has already observed room for n complete samples.
             if writer.tx.push_entire_slice(&samples[at..at + n]).is_err() { continue; }
             at += n;
+            writer.end += (n / ch) as f64 / self.ctx.format.rate as f64;
+            self.ctx.voice.buffered_until.store(writer.end.to_bits(), Ordering::Relaxed);
             self.ctx.voice.ready.store(true, Ordering::Release);
         }
         Ok(())
@@ -318,18 +322,11 @@ enum Kind {
 impl Media {
     fn open(ctx: &Ctx) -> Result<Media, String> {
         let url = &ctx.voice.url;
-        let response = ctx.http.get(url, None).map_err(|e| format!("Stream: {e}"))?;
+        let response = ctx.http.get(url, &ctx.voice.cancelled).map_err(|e| format!("Stream: {e}"))?;
         let ty = content_type(&response);
-        let cancel = ctx.voice.cancelled.clone();
         if hls::is_hls(url, &ty) {
-            let mut body = Vec::new();
-            response
-                .into_body()
-                .into_reader()
-                .take(4 << 20)
-                .read_to_end(&mut body)
-                .map_err(|e| format!("HLS playlist: {e}"))?;
-            let stream = HlsStream::open(ctx.http.clone(), url, &String::from_utf8_lossy(&body), cancel)?;
+            let body = Http::read_bytes(response, 4 << 20, &ctx.voice.cancelled).map_err(|e| format!("HLS playlist: {e}"))?;
+            let stream = HlsStream::open(ctx.http.clone(), url, &String::from_utf8_lossy(&body), ctx.voice.clone())?;
             let duration = stream.playlist.duration();
             let source = stream.reader(0);
             let mut media = Media::probe(Kind::Hls(stream), Box::new(source), None, Hint::new())?;
@@ -337,7 +334,7 @@ impl Media {
             return Ok(media);
         }
         let hint = hint_for(url, &ty);
-        let source = HttpSource::from_response(ctx.http.clone(), url, response, cancel);
+        let source = HttpSource::from_response(ctx.http.clone(), url, response, ctx.voice.clone());
         let len = source.len();
         Media::probe(Kind::File { http: ctx.http.clone(), url: url.clone(), hint: hint.clone() }, Box::new(source), len, hint)
     }
@@ -501,8 +498,8 @@ impl Media {
                     // Past the end, or a stream that can't seek: open it again and decode up to the target.
                     Err(_) => {
                         let Kind::File { http, url, hint } = &self.kind else { unreachable!() };
-                        let response = http.get(url, None).map_err(|e| format!("Stream: {e}"))?;
-                        let source = HttpSource::from_response(http.clone(), url, response, ctx.voice.cancelled.clone());
+                        let response = http.get(url, &ctx.voice.cancelled).map_err(|e| format!("Stream: {e}"))?;
+                        let source = HttpSource::from_response(http.clone(), url, response, ctx.voice.clone());
                         let len = source.len();
                         let kind = Kind::File { http: http.clone(), url: url.clone(), hint: hint.clone() };
                         let (duration, exact) = (self.duration, self.exact_duration);
