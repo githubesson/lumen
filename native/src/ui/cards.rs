@@ -199,7 +199,10 @@ pub fn playlist_card(app: &App, t: &Theme, p: &Playlist, width: f32) -> El {
     let art_url = media::playlist_art(p, Some(384));
     let art = match &art_url {
         Some(u) => {
-            let square = crate::ui::widgets::CoverBox::Square((width - 2.0 * pad).max(1.0));
+            // A divider drag changes the column by fractions of a point.
+            // Keep the layout exact, but group nearby decode sizes.
+            let edge = ((width - 2.0 * pad) / 8.0).round().max(1.0) * 8.0;
+            let square = crate::ui::widgets::CoverBox::Square(edge);
             crate::ui::widgets::cover(t, &app.images, Some(u), &p.name, square, t.radius_lg(), 16.0)
         }
         None => el()

@@ -6,6 +6,17 @@ use std::rc::Rc;
 use super::*;
 use crate::app::App;
 
+const ART_BUDGET: u64 = DECODED_BUDGET as u64 - (2 << 20);
+
+fn estimated_bytes(fit: Fit, edge: u32) -> u64 {
+    let n = match fit {
+        Fit::Cover(w, h, _) => w.max(h).min(edge),
+        Fit::Corner(w, h) => w.max(h),
+        Fit::Natural => UNSIZED_MAX,
+    };
+    u64::from(n).pow(2) * 16 / 3
+}
+
 struct Art {
     url: String,
     fit: Fit,
@@ -40,17 +51,13 @@ impl Viewport {
     /// Budget for square SVGs including mipmaps, and leave 2 MiB for a
     /// natural-size header. Use coarse steps so an extra partial row doesn't
     /// change every cache key by a few pixels. Count duplicates conservatively.
-    fn edge_for(painted: &[Rc<Art>]) -> Option<u32> {
+    fn edge_for(&self, painted: &[Rc<Art>]) -> Option<u32> {
+        let current = self.edge.get().unwrap_or(u32::MAX);
         let fits = |edge: u32| {
-            let pixels: u64 = painted.iter().map(|art| {
-                let n = match art.fit {
-                    Fit::Cover(w, h, _) => w.max(h).min(edge),
-                    Fit::Corner(w, h) => w.max(h),
-                    Fit::Natural => UNSIZED_MAX,
-                };
-                u64::from(n).pow(2)
-            }).sum();
-            pixels <= (DECODED_BUDGET as u64 - (2 << 20)) * 3 / 16
+            let bytes: u64 = painted.iter().map(|art| estimated_bytes(art.fit, edge)).sum();
+            // Tighten immediately. Require 20% spare room before growing
+            // again as a clipped row scrolls in and out.
+            bytes <= if edge > current { ART_BUDGET * 4 / 5 } else { ART_BUDGET }
         };
         if fits(u32::MAX) { return None; }
         [1024, 768, 512, 448, 384, 320, 256, 192, 160, 128, 96, 64, 32, 16, 8, 4, 2, 1]
@@ -88,22 +95,42 @@ impl Images {
         std::mem::swap(&mut *painted, &mut *previous);
         painted.clear();
 
-        let edge = Viewport::edge_for(&previous);
+        let edge = self.viewport.edge_for(&previous);
         if self.viewport.edge.replace(edge) != edge {
             // The new size might already be cached, with no worker to wake us.
             self.shared.notify(&self.waker);
         }
         let scale = self.scale();
         let mut visible = HashSet::with_capacity(previous.len());
+        let mut squares = HashMap::with_capacity(previous.len());
+        let mut replacing = HashMap::new();
         let mut needed = Vec::new();
+        let mut upgrades = Vec::new();
+        let mut transition_bytes = 0;
         {
             let decoded = self.shared.decoded.lock().unwrap();
             for art in previous.iter() {
                 let fit = self.viewport.fit(art.fit, scale);
                 let key = Self::key(&art.url, fit);
-                let missing = !decoded.slots.map.contains_key(&key) && !decoded.loading.contains(&key);
-                if visible.insert(key) && missing {
-                    needed.push((&art.url, fit));
+                if let Some((slot, bytes, _)) = decoded.slots.map.get(&key) {
+                    if matches!(slot, Slot::Ready(_)) && matches!(fit, Fit::Cover(w, h, _) if w == h) {
+                        squares.insert(art.url.clone(), key.clone());
+                    }
+                    if visible.insert(key) { transition_bytes += *bytes as u64; }
+                    continue;
+                }
+                let waiting = decoded.loading.contains(&key);
+                if !visible.insert(key.clone()) { continue; }
+                if let Some((old, _)) = decoded.preview(&art.url, fit) {
+                    // Keep the original URL (including versions and signatures)
+                    // through every frame of a drag, even if a job is cancelled.
+                    squares.insert(art.url.clone(), old.clone());
+                    replacing.insert(old.clone(), key);
+                    transition_bytes += decoded.slots.map[old].1 as u64;
+                    if !waiting { upgrades.push((&art.url, fit)); }
+                } else {
+                    transition_bytes += estimated_bytes(fit, u32::MAX);
+                    if !waiting { needed.push((&art.url, fit)); }
                 }
             }
         }
@@ -120,11 +147,20 @@ impl Images {
             }
             MAX_QUEUED - jobs.len()
         };
-        self.shared.decoded.lock().unwrap().visible = visible;
+        {
+            let mut decoded = self.shared.decoded.lock().unwrap();
+            decoded.squares = squares;
+            decoded.replacing = replacing;
+            decoded.visible = visible;
+        }
         for job in stale { job.dropped(); }
         // A wall of thumbnails can exceed the queue. Fill the next batch
-        // when an arrival commits a new view instead of dropping live work.
-        for (url, fit) in needed.into_iter().take(room) {
+        // on the next arrival. Fill empty tiles first unless doing so could
+        // evict previews. Then shrink the existing bitmaps to make room.
+        if transition_bytes > ART_BUDGET {
+            std::mem::swap(&mut needed, &mut upgrades);
+        }
+        for (url, fit) in needed.into_iter().chain(upgrades).take(room) {
             self.request(url, fit, false);
         }
     }
@@ -152,6 +188,10 @@ mod tests {
     }
 
     fn settle(rt: &mut Runtime<App>) -> usize {
+        settle_checking(rt, |_| {})
+    }
+
+    fn settle_checking(rt: &mut Runtime<App>, mut check: impl FnMut(&Runtime<App>)) -> usize {
         let mut keys = HashSet::new();
         loop {
             let im = &rt.state.images;
@@ -161,6 +201,7 @@ mod tests {
                 job.run();
             }
             rt.frame(1.0 / 60.0);
+            check(rt);
             let im = &rt.state.images;
             if queued(&rt.state).is_empty() && !im.shared.arrived.load(Ordering::Acquire) {
                 break;
@@ -170,6 +211,7 @@ mod tests {
         im.rest();
         rt.invalidate();
         rt.frame(1.0 / 60.0);
+        check(rt);
         assert!(queued(&rt.state).is_empty());
         let decoded = rt.state.images.shared.decoded.lock().unwrap();
         assert!(decoded.loading.is_empty());
@@ -197,6 +239,27 @@ mod tests {
         decoded.publish("pending".into(), pic(), 60);
         assert!(!decoded.slots.map.contains_key("shown"));
         assert!(decoded.loading.is_empty());
+    }
+
+    #[test]
+    fn previews_share_the_budget_and_yield_to_their_own_replacements() {
+        let mut decoded = Decoded::new();
+        decoded.slots.budget = 100;
+        let pic = || Slot::Ready(Picture(rune::Pixels::new()));
+        for (old, next) in [("a1", "a2"), ("b1", "b2")] {
+            decoded.publish(old.into(), pic(), 50);
+            decoded.visible.insert(next.into());
+            decoded.replacing.insert(old.into(), next.into());
+        }
+        decoded.publish("late".into(), pic(), 50);
+        assert!(!decoded.slots.map.contains_key("late"));
+        decoded.publish("b2".into(), pic(), 50);
+        assert!(decoded.slots.map.contains_key("a1"));
+        assert!(!decoded.slots.map.contains_key("b1"));
+        decoded.publish("a2".into(), pic(), 50);
+        assert!(decoded.slots.map.contains_key("a2"));
+        assert!(decoded.slots.map.contains_key("b2"));
+        assert_eq!(decoded.slots.bytes, 100);
     }
 
     #[test]
@@ -263,11 +326,20 @@ mod tests {
         rt.set_viewport((300., 300.), 2.);
         rt.frame(0.);
         assert_eq!(queued(&rt.state), ["200x200@/b"]);
+        let im = &rt.state.images;
+        let fit = im.sized(100., 100.);
+        assert!(matches!(im.get_lazy("/b", fit), Cover::Ready(pic) if pic.size() == Some([125, 125])));
+        assert!(matches!(im.get_lazy("/b?v=2", fit), Cover::Loading));
+        assert!(matches!(im.get_lazy("/b", Fit::Corner(32, 32)), Cover::Loading));
+        assert!(matches!(im.get_lazy("/b", im.sized(40., 20.)), Cover::Loading));
         assert_eq!(settle(&mut rt), 1);
+        let im = &rt.state.images;
+        assert!(matches!(im.get_lazy("/b", fit), Cover::Ready(pic) if pic.size() == Some([200, 200])));
+        im.set_account(Some("different"));
+        assert!(matches!(im.get_lazy("/b", im.sized(90., 90.)), Cover::Loading));
     }
 
-    #[test]
-    fn playlist_grid_and_sidebar_drain_after_scrolling_and_resizing() {
+    fn playlists(count: usize, viewport: (f32, f32)) -> Runtime<App> {
         use crate::api::{Me, Playlist};
         use crate::app::Session;
         use crate::route::{History, Location};
@@ -276,16 +348,105 @@ mod tests {
             id: "fixture".into(), username: "fixture".into(), role: Default::default(), must_reset_password: false,
         });
         app.history = History::new(Location::parse("/playlists"));
-        app.playlists.set((0..10_000).map(|i| {
+        app.playlists.set((0..count).map(|i| {
             serde_json::from_value::<Playlist>(serde_json::json!({
                 "id":i.to_string(), "name":format!("List {i}"), "custom_cover":"v1"
             })).unwrap()
         }).collect());
-        let mut rt = Runtime::new(app, crate::app::view, (1280., 820.), Env::new(true, 2.));
+        let mut rt = Runtime::new(app, crate::app::view, viewport, Env::new(true, 2.));
         rt.poll = crate::app::spec().poll;
         rt.reduced_motion = true;
         rt.set_wheel_glide(false);
         for _ in 0..6 { rt.frame(1. / 60.); }
+        rt
+    }
+
+    // Inspect the actual bitmap children while workers are held, independently
+    // of which cache keys the scheduler currently considers visible.
+    fn grid(rt: &Runtime<App>) -> (HashSet<String>, HashSet<String>) {
+        let nodes = rt.elements();
+        let mut visible = HashSet::new();
+        let mut loaded = HashSet::new();
+        for (i, card) in nodes.iter().enumerate() {
+            let Some(id) = card.key.as_deref().and_then(|k| k.strip_prefix("playlist-card-")) else { continue };
+            let tile = &nodes[i + 1];
+            if card.exiting || tile.visible[2] <= 0. || tile.visible[3] <= 0. { continue; }
+            visible.insert(id.to_string());
+            if nodes.get(i + 2).is_some_and(|pic| pic.parent == Some(i + 1) && pic.text.is_none()) {
+                loaded.insert(id.to_string());
+            }
+        }
+        (visible, loaded)
+    }
+
+    fn finish_grid(rt: &mut Runtime<App>) {
+        let (visible, mut loaded) = grid(rt);
+        settle_checking(rt, |rt| {
+            let (now, pictures) = grid(rt);
+            assert_eq!(now, visible);
+            assert!(loaded.is_subset(&pictures), "lost a displayed bitmap during replacement");
+            loaded = pictures;
+            assert!(rt.state.images.shared.decoded.lock().unwrap().slots.bytes <= DECODED_BUDGET);
+        });
+        assert_eq!(loaded, visible);
+    }
+
+    #[test]
+    fn resizing_keeps_loaded_cards_through_a_drag_and_worker_batches() {
+        let mut rt = playlists(36, (1280., 820.));
+        finish_grid(&mut rt);
+        let (_, initial) = grid(&rt);
+        assert_eq!(initial.len(), 15);
+        for width in [1281., 1380., 1500., 1660., 1920.] {
+            rt.set_viewport((width, if width < 1300. { 820. } else { 1080. }), 2.);
+            for _ in 0..6 {
+                rt.frame(1. / 60.);
+                let (visible, loaded) = grid(&rt);
+                assert!(initial.intersection(&visible).all(|id| loaded.contains(id)));
+            }
+            if width == 1281. { assert!(queued(&rt.state).is_empty()); }
+        }
+        let (visible, loaded) = grid(&rt);
+        assert_eq!((visible.len(), loaded.len()), (32, 15));
+        assert!(!queued(&rt.state).is_empty());
+        finish_grid(&mut rt);
+    }
+
+    #[test]
+    fn scrolling_back_keeps_overlap_and_a_tighter_cap_keeps_previews() {
+        let mut rt = playlists(10_000, (2560., 1360.));
+        rt.wheel(1600., 600., -600.);
+        for _ in 0..6 { rt.frame(1. / 60.); }
+        finish_grid(&mut rt);
+        let (_, previous) = grid(&rt);
+        assert_eq!(previous.len(), 72);
+        let cap = rt.state.images.viewport.edge.get().unwrap();
+        rt.wheel(1600., 600., 600.);
+        for _ in 0..6 { rt.frame(1. / 60.); }
+        let (visible, loaded) = grid(&rt);
+        assert_eq!((visible.len(), loaded.len()), (60, 36));
+        assert_eq!(loaded, previous.intersection(&visible).cloned().collect());
+        assert_eq!(rt.state.images.viewport.edge.get(), Some(cap));
+        assert_eq!(queued(&rt.state).len(), 24);
+        finish_grid(&mut rt);
+
+        // The new view needs more than a full queue. Holding the old
+        // squares while filling every empty tile could overflow the cache.
+        rt.set_viewport((5120., 2880.), 1.);
+        for _ in 0..6 { rt.frame(1. / 60.); }
+        assert!(rt.state.images.viewport.edge.get().unwrap() < cap);
+        rt.state.images.rest();
+        rt.invalidate();
+        rt.frame(1. / 60.);
+        let (expanded, carried) = grid(&rt);
+        assert!(expanded.len() > MAX_QUEUED);
+        assert_eq!(carried, visible);
+        finish_grid(&mut rt);
+    }
+
+    #[test]
+    fn playlist_grid_and_sidebar_drain_after_scrolling_and_resizing() {
+        let mut rt = playlists(10_000, (1280., 820.));
         let first = queued(&rt.state);
         assert!(first.iter().any(|k| k.starts_with("40x40@")));
         assert!(first.iter().any(|k| k.contains("/playlists/0/") && !k.starts_with("40x40@")));

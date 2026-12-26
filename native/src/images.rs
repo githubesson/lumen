@@ -110,10 +110,10 @@ impl<V: Clone> Lru<V> {
     }
 
     fn put(&mut self, key: String, value: V, bytes: usize) {
-        self.put_keeping(key, value, bytes, &HashSet::new());
+        self.put_keeping(key, value, bytes, &HashSet::new(), &HashMap::new());
     }
 
-    fn put_keeping(&mut self, key: String, value: V, bytes: usize, visible: &HashSet<String>) {
+    fn put_keeping(&mut self, key: String, value: V, bytes: usize, visible: &HashSet<String>, replacing: &HashMap<String, String>) {
         self.remove(&key);
         self.tick += 1;
         self.bytes += bytes;
@@ -122,7 +122,11 @@ impl<V: Clone> Lru<V> {
         while self.bytes > self.budget && self.order.len() > 1 {
             // Prefer a cold entry, including a late arrival from another page.
             // Even if estimates were low, never grow the cache to pin a view.
-            let (&tick, _) = self.order.iter().find(|(_, k)| !visible.contains(*k))
+            // Release each preview as soon as its replacement lands, even
+            // when several workers finish between two frames.
+            let (&tick, _) = self.order.iter().find(|(_, k)| {
+                !visible.contains(*k) && replacing.get(*k).is_none_or(|next| self.map.contains_key(next))
+            }).or_else(|| self.order.iter().find(|(_, k)| !visible.contains(*k)))
                 .or_else(|| self.order.first_key_value()).unwrap();
             let k = self.order.remove(&tick).unwrap();
             if let Some((_, b, _)) = self.map.remove(&k) {
@@ -150,27 +154,43 @@ struct Decoded {
     /// Queue and worker identities must survive bitmap eviction.
     loading: HashSet<String>,
     visible: HashSet<String>,
+    /// Last ready square per painted source URL. Only keys, never extra pixels.
+    squares: HashMap<String, String>,
+    /// Old key to requested key while the new size is still loading.
+    replacing: HashMap<String, String>,
 }
 
 impl Decoded {
     fn new() -> Self {
-        Self { slots: Lru::new(DECODED_BUDGET), loading: HashSet::new(), visible: HashSet::new() }
+        Self {
+            slots: Lru::new(DECODED_BUDGET), loading: HashSet::new(), visible: HashSet::new(),
+            squares: HashMap::new(), replacing: HashMap::new(),
+        }
+    }
+
+    fn preview(&self, url: &str, fit: Fit) -> Option<(&String, &Picture)> {
+        // Never stretch a corner crop, an unsized header or a different aspect.
+        if !matches!(fit, Fit::Cover(w, h, _) if w == h) { return None; }
+        let key = self.squares.get(url)?;
+        let (Slot::Ready(pic), ..) = self.slots.map.get(key)? else { return None };
+        Some((key, pic))
     }
 
     fn publish(&mut self, key: String, slot: Slot, bytes: usize) {
         self.loading.remove(&key);
         // A failed fallback decode retained no pixels.
         let cost = if matches!(slot, Slot::Failed) { 64 } else { bytes };
-        self.slots.put_keeping(key, slot, cost, &self.visible);
+        self.slots.put_keeping(key, slot, cost, &self.visible, &self.replacing);
     }
 }
 
 impl Lru<Slot> {
     /// Evict old bitmaps in LRU order, keeping this view and negative lookups.
-    fn trim_idle(&mut self, before_view: u64, visible: &HashSet<String>) {
+    fn trim_idle(&mut self, before_view: u64, visible: &HashSet<String>, replacing: &HashMap<String, String>) {
         if self.bytes <= IDLE_DECODED_BUDGET { return; }
         self.order.retain(|&tick, key| {
-            if self.bytes <= IDLE_DECODED_BUDGET || tick > before_view || visible.contains(key) || !matches!(self.map[key].0, Slot::Ready(_)) {
+            if self.bytes <= IDLE_DECODED_BUDGET || tick > before_view || visible.contains(key)
+                || replacing.contains_key(key) || !matches!(self.map[key].0, Slot::Ready(_)) {
                 return true;
             }
             let (_, bytes, _) = self.map.remove(key).unwrap();
@@ -443,8 +463,8 @@ impl Images {
     /// budget alone so returning to a page can reuse downloads.
     pub fn rest(&self) {
         let mut decoded = self.shared.decoded.lock().unwrap();
-        let Decoded { slots, visible, .. } = &mut *decoded;
-        slots.trim_idle(self.before_view.load(Ordering::Relaxed), visible);
+        let Decoded { slots, visible, replacing, .. } = &mut *decoded;
+        slots.trim_idle(self.before_view.load(Ordering::Relaxed), visible, replacing);
     }
 
     fn scale(&self) -> f32 {
@@ -468,14 +488,15 @@ impl Images {
         if self.sync.load(Ordering::Relaxed) {
             return self.request(url, fit, false);
         }
-        let key = Self::key(url, self.viewport.fit(fit, self.scale()));
+        let fit = self.viewport.fit(fit, self.scale());
+        let key = Self::key(url, fit);
         let mut decoded = self.shared.decoded.lock().unwrap();
         let slot = if decoded.visible.contains(&key) {
             decoded.slots.get(&key)
         } else {
             // Merely mounting an overscan tile must not refresh its age.
             decoded.slots.map.get(&key).map(|(slot, ..)| slot.clone())
-        };
+        }.or_else(|| decoded.preview(url, fit).map(|(_, pic)| Slot::Ready(pic.clone())));
         drop(decoded);
         match slot {
             Some(Slot::Ready(pic)) => Cover::Ready(pic),
@@ -994,7 +1015,7 @@ mod tests {
             lru.put(key.into(), Slot::Ready(Picture(rune::Pixels::new())), IDLE_DECODED_BUDGET / 2);
         }
         lru.get("a");
-        lru.trim_idle(lru.tick, &HashSet::new());
+        lru.trim_idle(lru.tick, &HashSet::new(), &HashMap::new());
         assert_eq!(lru.bytes, IDLE_DECODED_BUDGET);
         assert!(!lru.map.contains_key("b"));
         assert!(lru.get("c").is_some() && lru.get("a").is_some());
