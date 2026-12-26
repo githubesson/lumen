@@ -10,6 +10,7 @@ import {
 import {
   useQuery,
   useQueryClient,
+  type FetchQueryOptions,
   type QueryClient,
   type QueryKey,
 } from "@tanstack/react-query";
@@ -20,9 +21,9 @@ import {
   startShuffledListPlayback,
   toQueueItem,
   useAuth,
+  watchSession,
   type Album,
   type Playlist,
-  type PlaylistTracks,
   type TrackListItem,
 } from "@music-library/core";
 
@@ -54,6 +55,7 @@ import {
   offlineStore,
   useIsOffline,
 } from "../lib/offline-mode";
+import { playlistPreview, playlistTracksOptions } from "../lib/playlist-tracks-query";
 import { useOfflineFavorites } from "../lib/use-offline-favorites";
 import { startableListTracks } from "../lib/use-play-queue";
 import { qk } from "../lib/query-keys";
@@ -94,10 +96,14 @@ const ALBUM_PAGE_LIMIT = 300;
  * than the stack can hold (5) covers the visible screens.
  */
 const TRACKED_LIST_LIMIT = 8;
+/** Leave time to open a list before the native selection expires at 10 s. */
+const PLAYLIST_PREVIEW_MS = 1_000;
+type PreviewFor<T> = (client: QueryClient, key: QueryKey) =>
+  { subscribe: (listener: (next: T | undefined) => void) => () => void; current: () => T | undefined } | undefined;
 
 /** A track list on screen, kept so its rows can be rebuilt and replayed.
  *  Without tracks, the server has since refused it. */
-type TrackedList = { title: string; tracks: TrackListItem[] | undefined };
+type TrackedList = { title: string; tracks: TrackListItem[] | undefined; stop?: () => void };
 
 function subscribeToCarPlayConnection(onChange: () => void) {
   const connect = addCarPlayConnectListener(onChange);
@@ -351,10 +357,20 @@ function ConnectedCarPlayBridge({ protectedDataReady }: { protectedDataReady: bo
   const installKey = `${userId ?? ""}:${signedIn}:${sessionLocked}`;
   const installedKeyRef = useRef<string | null>(null);
 
+  // A refresh can settle after the car disconnects. Retire the pushed
+  // lists so its completion can't update a bridge that has unmounted.
+  useEffect(() => {
+    const pushed = pushedRef.current;
+    return () => {
+      installedKeyRef.current = null;
+      for (const list of pushed.values()) list.stop?.();
+      pushed.clear();
+    };
+  }, [installKey]);
+
   useEffect(() => {
     if (installedKeyRef.current !== installKey) {
       installedKeyRef.current = installKey;
-      pushedRef.current.clear();
       tabCopiesRef.current.clear();
       void installRoot(signedIn, sessionLocked, tabs);
       return;
@@ -415,14 +431,15 @@ function ConnectedCarPlayBridge({ protectedDataReady }: { protectedDataReady: bo
 
   const trackList = useCallback(
     (id: string, title: string, tracks: TrackListItem[] | undefined) => {
+      // Reopening moves the list to the end of the map. A refused open
+      // must also retire any tracks previously playable under this id.
+      pushedRef.current.get(id)?.stop?.();
+      pushedRef.current.delete(id);
       if (tracks) {
-        // Delete before set so re-visiting a list moves it to the end of the
-        // Map's insertion order — the oldest entry is then also the one least
-        // likely to still be on screen.
-        pushedRef.current.delete(id);
         pushedRef.current.set(id, { title, tracks });
         for (const oldest of pushedRef.current.keys()) {
           if (pushedRef.current.size <= TRACKED_LIST_LIMIT) break;
+          pushedRef.current.get(oldest)?.stop?.();
           pushedRef.current.delete(oldest);
         }
       }
@@ -443,24 +460,46 @@ function ConnectedCarPlayBridge({ protectedDataReady }: { protectedDataReady: bo
   /** A cached list opens at once, since a slow server can outlast the row's
    *  spinner; what the server answers then replaces it in place. */
   const openList = useCallback(
-    async <T,>(
+    async <T, K extends QueryKey>(
       id: string,
-      queryKey: QueryKey,
-      queryFn: (context: { signal: AbortSignal }) => Promise<T>,
+      options: FetchQueryOptions<T, Error, T, K>,
       read: (data: T | undefined) => TrackedList,
-    ): Promise<CarPlayListTemplate> => {
-      const cached = queryClient.getQueryData<T>(queryKey);
-      const loading = load(queryClient, queryKey, queryFn);
-      const { title, tracks } = read(cached ?? await loading);
+      previewFor?: PreviewFor<T>,
+    ): Promise<CarPlayListTemplate | null> => {
+      const installed = installedKeyRef.current;
+      const { cached, first, final, preview } = load(queryClient, options, previewFor);
+      let shown: T | undefined = cached ?? await first;
+      if (installedKeyRef.current !== installed) return null;
+      const { title, tracks } = read(shown);
       const template = trackList(id, title, tracks);
-      if (cached !== undefined) {
-        const opened = pushedRef.current.get(id);
-        void loading.then((latest) => {
+      if (shown !== undefined) {
+        let opened = pushedRef.current.get(id);
+        const update = (latest: T | undefined) => {
           // Not if the list was opened again, or its account has gone.
-          if (latest === cached || pushedRef.current.get(id) !== opened) return;
-          pushedRef.current.set(id, read(latest));
+          if (latest === shown || pushedRef.current.get(id) !== opened) return;
+          shown = latest;
+          opened = { ...read(latest), stop: opened?.stop };
+          pushedRef.current.set(id, opened);
           setPushedRefreshes((count) => count + 1);
-        });
+        };
+        const refresh = async () => {
+          if (cached !== undefined) update(await first);
+          // Once displayed, follow the preview through a stalled request,
+          // retries and a closing phone screen, until the query replaces it.
+          if (opened && pushedRef.current.get(id) === opened && shown && preview?.current() === shown) {
+            const stop = preview.subscribe((next) => {
+              if (!preview.current()) {
+                stop();
+                if (opened) opened.stop = undefined;
+              }
+              update(next);
+            });
+            opened.stop = stop;
+          } else if (final !== first) {
+            update(await final);
+          }
+        };
+        void refresh();
       }
       return template;
     },
@@ -474,20 +513,22 @@ function ConnectedCarPlayBridge({ protectedDataReady }: { protectedDataReady: bo
       const id = pushedTemplateId(destination);
       switch (destination.kind) {
         case "playlist":
-          return openList<PlaylistTracks>(
+          return openList(
             id,
-            qk.playlistTracks(userId, destination.id),
-            ({ signal }) => api.listPlaylistTracks(destination.id, { signal }),
+            playlistTracksOptions(userId, destination.id),
             (data) => ({
               title: playlistName(queryClient, userId, destination.id),
               tracks: data?.tracks.map(toQueueItem),
             }),
+            playlistPreview,
           );
         case "album":
-          return openList<TrackListItem[]>(
+          return openList(
             id,
-            qk.albumTracks(userId, destination.id),
-            ({ signal }) => api.listAlbumTracks(destination.id, { signal }),
+            {
+              queryKey: qk.albumTracks(userId, destination.id),
+              queryFn: ({ signal }) => api.listAlbumTracks(destination.id, { signal }),
+            },
             (tracks) => ({
               title: albumTitle(queryClient, userId, destination.id, tracks),
               tracks,
@@ -677,36 +718,67 @@ function isLoading(query: { isFetching: boolean; data: unknown }): boolean {
 /**
  * Read a list for the car: cache first when offline, otherwise fetch and fall
  * back to whatever is cached when the server can't be reached. A refusal (a
- * deleted playlist's 404: see `isRefusal`) drops the cached copy instead. Never
- * rejects and never hangs — a pending fetch would leave the row spinning
- * until the native timeout releases it.
- *
- * `fetchQuery` is deliberate: these are the same keys the phone screens read,
- * so browsing in the car warms the app's own caches and vice versa.
+ * deleted playlist's 404: see `isRefusal`) drops the cached copy instead.
+ * If a recheck stalls, open the first complete answer and refresh in place.
  */
-async function load<T>(
+function load<T, K extends QueryKey>(
   queryClient: QueryClient,
-  queryKey: QueryKey,
-  queryFn: (context: { signal: AbortSignal }) => Promise<T>,
-): Promise<T | undefined> {
+  options: FetchQueryOptions<T, Error, T, K>,
+  previewFor?: PreviewFor<T>,
+) {
+  const { queryKey } = options;
   const cached = queryClient.getQueryData<T>(queryKey);
   // React Query pauses fetches while offline, which would hang rather than
   // fail; the persisted cache is what the car runs on in that case.
-  if (offlineStore.isOffline()) return cached;
-
-  try {
-    return await queryClient.fetchQuery({
-      queryKey,
-      queryFn,
-      staleTime: QUERY_STALE_TIME.default,
-      // One attempt: a retry can outlast the selection timeout.
-      retry: false,
-    });
-  } catch (error) {
-    if (!isRefusal(error)) return cached;
-    queryClient.removeQueries({ queryKey, exact: true });
-    return undefined;
+  if (offlineStore.isOffline()) {
+    const preview = previewFor?.(queryClient, queryKey);
+    const available = preview?.current() ?? cached;
+    const first = Promise.resolve(available);
+    return { cached: available, first, final: first, preview };
   }
+
+  const sessionEnded = watchSession();
+  const loading = queryClient.fetchQuery({
+    ...options,
+    staleTime: QUERY_STALE_TIME.default,
+    retry: false,
+  });
+  // Look up the query after joining it. The phone may be between attempts
+  // or have just stopped observing a read the car still needs.
+  const preview = previewFor?.(queryClient, queryKey);
+  const final = loading.then(
+    (data) => sessionEnded() ? undefined : preview?.current() ?? data,
+    (error: unknown) => {
+      if (sessionEnded()) return undefined;
+      const latest = queryClient.getQueryData<T>(queryKey);
+      if (!isRefusal(error)) return preview?.current() ?? latest;
+      if (latest === cached) queryClient.removeQueries({ queryKey, exact: true });
+      return undefined;
+    },
+  );
+  if (!preview) return { cached, first: final, final, preview };
+
+  const first = new Promise<T | undefined>((resolve) => {
+    let stop: (() => void) | undefined;
+    const finish = (data: T | undefined) => {
+      clearTimeout(timer);
+      stop?.();
+      resolve(data);
+    };
+    const timer = setTimeout(() => {
+      const offer = () => {
+        if (sessionEnded()) return;
+        const latest = queryClient.getQueryData<T>(queryKey);
+        const data = preview.current() ?? (latest !== cached ? latest : undefined);
+        if (data !== undefined) finish(data);
+      };
+      stop = preview.subscribe(offer);
+      offer();
+    }, PLAYLIST_PREVIEW_MS);
+    void final.then(finish);
+  });
+  const available = cached === undefined ? undefined : preview.current() ?? cached;
+  return { cached: available, first, final, preview };
 }
 
 /** A tab's list, pushed under its own id: what iOS 16 shows in place of

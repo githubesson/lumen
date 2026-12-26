@@ -185,6 +185,7 @@ vi.mock("@preeternal/react-native-cookie-manager", () => ({
 vi.mock("../lib/offline-mode", () => ({ offlineStore: { playbackSyncSuspended: () => h.suspended } }));
 
 vi.mock("@music-library/core", () => ({
+  watchSession: () => () => false,
   api: {
     listPlaylistTracks: (id: string) => h.listPlaylistTracks(id),
     listPlaylistTracksIfChanged: (id: string, etag?: string) => h.conditional(id, etag),

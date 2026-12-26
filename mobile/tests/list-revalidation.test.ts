@@ -1,4 +1,4 @@
-import { focusManager, QueryClient, QueryObserver } from "@tanstack/react-query";
+import { dehydrate, focusManager, hydrate, QueryClient, QueryObserver } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PlaylistTracks, TrackListItem } from "@music-library/core";
 import { favoriteSummaryOptions, favoritesQueryOptions, useFavoriteActions } from "../context/favorites";
@@ -6,7 +6,9 @@ import type { FavoriteSummary } from "../lib/favorite-data";
 import {
   playlistTracksOptions, removeFromPlaylist, reorderPlaylist, type PlaylistSnapshot,
 } from "../lib/playlist-tracks-query";
-import { qk } from "../lib/query-keys";
+import { invalidateLibrary, qk } from "../lib/query-keys";
+import { retryQuery } from "../lib/query-policy";
+import { cachedSiriCatalog, loadSiriMediaQueue } from "../lib/siri-media";
 
 // How often the app downloads its long lists: against a server that sends
 // ETags, changes behind the app's back and loses answers.
@@ -312,6 +314,209 @@ describe("favorites", () => {
   });
 });
 
+describe("playlist reads during library changes", () => {
+  it.each(["unchanged", "restore", "newer edit", "legacy"])(
+    "validates the first cold answer without publishing it early (%s)",
+    async (scenario) => {
+      server.old = scenario === "legacy";
+      const options = playlistTracksOptions("user", "p");
+      const arrive = hold("GET playlists/p/tracks");
+      const pending = state.client.fetchQuery(options);
+      await vi.advanceTimersByTimeAsync(1);
+      invalidateLibrary(state.client);
+      const finish = hold("GET playlists/p/tracks");
+      arrive();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(state.client.getQueryData(options.queryKey)).toBeUndefined();
+      expect(server.log).toEqual(["GET playlists/p/tracks 200", `GET playlists/p/tracks ${server.old ? 200 : 304}`]);
+
+      const other = without(server.playlist, 1);
+      const replacement = { ...other, etag: listTag(other) };
+      if (scenario === "restore") {
+        const disk = new QueryClient();
+        disk.setQueryData(options.queryKey, replacement, { updatedAt: Date.now() - 86_400_000 });
+        hydrate(state.client, dehydrate(disk));
+        disk.clear();
+      } else if (scenario === "newer edit") {
+        state.client.setQueryData(options.queryKey, replacement);
+      }
+      finish();
+      const expected = scenario === "newer edit" ? replacement
+        : server.old ? server.playlist : { ...server.playlist, etag: listTag(server.playlist) };
+      await expect(pending).resolves.toEqual(expected);
+      expect(state.client.getQueryData(options.queryKey)).toEqual(expected);
+    },
+  );
+
+  it.each(["cold", "warm"])("refreshes a %s playlist screen without waiting for a retry", async (start) => {
+    const options = playlistTracksOptions("user", "p");
+    if (start === "warm") {
+      state.client.setQueryData(options.queryKey, { ...server.playlist, etag: listTag(server.playlist) });
+    }
+    const arrive = hold("GET playlists/p/tracks");
+    const observer = new QueryObserver(state.client, { ...options, retry: retryQuery });
+    const close = observer.subscribe(() => {});
+    await vi.advanceTimersByTimeAsync(1);
+    server.playlist = without(server.playlist, 1);
+    invalidateLibrary(state.client);
+    arrive();
+    await vi.advanceTimersByTimeAsync(1);
+
+    expect(observer.getCurrentResult().data?.tracks).toEqual(server.playlist.tracks);
+    expect(server.log).toEqual([
+      `GET playlists/p/tracks ${start === "warm" ? 304 : 200}`, "GET playlists/p/tracks 200",
+    ]);
+    close();
+  });
+
+  it.each(["query", "Siri"])("uses a full %s response when older rows hydrate mid-request", async (reader) => {
+    const options = playlistTracksOptions("user", "p");
+    const disk = new QueryClient();
+    const old = without(server.playlist, 1);
+    const updatedAt = Date.now() - 86_400_000;
+    disk.setQueryData(options.queryKey, { ...old, etag: listTag(old) }, { updatedAt });
+    // The persister marks a last good copy stale after a failed refresh.
+    await disk.invalidateQueries({ queryKey: options.queryKey });
+
+    const arrive = hold("GET playlists/p/tracks");
+    const pending = reader === "Siri"
+      ? cachedSiriCatalog(state.client, "user", () => false).listPlaylistTracks("p")
+      : state.client.fetchQuery(options);
+    await vi.advanceTimersByTimeAsync(1);
+    hydrate(state.client, dehydrate(disk));
+    disk.clear();
+    expect(state.client.getQueryData(options.queryKey)?.tracks).toEqual(old.tracks);
+    arrive();
+
+    const fresh = { ...server.playlist, etag: listTag(server.playlist) };
+    await expect(pending).resolves.toEqual(fresh);
+    // Siri leaves a concurrent cache write alone, including its original age.
+    if (reader === "Siri") expect(state.client.getQueryState(options.queryKey)?.dataUpdatedAt).toBe(updatedAt);
+    else expect(state.client.getQueryData(options.queryKey)).toEqual(fresh);
+    expect(server.log).toEqual(["GET playlists/p/tracks 200"]);
+  });
+});
+
+describe("Siri playback after an interrupted playlist read", () => {
+  const options = playlistTracksOptions("user", "p");
+  const key = options.queryKey;
+  const play = (offline = false) => loadSiriMediaQueue(
+    { type: "playlist", identifier: "p", lumenId: "p", title: "Playlist" },
+    undefined, cachedSiriCatalog(state.client, "user", () => offline),
+  );
+
+  async function interrupt(warm = false) {
+    if (warm) {
+      const old = without(server.playlist, 1);
+      state.client.setQueryData(key, { ...old, etag: listTag(old) });
+    }
+    const arrive = hold("GET playlists/p/tracks");
+    const shared = state.client.fetchQuery(options);
+    await vi.advanceTimersByTimeAsync(1);
+    await state.client.invalidateQueries({ queryKey: key });
+    vi.mocked(fetch).mockResolvedValueOnce(new Response("unavailable", { status: 503 }));
+    arrive();
+    await expect(shared).rejects.toMatchObject({ status: 503 });
+    return state.client.getQueryState<PlaylistSnapshot>(key);
+  }
+
+  it.each(["disconnect", "deadline"])("can use a preview created after Siri started on %s", async (event) => {
+    let fail!: (error: Error) => void;
+    vi.mocked(fetch).mockImplementationOnce(() => new Promise((_, reject) => { fail = reject; }));
+    const settled = vi.fn();
+    const playing = play().then((rows) => settled(rows.map((row) => row.id)), () => settled([]));
+    await vi.advanceTimersByTimeAsync(1);
+    expect(state.client.getQueryState(key)).toBeUndefined();
+    const failed = await interrupt();
+    if (event === "deadline") await vi.advanceTimersByTimeAsync(1_000);
+    else fail(new TypeError("disconnected"));
+    await vi.advanceTimersByTimeAsync(1);
+    expect(settled).toHaveBeenCalledWith(["a", "b", "c"]);
+    if (event === "deadline") fail(new TypeError("disconnected"));
+    await playing;
+    expect(state.client.getQueryState(key)).toBe(failed);
+  });
+
+  describe.each(["cold", "warm"])("%s cache", (start) => {
+    it("plays the preview offline and after a dropped request without publishing it", async () => {
+      const failed = await interrupt(start === "warm");
+      const expected = [{ id: "a" }, { id: "b" }, { id: "c" }];
+      await expect(play(true)).resolves.toMatchObject(expected);
+      expect(fetch).toHaveBeenCalledTimes(2);
+      vi.mocked(fetch).mockRejectedValueOnce(new TypeError("disconnected"));
+      await expect(play()).resolves.toMatchObject(expected);
+      expect(state.client.getQueryState(key)).toBe(failed);
+    });
+
+    it("uses only the confirmed validator and plays the preview at one second", async () => {
+      const failed = await interrupt(start === "warm");
+      server.playlist = without(server.playlist, 0);
+      const finish = hold("GET playlists/p/tracks");
+      const played = vi.fn();
+      const queue = play().then((rows) => played(rows.map((row) => row.id)));
+      await vi.advanceTimersByTimeAsync(999);
+      expect(played).not.toHaveBeenCalled();
+      const headers = vi.mocked(fetch).mock.lastCall![1]?.headers as Record<string, string>;
+      expect(headers["If-None-Match"]).toBe(failed?.data?.etag);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(played).toHaveBeenCalledWith(["a", "b", "c"]);
+      expect(state.client.getQueryState(key)).toBe(failed);
+      finish();
+      await queue;
+      await vi.advanceTimersByTimeAsync(1);
+      expect(state.client.getQueryData(key)?.tracks).toEqual(server.playlist.tracks);
+    });
+  });
+
+  it("plays the confirmed rows and retires the preview when Siri gets a 304", async () => {
+    await interrupt(true);
+    server.playlist = without(server.playlist, 1);
+    const confirmed = [{ id: "a" }, { id: "c" }];
+    await expect(play()).resolves.toMatchObject(confirmed);
+    await expect(play(true)).resolves.toMatchObject(confirmed);
+    expect(server.log.at(-1)).toContain("304");
+  });
+
+  it("drops the preview on refusal even when no confirmed rows existed", async () => {
+    await interrupt();
+    vi.mocked(fetch).mockResolvedValueOnce(new Response("gone", { status: 410 }));
+    await expect(play()).rejects.toMatchObject({ status: 410 });
+    await expect(play(true)).rejects.toThrow("Not available offline");
+    expect(state.client.getQueryState(key)).toBeUndefined();
+  });
+
+  it("does not revive a removed preview at the deadline or on failure", async () => {
+    await interrupt();
+    let fail!: (error: Error) => void;
+    vi.mocked(fetch).mockImplementationOnce(() => new Promise((_, reject) => { fail = reject; }));
+    const settled = vi.fn();
+    const pending = expect(play().finally(settled)).rejects.toThrow("disconnected");
+    await vi.advanceTimersByTimeAsync(1);
+    state.client.removeQueries({ queryKey: key });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(settled).not.toHaveBeenCalled();
+    fail(new TypeError("disconnected"));
+    await pending;
+    expect(state.client.getQueryData(key)).toBeUndefined();
+  });
+
+  it("follows a replacement without clearing its later invalidation", async () => {
+    await interrupt();
+    const finish = hold("GET playlists/p/tracks");
+    const playing = play();
+    await vi.advanceTimersByTimeAsync(1);
+    const next = without(server.playlist, 2);
+    state.client.setQueryData(key, { ...next, etag: listTag(next) });
+    await state.client.invalidateQueries({ queryKey: key });
+    const edited = state.client.getQueryState(key);
+    await vi.advanceTimersByTimeAsync(1_000);
+    finish();
+    await expect(playing).resolves.toMatchObject([{ id: "a" }, { id: "b" }]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(state.client.getQueryState(key)).toBe(edited);
+  });
+});
+
 describe("playlist tracks", () => {
   const key = qk.playlistTracks("user", "p");
   const shown = () => state.client.getQueryData<PlaylistSnapshot>(key)!;
@@ -323,6 +528,70 @@ describe("playlist tracks", () => {
     server.log = [];
   });
   afterEach(() => close());
+
+  it("keeps the added track when an earlier Siri response lands during the edit's refetch", async () => {
+    const edited = server.playlist;
+    server.playlist = without(edited, 2);
+    const initial = without(server.playlist, 1);
+    state.client.setQueryData(key, { ...initial, etag: listTag(initial) });
+    const finishSiri = hold("GET playlists/p/tracks");
+    const siri = cachedSiriCatalog(state.client, "user", () => false).listPlaylistTracks("p");
+    await vi.advanceTimersByTimeAsync(1);
+
+    server.playlist = edited;
+    const finishRefresh = hold("GET playlists/p/tracks");
+    const refreshing = state.client.invalidateQueries({ queryKey: key });
+    await vi.advanceTimersByTimeAsync(1);
+    finishSiri();
+    expect((await siri).tracks.map((row) => row.track_id)).toEqual(["a", "b"]);
+    finishRefresh();
+    await refreshing;
+
+    expect(shown()).toEqual({ ...edited, etag: listTag(edited) });
+    expect(server.log).toEqual(["GET playlists/p/tracks 200", "GET playlists/p/tracks 200"]);
+  });
+
+  it.each([200, 304])("rechecks an inactive query when an edit overtakes its %i", async (status) => {
+    close();
+    const options = { ...playlistTracksOptions("user", "p"), staleTime: 120_000 };
+    const before = shown();
+    if (status === 200) server.playlist = without(server.playlist, 2);
+    const arrive = hold("GET playlists/p/tracks");
+    const pending = state.client.fetchQuery({ ...options, staleTime: 0 });
+    await vi.advanceTimersByTimeAsync(1);
+    server.playlist = without(server.playlist, 0);
+    await state.client.invalidateQueries({ queryKey: key });
+    const finishRefresh = hold("GET playlists/p/tracks");
+    arrive();
+    await vi.advanceTimersByTimeAsync(1);
+
+    // A background download must not reconcile files against pre-edit rows.
+    expect(shown()).toBe(before);
+    expect(state.client.getQueryState(key)?.isInvalidated).toBe(true);
+    finishRefresh();
+    expect((await pending).tracks).toEqual(server.playlist.tracks);
+    expect((await state.client.fetchQuery(options)).tracks).toEqual(server.playlist.tracks);
+    expect(server.log).toEqual([`GET playlists/p/tracks ${status}`, "GET playlists/p/tracks 200"]);
+  });
+
+  it("keeps the playlist validator across Siri playback, changes and the next screen read", async () => {
+    const catalog = cachedSiriCatalog(state.client, "user", () => false);
+    const play = () => loadSiriMediaQueue(
+      { type: "playlist", identifier: "p", lumenId: "p", title: "Playlist" }, undefined, catalog,
+    );
+    const cached = shown();
+    expect((await play()).map((track) => track.id)).toEqual(["a", "b", "c"]);
+    expect(shown()).toBe(cached);
+    await state.client.refetchQueries({ queryKey: key });
+    server.playlist = without(server.playlist, 1);
+    expect((await play()).map((track) => track.id)).toEqual(["a", "c"]);
+    expect(shown().etag).toBe(listTag(server.playlist));
+    await state.client.refetchQueries({ queryKey: key });
+    expect(server.log).toEqual([
+      "GET playlists/p/tracks 304", "GET playlists/p/tracks 304",
+      "GET playlists/p/tracks 200", "GET playlists/p/tracks 304",
+    ]);
+  });
 
   it("reads nothing after a removal the server confirms", async () => {
     await remove(1);
