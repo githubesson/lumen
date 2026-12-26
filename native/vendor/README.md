@@ -214,6 +214,21 @@ handlers still run. If the result matches the last presented frame, the window s
 acquiring and presenting a drawable. An already requested ordinary paint stays ordinary,
 and pointer motion never arms a timer deadline.
 
+#### Unchanged pointer frames on macOS
+
+AppKit's `drawRect:` and winit's queued redraws both arrive as `RedrawRequested`.
+In `src/window/host/events.rs` and `src/window/surface/redraw.rs`, an idle move
+can leave a pointer frame pending without requesting a paint. A real paint
+consumes the pending move. A regular request supersedes it in either order.
+Capture, queued handlers, animation and compositors keep their ordinary redraws.
+
+After winit dispatches paints, `src/window.rs` and `src/window/host/any_host.rs`
+run any remaining pointer frame before cursor and accessibility updates.
+`src/window/host/draw.rs` uses the quiet frame comparison, carrying the move
+across a display-link wait. It still steps the runtime and synchronizes the
+platform cursor. Only a matching frame skips drawable acquisition and presentation.
+The pointer has no timer deadline.
+
 #### Windows frame pacing across resizes
 
 `src/window/win32/slot.rs` polls the DXGI frame latency handle even on the first frame after

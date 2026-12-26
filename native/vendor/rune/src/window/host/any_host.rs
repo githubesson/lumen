@@ -90,6 +90,16 @@ impl AnyHost for Host {
     fn apply_pending(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.apply_pending_in_turn(event_loop)) }
     fn reopen(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.reopen_in_turn(event_loop)) }
     fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) { self.in_turn(|h| h.new_events_in_turn(event_loop, cause)) }
+    // Lumen patch: after winit's paints, before cursor creation and accessibility sync.
+    #[cfg(target_os = "macos")]
+    fn paint_pointer(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        if !self.win.as_ref().is_some_and(|w| w.redraw.get() == crate::window::surface::Redraw::Pointer && !w.paced()) { return false; }
+        self.in_turn(|h| {
+            h.paint(event_loop);
+            h.publish();
+        });
+        true
+    }
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) -> bool { self.in_turn(|h| h.about_to_wait_in_turn(event_loop)) }
     fn resumed(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.resumed_in_turn(event_loop)) }
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: WakeEvent) { self.in_turn(|h| h.user_event_in_turn(event_loop, event)) }

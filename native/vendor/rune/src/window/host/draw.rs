@@ -22,7 +22,7 @@ use crate::window::surface::{
     Backoff, BackoffEffect, BackoffEvent, Missed, Presented, Win, acquire, reblend_core,
 };
 #[cfg(target_os = "macos")]
-use crate::window::surface::{TIMER_FRAME, configure};
+use crate::window::surface::{Redraw, TIMER_FRAME, configure};
 #[cfg(target_os = "windows")]
 use crate::window::win32::{covered_draw::CoveredDrawEvent, slot};
 #[cfg(target_os = "windows")]
@@ -202,6 +202,12 @@ impl FrameHost for WindowFrame<'_> {
     fn gate(&mut self) -> Gate {
         let launcher = self.host.launcher();
         let Some(l) = self.host.win.as_ref() else { return Gate::Skip };
+        // Lumen patch: consume the move even on a skipped or missed frame.
+        // Only a wait for the display link carries it on to another draw.
+        #[cfg(target_os = "macos")]
+        let pointer = Redraw::take_pointer(&l.redraw) && !self.resizing;
+        #[cfg(not(target_os = "macos"))]
+        let pointer = false;
         let hidden = launcher && !self.host.life.shown();
         let covered = (!launcher && !self.host.life.uncovered()) || l.minimized();
         #[cfg(target_os = "windows")]
@@ -267,10 +273,10 @@ impl FrameHost for WindowFrame<'_> {
         }
         #[cfg(target_os = "macos")]
         if hidden { self.state.prewarm = l.native.panel.as_ref().map(|p| p.prewarm()); }
-        // Only a timer woke the resting window, so its frame may draw what's on screen. It
+        // A timer or pointer woke the resting window. Its frame may match the screen, so it
         // decides that before starting the display link, which would draw it at once anyway.
         #[cfg(target_os = "macos")]
-        let deferred = l.timer_frame.quiet() && !hidden && !self.resizing && !l.native.prime.presumes()
+        let deferred = (l.timer_frame.quiet() || pointer) && !hidden && !self.resizing && !l.native.prime.presumes()
             && l.native.pacing.as_ref().is_some_and(|p| p.defers_start(crate::time::now()));
         #[cfg(not(target_os = "macos"))]
         let deferred = false;
@@ -279,7 +285,10 @@ impl FrameHost for WindowFrame<'_> {
             if l.native.prime.presumes() && !pacing.running() {
                 None
             } else {
-                let Some(target) = pacing.next_frame().target() else { return Gate::Skip };
+                let Some(target) = pacing.next_frame().target() else {
+                    if pointer { l.redraw_step(crate::window::surface::RedrawEvent::PointerMoved); }
+                    return Gate::Skip;
+                };
                 target
             }
         } else { None };
@@ -333,7 +342,7 @@ impl FrameHost for WindowFrame<'_> {
         self.state.only_loops = only_loops;
         // A timer or pointer motion woke the resting window: build the frame first, and take no drawable
         // when it draws what's on screen.
-        let quiet = l.timer_frame.take_quiet() && !hidden && !live_resize && l.presented.is_some()
+        let quiet = (l.timer_frame.take_quiet() || pointer) && !hidden && !live_resize && l.presented.is_some()
             && !self.host.app.compositor_draws_own()
             && self.host.trace.is_none() && self.host.args.trace.is_none()
             && self.host.app.rt().live_visible()
