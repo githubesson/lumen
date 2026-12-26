@@ -580,7 +580,8 @@ function PlaylistPanel({ panel, ctx }: PanelProps) {
   const pending = useRef<{ tracks: TrackListItem[]; queue: Promise<TrackListItem[]> } | null>(null);
   // A second pick while the list loads can share the read. The player owns
   // the queue even after leaving Home, and ignores a superseded pick.
-  const rest = id && !source.data?.remote && tracks.length < total ? async () => {
+  const needsRest = id && !source.data?.remote && tracks.length < total;
+  const rest = needsRest ? async () => {
     if (pending.current?.tracks === tracks) return pending.current.queue;
     setFailed(null);
     const queue = api.listPlaylistTracks(id).then((list) => list.tracks.map(playlistEntryToTrack));
@@ -613,7 +614,7 @@ function PlaylistPanel({ panel, ctx }: PanelProps) {
       playAll={total}
       onMenuPlay={onMenuPlay}
       rest={rest}
-      alert={failed === session ? "Could not load the rest of the playlist. Play it again to retry." : undefined}
+      alert={needsRest && failed === session ? "Could not load the rest of the playlist. Play it again to retry." : undefined}
     />
   );
 }

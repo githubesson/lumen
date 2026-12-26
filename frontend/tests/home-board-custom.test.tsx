@@ -352,6 +352,25 @@ it.each([null, "desktop"])("keeps the menu's repeated pick when a cached playlis
   }
 });
 
+it("clears an expansion error when the refreshed playlist fits in the preview", async () => {
+  const tracks = pinRemotePlaylist();
+  mock.targetDeviceId = null;
+  let finish!: () => void;
+  mock.playlistTracks.mockResolvedValueOnce({ tracks: tracks.slice(0, 32), total: tracks.length })
+    .mockReturnValueOnce(new Promise((resolve) => {
+      finish = () => resolve({ tracks: tracks.slice(0, 5), total: 5 });
+    }));
+  (await renderHome()).unmount();
+  await renderHome();
+  fireEvent.click(screen.getByRole("button", { name: "Play all 10000" }));
+  mock.fullPlaylist.mockRejectedValueOnce(new Error("offline"));
+  await act(async () => { await expect(mock.play.mock.lastCall![2].rest()).rejects.toThrow("offline"); });
+  expect(screen.getByRole("alert").textContent).toContain("Could not load the rest");
+  await act(async () => finish());
+  expect(screen.getByRole("button", { name: "Play all 5" })).toBeTruthy();
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
 it("discards local preview actions and pending menus across target changes", async () => {
   const tracks = pinRemotePlaylist();
   mock.targetDeviceId = null;
