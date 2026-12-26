@@ -11,6 +11,14 @@ import { usesNativeHls } from "../lib/nativeHls";
 // How often a crossfade steps the volumes.
 const FADE_STEP_MS = 50;
 
+// hls.js can scale its forward buffer up to minutes of audio to fill its
+// byte budget. Cap it in seconds on both paths, since a prepared track
+// keeps its hls.js instance when it starts playing.
+const HLS_BUFFER = {
+  maxBufferLength: 20,
+  maxMaxBufferLength: 30,
+};
+
 /**
  * Wraps an `HTMLAudioElement` in the shared `AudioAdapter` interface. The
  * hook exposes the adapter alongside a ref the caller must attach to an
@@ -69,19 +77,29 @@ export function useHtmlAudioAdapter(): {
       const dispatchError = dispatchIfActive("error");
       const dispatchSeeked = dispatchIfActive("seeked");
       const emitTime = dispatchIfActive("timeupdate");
+      const emitWaiting = dispatchIfActive("waiting");
+      let waiting = false;
       const dispatchTime = () => {
-        if (!a.seeking) emitTime();
+        if (!waiting && !a.seeking) emitTime();
+      };
+      const dispatchPlaying = () => {
+        waiting = false;
+        dispatchTime();
       };
       const handlers = {
         timeupdate: dispatchTime,
         // `play` fires when playback is asked for, this once it is heard.
-        playing: dispatchTime,
+        playing: dispatchPlaying,
+        waiting: () => {
+          waiting = true;
+          emitWaiting();
+        },
         loadedmetadata: dispatchIfActive("loadedmetadata"),
         ended: dispatchIfActive("ended"),
         seeked: () => {
           dispatchSeeked();
           // Going on right away; otherwise `playing` follows once it does.
-          if (!a.paused && a.readyState >= a.HAVE_FUTURE_DATA) dispatchTime();
+          if (!a.paused && a.readyState >= a.HAVE_FUTURE_DATA) dispatchPlaying();
         },
         play: dispatchIfActive("play"),
         pause: dispatchIfActive("pause"),
@@ -245,7 +263,7 @@ export function useHtmlAudioAdapter(): {
                 return;
               }
               if (HlsRuntime.isSupported()) {
-                const hls = new HlsRuntime();
+                const hls = new HlsRuntime(HLS_BUFFER);
                 hlsRef.current = hls;
                 hls.attachMedia(a);
                 hls.loadSource(url);
@@ -318,10 +336,7 @@ export function useHtmlAudioAdapter(): {
                 return;
               }
               if (HlsRuntime.isSupported()) {
-                const hls = new HlsRuntime({
-                  maxBufferLength: 20,
-                  maxMaxBufferLength: 30,
-                });
+                const hls = new HlsRuntime(HLS_BUFFER);
                 preparedHlsRef.current = hls;
                 hls.attachMedia(next);
                 hls.loadSource(url);

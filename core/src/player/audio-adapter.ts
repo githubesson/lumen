@@ -10,7 +10,9 @@
  *                       one as the audio starts moving, also after `seeked`.
  *                       None while a seek is under way or playback waits for
  *                       data.
- *   - `play`:           started (or resumed after a stall).
+ *   - `play`:           playback requested, including resume from pause.
+ *   - `waiting`:        playback needs more data. The next `timeupdate` resumes
+ *                       the clock without a pause or a new play request.
  *   - `pause`:          genuine pause (programmatic, user or system); excludes
  *                       buffering, source changes and natural track end.
  *   - `seeked`:         seek over and position settled: at its target, or
@@ -27,6 +29,7 @@ export type AudioAdapterEvent =
   | "loadedmetadata"
   | "timeupdate"
   | "play"
+  | "waiting"
   | "pause"
   | "seeked"
   | "ended"
