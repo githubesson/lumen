@@ -160,22 +160,24 @@ func (c *coverCacheStore) fetchCached(u *url.URL) ([]byte, string, error) {
 	return ent.data, ent.contentType, nil
 }
 
-// warm queues a background fetch so the cover is hot by the time the client
-// asks for it. Fresh URLs are no-ops; when the queue is full the warm is
-// dropped and the on-demand path picks the cover up instead.
-func (c *coverCacheStore) warm(rawURL string) {
+// warm queues a background fetch of the requested variant. It reports false
+// when the queue is full so long lists can leave later covers to on-demand
+// requests.
+func (c *coverCacheStore) warm(rawURL string, size int) bool {
 	u, err := allowedRemoteCoverURL(rawURL)
 	if err != nil {
-		return
+		return true
 	}
-	key := u.String()
+	key := remoteCoverVariant(u, size).String()
 	if _, _, ok := c.get(key); ok {
-		return
+		return true
 	}
 	c.warmOnce.Do(c.startWarmWorkers)
 	select {
 	case c.warmQueue <- key:
+		return true
 	default:
+		return false
 	}
 }
 
