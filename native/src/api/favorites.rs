@@ -1,7 +1,9 @@
 //! Favorites (`favorite`, `unfavorite`, `listFavorites`). The optimistic
 //! toggle state lives in `pages::favorites`.
 
-use super::client::{ApiError, ApiResult, Behavior, Body, Client, ErrorKind, seg};
+use std::time::Duration;
+
+use super::client::{ApiError, ApiResult, Behavior, Body, Client, ErrorKind, REQUEST_TIMEOUT, seg};
 use super::types::TrackListItem;
 
 /// The server's largest page; fewer round trips for long lists.
@@ -42,41 +44,71 @@ pub struct Refresh {
 /// pages. A dropped or slow transfer can still succeed in smaller pieces.
 /// Keep HTTP refusals, sign-out, cancellation and malformed JSON as errors.
 pub fn refresh(c: &Client, old: Option<&[TrackListItem]>, etag: Option<&str>, paged: bool) -> ApiResult<Refresh> {
-    let mut first = None;
-    if !paged {
-        let tag = etag.filter(|_| old.is_some());
-        let headers = tag.map(|t| ("If-None-Match", t));
-        let behavior = Behavior { allow_not_modified: tag.is_some(), body_limit: Some(SNAPSHOT_BYTES), ..Default::default() };
-        match c.request("GET", "/api/favorites?limit=all", Body::None, headers.as_slice(), &behavior) {
-            Ok(reply) if reply.status == 304 => {
-                if reply.etag.is_some() && reply.etag.as_deref() != tag {
-                    return Err(ApiError::local(304, "Unexpected favorites validator."));
-                }
-                return Ok(Refresh { rows: None, etag: tag.map(str::to_owned) });
-            }
-            Ok(reply) if reply.status == 200 => {
-                let rows = reply.json_list()?;
-                let etag = reply.etag.filter(|t| {
-                    let opaque = t.strip_prefix("W/").unwrap_or(t);
-                    opaque.strip_prefix('"').and_then(|s| s.strip_suffix('"')).is_some_and(|s| !s.contains('"'))
-                });
-                if rows.len() == DEFAULT_PAGE {
-                    // Even a proxy-added ETag on a default page must not
-                    // turn it into a complete list. Continue at row 200.
-                    first = Some(rows);
-                } else if etag.is_some() || rows.len() < DEFAULT_PAGE {
-                    let changed = old != Some(rows.as_slice());
-                    return Ok(Refresh { rows: changed.then_some(rows), etag });
-                }
-                // A long untagged answer is ambiguous. Start over at zero.
-            }
-            Ok(reply) => return Err(ApiError::local(reply.status, "Unexpected favorites response.")),
-            Err(e) if matches!(e.kind, ErrorKind::Timeout | ErrorKind::Network)
-                || (e.kind == ErrorKind::Local && e.status == 413) => {}
-            Err(e) => return Err(e),
-        }
+    if paged {
+        return Ok(Refresh { rows: pages(c, old, None)?, etag: None });
     }
+    snapshot(c, old, etag, REQUEST_TIMEOUT)
+}
+
+/// A gzip proxy can weaken the tag on a 200 and pass the server's strong
+/// tag through on a 304. If-None-Match compares just the opaque value.
+fn opaque_tag(tag: &str) -> &str {
+    tag.strip_prefix("W/").unwrap_or(tag)
+}
+
+fn snapshot(c: &Client, old: Option<&[TrackListItem]>, etag: Option<&str>, budget: Duration) -> ApiResult<Refresh> {
+    let tag = etag.filter(|_| old.is_some());
+    let headers = tag.map(|t| ("If-None-Match", t));
+    // Give a silent snapshot five seconds and reserve the rest of the
+    // normal deadline for the first fallback page. A large body making
+    // steady progress can take longer, up to five minutes in total.
+    let idle = budget / 6;
+    let behavior = Behavior {
+        timeout: Some(budget * 10),
+        stall_timeout: Some(idle),
+        allow_not_modified: tag.is_some(),
+        body_limit: Some(SNAPSHOT_BYTES),
+        ..Default::default()
+    };
+    let first = match c.request("GET", "/api/favorites?limit=all", Body::None, headers.as_slice(), &behavior) {
+        Ok(reply) if reply.status == 304 => {
+            if let Some(got) = reply.etag.as_deref() && Some(opaque_tag(got)) != tag.map(opaque_tag) {
+                return Err(ApiError::local(304, "Unexpected favorites validator."));
+            }
+            return Ok(Refresh { rows: None, etag: tag.map(str::to_owned) });
+        }
+        Ok(reply) if reply.status == 200 => {
+            let rows = reply.json_list()?;
+            let etag = reply.etag.filter(|t| {
+                opaque_tag(t).strip_prefix('"').and_then(|s| s.strip_suffix('"')).is_some_and(|s| !s.contains('"'))
+            });
+            if rows.len() == DEFAULT_PAGE {
+                // Even a proxy-added ETag on a default page must not
+                // turn it into a complete list. Continue at row 200.
+                Some((rows, DEFAULT_PAGE))
+            } else if etag.is_some() || rows.len() < DEFAULT_PAGE {
+                let changed = old != Some(rows.as_slice());
+                return Ok(Refresh { rows: changed.then_some(rows), etag });
+            } else {
+                // A long untagged answer is ambiguous. Start over at zero.
+                None
+            }
+        }
+        Ok(reply) => return Err(ApiError::local(reply.status, "Unexpected favorites response.")),
+        Err(e) if matches!(e.kind, ErrorKind::Timeout | ErrorKind::Network) => {
+            Some((page(c, 0, budget - idle)?, FAVORITES_PAGE))
+        }
+        Err(e) if e.kind == ErrorKind::Local && e.status == 413 => None,
+        Err(e) => return Err(e),
+    };
     Ok(Refresh { rows: pages(c, old, first)?, etag: None })
+}
+
+fn page(c: &Client, offset: usize, timeout: Duration) -> ApiResult<Vec<TrackListItem>> {
+    let path = format!("/api/favorites?limit={FAVORITES_PAGE}&offset={offset}");
+    let reply = c.send_with("GET", &path, Body::None, Some(timeout), &[])?;
+    if reply.status != 200 { return Err(ApiError::local(reply.status, "Unexpected favorites page.")); }
+    reply.json_list()
 }
 
 /// A warm read still checks every page, including its order and metadata.
@@ -85,19 +117,14 @@ pub fn refresh(c: &Client, old: Option<&[TrackListItem]>, etag: Option<&str>, pa
 fn pages(
     c: &Client,
     mut old: Option<&[TrackListItem]>,
-    mut first: Option<Vec<TrackListItem>>,
+    mut first: Option<(Vec<TrackListItem>, usize)>,
 ) -> ApiResult<Option<Vec<TrackListItem>>> {
     let mut tracks = Vec::new();
     let mut offset = 0;
     loop {
         let (page, limit) = match first.take() {
-            Some(page) => (page, DEFAULT_PAGE),
-            None => {
-                let path = format!("/api/favorites?limit={FAVORITES_PAGE}&offset={offset}");
-                let reply = c.send("GET", &path, Body::None)?;
-                if reply.status != 200 { return Err(ApiError::local(reply.status, "Unexpected favorites page.")); }
-                (reply.json_list()?, FAVORITES_PAGE)
-            }
+            Some(first) => first,
+            None => (page(c, offset, REQUEST_TIMEOUT)?, FAVORITES_PAGE),
         };
         let n = page.len();
         if let Some(rows) = old && rows.get(offset..offset + n) == Some(&page) {
@@ -189,5 +216,71 @@ mod tests {
         assert_eq!(server.requests()[0].header("If-None-Match"), None);
         assert!(refresh(&client, None, None, false).is_err());
         assert_eq!(server.requests().len(), 3);
+    }
+
+    #[test]
+    fn revalidation_uses_weak_comparison_but_keeps_the_sent_tag() {
+        for (sent, received) in [("W/\"v1\"", "\"v1\""), ("\"v1\"", "W/\"v1\"")] {
+            let server = MockServer::start(vec![
+                Res::json(&rows(0, 3)).header("ETag", sent),
+                Res::new(304).header("ETag", received),
+                Res::new(304).header("ETag", "W/\"v2\""),
+            ]);
+            let client = server.client();
+            let first = refresh(&client, None, None, false).unwrap();
+            let old = first.rows.as_deref();
+            let same = refresh(&client, old, first.etag.as_deref(), false).unwrap();
+            assert!(same.rows.is_none());
+            assert_eq!(same.etag.as_deref(), Some(sent));
+            assert!(refresh(&client, old, same.etag.as_deref(), false).is_err());
+            assert_eq!(server.requests()[2].header("If-None-Match").as_deref(), Some(sent));
+        }
+    }
+
+    #[test]
+    fn an_idle_snapshot_can_still_fall_back_to_complete_pages() {
+        let server = MockServer::start(vec![
+            Res::json("[]").delay(Duration::from_secs(2)),
+            Res::json(&rows(0, 500)), Res::json(&rows(500, 1)),
+        ]);
+        let data = snapshot(&server.client(), None, None, Duration::from_millis(900)).unwrap();
+        assert_eq!(data.etag, None);
+        let full: Vec<TrackListItem> = serde_json::from_str(&rows(0, 501)).unwrap();
+        assert_eq!(data.rows.unwrap(), full);
+        assert_eq!(server.requests()[1].path, "/api/favorites?limit=500&offset=0");
+    }
+
+    #[test]
+    fn a_silent_server_does_not_get_two_full_deadlines() {
+        let server = MockServer::start(vec![Res::json("[]").delay(Duration::from_secs(3))]);
+        let budget = Duration::from_millis(900);
+        let start = std::time::Instant::now();
+        let err = snapshot(&server.client(), None, None, budget).err().unwrap();
+        assert_eq!(err.kind, ErrorKind::Timeout);
+        assert_eq!(server.requests().len(), 2);
+        assert!(start.elapsed() < budget + Duration::from_millis(600));
+    }
+
+    #[test]
+    fn a_snapshot_making_progress_can_outlast_a_page_deadline() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = Client::new(&format!("http://{}", listener.local_addr().unwrap()), None);
+        let send = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            for line in BufReader::new(&socket).lines() {
+                if line.unwrap().is_empty() { break; }
+            }
+            let body = rows(0, 30);
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \"v\"\r\nContent-Length: {}\r\n\r\n", body.len()).unwrap();
+            for chunk in body.as_bytes().chunks(24) {
+                socket.write_all(chunk).unwrap();
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        });
+        let data = snapshot(&client, None, None, Duration::from_millis(900)).unwrap();
+        send.join().unwrap();
+        assert_eq!(data.rows.unwrap().len(), 30);
+        assert_eq!(data.etag.as_deref(), Some("\"v\""));
     }
 }

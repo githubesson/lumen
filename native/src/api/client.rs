@@ -171,6 +171,9 @@ pub struct Behavior {
     pub notify: Notify,
     /// The deadline; `None` waits as long as the server takes (uploads).
     pub timeout: Option<Duration>,
+    /// For a large GET, limit setup phases and each individual read
+    /// separately from the total deadline.
+    pub stall_timeout: Option<Duration>,
     /// A 304 is an answer, not an error (conditional requests).
     pub allow_not_modified: bool,
     /// Maximum decoded bytes to buffer for a route with a smaller fallback.
@@ -179,7 +182,10 @@ pub struct Behavior {
 
 impl Default for Behavior {
     fn default() -> Behavior {
-        Behavior { notify: Notify::Always, timeout: Some(REQUEST_TIMEOUT), allow_not_modified: false, body_limit: None }
+        Behavior {
+            notify: Notify::Always, timeout: Some(REQUEST_TIMEOUT), stall_timeout: None,
+            allow_not_modified: false, body_limit: None,
+        }
     }
 }
 
@@ -458,7 +464,17 @@ impl Client {
             Body::Stream { .. } => None,
             _ => behavior.timeout,
         };
-        let config = |b: ureq::RequestBuilder<_>| b.config().timeout_global(timeout).build();
+        let config = |b: ureq::RequestBuilder<_>| {
+            let mut cfg = b.config().timeout_global(timeout);
+            if let Some(stall) = behavior.stall_timeout {
+                cfg = cfg.timeout_resolve(Some(stall))
+                    .timeout_connect(Some(stall))
+                    .timeout_send_request(Some(stall))
+                    .timeout_recv_response(Some(stall))
+                    .timeout_per_read(Some(stall));
+            }
+            cfg.build()
+        };
         let accept = headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("accept"));
         let mut response = match (method, body) {
             ("GET" | "HEAD", _) | ("DELETE", Body::None) => {
