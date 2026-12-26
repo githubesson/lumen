@@ -86,6 +86,27 @@ it("reports the position as the audio starts, but not while it seeks", () => {
   expect(time).toHaveBeenCalledTimes(3);
 });
 
+it("reports buffering only for the active audio and waits for playback to resume", () => {
+  const { adapter, active, prepared } = setup();
+  const waiting = vi.fn();
+  const time = vi.fn();
+  const pause = vi.fn();
+  adapter.on("waiting", waiting);
+  adapter.on("timeupdate", time);
+  adapter.on("pause", pause);
+  active.dispatchEvent(new Event("playing"));
+  prepared.dispatchEvent(new Event("waiting"));
+  expect(waiting).not.toHaveBeenCalled();
+  active.dispatchEvent(new Event("waiting"));
+  expect(waiting).toHaveBeenCalledOnce();
+  expect(pause).not.toHaveBeenCalled();
+  active.dispatchEvent(new Event("timeupdate"));
+  expect(time).toHaveBeenCalledOnce();
+  active.dispatchEvent(new Event("playing"));
+  active.dispatchEvent(new Event("timeupdate"));
+  expect(time).toHaveBeenCalledTimes(3);
+});
+
 const manifestFailed = { fatal: true, type: "networkError", details: "manifestLoadError" };
 
 it("reports a playlist hls.js gave up on, for the playing source only", async () => {

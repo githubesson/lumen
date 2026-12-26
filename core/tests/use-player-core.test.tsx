@@ -230,6 +230,70 @@ describe("usePlayerCore", () => {
     }
   });
 
+  it("freezes progress and excludes buffering from listening time until audio resumes", async () => {
+    vi.useFakeTimers();
+    try {
+      const { result, state, emit, unmount } = await setup({ interpolateProgress: true });
+      act(() => result.current.controls.play(t("a")));
+      state.dur = 180;
+      act(() => emit("play"));
+      act(() => emit("timeupdate"));
+      act(() => vi.advanceTimersByTime(36_000));
+      state.time = 36;
+      act(() => emit("timeupdate"));
+      act(() => emit("waiting"));
+      act(() => vi.advanceTimersByTime(23_000));
+      expect(result.current.state.isPlaying).toBe(true);
+      expect.soft(result.current.time.position()).toBe(36);
+      expect.soft(result.current.time.currentTime).toBe(36);
+
+      act(() => emit("timeupdate"));
+      act(() => vi.advanceTimersByTime(31_000));
+      state.time = 67;
+      act(() => emit("timeupdate"));
+      expect.soft(api.scrobbleTrack).not.toHaveBeenCalled();
+      expect(result.current.time.position()).toBe(67);
+      act(() => vi.advanceTimersByTime(23_000));
+      state.time = 90;
+      act(() => emit("timeupdate"));
+      expect(api.scrobbleTrack).toHaveBeenCalledExactlyOnceWith("a", expect.any(Number), 90);
+      unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps a wait that started before the next track committed out of its listening time", async () => {
+    vi.useFakeTimers();
+    try {
+      const { result, state, emit, unmount } = await setup();
+      const tracks = queue4();
+      act(() => result.current.controls.play(tracks[0], tracks));
+      // An unprepared successor starts inside the ended handler. Its events
+      // can reach the player before React runs the track-change effect.
+      act(() => {
+        emit("ended");
+        emit("play");
+        emit("waiting");
+      });
+      expect(result.current.state.current?.id).toBe("b");
+      state.dur = 180;
+      act(() => vi.advanceTimersByTime(23_000));
+      act(() => emit("timeupdate"));
+      act(() => vi.advanceTimersByTime(67_000));
+      state.time = 67;
+      act(() => emit("timeupdate"));
+      expect.soft(api.scrobbleTrack).not.toHaveBeenCalled();
+      act(() => vi.advanceTimersByTime(23_000));
+      state.time = 90;
+      act(() => emit("timeupdate"));
+      expect(api.scrobbleTrack).toHaveBeenCalledExactlyOnceWith("b", expect.any(Number), 90);
+      unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("reads the exact position between clock updates, and from a seek's target at once", async () => {
     vi.useFakeTimers();
     try {

@@ -84,8 +84,8 @@ interface SignedCoverCacheEntry {
  * A selected remote device uses its activity timestamps; local adapter events
  * are ignored until playback returns to this desktop.
  *
- * Local pushes happen on raw adapter events (`play`, `pause`, `seeked`, `ended`,
- * `loadedmetadata`) reading live `currentTime` / `duration` from the adapter,
+ * Local pushes happen on raw adapter events, including the first `timeupdate`
+ * after `waiting`. They read live `currentTime` / `duration` from the adapter,
  * so the embed updates the same frame the audio engine reacts. Avoids the
  * React-state round-trip and the 250 ms quantization in `usePlayerTime`.
  */
@@ -258,10 +258,22 @@ export function useDiscordPresence() {
       if (queueEndTimerRef.current) clearTimeout(queueEndTimerRef.current);
       queueEndTimerRef.current = null;
     };
+    let waiting = false;
     const offPlay = adapter.on("play", () => {
+      waiting = false;
       cancelQueueEnd();
       endedTrackRef.current = null;
       pushPreferred({ isPlaying: true });
+    });
+    // Recovery can resume the clock without a new play event. Correct the
+    // card once, without treating buffering as a user pause.
+    const offWaiting = adapter.on("waiting", () => {
+      waiting = true;
+    });
+    const offTime = adapter.on("timeupdate", () => {
+      if (!waiting) return;
+      waiting = false;
+      if (isPlayingRef.current) pushLocal();
     });
     // Every track's end fires `pause`, then `ended`, and the paused card is
     // out by then. When the queue goes on, the next track (or a repeat)
@@ -295,6 +307,8 @@ export function useDiscordPresence() {
       pushLocalActivityRef.current = () => {};
       cancelQueueEnd();
       offPlay();
+      offWaiting();
+      offTime();
       offEnded();
       offPause();
       offSeeked();

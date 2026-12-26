@@ -62,7 +62,7 @@ it("uses native HLS for the current and prepared sources when available", () => 
     "/api/tracks/tidal%3Aone/stream", "/api/tracks/tidal%3Atwo/stream",
   ]);
 });
-it("keeps hls.js in Chromium, which also reports native HLS support", async () => {
+it("uses bounded hls.js buffers for current and prepared tracks even when Chromium reports native HLS support", async () => {
   silenceAudio(true);
   Object.defineProperty(navigator, "vendor", { value: "Google Inc.", configurable: true });
   try {
@@ -73,12 +73,13 @@ it("keeps hls.js in Chromium, which also reports native HLS support", async () =
       return <><audio ref={value.audioRefs[0]} /><audio ref={value.audioRefs[1]} /></>;
     }
     render(<Player />);
-    await act(async () => {
-      player.adapter.load("/api/tracks/tidal%3Aone/stream");
-      await Promise.resolve();
-    });
-    await act(async () => {});
-    expect(mock.instances).toHaveLength(1);
+    act(() => player.adapter.load("/api/tracks/tidal%3Aone/stream"));
+    await vi.waitFor(() => expect(mock.instances).toHaveLength(1));
+    act(() => player.adapter.prepareNext?.("/api/tracks/tidal%3Atwo/stream"));
+    await vi.waitFor(() => expect(mock.instances).toHaveLength(2));
+    for (const { config } of mock.instances) {
+      expect(config).toMatchObject({ maxBufferLength: 20, maxMaxBufferLength: 30 });
+    }
   } finally {
     delete (navigator as { vendor?: string }).vendor;
   }

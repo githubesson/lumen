@@ -170,6 +170,34 @@ it("sends a track change once, not again for the metadata and play events that f
   expect(mock.push).toHaveBeenCalledTimes(2);
 });
 
+it("corrects the local clock once when audio moves after a wait", async () => {
+  mock.player = { current: local, isPlaying: true };
+  renderHook(() => useDiscordPresence());
+  await act(async () => {});
+  mock.push.mockClear();
+  mock.elapsed.mockReturnValue(36);
+  vi.setSystemTime(now.getTime() + 36_000);
+  await act(async () => mock.events.get("waiting")?.());
+  vi.setSystemTime(now.getTime() + 59_000);
+  await act(async () => mock.events.get("timeupdate")?.());
+  expect(mock.push).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    trackId: local.id, elapsedSec: 36, isPlaying: true,
+  }));
+  mock.elapsed.mockClear();
+  await act(async () => mock.events.get("timeupdate")?.());
+  expect(mock.elapsed).not.toHaveBeenCalled();
+});
+
+it("doesn't resume presence on a late update after a pause during buffering", async () => {
+  mock.player = { current: local, isPlaying: true };
+  renderHook(() => useDiscordPresence());
+  await act(async () => mock.events.get("waiting")?.());
+  await act(async () => mock.events.get("pause")?.());
+  mock.push.mockClear();
+  await act(async () => mock.events.get("timeupdate")?.());
+  expect(mock.push).not.toHaveBeenCalled();
+});
+
 it("sends an update again when Discord didn't take the previous one", async () => {
   mock.player = { current: local, isPlaying: true };
   mock.elapsed.mockReturnValue(0);
