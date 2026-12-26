@@ -292,27 +292,38 @@ html:not([data-mini-player]) .player-bar .np-text {
   border-radius: 999px;
   background: var(--primary);
   pointer-events: none;
-  /* Clipped rather than scaled: scaleX squashes the 999px end caps in
-     proportion to progress, so an early track rendered as a sharp-cornered
-     block. `round` keeps the caps circular at every width. Like transform,
-     clip-path skips layout -- which is the point, since this is the one
-     element that updates for as long as music plays. The `.bar::before` hit
-     area extends outside the bar, so the container cannot use overflow:hidden
-     to do this job. */
+  /* Clip the fill so the larger .bar::before hit area stays intact. */
   clip-path: inset(0 calc(100% - var(--bar-progress, 0) * 100%) 0 0 round 999px);
-  /* Position only ever advances in 0.25s quantised steps (see
-     core/src/player/use-player-core.ts:48). A linear transition of exactly
-     that length turns the steps into continuous motion without lagging
-     behind the audio. */
   transition: clip-path 250ms linear;
 }
-/* A seek is a jump, not playback: follow the pointer with no catch-up. */
+/* A drag should follow the pointer without any catch-up. */
 .bar.dragging .bar-fill {
   transition: none;
 }
 @media (prefers-reduced-motion: reduce) {
   .bar-fill {
     transition: none;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  /* Animating the rounded clip rerasterizes the bar every frame. Keep
+     the clip fixed and slide a full-width fill so both caps stay round. */
+  .progress .bar-fill {
+    background: transparent;
+    clip-path: inset(0 round 999px);
+    transition: none;
+  }
+  .progress .bar-fill::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    background: var(--primary);
+    transform: translateX(calc((var(--bar-progress, 0) - 1) * 100%));
+  }
+  .progress .bar:not(.dragging) .bar-fill::after {
+    /* Match the player clock's quarter-second steps. */
+    transition: transform 250ms linear;
   }
 }
 .bar-thumb {
