@@ -46,7 +46,7 @@ import { CarPlayBridge } from "../components/carplay-bridge";
 import { SiriMediaBridge } from "../components/siri-media-bridge";
 import { expireMediaFiles } from "../lib/media-files";
 import { createQueryPersistence } from "../lib/query-persister";
-import { QUERY_STALE_TIME } from "../lib/query-policy";
+import { QUERY_STALE_TIME, retryQuery } from "../lib/query-policy";
 import { offlineStore } from "../lib/offline-mode";
 import { asyncStorageAdapter } from "../adapters/async-storage-adapter";
 import { freeClosedScreens } from "../lib/animation-memory";
@@ -95,7 +95,7 @@ const queryClient = new QueryClient({
     queries: {
       staleTime: QUERY_STALE_TIME.default,
       gcTime: CACHE_MAX_AGE,
-      retry: 1,
+      retry: retryQuery,
       refetchOnReconnect: true,
     },
   },
