@@ -1,0 +1,98 @@
+import { expect, test } from "playwright/test";
+import { playlists } from "./fixtures";
+import { go } from "./helpers";
+import { mockApi } from "./mock-api";
+
+test("a long playlist sidebar scrolls, resizes and tabs through the whole list", async ({ page }) => {
+  const { width, height } = page.viewportSize()!;
+  const phone = width <= 760;
+  const rows = Array.from({ length: 1_000 }, (_, i) => ({
+    ...playlists[0], id: `list-${i}`, name: `Playlist ${i}`, cover: { track_id: `art-${i}` },
+  }));
+  await mockApi(page, { signedIn: true });
+  await page.route("**/api/playlists", (route) => route.fulfill({ json: rows }));
+  await page.route("**/api/tracks/art-500/cover*", (route) => route.fulfill({ status: 404 }));
+  await page.goto("/library");
+  if (phone) await page.getByRole("button", { name: "Open navigation" }).click();
+
+  const sidebar = page.locator(".sidebar");
+  const scroller = sidebar.locator(".sidebar-playlists");
+  const row = (i: number) => scroller.getByRole("link", { name: `Playlist ${i}`, exact: true });
+  const all = scroller.getByRole("link", { name: "All playlists" });
+  const after = phone
+    ? sidebar.getByRole("button", { name: "Add music" })
+    : sidebar.getByRole("link", { name: "Admin" });
+  const down = sidebar.locator(".sidebar-scroll-arrow-down");
+  const up = sidebar.locator(".sidebar-scroll-arrow-up");
+  await expect(row(0)).toBeInViewport();
+  await expect(up).toBeDisabled();
+  await expect(down).toBeEnabled();
+  expect(await scroller.getByRole("listitem").count()).toBeLessThan(50);
+  await down.dispatchEvent("click");
+  await expect(up).toBeEnabled();
+  await up.dispatchEvent("click");
+  await expect(up).toBeDisabled();
+
+  // Jump far outside the original window while a link still has focus.
+  await all.focus();
+  await page.keyboard.press("Tab");
+  await expect(row(0)).toBeFocused();
+  await row(4).focus();
+  await scroller.evaluate((el) => { el.scrollTop = 500 * 32 + 72; });
+  await expect(row(500)).toBeInViewport();
+  await expect(row(500).locator(".cover-art-letter")).toHaveText("P");
+  await expect(scroller.locator('[aria-posinset="501"]')).toHaveAttribute("aria-setsize", "1000");
+  await expect(row(4)).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(row(5)).toBeFocused();
+  await expect(row(5)).toBeInViewport();
+
+  // The next link in reverse order from outside must be the actual last row.
+  await after.focus();
+  await page.keyboard.press("Shift+Tab");
+  await expect(row(999)).toBeFocused();
+  await expect(row(999)).toBeInViewport();
+  await page.keyboard.press("Shift+Tab");
+  await expect(row(998)).toBeFocused();
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("Tab");
+  await expect(after).toBeFocused();
+
+  await scroller.evaluate((el) => { el.scrollTop = el.scrollHeight; });
+  await expect(down).toBeDisabled();
+  await page.setViewportSize({ width, height: height + 800 });
+  await expect(row(977)).toBeInViewport();
+  await expect(row(999)).toBeInViewport();
+  await all.focus();
+  await page.keyboard.press("Tab");
+  await expect(row(0)).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await expect(all).toBeFocused();
+});
+
+test("the compact rail exposes the current playlist, then refreshes to a short list", async ({ page }) => {
+  test.skip(page.viewportSize()!.width <= 760, "The drawer is always expanded.");
+  const current = playlists[0];
+  const rows = Array.from({ length: 200 }, (_, i) => ({ ...current, id: `list-${i}`, name: `List ${i}` }));
+  rows[100] = current;
+  await mockApi(page, { signedIn: true });
+  await page.route("**/api/playlists", (route) => route.fulfill({ json: rows }));
+  await page.goto(`/playlists/${current.id}`);
+  await page.getByRole("button", { name: "Collapse sidebar" }).click();
+  const sidebar = page.locator(".sidebar");
+  const active = sidebar.getByRole("link", { name: current.name });
+  await expect(active).toHaveAttribute("aria-current", "page");
+  await expect(active).toHaveClass(/active/);
+  await expect(active).toHaveAttribute("title", current.name);
+  await active.focus();
+  await expect(active).toBeInViewport();
+  await page.keyboard.press("Shift+Tab");
+  await expect(sidebar.getByRole("link", { name: "List 99", exact: true })).toBeFocused();
+
+  rows.splice(3);
+  await go(page, "/");
+  await expect(sidebar.getByRole("listitem")).toHaveCount(3);
+  await expect(sidebar.locator(".sidebar-scroll-arrow-down")).toBeDisabled();
+  await expect(sidebar.locator(".sidebar-scroll-arrow-up")).toBeDisabled();
+  await expect(sidebar.getByRole("link", { name: "List 2", exact: true })).toBeInViewport();
+});

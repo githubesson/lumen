@@ -1,4 +1,6 @@
-import { Link, NavLink } from "react-router-dom";
+import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
+import { Link, NavLink, useMatch } from "react-router-dom";
 import {
   ChevronDown as ChevronDownIcon,
   ChevronUp as ChevronUpIcon,
@@ -14,6 +16,11 @@ import NavItem from "./NavItem";
 // Covers are drawn at 20px; ask for the smallest size the server makes.
 const THUMB_SIZE = 64;
 
+// .sidebar-playlist keeps the same height in the compact rail and drawer.
+const ROW_HEIGHT = 32;
+const OVERSCAN = 8;
+const WHOLE_LIST_MAX = 50;
+
 /**
  * The sidebar's playlists, scrolling without a scrollbar: one would take its
  * width from the collapsed rail and push the covers off centre. Like
@@ -28,13 +35,59 @@ export default function SidebarPlaylists({
 }) {
   const { layout } = useTheme();
   const { ref, edges, measure, page } = useScrollEdges<HTMLDivElement>("y");
+  const rows = useRef<HTMLUListElement>(null);
+  const count = playlists?.length ?? 0;
+  // Keep small collections fully available to browser find.
+  const windowed = count > WHOLE_LIST_MAX;
+  const [range, setRange] = useState({ start: 0, end: 20 });
+  const updateRange = useCallback(() => {
+    const list = ref.current;
+    if (!list || !rows.current) return;
+    // Both the section title and "All playlists" scroll with the rows.
+    const top = list.scrollTop - rows.current.offsetTop;
+    const start = Math.max(0, Math.floor(top / ROW_HEIGHT) - OVERSCAN);
+    const end = Math.min(count, Math.ceil((top + list.clientHeight) / ROW_HEIGHT) + OVERSCAN);
+    setRange((prev) => (prev.start === start && prev.end === end ? prev : { start, end }));
+  }, [count, ref]);
+
+  useLayoutEffect(() => {
+    // The list is a single child of the scroller. A count change can move
+    // either edge (or clamp scrollTop) without replacing that child.
+    measure();
+    if (!windowed || !ref.current) return;
+    updateRange();
+    if (typeof ResizeObserver === "undefined") return;
+    const resize = new ResizeObserver(updateRange);
+    resize.observe(ref.current);
+    return () => resize.disconnect();
+  }, [count, measure, ref, updateRange, windowed]);
+
+  // Keep the current route exposed, and let native Tab enter from either end
+  // or move one row from focus even after a jump to a distant scroll position.
+  const [focusedId, setFocusedId] = useState<string>();
+  const activeId = useMatch("/playlists/:id")?.params.id;
+  const focused = usePlaylistIndex(playlists, focusedId);
+  const active = usePlaylistIndex(playlists, activeId);
+  const wanted = new Set([0, count - 1, active, focused - 1, focused, focused + 1]);
+  const { start, end } = windowed ? range : { start: 0, end: count };
+  for (let i = start; i < end; i++) wanted.add(i);
+  const rendered = [...wanted].filter((i) => i >= 0 && i < count).sort((a, b) => a - b);
+
   return (
     <div
       className="sidebar-playlists-scroller"
       data-back={edges.back || undefined}
       data-forward={edges.forward || undefined}
     >
-      <div ref={ref} className="sidebar-playlists" onScroll={measure}>
+      <div
+        ref={ref}
+        className="sidebar-playlists"
+        onScroll={() => {
+          measure();
+          // Fill a large scroll jump before the browser paints it.
+          if (windowed) flushSync(updateRange);
+        }}
+      >
         <div className="nav-section-title">
           <span>Playlists</span>
           <Link
@@ -65,24 +118,27 @@ export default function SidebarPlaylists({
             None yet
           </div>
         )}
-        {playlists?.map((p) => (
-          <NavLink
-            key={p.id}
-            to={`/playlists/${p.id}`}
-            title={layout === "compact" ? p.name : undefined}
-            data-tooltip-side="right"
-            className={({ isActive }) =>
-              "sidebar-playlist" + (isActive ? " active" : "")
-            }
-          >
-            <CoverArt
-              className="sidebar-playlist-art"
-              src={playlistArtUrl(p, THUMB_SIZE)}
-              label={p.name}
-            />
-            <span className="sidebar-playlist-name">{p.name}</span>
-          </NavLink>
-        ))}
+        {playlists && count > 0 && (
+          <ul ref={rows} aria-label="Playlists">
+            {rendered.map((i, n) => {
+              const playlist = playlists[i];
+              // The first and last rows stay mounted, so gaps between rows
+              // account for all the missing height.
+              const skipped = n > 0 ? i - rendered[n - 1] - 1 : 0;
+              return (
+                <li
+                  key={playlist.id}
+                  aria-setsize={count}
+                  aria-posinset={i + 1}
+                  style={skipped ? { marginTop: skipped * ROW_HEIGHT } : undefined}
+                  onFocus={() => setFocusedId(playlist.id)}
+                >
+                  <PlaylistLink playlist={playlist} compact={layout === "compact"} />
+                </li>
+              );
+            })}
+          </ul>
+        )}
       </div>
       {/* Pointer shortcuts only: tabbing brings each playlist into view. */}
       <button
@@ -108,3 +164,27 @@ export default function SidebarPlaylists({
     </div>
   );
 }
+
+// Follow a playlist across list refreshes without searching on every scroll.
+function usePlaylistIndex(playlists: Playlist[] | null, id: string | undefined) {
+  return useMemo(() => (playlists && id ? playlists.findIndex((p) => p.id === id) : -1), [playlists, id]);
+}
+
+// Scrolling only needs to mount links entering the window.
+const PlaylistLink = memo(function PlaylistLink({ playlist, compact }: { playlist: Playlist; compact: boolean }) {
+  return (
+    <NavLink
+      to={`/playlists/${playlist.id}`}
+      title={compact ? playlist.name : undefined}
+      data-tooltip-side="right"
+      className={({ isActive }) => "sidebar-playlist" + (isActive ? " active" : "")}
+    >
+      <CoverArt
+        className="sidebar-playlist-art"
+        src={playlistArtUrl(playlist, THUMB_SIZE)}
+        label={playlist.name}
+      />
+      <span className="sidebar-playlist-name">{playlist.name}</span>
+    </NavLink>
+  );
+});
