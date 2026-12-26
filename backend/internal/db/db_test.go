@@ -79,16 +79,18 @@ func TestConcurrentMigrateBuildsIndexesWithoutDeadlocks(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close(context.Background())
-	var valid int
-	if err := conn.QueryRow(ctx, `
-		SELECT COUNT(*) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
-		WHERE i.indisvalid AND c.relname = ANY($1::text[])`, []string{
+	indexes := []string{
 		"track_artists_artist_track_idx", "tracks_visible_recent_idx",
 		"tracks_visible_title_idx", "tracks_visible_duration_idx", "user_track_stats_recent_idx",
 		"tracks_file_path_idx", "track_aliases_file_path_idx", "ingest_errors_file_path_idx",
 		"filen_downloads_track_idx", "artistgrid_downloads_track_idx",
-	}).Scan(&valid); err != nil || valid != 10 {
-		t.Fatalf("valid concurrent indexes = %d, want 10: %v", valid, err)
+		"user_track_stats_favorite_order_idx",
+	}
+	var valid int
+	if err := conn.QueryRow(ctx, `
+		SELECT COUNT(*) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+		WHERE i.indisvalid AND c.relname = ANY($1::text[])`, indexes).Scan(&valid); err != nil || valid != len(indexes) {
+		t.Fatalf("valid concurrent indexes = %d, want %d: %v", valid, len(indexes), err)
 	}
 }
 
