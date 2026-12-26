@@ -18,6 +18,7 @@ pub struct TrackRows<'a> {
     /// A unique ticket for this exact set and order. A source that cannot
     /// guarantee that leaves it unset and selection rechecks the IDs.
     pub revision: Option<u64>,
+    pub(super) unique_ids: bool,
 }
 
 impl Default for TrackRows<'_> {
@@ -36,19 +37,25 @@ pub(super) struct Row<'a> {
 
 impl<'a> TrackRows<'a> {
     pub fn new(rows: &'a [TrackListItem]) -> Self {
-        Self { rows: Rows::Tracks(rows, None), revision: None }
+        Self { rows: Rows::Tracks(rows, None), revision: None, unique_ids: false }
     }
 
     pub fn indexed(rows: &'a [TrackListItem], indices: &'a [usize]) -> Self {
-        Self { rows: Rows::Tracks(rows, Some(indices)), revision: None }
+        Self { rows: Rows::Tracks(rows, Some(indices)), revision: None, unique_ids: false }
     }
 
     pub fn playlist(rows: &'a [PlaylistTrackEntry], order: &'a [usize], cache: &'a OnceCell<Arc<Vec<TrackListItem>>>) -> Self {
-        Self { rows: Rows::Playlist(rows, order, cache), revision: None }
+        Self { rows: Rows::Playlist(rows, order, cache), revision: None, unique_ids: false }
     }
 
     pub fn versioned(mut self, revision: u64) -> Self {
         self.revision = (revision != 0).then_some(revision);
+        self
+    }
+
+    /// Only for sources that have already deduplicated the displayed rows by ID.
+    pub fn unique_ids(mut self) -> Self {
+        self.unique_ids = true;
         self
     }
 
