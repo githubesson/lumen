@@ -14,6 +14,7 @@ const disk = vi.hoisted(() => {
   return {
     Path,
     files: new Map<string, string>(),
+    read: vi.fn(async (uri: string): Promise<string | undefined> => disk.files.get(uri)),
     write: vi.fn(async (uri: string, value: string) => { disk.files.set(uri, value); }),
   };
 });
@@ -24,7 +25,7 @@ vi.mock("expo-file-system", () => ({
 }));
 vi.mock("expo-file-system/legacy", () => ({
   getInfoAsync: async () => ({ exists: true }),
-  readAsStringAsync: async (uri: string) => disk.files.get(uri),
+  readAsStringAsync: disk.read,
   writeAsStringAsync: disk.write,
   readDirectoryAsync: async () => Array.from(disk.files.keys(), (key) => key.split("/").at(-1)),
   deleteAsync: async (uri: string) => {
@@ -51,6 +52,7 @@ async function launch() {
 beforeEach(() => {
   vi.useFakeTimers();
   disk.files.clear();
+  disk.read.mockClear();
   disk.write.mockClear();
 });
 afterEach(() => vi.useRealTimers());
@@ -239,6 +241,86 @@ describe("offline query persistence", () => {
     expect(client.getQueryState(qk.track("u", "2"))?.isInvalidated).toBe(false);
     for (const key of affected) expect(client.getQueryState(key)?.isInvalidated).toBe(true);
     for (const key of other) expect(client.getQueryState(key)?.isInvalidated).toBe(false);
+  });
+
+  it("holds an early Home edit through a background flush without sweeping unread tracks", async () => {
+    const mix = qk.playlistTracks("u", "mix");
+    const tracks = { tracks: [{ track_id: "song", title: "a".repeat(90_000) }] };
+    const seed = await launch();
+    seed.client.setQueryData(recent, [{ id: "one" }]);
+    seed.client.setQueryData(favorites, [{ id: "song" }]);
+    seed.client.setQueryData(mix, tracks);
+    await seed.cache.flush();
+    seed.cache.stop();
+    disk.write.mockClear();
+
+    let release!: () => void;
+    const blocked = new Promise<void>((resolve) => { release = resolve; });
+    disk.read.mockResolvedValueOnce(disk.files.get(manifest))
+      .mockImplementationOnce(async (uri) => { await blocked; return disk.files.get(uri); });
+    const client = new QueryClient();
+    const cache = createQueryPersistence(client, "test", 60_000);
+    const reading = cache.start();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(cache.getRestorePhase()).toBe("playlists");
+    expect(client.getQueryData(mix)).toBeUndefined();
+    client.setQueryData(recent, [{ id: "two" }]);
+    const flushed = cache.flush();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(disk.write).not.toHaveBeenCalled();
+    release();
+    await Promise.all([reading, flushed]);
+    expect(disk.write).toHaveBeenCalledOnce();
+    expect(client.getQueryData(mix)).toEqual(tracks);
+    const next = await launch();
+    expect(next.client.getQueryData(recent)).toEqual([{ id: "two" }]);
+    expect(next.client.getQueryData(mix)).toEqual(tracks);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(disk.write).toHaveBeenCalledOnce();
+  });
+
+  it("rejects a mixed-owner manifest before publishing any account's lists", async () => {
+    const seed = new QueryClient();
+    seed.setQueryData(qk.albumsList(""), ["shared"]);
+    seed.setQueryData(recent, ["mine"]);
+    seed.setQueryData(qk.playlistTracks("other", "p"), { tracks: [] });
+    disk.files.set(manifest, JSON.stringify({
+      buster: "test", timestamp: Date.now(), accountId: "u", clientState: dehydrate(seed),
+    }));
+    const { client, cache } = await launch();
+    expect(cache.getRestorePhase()).toBe("ready");
+    expect(client.getQueryCache().getAll()).toEqual([]);
+    expect(disk.files.size).toBe(0);
+  });
+
+  it.each(["refresh", "refusal"])("keeps a live %s ahead of late files and continues past a failed read", async (result) => {
+    const seed = await launch();
+    const keys = ["missing", "live", "last"].map((id) => qk.playlistTracks("u", id));
+    const saved = { tracks: [{ track_id: "old", title: "a".repeat(90_000) }] };
+    seed.client.setQueryData(recent, [{ id: "one" }]);
+    seed.client.setQueryData(favorites, []);
+    for (const key of keys) seed.client.setQueryData(key, saved);
+    await seed.cache.flush();
+    seed.cache.stop();
+    const client = new QueryClient();
+    const cache = createQueryPersistence(client, "test", 60_000);
+    const latest = result === "refresh" ? { tracks: [{ track_id: "fresh" }] } : undefined;
+    disk.read.mockResolvedValueOnce(disk.files.get(manifest)).mockImplementationOnce(async () => {
+      await client.prefetchQuery({
+        queryKey: keys[1],
+        queryFn: async () => {
+          if (!latest) throw new ApiError(403, "denied");
+          return latest;
+        },
+      });
+      throw new Error("missing chunk");
+    });
+    await cache.start();
+    expect(cache.getRestorePhase()).toBe("ready");
+    expect(keys.map((key) => client.getQueryData(key))).toEqual([undefined, latest, saved]);
+    await cache.flush();
+    const next = await launch();
+    expect(keys.map((key) => next.client.getQueryData(key))).toEqual([undefined, latest, saved]);
   });
 });
 
