@@ -5,6 +5,7 @@ import Constants from "expo-constants";
 import {
   ErrorBoundary as RouterErrorBoundary,
   Stack,
+  useNavigationContainerRef,
   useRouter,
   useSegments,
   type ErrorBoundaryProps,
@@ -48,6 +49,7 @@ import { createQueryPersistence } from "../lib/query-persister";
 import { QUERY_STALE_TIME } from "../lib/query-policy";
 import { offlineStore } from "../lib/offline-mode";
 import { asyncStorageAdapter } from "../adapters/async-storage-adapter";
+import { freeClosedScreens } from "../lib/animation-memory";
 import {
   recordCrashBreadcrumb,
   reportError,
@@ -123,6 +125,8 @@ onlineManager.setEventListener((setOnline) => {
  */
 export default function RootLayout() {
   const [restoring, setRestoring] = useState(true);
+  const navigation = useNavigationContainerRef();
+  useEffect(() => freeClosedScreens(navigation), [navigation]);
   useEffect(() => {
     let alive = true;
     const cleanup = setTimeout(() => void expireMediaFiles().catch(() => {}), 5000);
