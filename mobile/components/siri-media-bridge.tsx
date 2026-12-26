@@ -5,6 +5,7 @@ import {
   pluralize,
   startShuffledListPlayback,
   useAuth,
+  watchSession,
   type PlayerControls,
   type Playlist,
   type TrackListItem,
@@ -142,6 +143,10 @@ export function SiriMediaBridge() {
         () => controller.abort(),
         JS_REQUEST_TIMEOUT_MS,
       );
+      // The work ends with its session. Not completed here, the request stays
+      // pending in native, and the next account's bridge (or the signed-out
+      // one) starts it over.
+      const sessionEnded = watchSession();
 
       try {
         const hasRequestedMedia = Boolean(
@@ -153,6 +158,7 @@ export function SiriMediaBridge() {
         if (!hasRequestedMedia && current && !request.playShuffled) {
           controls.resume();
           await waitForPlayerHandoff();
+          if (sessionEnded()) return;
           diagnosticsLog.append({
             scope: "siri",
             level: "info",
@@ -185,6 +191,7 @@ export function SiriMediaBridge() {
         const loadedQueue = entity
           ? await loadSiriMediaQueue(entity, controller.signal, catalog)
           : await catalog.listRecent(100, { signal: controller.signal });
+        if (sessionEnded()) return;
         const playableQueue = startableListTracks(loadedQueue);
         if (!playableQueue.length) {
           diagnosticsLog.append({
@@ -223,6 +230,7 @@ export function SiriMediaBridge() {
         // Let React commit the queue and activate the native audio session
         // before reporting `.success` to SiriKit.
         await waitForPlayerHandoff();
+        if (sessionEnded()) return;
 
         diagnosticsLog.append({
           scope: "siri",
@@ -242,6 +250,7 @@ export function SiriMediaBridge() {
         );
         await completeSiriMediaPlayback(request.requestId, "success");
       } catch (error) {
+        if (sessionEnded()) return;
         diagnosticsLog.append({
           scope: "siri",
           level: "error",

@@ -1,0 +1,168 @@
+/** Opening a list in the car: cached rows at once, the server's when they land. */
+import { ApiError, type TrackListItem } from "@music-library/core";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act } from "react";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { CarPlayBridge } from "../components/carplay-bridge";
+import { qk } from "../lib/query-keys";
+import type { CarPlayListTemplate, CarPlaySelectEvent } from "../modules/carplay";
+import { mountHeadless } from "./fixtures/headless-root";
+
+const h = vi.hoisted(() => ({
+  select: (_: CarPlaySelectEvent) => {},
+  push: vi.fn(async (_: CarPlayListTemplate) => {}),
+  update: vi.fn(async (_: CarPlayListTemplate) => {}),
+  finish: vi.fn(async (_: string) => {}),
+  play: vi.fn((..._: unknown[]) => true),
+  listPlaylistTracks: vi.fn(),
+  offline: false,
+}));
+vi.mock("../modules/carplay", () => {
+  const listen = () => ({ remove() {} });
+  const nothing = async () => {};
+  return {
+    addCarPlayAlbumArtistListener: listen,
+    addCarPlayConnectListener: listen,
+    addCarPlayDisconnectListener: listen,
+    addCarPlayNowPlayingButtonListener: listen,
+    addCarPlayProtectedDataListener: listen,
+    addCarPlayUpNextListener: listen,
+    addCarPlaySelectListener: (listener: typeof h.select) => {
+      h.select = listener;
+      return listen();
+    },
+    canSelectCarPlayTab: () => true,
+    carPlayListLimits: () => ({ maximumItemCount: 100, maximumSectionCount: 10, maximumImagesPerRow: 5 }),
+    configureCarPlayNowPlaying: nothing,
+    finishCarPlaySelection: h.finish,
+    isCarPlayAvailable: () => true,
+    isCarPlayConnected: () => true,
+    isCarPlayProtectedDataAvailable: () => true,
+    isCarPlayTabsSupported: () => true,
+    pushCarPlayList: h.push,
+    pushCarPlayNowPlaying: nothing,
+    selectCarPlayTab: nothing,
+    setCarPlayRootList: nothing,
+    setCarPlayRootTabs: nothing,
+    updateCarPlayList: h.update,
+  };
+});
+vi.mock("@music-library/core", async (importOriginal) => {
+  const pending = () => new Promise(() => {});
+  const auth = { status: "authed", me: { id: "u", must_reset_password: false }, refresh: pending };
+  return {
+    ...(await importOriginal<typeof import("@music-library/core")>()),
+    api: { listRecent: pending, listPlaylists: pending, listAlbumsPage: pending, listPlaylistTracks: h.listPlaylistTracks },
+    useAuth: () => auth,
+  };
+});
+vi.mock("../context/favorites", () => ({
+  favoritesQueryOptions: () => ({ queryKey: ["favorites"], queryFn: () => new Promise(() => {}) }),
+  useFavorite: () => false,
+  useFavoriteActions: () => ({ toggle: () => {} }),
+}));
+vi.mock("../context/player", () => {
+  const controls = { play: h.play };
+  const queue = { queue: [], index: 0, progress: { upcoming: 0 } };
+  const playback = { shuffle: false, repeat: "off" };
+  return {
+    isPlayingRemotely: () => false,
+    useCurrentTrack: () => null,
+    usePlayerControls: () => controls,
+    usePlayerPlayback: () => playback,
+    usePlayerQueue: () => queue,
+    usePlayTrack: () => h.play,
+  };
+});
+vi.mock("../lib/downloads", () => ({
+  downloadStore: { coverUriFor: () => undefined, albumCoverUriFor: () => undefined },
+}));
+vi.mock("../lib/offline-mode", () => ({
+  isTrackPlayableOffline: () => true,
+  offlineStore: { isOffline: () => h.offline },
+  startableTracks: <T,>(tracks: T[]) => tracks,
+  useIsOffline: () => h.offline,
+}));
+vi.mock("../lib/use-offline-favorites", () => ({ useOfflineFavorites: () => undefined }));
+
+const entry = (id: string) => ({ position: 0, track_id: id, title: id, duration_ms: 1, added_at: "" });
+const rows = (template: CarPlayListTemplate) => template.sections
+  .flatMap((section) => section.items.map((item) => item.id))
+  .filter((id) => id.startsWith("track:"));
+/** The pushed playlist's latest in-place update, if any. */
+const updated = () =>
+  h.update.mock.calls.map(([template]) => template).findLast(({ id }) => id === opened().id);
+const opened = () => h.push.mock.calls[0][0];
+
+let client: QueryClient;
+let unmount: () => Promise<void>;
+let answer: { resolve: (tracks: { tracks: unknown[] }) => void; reject: (error: Error) => void };
+
+beforeEach(async () => {
+  for (const mock of [h.push, h.update, h.finish, h.play]) mock.mockClear();
+  h.offline = false;
+  h.listPlaylistTracks.mockReset().mockImplementation(
+    () => new Promise((resolve, reject) => { answer = { resolve, reject }; }),
+  );
+  client = new QueryClient();
+  client.setQueryData(qk.playlistTracks("u", "p"), { tracks: [entry("Old A"), entry("Old B")] }, { updatedAt: 1 });
+  unmount = await mountHeadless(
+    <QueryClientProvider client={client}><CarPlayBridge /></QueryClientProvider>,
+  );
+});
+afterEach(async () => {
+  await unmount();
+  client.clear();
+  vi.unstubAllGlobals();
+});
+
+const tap = (itemId: string, templateId = "tab:playlists") =>
+  act(async () => h.select({ selectionId: "tap", templateId, itemId }));
+
+it("opens a cached playlist while the server is silent, and frees the row", async () => {
+  await tap("playlist:p");
+  expect(rows(opened())).toEqual(["track:Old A", "track:Old B"]);
+  expect(h.finish).toHaveBeenCalledWith("tap");
+  expect(h.listPlaylistTracks).toHaveBeenCalledOnce();
+  expect(updated()).toBeUndefined();
+});
+
+it("replaces the open list's rows, and what they play, when the refresh lands", async () => {
+  await tap("playlist:p");
+  await act(async () => answer.resolve({ tracks: [entry("New"), entry("Old A")] }));
+  expect(rows(updated()!)).toEqual(["track:New", "track:Old A"]);
+  expect(h.push).toHaveBeenCalledOnce();
+
+  await tap("track:New", opened().id);
+  const [track, queue] = h.play.mock.calls[0] as [TrackListItem, TrackListItem[]];
+  expect(track.id).toBe("New");
+  expect(queue.map(({ id }) => id)).toEqual(["New", "Old A"]);
+});
+
+it("keeps the cached rows when the refresh fails", async () => {
+  await tap("playlist:p");
+  await act(async () => answer.reject(new TypeError("Network request failed")));
+  expect(updated()).toBeUndefined();
+});
+
+it("empties the open list when the server refuses it, and forgets the copy", async () => {
+  await tap("playlist:p");
+  await act(async () => answer.reject(new ApiError(404, "not found")));
+  expect(rows(updated()!)).toEqual([]);
+  expect(client.getQueryData(qk.playlistTracks("u", "p"))).toBeUndefined();
+});
+
+it("still waits for a list with nothing cached", async () => {
+  await tap("playlist:q");
+  expect(h.push).not.toHaveBeenCalled();
+  await act(async () => answer.resolve({ tracks: [entry("Only"), entry("Two")] }));
+  expect(rows(opened())).toEqual(["track:Only", "track:Two"]);
+  expect(updated()).toBeUndefined();
+});
+
+it("reads only the cache offline", async () => {
+  h.offline = true;
+  await tap("playlist:p");
+  expect(rows(opened())).toEqual(["track:Old A", "track:Old B"]);
+  expect(h.listPlaylistTracks).not.toHaveBeenCalled();
+});

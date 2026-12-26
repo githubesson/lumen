@@ -102,6 +102,8 @@ export class DownloadStore {
   private readonly directoryName: string;
   private tasks = new Map<string, Task>();
   private queued = new Map<string, TrackListItem>();
+  /** Other accounts' transfers, to stop once this account is confirmed. */
+  private foreign: Task[] = [];
   private index = new DownloadIndex();
   readonly catalog = new DownloadCatalog();
 
@@ -118,6 +120,7 @@ export class DownloadStore {
     this.enabled = false;
     for (const task of this.tasks.values()) void task.stop().catch(() => {});
     this.tasks.clear();
+    this.foreign = [];
     this.records.clear();
     this.catalog.restore([]);
     this.ownerCounts.clear();
@@ -390,8 +393,10 @@ export class DownloadStore {
         for (const task of tasks) {
           const meta = (task.metadata ?? {}) as TaskMeta;
           // Legacy/unowned transfers cannot safely be attributed to this account.
+          // They may still belong to the one the server is about to confirm:
+          // `resumePending` stops them once it has.
           if (meta.accountKey !== this.accountKey || !meta.track?.id) {
-            void task.stop().catch(() => {});
+            this.foreign.push(task);
             continue;
           }
           const trackId = meta.track.id;
@@ -946,6 +951,7 @@ export class DownloadStore {
     if (this.hydrating) return; // hydration resumes the inventory once complete
     if (this.awaitingAck.size) await this.persist();
     if (!this.enabled || this.isOffline()) return;
+    for (const task of this.foreign.splice(0)) void task.stop().catch(() => {});
     // Audio may have been acknowledged just before the OS suspended us.
     // Reuse the shared request queue and only revisit records still missing art.
     for (const record of this.missingCovers) {

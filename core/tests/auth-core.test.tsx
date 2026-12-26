@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
 import { act, renderHook } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type ReactNode } from "react";
-import { ApiError, type Me } from "../src/api";
+import { api, ApiError, type Me } from "../src/api";
 import { AuthProvider, useAuth } from "../src/auth/auth-core";
 import type { Storage } from "../src/storage";
 
@@ -305,6 +305,172 @@ describe("auth transitions", () => {
     await act(async () => { await expect(result.current.logout()).rejects.toThrow("offline"); });
     expect(h.logout).toHaveBeenCalledOnce();
     expect(result.current.me).toEqual(staleUser);
+  });
+});
+
+describe("showing the cached user at launch", () => {
+  const cached: Me = { ...registeredUser, id: "cached-user", username: "cached" };
+  let kv: Map<string, string>;
+  let storage: Storage;
+  let check: ReturnType<typeof deferred<Me>>;
+  const onCachedSession = vi.fn();
+  const send = vi.fn(async () => Response.json({}));
+
+  beforeEach(() => {
+    kv = new Map([["auth.me.v1", JSON.stringify(cached)]]);
+    storage = {
+      async getItem(key) { return kv.get(key) ?? null; },
+      async setItem(key, value) { kv.set(key, value); },
+      async removeItem(key) { kv.delete(key); },
+    };
+    check = deferred<Me>();
+    h.me.mockReset().mockReturnValue(check.promise);
+    h.login.mockReset().mockResolvedValue(registeredUser);
+    h.logout.mockReset().mockResolvedValue(undefined);
+    onCachedSession.mockReset();
+    send.mockClear();
+    vi.stubGlobal("fetch", send);
+  });
+  afterEach(async () => {
+    // Settles whatever a test left waiting, so no hold outlives it.
+    await act(async () => check.resolve(cached));
+    vi.unstubAllGlobals();
+  });
+
+  async function launch() {
+    const states: string[] = [];
+    const view = renderHook(() => {
+      const auth = useAuth();
+      states.push(`${auth.status}:${auth.me?.id ?? ""}:${auth.confirmed}`);
+      return auth;
+    }, {
+      wrapper: ({ children }: { children: ReactNode }) => (
+        <AuthProvider sessionCache={storage} onCachedSession={onCachedSession}>{children}</AuthProvider>
+      ),
+    });
+    await act(async () => {});
+    return { ...view, states };
+  }
+
+  it("doesn't wait for a silent server, and holds requests until it answers", async () => {
+    const { result, states } = await launch();
+    // Never "authed" and confirmed in between, which would open sockets.
+    expect([...new Set(states)]).toEqual(["loading::true", "authed:cached-user:false"]);
+    expect(onCachedSession).toHaveBeenCalledOnce();
+    const write = api.favorite("track");
+    await act(async () => {});
+    expect(send).not.toHaveBeenCalled();
+
+    // Same user, new role: the UI follows, and the held write goes out.
+    const promoted: Me = { ...cached, role: "admin" };
+    await act(async () => check.resolve(promoted));
+    await write;
+    expect(send).toHaveBeenCalledOnce();
+    expect(result.current).toMatchObject({ status: "authed", me: promoted, confirmed: true });
+    expect(JSON.parse(kv.get("auth.me.v1")!)).toEqual(promoted);
+  });
+
+  it("signs out when the server rejects the session, dropping held requests", async () => {
+    const { result } = await launch();
+    const write = expect(api.favorite("track")).rejects.toMatchObject({ name: "AbortError" });
+    await act(async () => check.reject(new ApiError(401, "unauthorized")));
+    await write;
+    expect(result.current).toMatchObject({ status: "guest", me: null, confirmed: true });
+    expect(kv.has("auth.me.v1")).toBe(false);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("gives way to a different account without sending the old one's requests", async () => {
+    const { result } = await launch();
+    const write = expect(api.favorite("track")).rejects.toMatchObject({ name: "AbortError" });
+    await act(async () => check.resolve(staleUser));
+    await write;
+    expect(result.current).toMatchObject({ status: "authed", me: staleUser, confirmed: true });
+    expect(send).not.toHaveBeenCalled();
+    await api.favorite("track");
+    expect(send).toHaveBeenCalledOnce();
+  });
+
+  it.each([new ApiError(502, "bad gateway"), new TypeError("offline")])(
+    "carries on as the cached user when the server can't answer (%s)", async (error) => {
+      const { result } = await launch();
+      const read = api.getTrack("track");
+      // Whose session this would write to isn't known: the user gets to retry.
+      const write = expect(api.favorite("track")).rejects.toMatchObject({ status: 0 });
+      await act(async () => check.reject(error));
+      await Promise.all([read, write]);
+      expect(result.current).toMatchObject({ status: "authed", me: cached, confirmed: true });
+      expect(send).toHaveBeenCalledOnce();
+      await api.favorite("track");
+      expect(send).toHaveBeenCalledTimes(2);
+    });
+
+  it("applies a password reset the server now requires", async () => {
+    const { result } = await launch();
+    await act(async () => check.resolve({ ...cached, must_reset_password: true }));
+    expect(result.current.me?.must_reset_password).toBe(true);
+  });
+
+  it.each([
+    ["the user signed out", { "auth.signed-out.v1": "1" }, "guest"],
+    ["they must reset their password", { "auth.me.v1": JSON.stringify({ ...cached, must_reset_password: true }) }, "loading"],
+    ["the cache is unreadable", { "auth.me.v1": "{" }, "loading"],
+  ])("shows nobody early when %s", async (_why, saved, status) => {
+    for (const [key, value] of Object.entries(saved)) kv.set(key, value);
+    const { result } = await launch();
+    expect(result.current).toMatchObject({ status, me: null, confirmed: true });
+    expect(onCachedSession).not.toHaveBeenCalled();
+    expect(h.me).toHaveBeenCalledTimes(status === "guest" ? 0 : 1);
+  });
+
+  it("waits for the server when the platform hasn't opted in", async () => {
+    const { result } = renderHook(() => useAuth(), {
+      wrapper: ({ children }: { children: ReactNode }) => (
+        <AuthProvider sessionCache={storage}>{children}</AuthProvider>
+      ),
+    });
+    await act(async () => {});
+    expect(result.current).toMatchObject({ status: "loading", me: null });
+  });
+
+  it.each([
+    ["accepts", (late: typeof check) => late.resolve(cached)],
+    ["rejects", (late: typeof check) => late.reject(new ApiError(401, "unauthorized"))],
+  ])("keeps a logout, then a login, that finish before the server %s the cached user", async (_name, answer) => {
+    const { result } = await launch();
+    const write = expect(api.favorite("track")).rejects.toMatchObject({ name: "AbortError" });
+    const revoked = deferred<undefined>();
+    h.logout.mockReturnValueOnce(revoked.promise);
+    let logout!: Promise<void>;
+    act(() => { logout = result.current.logout(); });
+    await act(async () => {});
+    // Still unconfirmed while it signs out, so nothing starts for this user.
+    expect(result.current.confirmed).toBe(false);
+    const last = expect(api.unfavorite("track")).rejects.toMatchObject({ name: "AbortError" });
+    await act(async () => { revoked.resolve(undefined); await logout; });
+    await write;
+    await last;
+    expect(result.current).toMatchObject({ status: "guest", me: null, confirmed: true });
+
+    await act(async () => { await result.current.login("new", "password"); });
+    await act(async () => answer(check));
+    expect(result.current).toMatchObject({ status: "authed", me: registeredUser, confirmed: true });
+    expect(JSON.parse(kv.get("auth.me.v1")!)).toEqual(registeredUser);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("shows the cached user only at launch, never over a later answer", async () => {
+    const { result } = await launch();
+    await act(async () => check.resolve(staleUser));
+    kv.set("auth.me.v1", JSON.stringify(cached));
+    const later = deferred<Me>();
+    h.me.mockReturnValueOnce(later.promise);
+    let refresh!: Promise<void>;
+    act(() => { refresh = result.current.refresh(); });
+    await act(async () => {});
+    expect(result.current).toMatchObject({ me: staleUser, confirmed: true });
+    await act(async () => { later.resolve(staleUser); await refresh; });
+    expect(onCachedSession).toHaveBeenCalledOnce();
   });
 });
 

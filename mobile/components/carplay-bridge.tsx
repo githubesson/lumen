@@ -95,8 +95,9 @@ const ALBUM_PAGE_LIMIT = 300;
  */
 const TRACKED_LIST_LIMIT = 8;
 
-/** A track list on screen, kept so its rows can be rebuilt and replayed. */
-type TrackedList = { title: string; tracks: TrackListItem[] };
+/** A track list on screen, kept so its rows can be rebuilt and replayed.
+ *  Without tracks, the server has since refused it. */
+type TrackedList = { title: string; tracks: TrackListItem[] | undefined };
 
 function subscribeToCarPlayConnection(onChange: () => void) {
   const connect = addCarPlayConnectListener(onChange);
@@ -210,6 +211,8 @@ function ConnectedCarPlayBridge({ protectedDataReady }: { protectedDataReady: bo
   /** Track lists reachable from a row tap: the tabs, plus what's been pushed. */
   const tabListsRef = useRef(new Map<string, TrackedList>());
   const pushedRef = useRef(new Map<string, TrackedList>());
+  /** Counts pushed lists refreshed in place, to rebuild them. */
+  const [pushedRefreshes, setPushedRefreshes] = useState(0);
   /** The installed tabs, and the copies iOS 16 pushes in place of selecting
    *  one (pushed id → tab id), which follow their tab's updates. */
   const tabsRef = useRef<CarPlayListTemplate[]>([]);
@@ -365,8 +368,9 @@ function ConnectedCarPlayBridge({ protectedDataReady }: { protectedDataReady: bo
     }
   }, [installKey, sessionLocked, signedIn, tabs]);
 
-  // Move the playing indicator on lists the user already pushed, and re-dim
-  // rows when connectivity changes, without disturbing the navigation stack.
+  // Move the playing indicator on lists the user already pushed, re-dim rows
+  // when connectivity changes, and show what a refresh brought, without
+  // disturbing the navigation stack.
   useEffect(() => {
     for (const [id, list] of pushedRef.current) {
       void updateCarPlayList(
@@ -382,7 +386,7 @@ function ConnectedCarPlayBridge({ protectedDataReady }: { protectedDataReady: bo
         }),
       );
     }
-  }, [coverFor, currentTrackId, isPlayable, limits, navButton]);
+  }, [coverFor, currentTrackId, isPlayable, limits, navButton, pushedRefreshes]);
 
   // What the now-playing screen shows about itself: shuffle and repeat light
   // up when they're on, the heart matches the phone, and the two system
@@ -436,41 +440,64 @@ function ConnectedCarPlayBridge({ protectedDataReady }: { protectedDataReady: bo
     [coverFor, currentTrackId, isPlayable, limits, navButton],
   );
 
+  /** A cached list opens at once, since a slow server can outlast the row's
+   *  spinner; what the server answers then replaces it in place. */
+  const openList = useCallback(
+    async <T,>(
+      id: string,
+      queryKey: QueryKey,
+      queryFn: (context: { signal: AbortSignal }) => Promise<T>,
+      read: (data: T | undefined) => TrackedList,
+    ): Promise<CarPlayListTemplate> => {
+      const cached = queryClient.getQueryData<T>(queryKey);
+      const loading = load(queryClient, queryKey, queryFn);
+      const { title, tracks } = read(cached ?? await loading);
+      const template = trackList(id, title, tracks);
+      if (cached !== undefined) {
+        const opened = pushedRef.current.get(id);
+        void loading.then((latest) => {
+          // Not if the list was opened again, or its account has gone.
+          if (latest === cached || pushedRef.current.get(id) !== opened) return;
+          pushedRef.current.set(id, read(latest));
+          setPushedRefreshes((count) => count + 1);
+        });
+      }
+      return template;
+    },
+    [queryClient, trackList],
+  );
+
   const templateFor = useCallback(
     async (
       destination: CarPlayDestination,
     ): Promise<CarPlayListTemplate | null> => {
       const id = pushedTemplateId(destination);
       switch (destination.kind) {
-        case "playlist": {
-          const tracks = await load<PlaylistTracks>(
-            queryClient,
+        case "playlist":
+          return openList<PlaylistTracks>(
+            id,
             qk.playlistTracks(userId, destination.id),
             ({ signal }) => api.listPlaylistTracks(destination.id, { signal }),
+            (data) => ({
+              title: playlistName(queryClient, userId, destination.id),
+              tracks: data?.tracks.map(toQueueItem),
+            }),
           );
-          return trackList(
+        case "album":
+          return openList<TrackListItem[]>(
             id,
-            playlistName(queryClient, userId, destination.id),
-            tracks?.tracks.map(toQueueItem),
-          );
-        }
-        case "album": {
-          const tracks = await load(
-            queryClient,
             qk.albumTracks(userId, destination.id),
             ({ signal }) => api.listAlbumTracks(destination.id, { signal }),
+            (tracks) => ({
+              title: albumTitle(queryClient, userId, destination.id, tracks),
+              tracks,
+            }),
           );
-          return trackList(
-            id,
-            albumTitle(queryClient, userId, destination.id, tracks),
-            tracks,
-          );
-        }
         default:
           return null;
       }
     },
-    [queryClient, trackList, userId],
+    [openList, queryClient, userId],
   );
 
   const listFor = useCallback(
@@ -526,7 +553,7 @@ function ConnectedCarPlayBridge({ protectedDataReady }: { protectedDataReady: bo
 
           case "track": {
             const list = listFor(templateId);
-            const track = list?.tracks.find(
+            const track = list?.tracks?.find(
               (candidate) => candidate.id === destination.id,
             );
             if (!track || !list) return;
