@@ -208,7 +208,7 @@ fn the_prepared_track_follows_without_a_gap() {
     let (a, b) = (r.server.url("/a"), r.server.url("/b"));
     r.start(&a);
     r.a.prepare_next(&b);
-    r.wait("the next track", |r| r.a.prepared.as_ref().is_some_and(|p| p.state.ready.load(Ordering::Acquire)));
+    r.wait("the next track", |r| r.a.prepared.as_ref().is_some_and(|p| p.voice.state.ready.load(Ordering::Acquire)));
     std::thread::sleep(Duration::from_millis(50));
     r.render(0.8);
     let first_b = r.played.iter().position(|s| *s == -0.5).unwrap();
@@ -220,6 +220,76 @@ fn the_prepared_track_follows_without_a_gap() {
     assert!(r.a.activate_prepared(&b));
     assert!((r.a.current_time() - 0.3).abs() < 0.011, "{}", r.a.current_time());
     assert!((r.a.duration() - 1.0).abs() < 1e-6);
+}
+
+fn prepared_silence() -> (Rig, String) {
+    let mut r = rig();
+    *r.a.client.lock().unwrap() = Some(Client::new(&r.server.base, None));
+    r.server.route("/a", wav(48_000, 4_800, |_| (0.0, 0.0)), "audio/wav", true);
+    r.server.route("/b", wav(48_000, 48_000, |_| (0.0, 0.0)), "audio/wav", true);
+    r.start(&r.server.url("/a"));
+    let b = r.server.url("/b");
+    r.a.prepare_next(&b);
+    r.wait("prepared audio", |r| r.a.prepared_ready(&b));
+    r.pump();
+    r.events.clear();
+    (r, b)
+}
+
+#[test]
+fn queue_click_loads_the_buffered_voice_with_metadata_and_play() {
+    let (mut r, b) = prepared_silence();
+    r.a.set_volume(0.35);
+    assert!(r.a.load_prepared(&b));
+    assert_eq!(r.a.current_time(), 0.0);
+    assert!(r.a.play());
+    r.render(0.01);
+    assert_eq!(r.events, [AdapterEvent::LoadedMetadata, AdapterEvent::Play]);
+    assert_eq!((r.a.current_time(), r.a.duration()), (0.01, 1.0));
+    assert_eq!(r.a.engine.levels.gain(), 0.35);
+    assert_eq!(r.server.log.lock().unwrap().len(), 2);
+    r.seek(0.5);
+    r.render(0.01);
+    assert!((r.a.current_time() - 0.51).abs() < 1e-6);
+}
+
+#[test]
+fn queue_click_cannot_reuse_a_failed_or_stale_session_voice() {
+    let (mut r, b) = prepared_silence();
+    r.a.client.lock().unwrap().as_ref().unwrap().advance_auth_generation();
+    assert!(!r.a.load_prepared(&b));
+    let bad = r.server.url("/missing");
+    r.a.prepare_next(&bad);
+    r.wait("failed preparation", |r| r.a.prepared_error.is_some());
+    assert!(!r.a.load_prepared(&bad));
+    assert!(!r.has(AdapterEvent::Error));
+    r.server.route("/missing", wav(48_000, 48_000, |_| (0.0, 0.0)), "audio/wav", true);
+    r.start(&bad);
+    assert_eq!(r.server.log.lock().unwrap().iter().filter(|(path, _)| path == "/missing").count(), 2);
+}
+
+#[test]
+fn queue_click_during_a_crossfade_falls_back_to_an_ordinary_load() {
+    let (mut r, b) = prepared_silence();
+    assert!(r.a.crossfade_to_prepared(&b, 0.5));
+    let a = r.server.url("/a");
+    r.a.prepare_next(&a);
+    r.wait("next audio during fade", |r| r.a.prepared_ready(&a));
+    assert!(!r.a.load_prepared(&a));
+    r.a.load(&a);
+    assert!(r.a.outgoing.is_none() && r.a.prepared.is_none());
+}
+
+#[test]
+fn queue_click_after_gapless_audio_started_must_reload_even_before_ended_arrives() {
+    let (mut r, b) = prepared_silence();
+    r.a.render(&mut [0.0; (4_800 + 480) * 2]);
+    assert!(r.a.auto.is_none());
+    assert!(!r.a.load_prepared(&b));
+    r.pump();
+    assert!(r.has(AdapterEvent::Ended));
+    assert!(r.a.activate_prepared(&b));
+    assert_eq!(r.a.current_time(), 0.01);
 }
 
 #[test]
@@ -436,7 +506,7 @@ fn a_failed_next_track_isnt_handed_off() {
     let (a, bad) = (r.server.url("/a"), r.server.url("/bad"));
     r.start(&a);
     r.a.prepare_next(&bad);
-    r.wait("the next track to fail", |r| r.a.prepared.as_ref().is_some_and(|p| p.state.failed.load(Ordering::Relaxed)));
+    r.wait("the next track to fail", |r| r.a.prepared.as_ref().is_some_and(|p| p.voice.state.failed.load(Ordering::Relaxed)));
     r.render(0.4);
     assert!(r.has(AdapterEvent::Ended));
     assert!(r.a.auto.is_none(), "the engine stayed on the ended track");
