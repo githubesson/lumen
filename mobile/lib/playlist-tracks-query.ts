@@ -1,7 +1,7 @@
 import { api, ApiError, removePlaylistEntry, watchSession, type PlaylistTracks } from "@music-library/core";
 import { useSyncExternalStore } from "react";
 import { hashKey, queryOptions, type Query, type QueryClient, type QueryKey } from "@tanstack/react-query";
-import { qk } from "./query-keys";
+import { invalidatePlaylistTracks, qk, watchPlaylistEdits } from "./query-keys";
 import { isRefusal } from "./query-policy";
 
 export type PlaylistSnapshot = PlaylistTracks & { etag?: string };
@@ -109,18 +109,23 @@ export function playlistTracksOptions(userId: string | undefined, id: string | u
       const startedAt = Date.now();
       const initial = client.getQueryState<PlaylistSnapshot>(queryKey);
       const current = () => client.getQueryData<PlaylistSnapshot>(queryKey);
+      const edited = watchPlaylistEdits(client, queryKey);
       const result = await fetchPlaylistSnapshot(id!, current, { signal });
       // Invalidation doesn't restart a cold or unobserved query. Hydrating
       // older rows replaces the data and mustn't displace a full response.
       const latest = client.getQueryState<PlaylistSnapshot>(queryKey);
-      if (initial?.isInvalidated || !latest?.isInvalidated || latest.data !== initial?.data) return result;
+      const invalidated = !initial?.isInvalidated && latest?.isInvalidated && latest.data === initial?.data;
+      if (!edited() && !invalidated) return result;
       if (signal.aborted || sessionEnded()) throw new Error("The playlist request was cancelled");
 
       const preview = playlistPreview(client, queryKey)!;
       preview.show(result, sessionEnded, startedAt);
       // A 304 validates the first answer. A failed recheck still rejects
       // the shared query so downloads can't reconcile against that answer.
-      return fetchPlaylistSnapshot(id!, () => preview.current() ?? current(), { signal });
+      const editedAgain = watchPlaylistEdits(client, queryKey);
+      const checked = await fetchPlaylistSnapshot(id!, () => preview.current() ?? current(), { signal });
+      if (editedAgain()) throw new Error("Playlist changed during recheck.");
+      return checked;
     },
   });
 }
@@ -135,14 +140,16 @@ async function editEntries<T>(
     return await edit;
   } catch (error) {
     if (error instanceof ApiError && [400, 404, 409].includes(error.status)) {
-      await client.invalidateQueries({ queryKey: qk.playlistTracks(userId, id) });
+      await invalidatePlaylistTracks(client, qk.playlistTracks(userId, id));
     }
     throw error;
   }
 }
 
-export function reorderPlaylist(client: QueryClient, userId: string | undefined, id: string, trackIds: string[]) {
-  return editEntries(client, userId, id, api.reorderPlaylist(id, trackIds));
+export async function reorderPlaylist(client: QueryClient, userId: string | undefined, id: string, trackIds: string[]) {
+  await editEntries(client, userId, id, api.reorderPlaylist(id, trackIds));
+  void client.invalidateQueries({ queryKey: qk.playlists(userId) });
+  return invalidatePlaylistTracks(client, qk.playlistTracks(userId, id));
 }
 
 /** Removes the entry at `position` of `shown`. The same edit to the cached
@@ -162,7 +169,7 @@ export async function removeFromPlaylist(
   const queryKey = qk.playlistTracks(userId, id);
   const cached = client.getQueryState<PlaylistSnapshot>(queryKey);
   if (!receipt || cached?.data !== shown || cached.fetchStatus !== "idle") {
-    return client.invalidateQueries({ queryKey });
+    return invalidatePlaylistTracks(client, queryKey);
   }
   client.setQueryData<PlaylistSnapshot>(queryKey, {
     ...shown,

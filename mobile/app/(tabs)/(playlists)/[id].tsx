@@ -64,7 +64,7 @@ import {
   type SwipeRowProps,
 } from "../../../components/swipe/swipeable-track-row";
 import { SteadyReorderableList } from "../../../components/steady-reorderable-list";
-import { qk } from "../../../lib/query-keys";
+import { invalidatePlaylistTracks, qk } from "../../../lib/query-keys";
 import {
   playlistTracksOptions,
   removeFromPlaylist,
@@ -202,14 +202,8 @@ export default function PlaylistDetailScreen() {
   // is when their per-call onSuccess runs. They also bump the
   // playlist's updated_at, which orders the playlists list, and can change
   // the first track its tile takes a cover from.
-  const onTracksEdited = useCallback(() => {
-    void queryClient.invalidateQueries({ queryKey: qk.playlists(userId) });
-    return queryClient.invalidateQueries({ queryKey: playlistTracksQueryKey });
-  }, [queryClient, userId, playlistTracksQueryKey]);
-
   const reorderMutation = useMutation({
     mutationFn: (trackIds: string[]) => reorderPlaylist(queryClient, userId, id!, trackIds),
-    onSuccess: onTracksEdited,
   });
 
   const removeMutation = useMutation({
@@ -253,7 +247,7 @@ export default function PlaylistDetailScreen() {
         p ? { ...p, tidal_auto_download: enabled } : p,
       );
       if (enabled) {
-        void queryClient.invalidateQueries({ queryKey: playlistTracksQueryKey });
+        void invalidatePlaylistTracks(queryClient, playlistTracksQueryKey);
       }
     },
     onError: (error) =>
@@ -268,7 +262,7 @@ export default function PlaylistDetailScreen() {
       queryClient.setQueryData<PlaylistSnapshot>(playlistTracksQueryKey, (data) =>
         data ? { ...data, tidal_quality_check: check, etag: undefined } : data,
       );
-      void queryClient.invalidateQueries({ queryKey: playlistTracksQueryKey });
+      void invalidatePlaylistTracks(queryClient, playlistTracksQueryKey);
       if (!check.total) Alert.alert(tidalQualitySummary(check));
     },
     onError: (error) =>
