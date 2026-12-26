@@ -330,6 +330,31 @@ describe("cachedSiriCatalog", () => {
       expect(queryClient.getQueryData(key)).toBe(latest);
     });
 
+    it.each([200, 304])("doesn't clear a later edit's invalidation with a late %i", async (status) => {
+      const playing = read();
+      await queryClient.invalidateQueries({ queryKey: key });
+      answer.resolve({ data: status === 304 ? null : refreshed });
+      await playing;
+      expect(queryClient.getQueryState(key)?.isInvalidated).toBe(true);
+      expect(queryClient.getQueryData(key)).toBe(cached);
+    });
+
+    it("caches a successful read started after an edit for the next offline request", async () => {
+      await queryClient.invalidateQueries({ queryKey: key });
+      const playing = read();
+      answer.resolve({ data: refreshed, etag: "v2" });
+      await playing;
+      expect(queryClient.getQueryData(key)).toEqual({ ...refreshed, etag: "v2" });
+    });
+
+    it("returns a full answer without overwriting a concurrent cache write", async () => {
+      const playing = read();
+      const latest = queryClient.setQueryData(key, { ...cached, etag: "v3" });
+      answer.resolve({ data: refreshed, etag: "v2" });
+      await expect(playing).resolves.toEqual({ ...refreshed, etag: "v2" });
+      expect(queryClient.getQueryData(key)).toBe(latest);
+    });
+
     it("doesn't play or restore a copy removed before a 304 arrives", async () => {
       const playing = read();
       queryClient.removeQueries({ queryKey: key });

@@ -18,18 +18,17 @@ export async function fetchPlaylistSnapshot(
   const result = await client.listPlaylistTracksIfChanged(id, etag, options);
   if (sessionEnded()) throw new Error("The session has ended");
 
-  // Another reader may have replaced this snapshot or lost access to it
-  // while the request was out. Never put the old rows back on a late 304.
+  // A full answer stands on its own. The cache may have changed because
+  // older rows were restored from disk while this request was in flight.
+  if (result.data !== null) {
+    return result.etag ? { ...result.data, etag: result.etag } : result.data;
+  }
+  if (!etag) return client.listPlaylistTracks(id, options);
+
+  // A 304 has no rows. Don't resurrect a removed or replaced snapshot.
   const latest = current();
-  if (latest !== previous) {
-    if (!latest) throw new Error("The playlist is no longer cached");
-    return latest;
-  }
-  if (result.data === null) {
-    if (previous && etag) return previous;
-    return client.listPlaylistTracks(id, options);
-  }
-  return result.etag ? { ...result.data, etag: result.etag } : result.data;
+  if (!latest) throw new Error("The playlist is no longer cached");
+  return latest;
 }
 
 /** Overlapping queries share the transfer (including its cancellation). */
@@ -37,8 +36,20 @@ export function playlistTracksOptions(userId: string | undefined, id: string | u
   const queryKey = qk.playlistTracks(userId, id);
   return queryOptions({
     queryKey,
-    queryFn: ({ client, signal }) =>
-      fetchPlaylistSnapshot(id!, () => client.getQueryData<PlaylistSnapshot>(queryKey), { signal }),
+    queryFn: async ({ client, signal }) => {
+      const initial = client.getQueryState<PlaylistSnapshot>(queryKey);
+      const result = await fetchPlaylistSnapshot(
+        id!, () => client.getQueryData<PlaylistSnapshot>(queryKey), { signal },
+      );
+      // Invalidation restarts an observed list, but a CarPlay or download
+      // read can be the only one in flight. Don't clear an intervening edit
+      // by publishing its pre-edit answer as fresh. Hydration replaces data.
+      const latest = client.getQueryState<PlaylistSnapshot>(queryKey);
+      if (!initial?.isInvalidated && latest?.isInvalidated && latest.data === initial?.data) {
+        throw new Error("The playlist changed during the request");
+      }
+      return result;
+    },
   });
 }
 

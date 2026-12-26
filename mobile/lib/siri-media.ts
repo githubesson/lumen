@@ -62,17 +62,20 @@ export function cachedSiriCatalog(
   ): Promise<T> => {
     if (sessionEnded()) throw new Error("The session has ended");
     const current = () => queryClient.getQueryData<T>(queryKey);
-    const cached = current();
+    const initial = queryClient.getQueryState<T>(queryKey);
+    const cached = initial?.data;
     if (isOffline()) {
       if (cached === undefined) throw new Error("Not available offline");
       return cached;
     }
-    // By the time a late answer lands, an account switch may have emptied the
-    // cache, or a screen may have loaded something newer.
     const answer = fetch(current).then(
       (data) => {
         if (sessionEnded()) throw new Error("The session has ended");
-        if (current() === cached) queryClient.setQueryData(queryKey, data);
+        // An edit can invalidate a list without changing its rows. Only
+        // write if the query was idle and its state hasn't changed since.
+        if ((!initial || initial.fetchStatus === "idle") && queryClient.getQueryState(queryKey) === initial) {
+          queryClient.setQueryData(queryKey, data);
+        }
         return data;
       },
       (error: unknown) => {
