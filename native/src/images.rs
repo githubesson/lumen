@@ -110,10 +110,10 @@ impl<V: Clone> Lru<V> {
     }
 
     fn put(&mut self, key: String, value: V, bytes: usize) {
-        self.put_keeping(key, value, bytes, &HashSet::new(), &HashMap::new());
+        self.put_keeping(key, value, bytes, &HashSet::new(), |_, _| false);
     }
 
-    fn put_keeping(&mut self, key: String, value: V, bytes: usize, visible: &HashSet<String>, replacing: &HashMap<String, String>) {
+    fn put_keeping(&mut self, key: String, value: V, bytes: usize, visible: &HashSet<String>, keep_preview: impl Fn(&Self, &str) -> bool) {
         self.remove(&key);
         self.tick += 1;
         self.bytes += bytes;
@@ -122,10 +122,8 @@ impl<V: Clone> Lru<V> {
         while self.bytes > self.budget && self.order.len() > 1 {
             // Prefer a cold entry, including a late arrival from another page.
             // Even if estimates were low, never grow the cache to pin a view.
-            // Release each preview as soon as its replacement lands, even
-            // when several workers finish between two frames.
             let (&tick, _) = self.order.iter().find(|(_, k)| {
-                !visible.contains(*k) && replacing.get(*k).is_none_or(|next| self.map.contains_key(next))
+                !visible.contains(*k) && !keep_preview(self, k)
             }).or_else(|| self.order.iter().find(|(_, k)| !visible.contains(*k)))
                 .or_else(|| self.order.first_key_value()).unwrap();
             let k = self.order.remove(&tick).unwrap();
@@ -156,7 +154,7 @@ struct Decoded {
     visible: HashSet<String>,
     /// Last ready square per painted source URL. Only keys, never extra pixels.
     squares: HashMap<String, String>,
-    /// Old key to requested key while the new size is still loading.
+    /// Old key to requested key until the new size is ready.
     replacing: HashMap<String, String>,
 }
 
@@ -180,7 +178,11 @@ impl Decoded {
         self.loading.remove(&key);
         // A failed fallback decode retained no pixels.
         let cost = if matches!(slot, Slot::Failed) { 64 } else { bytes };
-        self.slots.put_keeping(key, slot, cost, &self.visible, &self.replacing);
+        // Several workers can finish between frames. Only a ready replacement
+        // can take over for the preview when making room for the next arrival.
+        self.slots.put_keeping(key, slot, cost, &self.visible, |slots, old| {
+            self.replacing.get(old).is_some_and(|next| !matches!(slots.map.get(next), Some((Slot::Ready(_), ..))))
+        });
     }
 }
 
@@ -496,13 +498,14 @@ impl Images {
         } else {
             // Merely mounting an overscan tile must not refresh its age.
             decoded.slots.map.get(&key).map(|(slot, ..)| slot.clone())
-        }.or_else(|| decoded.preview(url, fit).map(|(_, pic)| Slot::Ready(pic.clone())));
+        };
+        if let Some(Slot::Ready(pic)) = slot { return Cover::Ready(pic); }
+        if let Some((_, pic)) = decoded.preview(url, fit) { return Cover::Ready(pic.clone()); }
         drop(decoded);
-        match slot {
-            Some(Slot::Ready(pic)) => Cover::Ready(pic),
-            Some(Slot::Failed) => Cover::Failed,
-            None if self.session.lock().unwrap().client.is_none() => Cover::Failed,
-            None => Cover::Loading,
+        if slot.is_some() || self.session.lock().unwrap().client.is_none() {
+            Cover::Failed
+        } else {
+            Cover::Loading
         }
     }
 

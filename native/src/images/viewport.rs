@@ -112,25 +112,29 @@ impl Images {
             for art in previous.iter() {
                 let fit = self.viewport.fit(art.fit, scale);
                 let key = Self::key(&art.url, fit);
-                if let Some((slot, bytes, _)) = decoded.slots.map.get(&key) {
-                    if matches!(slot, Slot::Ready(_)) && matches!(fit, Fit::Cover(w, h, _) if w == h) {
+                let cached = decoded.slots.map.get(&key);
+                if let Some((Slot::Ready(_), bytes, _)) = cached {
+                    if matches!(fit, Fit::Cover(w, h, _) if w == h) {
                         squares.insert(art.url.clone(), key.clone());
                     }
                     if visible.insert(key) { transition_bytes += *bytes as u64; }
                     continue;
                 }
-                let waiting = decoded.loading.contains(&key);
                 if !visible.insert(key.clone()) { continue; }
+                // A failed size suppresses retries. Keep both its negative
+                // entry and any usable preview in the transition budget.
+                let request = cached.is_none() && !decoded.loading.contains(&key);
+                if let Some((_, bytes, _)) = cached { transition_bytes += *bytes as u64; }
                 if let Some((old, _)) = decoded.preview(&art.url, fit) {
                     // Keep the original URL (including versions and signatures)
                     // through every frame of a drag, even if a job is cancelled.
                     squares.insert(art.url.clone(), old.clone());
                     replacing.insert(old.clone(), key);
                     transition_bytes += decoded.slots.map[old].1 as u64;
-                    if !waiting { upgrades.push((&art.url, fit)); }
-                } else {
+                    if request { upgrades.push((&art.url, fit)); }
+                } else if cached.is_none() {
                     transition_bytes += estimated_bytes(fit, u32::MAX);
-                    if !waiting { needed.push((&art.url, fit)); }
+                    if request { needed.push((&art.url, fit)); }
                 }
             }
         }
@@ -172,10 +176,17 @@ mod tests {
     use crate::api::testing::{MockServer, Res};
     use rune::{Env, Runtime, el};
 
-    fn fixture() -> App {
+    fn artwork() -> Res {
         let mut png = std::io::Cursor::new(Vec::new());
         image::DynamicImage::new_rgb8(16, 16).write_to(&mut png, image::ImageFormat::Png).unwrap();
-        let server = MockServer::start(vec![Res::new(200).bytes(png.into_inner())]);
+        Res::new(200).bytes(png.into_inner())
+    }
+
+    fn fixture() -> App {
+        fixture_on(&MockServer::start(vec![artwork()]))
+    }
+
+    fn fixture_on(server: &MockServer) -> App {
         let mut app = App::for_tests(Some(server.client()));
         app.images.disk = None;
         app.images.jobs.started.call_once(|| {}); // drive the real jobs in batches
@@ -191,7 +202,16 @@ mod tests {
         settle_checking(rt, |_| {})
     }
 
-    fn settle_checking(rt: &mut Runtime<App>, mut check: impl FnMut(&Runtime<App>)) -> usize {
+    fn settle_checking(rt: &mut Runtime<App>, check: impl FnMut(&Runtime<App>)) -> usize {
+        let count = drain(rt, check);
+        let decoded = rt.state.images.shared.decoded.lock().unwrap();
+        for key in &decoded.visible {
+            assert!(matches!(decoded.slots.map.get(key), Some((Slot::Ready(_), ..))), "{key}");
+        }
+        count
+    }
+
+    fn drain(rt: &mut Runtime<App>, mut check: impl FnMut(&Runtime<App>)) -> usize {
         let mut keys = HashSet::new();
         loop {
             let im = &rt.state.images;
@@ -216,9 +236,6 @@ mod tests {
         let decoded = rt.state.images.shared.decoded.lock().unwrap();
         assert!(decoded.loading.is_empty());
         assert!(!decoded.visible.is_empty());
-        for key in &decoded.visible {
-            assert!(matches!(decoded.slots.map.get(key), Some((Slot::Ready(_), ..))), "{key}");
-        }
         assert!(decoded.slots.bytes <= DECODED_BUDGET);
         keys.len()
     }
@@ -260,6 +277,25 @@ mod tests {
         assert!(decoded.slots.map.contains_key("a2"));
         assert!(decoded.slots.map.contains_key("b2"));
         assert_eq!(decoded.slots.bytes, 100);
+    }
+
+    #[test]
+    fn failed_replacement_does_not_release_its_preview_under_pressure() {
+        let mut decoded = Decoded::new();
+        decoded.slots.budget = 164;
+        let pic = || Slot::Ready(Picture(rune::Pixels::new()));
+        decoded.publish("preview".into(), pic(), 50);
+        decoded.publish("cold".into(), pic(), 50);
+        decoded.visible.insert("target".into());
+        decoded.replacing.insert("preview".into(), "target".into());
+        decoded.publish("target".into(), Slot::Failed, 0);
+        decoded.publish("late".into(), pic(), 50);
+        assert!(decoded.slots.map.contains_key("preview"));
+        assert!(!decoded.slots.map.contains_key("cold"));
+        assert_eq!(decoded.slots.bytes, 164);
+        decoded.publish("target".into(), pic(), 100);
+        assert!(!decoded.slots.map.contains_key("preview"));
+        assert_eq!(decoded.slots.bytes, 150);
     }
 
     #[test]
@@ -340,10 +376,13 @@ mod tests {
     }
 
     fn playlists(count: usize, viewport: (f32, f32)) -> Runtime<App> {
+        playlists_in(fixture(), count, viewport)
+    }
+
+    fn playlists_in(mut app: App, count: usize, viewport: (f32, f32)) -> Runtime<App> {
         use crate::api::{Me, Playlist};
         use crate::app::Session;
         use crate::route::{History, Location};
-        let mut app = fixture();
         app.session = Session::SignedIn(Me {
             id: "fixture".into(), username: "fixture".into(), role: Default::default(), must_reset_password: false,
         });
@@ -410,6 +449,70 @@ mod tests {
         assert_eq!((visible.len(), loaded.len()), (32, 15));
         assert!(!queued(&rt.state).is_empty());
         finish_grid(&mut rt);
+    }
+
+    #[test]
+    fn failed_resize_keeps_loaded_grid_through_idle_and_recovery() {
+        let offline = Arc::new(AtomicBool::new(false));
+        let failure = offline.clone();
+        let image = artwork();
+        let server = MockServer::with_handler(move |_| {
+            if failure.load(Ordering::Acquire) { Res::new(503) } else { image.clone() }
+        });
+        let mut rt = playlists_in(fixture_on(&server), 200, (1000., 820.));
+        finish_grid(&mut rt);
+        let (_, initial) = grid(&rt);
+        assert_eq!(initial.len(), 9);
+        assert!(server.requests().iter().any(|r| r.path.ends_with("size=512")));
+
+        offline.store(true, Ordering::Release);
+        rt.set_viewport((1920., 1080.), 2.);
+        for _ in 0..6 { rt.frame(1. / 60.); }
+        let (visible, loaded) = grid(&rt);
+        assert_eq!(visible.len(), 32);
+        assert_eq!(loaded, initial);
+        assert!(drain(&mut rt, |rt| assert_eq!(grid(rt).1, initial)) > 0);
+        assert!(server.requests().iter().any(|r| r.path.ends_with("size=384")));
+        let requests = server.requests().len();
+        // Force a trim even when all nine retained squares fit the idle budget.
+        {
+            let mut decoded = rt.state.images.shared.decoded.lock().unwrap();
+            decoded.publish("cold".into(), Slot::Ready(Picture(rune::Pixels::new())), IDLE_DECODED_BUDGET);
+        }
+        for _ in 0..16 {
+            rt.invalidate();
+            rt.frame(1. / 60.);
+            rt.state.images.rest();
+            assert_eq!(grid(&rt).1, initial);
+            assert!(queued(&rt.state).is_empty());
+        }
+        assert_eq!(server.requests().len(), requests);
+        assert!(!rt.state.images.shared.decoded.lock().unwrap().slots.map.contains_key("cold"));
+
+        // A new scale can succeed even while the old size is negatively cached.
+        offline.store(false, Ordering::Release);
+        rt.set_viewport((1920., 1080.), 1.5);
+        for _ in 0..6 { rt.frame(1. / 60.); }
+        assert_eq!(grid(&rt).1, initial);
+        finish_grid(&mut rt);
+        assert_eq!(grid(&rt).1, visible);
+        assert!(server.requests().len() > requests);
+
+        // The negative entries still suppress requests at 2×. This time
+        // every visible card has a usable preview from the successful scale.
+        rt.set_viewport((1920., 1080.), 2.);
+        for _ in 0..6 { rt.frame(1. / 60.); }
+        assert_eq!(grid(&rt).1, visible);
+        assert!(queued(&rt.state).is_empty());
+        let im = &rt.state.images;
+        let url = |v| crate::api::media::playlist_cover_path("0", v, Some(384));
+        let square = im.sized(100., 100.);
+        assert!(matches!(im.get_lazy(&url("v1"), square), Cover::Ready(_)));
+        assert!(matches!(im.get_lazy(&url("v2"), square), Cover::Loading));
+        assert!(matches!(im.get_lazy(&url("v1"), Fit::Corner(32, 32)), Cover::Loading));
+        assert!(matches!(im.get_lazy(&url("v1"), im.sized(100., 50.)), Cover::Loading));
+        im.set_account(Some("another"));
+        assert!(matches!(im.get_lazy(&url("v1"), square), Cover::Loading));
     }
 
     #[test]
