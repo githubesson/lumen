@@ -738,7 +738,7 @@ func TestAMovedFileKeepsWhatItsTrackShows(t *testing.T) {
 		{"rewritten, without tags", []string{"TITLE=Song", "ARTIST=Artist"}, nil,
 			func(m *movedLibrary, path string) { m.retag(path, "Song") }},
 		{"rewritten, but it isn't known what the file was", []string{"TITLE=Song", "ARTIST=Artist", "ALBUM=Album"}, func(m *movedLibrary, id uuid.UUID) {
-			m.exec(`UPDATE tracks SET ingested_file_path = NULL, ingested_file_size = NULL, ingested_mtime_ns = NULL WHERE id = $1`, id)
+			m.fromBefore(id, time.Now().AddDate(-30, 0, 0))
 		}, func(m *movedLibrary, path string) { m.retag(path, "Song", m.own(better...)...) }},
 	} {
 		for _, revived := range []bool{false, true} {

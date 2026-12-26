@@ -284,8 +284,8 @@ func TestWatcherFollowsMovedFiles(t *testing.T) {
 	}
 }
 
-// Tags corrected while the file is renamed or replaced show at once, with the
-// track still the same.
+// Tags corrected in a file show at once, with the track still the same,
+// whether or not the file is also renamed or replaced.
 func TestWatcherShowsTheTagsOfARewrittenFile(t *testing.T) {
 	// retag writes the song with a corrected title at rel.
 	retag := func(l *watchedLibrary, rel string) string {
@@ -312,6 +312,18 @@ func TestWatcherShowsTheTagsOfARewrittenFile(t *testing.T) {
 	}{
 		{"saved, then renamed", func(l *watchedLibrary, old string) string {
 			retag(l, "album/song.flac")
+			to := filepath.Join(l.primary, "album", "right.flac")
+			l.rename(old, to)
+			return to
+		}},
+		{"saved", func(l *watchedLibrary, old string) string { return retag(l, "album/song.flac") }},
+		{"saved over itself", func(l *watchedLibrary, old string) string {
+			l.rename(retag(l, "album/.song.flac.tmp"), old)
+			return old
+		}},
+		{"saved, and renamed later", func(l *watchedLibrary, old string) string {
+			retag(l, "album/song.flac")
+			l.settle()
 			to := filepath.Join(l.primary, "album", "right.flac")
 			l.rename(old, to)
 			return to

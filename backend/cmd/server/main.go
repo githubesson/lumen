@@ -165,6 +165,11 @@ func main() {
 			logger.Warn("track bit depth backfill failed", "err", err)
 		}
 	})
+	startWorker(func() {
+		if err := ingestSvc.KeepFileTags(ctx); err != nil && ctx.Err() == nil {
+			logger.Warn("remembering the tags of files failed", "err", err)
+		}
+	})
 
 	tidalAudio := audiocache.New(audiocache.Config{
 		Dir:          cfg.TIDALCacheDir,

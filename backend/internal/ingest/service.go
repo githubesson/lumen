@@ -262,15 +262,7 @@ func (s *Service) ingestFile(ctx context.Context, path string, ownerID *uuid.UUI
 	trackInsert := library.TrackInsert{
 		OwnerID:     ownerID,
 		AlbumID:     albumID,
-		Title:       md.Title,
-		TrackNo:     md.TrackNo,
-		DiscNo:      md.DiscNo,
 		DurationMS:  info.DurationMS,
-		Genre:       md.Genre,
-		Year:        md.Year,
-		Composer:    md.Composer,
-		ISRC:        md.ISRC,
-		Comments:    md.Comment,
 		FilePath:    path,
 		FileSize:    stat.Size(),
 		Format:      md.Format,
@@ -284,9 +276,9 @@ func (s *Service) ingestFile(ctx context.Context, path string, ownerID *uuid.UUI
 			HasArtists: performers > 0,
 			HasAlbum:   albumID != nil && !library.IsCatchAll(md.Album, albumArtistID, performers),
 		},
-		ArtistIDs:   artistIDs,
-		ArtistRoles: artistRoles,
+		ArtistIDs: artistIDs,
 	}
+	setTags(&trackInsert, md)
 	if ownerID == nil {
 		trackInsert.Deleted = s.deleted.Load()
 		trackInsert.TakeOver = written
@@ -309,6 +301,7 @@ func (s *Service) ingestFile(ctx context.Context, path string, ownerID *uuid.UUI
 	// and none when the duplicate only lends its tags.
 	canonicalPath, dropPath := "", path
 	adopted := false
+	retagged := false // took tags that changed in a file it had already
 	movedFrom, ownFile := "", ownFileThere
 	if inserted && len(artistIDs) > 0 {
 		if err := library.LinkTrackArtists(ctx, tx, trackID, artistIDs, artistRoles); err != nil {
@@ -338,12 +331,12 @@ func (s *Service) ingestFile(ctx context.Context, path string, ownerID *uuid.UUI
 			if ferr == nil && own && ownFile == ownFileMoved && unchangedSince(path, stat) {
 				// This is the track's file under its new name. From here on
 				// it is handled as the track's own file, ingested again.
-				ferr = library.MoveTrack(ctx, tx, trackID, trackInsert)
+				retagged, ferr = library.MoveTrack(ctx, tx, trackID, trackInsert)
 				movedFrom, canonicalPath = canonicalPath, path
 			}
-		} else if own && s.gone.has(path) && unchangedSince(path, stat) {
-			// Deleted a moment ago, and there again under the same name.
-			ferr = library.MoveTrack(ctx, tx, trackID, trackInsert)
+		} else if own && unchangedSince(path, stat) {
+			// The track's own file again, maybe with other tags.
+			retagged, ferr = library.MoveTrack(ctx, tx, trackID, trackInsert)
 		}
 		if ferr != nil {
 			_ = tx.Rollback(ctx) // recordErr needs a connection of its own
@@ -371,6 +364,15 @@ func (s *Service) ingestFile(ctx context.Context, path string, ownerID *uuid.UUI
 			if unchangedSince(path, stat) {
 				if err := library.FillTrackISRC(ctx, tx, trackID, md.ISRC); err != nil {
 					return fail(fmt.Errorf("fill isrc: %w", err))
+				}
+			}
+			if !adopted && !sameCleanPath(canonicalPath, path) && unchangedSince(path, stat) {
+				var err error
+				if retagged, err = library.FollowCopy(ctx, tx, trackID, trackInsert); err != nil {
+					_ = tx.Rollback(ctx) // recordErr needs a connection of its own
+					out.Err = fmt.Errorf("follow duplicate: %w", err)
+					s.recordErr(ctx, path, out.Err)
+					return out
 				}
 			}
 			if adopted {
@@ -445,6 +447,8 @@ func (s *Service) ingestFile(ctx context.Context, path string, ownerID *uuid.UUI
 	switch {
 	case inserted:
 		s.log().Info("ingested", "path", path, "track", trackID, "title", md.Title)
+	case retagged && movedFrom == "":
+		s.log().Info("tags changed in the file, now shown", "path", path, "track", trackID, "title", md.Title)
 	case movedFrom != "":
 		s.log().Info("file moved, its track follows", "path", path, "from", movedFrom, "track", trackID)
 	case adopted && dropPath == "":
