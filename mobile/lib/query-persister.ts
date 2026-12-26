@@ -33,6 +33,7 @@ const PERSISTED_USER_QUERY_TYPES = new Set([
   "tidal-album",
   "artist",
   "artist-tracks",
+  "artist-release-preview",
   "track",
 ]);
 

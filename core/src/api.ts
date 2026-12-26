@@ -10,6 +10,7 @@ import {
   watchSession,
 } from "./api-transport";
 import type { PageParams, RequestOptions, SearchOffsets } from "./api-transport";
+import type { ArtistRelease } from "./artist-releases";
 import { markAlbumCoverChanged, type LyricsResult, type ReplayBucket, type ReplayData } from "./api-media";
 import type {
   AdminUser,
@@ -522,6 +523,11 @@ export const api = {
     request<Artist>(`/api/artists/${pathID(id)}`, options),
   listArtistTracks: (id: string, options: RequestOptions = {}) =>
     request<TrackListItem[]>(`/api/artists/${pathID(id)}/tracks`, options),
+  // Servers predating release_preview ignore it and return the full track list.
+  getArtistReleasePreview: (id: string, options: RequestOptions = {}) =>
+    request<{ releases: ArtistRelease[] } | TrackListItem[]>(
+      `/api/artists/${pathID(id)}/tracks?release_preview=1`, options,
+    ),
   getTrack: (id: string, options: RequestOptions = {}) =>
     request<TrackDetail>(`/api/tracks/${trackPathID(id)}`, options),
   updateTrack: (id: string, patch: TrackPatch, options: RequestOptions = {}) =>

@@ -957,6 +957,11 @@ func (s *Store) GetArtist(ctx context.Context, artistID, viewerID uuid.UUID) (*A
 	return &a, nil
 }
 
+// Break exact ties by track ID so the full listing and its release preview
+// agree on the first cover and on which tracks make the cutoff.
+const artistTrackOrder = `(a.title IS NULL), a.title, COALESCE(t.disc_no, 0),
+	COALESCE(t.track_no, 0), t.title, t.id`
+
 // ListArtistTracks returns every visible track where the artist appears (any
 // role), sorted by album then disc/track number.
 func (s *Store) ListArtistTracks(ctx context.Context, artistID, viewerID uuid.UUID) ([]TrackListItem, error) {
@@ -975,18 +980,52 @@ func (s *Store) ListArtistTracks(ctx context.Context, artistID, viewerID uuid.UU
 		LEFT JOIN albums a ON a.id = t.album_id
 		LEFT JOIN track_artists ta2 ON ta2.track_id = t.id
 		LEFT JOIN artists ar2 ON ar2.id = ta2.artist_id
-		WHERE t.deleted_at IS NULL
-		  AND t.library_visible = TRUE
-		  AND `+trackVisibleP2+`
+		WHERE `+artistPageTrackP2+`
 		GROUP BY t.id, a.title
-		ORDER BY (a.title IS NULL), a.title ASC,
-		         COALESCE(t.disc_no, 0) ASC, COALESCE(t.track_no, 0) ASC, t.title ASC
+		ORDER BY `+artistTrackOrder+`
 		LIMIT $3`,
 		artistID, viewerID, maxUnpagedTrackRows)
 	if err != nil {
 		return nil, err
 	}
 	return scanTrackListItems(rows, 0)
+}
+
+type ArtistRelease struct {
+	ID         uuid.UUID
+	Title      string
+	TrackCount int
+	CoverURL   string
+}
+
+// ArtistReleasePreview mirrors libraryArtistReleases on ListArtistTracks.
+// Count each credited track once, including noncontiguous appearances of the
+// same album. Untitled albums still take up space in the original track limit.
+func (s *Store) ArtistReleasePreview(ctx context.Context, artistID, viewerID uuid.UUID) ([]ArtistRelease, error) {
+	const previewSize = 13 // twelve "More by" tiles plus the album to exclude
+	rows, err := s.db.Query(ctx, `
+		WITH page AS (
+			SELECT t.id, t.album_id, a.title, row_number() OVER (ORDER BY `+artistTrackOrder+`) AS pos
+			FROM tracks t
+			LEFT JOIN albums a ON a.id = t.album_id
+			WHERE `+artistPageTrackP2+`
+			  AND EXISTS (SELECT 1 FROM track_artists ta WHERE ta.track_id = t.id AND ta.artist_id = $1)
+			ORDER BY `+artistTrackOrder+`
+			LIMIT $3
+		), releases AS (
+			SELECT min(pos) AS first_pos, count(*)::int AS track_count
+			FROM page WHERE title <> ''
+			GROUP BY album_id ORDER BY first_pos LIMIT $4
+		)
+		SELECT p.album_id, p.title, r.track_count, COALESCE(t.external_meta->>'cover_url', '')
+		FROM releases r
+		JOIN page p ON p.pos = r.first_pos
+		JOIN tracks t ON t.id = p.id
+		ORDER BY r.first_pos`, artistID, viewerID, maxUnpagedTrackRows, previewSize)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[ArtistRelease])
 }
 
 // CountTracks returns the total number of tracks visible to ViewerID under

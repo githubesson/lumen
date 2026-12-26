@@ -1,5 +1,5 @@
 import { useMemo } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, useAuth } from "@music-library/core";
 import {
   libraryArtistReleases,
@@ -7,7 +7,7 @@ import {
   tidalArtistReleases,
   type ArtistRelease,
 } from "@music-library/core/artist-releases";
-import { QUERY_STALE_TIME } from "./query-policy";
+import { isRefusal, QUERY_STALE_TIME } from "./query-policy";
 import { useTidalReleases } from "./release-versions";
 import { qk } from "./query-keys";
 
@@ -38,11 +38,9 @@ export function useTidalMoreBy(
 }
 
 /**
- * A library album page's "More by": the album artist's other albums in the
- * library, from the same track listing the artist page loads. That listing
- * is the artist's every track, so it's only asked for once `wanted` (the
- * page has scrolled near its end) and kept fresh like a library list. Empty
- * without an artist page to ask, until it loads, and on failure.
+ * The iOS shelf asks for one extra release so every album by this artist
+ * can share the preview. Keep observing the artist page's tracks too, for
+ * navigation from that page, offline restores and later full refreshes.
  */
 export function useLibraryMoreBy(
   artistId: string | undefined,
@@ -50,19 +48,49 @@ export function useLibraryMoreBy(
   wanted: boolean,
 ): ArtistRelease[] {
   const { me } = useAuth();
-  const { data } = useQuery({
-    queryKey: qk.artistTracks(me?.id, artistId),
+  const client = useQueryClient();
+  const trackKey = qk.artistTracks(me?.id, artistId);
+  const enabled = !!me && !!artistId && wanted;
+  const ios = process.env.EXPO_OS === "ios";
+  const staleTime = QUERY_STALE_TIME.libraryList;
+  const tracks = useQuery({
+    queryKey: trackKey,
     queryFn: ({ signal }) => api.listArtistTracks(artistId!, { signal }),
-    enabled: !!me && !!artistId && wanted,
-    staleTime: QUERY_STALE_TIME.libraryList,
+    enabled: enabled && !ios,
+    staleTime,
   });
-  return useMemo(
-    () =>
-      data
-        ? libraryArtistReleases(data)
-            .filter((release) => release.id !== albumId)
-            .slice(0, MORE_BY_LIMIT)
-        : [],
-    [data, albumId],
-  );
+  // Check again at refetch time: an edit can invalidate both queries
+  // while the shelf is mounted and the full observer is disabled.
+  const needsPreview = () => {
+    const full = client.getQueryState(trackKey);
+    return !full?.data || full.isInvalidated || Date.now() - full.dataUpdatedAt >= staleTime;
+  };
+  const preview = useQuery({
+    queryKey: qk.artistReleasePreview(me?.id, artistId),
+    queryFn: async ({ signal }) => {
+      const before = client.getQueryState(trackKey);
+      const result = await api.getArtistReleasePreview(artistId!, { signal });
+      if (!Array.isArray(result)) return result.releases;
+      // Only a legacy server's complete response can warm the artist page.
+      // Don't overwrite a concurrent refresh or repopulate a cleared cache.
+      if (!signal.aborted && before === client.getQueryState(trackKey)) {
+        client.setQueryData(trackKey, result);
+      }
+      return libraryArtistReleases(result).slice(0, MORE_BY_LIMIT + 1);
+    },
+    enabled: enabled && ios && !tracks.isFetching && needsPreview,
+    staleTime,
+  });
+  // Newest successful read wins, including stale data offline. A later
+  // refusal applies to both representations of this same resource.
+  const refused = (isRefusal(preview.error) && preview.errorUpdatedAt >= tracks.dataUpdatedAt) ||
+    (isRefusal(tracks.error) && tracks.errorUpdatedAt >= preview.dataUpdatedAt);
+  const full = tracks.data;
+  const releases = preview.data;
+  const preferTracks = full && (!releases || tracks.dataUpdatedAt > preview.dataUpdatedAt);
+  return useMemo(() => {
+    if (refused) return [];
+    const albums = preferTracks ? libraryArtistReleases(full) : releases;
+    return albums?.filter((release) => release.id !== albumId).slice(0, MORE_BY_LIMIT) ?? [];
+  }, [refused, preferTracks, full, releases, albumId]);
 }
