@@ -587,8 +587,8 @@ describe("usePlayerCore", () => {
       const list = new Promise<TrackListItem[]>((yes, no) => { finish = yes; fail = no; });
       return {
         ...fake,
-        play: (tracks = [t("a"), t("b")], at = 0) => act(() => {
-          fake.result.current.controls.play(tracks[at], tracks, { rest: () => list });
+        play: (tracks = [t("a"), t("b")], at = 0, previewTotal?: number) => act(() => {
+          fake.result.current.controls.play(tracks[at], tracks, { rest: () => list, previewTotal });
         }),
         finish: (tracks: TrackListItem[]) => act(async () => finish(tracks)),
         fail: () => act(async () => fail(new Error("offline"))),
@@ -643,6 +643,41 @@ describe("usePlayerCore", () => {
       expect(adapter.load).not.toHaveBeenCalled();
       act(() => emit("ended"));
       expect(adapter.load).toHaveBeenLastCalledWith(`test://stream/${next[0]}`);
+    });
+
+    it.each([
+      { shift: 9968, pick: false },
+      { shift: 9968, pick: true },
+      { shift: 100, pick: false },
+      { shift: 1, pick: true },
+    ])("keeps the rows above a preview moved down by $shift (Play Next: $pick)", async ({ shift, pick }) => {
+      const { result, play, finish, adapter } = await playStart();
+      const tracks = Array.from({ length: 10_000 }, (_, i) => t(String(i)));
+      const preview = tracks.slice(0, 32);
+      const rest = tracks.slice(32);
+      play(preview, 0, tracks.length);
+      if (pick) act(() => { result.current.controls.playNext([t("pick")]); });
+      await finish([...rest.slice(0, shift), ...preview, ...rest.slice(shift)]);
+      const expected = pick
+        ? [preview[0], t("pick"), ...preview.slice(1), ...rest]
+        : [preview[0], ...rest.slice(0, shift), ...preview.slice(1), ...rest.slice(shift)];
+      expect(result.current.state.queue).toHaveLength(expected.length);
+      expect(ids(result.current.state.queue)).toEqual(ids(expected));
+      expect(adapter.play).toHaveBeenCalledOnce();
+    });
+
+    it("skips a genuine prepend when the visible total increases", async () => {
+      const { result, play, finish } = await playStart();
+      play([t("a"), t("b")], 0, 3);
+      await finish([t("new"), t("a"), t("b"), t("c")]);
+      expect(ids(result.current.state.queue)).toEqual(["a", "b", "c"]);
+    });
+
+    it("keeps the third copy when a reorder brings it ahead of the current song", async () => {
+      const { result, play, finish } = await playStart();
+      play([..."abaca"].map(t), 3, 6);
+      await finish([..."abaacd"].map(t));
+      expect(ids(result.current.state.queue)).toEqual([..."abacad"]);
     });
 
     it.each([
@@ -915,6 +950,57 @@ describe("usePlayerCore", () => {
       state.time = 90;
       act(() => emit("timeupdate"));
       expect(adapter.prepareNext).toHaveBeenLastCalledWith("test://stream/c");
+    });
+
+    describe("Play Next from the library while a playlist download finishes", () => {
+      const uuid = "550e8400-e29b-41d4-a716-000000000077";
+      const local = t("local:" + uuid);
+      const remote = t("tidal:77");
+      const downloaded = playlistEntryToTrack({
+        position: 500, track_id: local.id, source: "local", tidal_origin: "77",
+        added_at: "2026-10-12T00:00:00Z", title: local.title, duration_ms: local.duration_ms,
+      });
+
+      for (const shuffle of [false, true]) {
+        it.each([local.id, uuid])(`queues a pick of %s just once (shuffle: ${shuffle})`, async (id) => {
+          const { result, play, finish, emit } = await playStart();
+          if (shuffle) act(() => result.current.controls.setShuffle(true));
+          const rows = Array.from({ length: 500 }, (_, i) => t(String(i)));
+          play(rows.slice(0, 32));
+          const pick = t(id);
+          act(() => { result.current.controls.playNext([pick]); });
+          await finish([...rows, downloaded]);
+          const queue = result.current.state.queue;
+          expect(queue[1]).toBe(pick);
+          expect(queue).toHaveLength(501);
+          expect(queue).not.toContain(downloaded);
+          act(() => emit("ended"));
+          expect(result.current.state.current).toBe(pick);
+        });
+      }
+
+      it.each([
+        { name: "local first", rows: [local, downloaded] },
+        { name: "download first", rows: [downloaded, local] },
+        { name: "remote first", rows: [remote, downloaded] },
+        { name: "remote last", rows: [downloaded, remote] },
+      ])("counts a preview entry and a pick once each with $name", async ({ rows }) => {
+        const { result, play, finish } = await playStart();
+        play([t("a"), remote]);
+        act(() => { result.current.controls.playNext([local]); });
+        await finish([t("a"), ...rows, t("b"), downloaded]);
+        expect(ids(result.current.state.queue)).toEqual(["a", local.id, remote.id, "b", local.id]);
+      });
+
+      it.each([0, 2])("lets one download account for only one local copy at position %i", async (at) => {
+        const { result, play, finish } = await playStart();
+        play([t("a"), local, local]);
+        act(() => { result.current.controls.playNext([remote]); });
+        const rows = [remote, remote];
+        rows.splice(at, 0, downloaded);
+        await finish([t("a"), ...rows]);
+        expect(ids(result.current.state.queue)).toEqual(["a", remote.id, local.id, local.id, remote.id]);
+      });
     });
   });
 

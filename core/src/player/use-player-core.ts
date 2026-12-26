@@ -8,7 +8,7 @@ import {
 import { api, streamUrl, type TrackListItem } from "../api";
 import { ApiError, rawFetch } from "../api-transport";
 import type { Storage } from "../storage";
-import { isTidalTrack, playableTracks } from "../track";
+import { canonicalTrackId, isTidalTrack, playableTracks } from "../track";
 import type { AudioAdapter } from "./audio-adapter";
 import {
   VOLUME_STORAGE_KEY,
@@ -104,17 +104,17 @@ function trackIndex(queue: TrackListItem[], track: TrackListItem): number {
 // A TIDAL download can replace a playlist entry between the preview and
 // the full read. Only compare by its origin here. Playback still uses id.
 function playlistKey(track: TrackListItem): string {
-  return track.tidal_origin ? `tidal:${track.tidal_origin}` : track.id;
+  return track.tidal_origin ? `tidal:${track.tidal_origin}` : canonicalTrackId(track.id);
 }
 
-// Don't mistake an item moved down the list for the end of the preview.
-// Skip new rows at the top only if we can still see the start of the list
-// followed by another preview row. A lone match could be a much later copy.
-function previewOffset(list: TrackListItem[], start: TrackListItem[]): number {
-  if (start.length < 2) return 0;
+// Skip a prepend only if the list grew enough to explain the gap and at
+// least two preview rows survived. The whole preview may have moved down,
+// or a lone match could be a much later copy.
+function previewOffset(list: TrackListItem[], start: TrackListItem[], growth = Infinity): number {
+  if (growth <= 0 || start.length < 2) return 0;
   const keys = new Set(start.map(playlistKey));
   const first = list.findIndex((track) => keys.has(playlistKey(track)));
-  if (first <= 0 || playlistKey(list[first]) !== playlistKey(start[0])) return 0;
+  if (first <= 0 || first > growth || playlistKey(list[first]) !== playlistKey(start[0])) return 0;
   for (let i = first + 1; i < list.length; i++) {
     if (keys.has(playlistKey(list[i]))) return first;
   }
@@ -125,17 +125,22 @@ function previewOffset(list: TrackListItem[], start: TrackListItem[]): number {
 // mismatch, count that edit here. For a,b,a -> b,a,c,a the missing first a
 // mustn't consume the later a after c. Never jump ahead to a distant match.
 function matchPlayedRepeat(
-  counts: Map<string, number>, played: TrackListItem[], list: TrackListItem[], from: number,
+  counts: Map<string, number>, played: TrackListItem[], list: TrackListItem[], from: number, growth?: number,
 ) {
+  // A reorder can also put a repeated song ahead of the current one.
+  // Only infer a missing or added copy if the total permits that change.
+  if (growth === from) return;
   const at = played.findIndex((track, i) => !list[from + i] || playlistKey(track) !== playlistKey(list[from + i]));
   if (at < 0 || !list[from + at]) return;
   const old = playlistKey(played[at]);
   const now = playlistKey(list[from + at]);
   const oldCount = counts.get(old) ?? 0;
   const newCount = counts.get(now) ?? 0;
-  if (oldCount > 1 && played[at + 1] && playlistKey(played[at + 1]) === now) {
+  const canRemove = growth === undefined || growth < 0;
+  const canAdd = growth === undefined || growth > from;
+  if (canRemove && oldCount > 1 && played[at + 1] && playlistKey(played[at + 1]) === now) {
     counts.set(old, oldCount - 1);
-  } else if (newCount > 1 && list[from + at + 1] && playlistKey(list[from + at + 1]) === old) {
+  } else if (canAdd && newCount > 1 && list[from + at + 1] && playlistKey(list[from + at + 1]) === old) {
     counts.set(now, newCount + 1);
   }
 }
@@ -144,19 +149,45 @@ function matchPlayedRepeat(
 // edits only the played rows count. With shuffle or Play Next the queue owns
 // its order, including manual picks, and only missing rows should join it.
 function missingTracks(
-  list: TrackListItem[], queue: TrackListItem[], from: number, ordered = false,
+  list: TrackListItem[], queue: TrackListItem[], from: number, ordered?: { growth?: number },
 ): TrackListItem[] {
   const counts = new Map<string, number>();
+  // Each downloaded entry can satisfy one local or one TIDAL occurrence.
+  // Keep the alternate match per entry, never count it as a second row.
+  const aliases = new Map<string, string[]>();
+  const allow = (key: string, other: string) => {
+    const matches = aliases.get(key);
+    if (matches) matches.push(other);
+    else aliases.set(key, [other]);
+  };
   for (const track of queue) {
     const key = playlistKey(track);
     counts.set(key, (counts.get(key) ?? 0) + 1);
+    if (track.tidal_origin) allow(canonicalTrackId(track.id), key);
   }
-  if (ordered && counts.size < queue.length) matchPlayedRepeat(counts, queue, list, from);
+  if (ordered && counts.size < queue.length) matchPlayedRepeat(counts, queue, list, from, ordered.growth);
   return list.filter((track, index) => {
     if (index < from) return false;
-    const key = playlistKey(track);
-    const count = counts.get(key) ?? 0;
-    if (!count) return true;
+    let key = playlistKey(track);
+    if (track.tidal_origin) {
+      // A library pick has only the local ID. If both were queued, this
+      // row can account for either. Keep the other available to a later
+      // copy regardless of which ID that copy carries.
+      const local = canonicalTrackId(track.id);
+      if (counts.get(local)) {
+        if (counts.get(key)) allow(key, local);
+        else key = local;
+      }
+    }
+    let count = counts.get(key) ?? 0;
+    if (!count) {
+      const matches = aliases.get(key);
+      while (!count && matches?.length) {
+        key = matches.pop()!;
+        count = counts.get(key) ?? 0;
+      }
+      if (!count) return true;
+    }
     counts.set(key, count - 1);
     return false;
   });
@@ -577,15 +608,16 @@ export function usePlayerCore({
   // Adds what follows `start`, the part of the list `play` was given: at the
   // end, or when shuffled among the tracks still to come, behind any Play Next
   // picks.
-  const addRest = useCallback((all: TrackListItem[], start: TrackListItem[]) => {
+  const addRest = useCallback((all: TrackListItem[], start: TrackListItem[], previewTotal?: number) => {
     const state = queueStateRef.current;
     const list = playableTracks(all);
     const sameStart = start.every((track, i) => list[i] && playlistKey(track) === playlistKey(list[i]));
-    const from = sameStart || state.shuffle ? 0 : previewOffset(list, start);
+    const growth = previewTotal === undefined ? undefined : all.length - previewTotal;
+    const from = sameStart || state.shuffle ? 0 : previewOffset(list, start, growth);
     if (state.queue === start) {
       const played = start.slice(0, state.index + 1);
       // Keep the current stream. A remaining row may now have a local ID.
-      const queue = played.concat(sameStart ? list.slice(played.length) : missingTracks(list, played, from, true));
+      const queue = played.concat(sameStart ? list.slice(played.length) : missingTracks(list, played, from, { growth }));
       notePick();
       setQueue(queue);
       setSourceQueue(queue);
@@ -624,7 +656,7 @@ export function usePlayerCore({
       const settle = (list: TrackListItem[] | null) => {
         if (restRef.current !== rest) return;
         restRef.current = undefined;
-        if (list) addRest(list, base);
+        if (list) addRest(list, base, options?.previewTotal);
         if (!waitingRef.current) return;
         waitingRef.current = false;
         advanceRef.current();

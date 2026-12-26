@@ -62,6 +62,8 @@ export interface PlayOptions {
    * the queue first, it goes on from there.
    */
   rest?: () => Promise<TrackListItem[]>;
+  /** Visible list size when the preview was read, before filtering unavailable rows. */
+  previewTotal?: number;
 }
 
 export interface PlayerControls {

@@ -472,7 +472,7 @@ function TrackRowsPanel({
 }) {
   const fill = useBoardFill(LIST_ROWS);
   useWant(ctx, panel.id, paged ? fill.count : null);
-  const player = usePlayFromList(ctx.play, tracks, rest);
+  const player = usePlayFromList(ctx.play, tracks, rest, playAll);
   const first = playAll ? tracks.find((track) => !track.unavailable) : undefined;
   const title = panelTitle(panel, ctx.playlists.data);
   const shown = tracks.slice(0, fill.count);

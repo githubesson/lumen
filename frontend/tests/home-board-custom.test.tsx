@@ -196,6 +196,7 @@ it("shares a bounded playlist preview and loads the queue only on Play all, row 
     const [current, queue, options] = mock.play.mock.lastCall!;
     expect(current.id).toBe(id);
     expect(ids(queue)).toEqual(ids(tracks.slice(0, 32)));
+    expect(options.previewTotal).toBe(70);
     mock.fullPlaylist.mockResolvedValueOnce({ tracks });
     await act(async () => { expect(ids(await options.rest())).toEqual(ids(tracks)); });
     expect(mock.fullPlaylist).toHaveBeenLastCalledWith("pl-1");
