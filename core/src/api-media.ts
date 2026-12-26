@@ -140,19 +140,24 @@ export function trackCoverUrl(track: {
   return track.album_id ? albumCoverUrl(track.album_id, size) : coverUrl(track.id, size);
 }
 
-/*
- * "Has a cover" is `has_cover !== false`, not truthiness: album payloads always
- * send the flag, but track rows don't carry it at all, and art derived from a
- * track (an artist's releases, an artist image) must still be tried. Only an
- * explicit false skips the request.
- */
+export type TrackArtSource = Pick<TrackListItem, "id" | "has_cover" | "skip_list_cover"> & {
+  album_id?: string | null;
+  cover_url?: string | null;
+};
 
-/**
- * A track's artwork, or null when the payload says it has none (and carries
- * no remote cover).
- */
+/** A queued track can outlive its listing. Only list thumbnails use this hint. */
+export function trackListArtUrl(
+  track: TrackArtSource,
+  size?: number,
+  albumVersion?: string | number,
+): string | null {
+  if (track.skip_list_cover && !track.album_id && !track.cover_url && track.has_cover === undefined) return null;
+  return trackArtUrl(track, size, albumVersion);
+}
+
+/** A track's artwork, or null for an explicit `has_cover: false` without a remote cover. */
 export function trackArtUrl(
-  track: { id: string; album_id?: string | null; cover_url?: string | null; has_cover?: boolean },
+  track: TrackArtSource,
   size?: number,
   albumVersion?: string | number,
 ): string | null {

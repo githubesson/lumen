@@ -5,6 +5,7 @@ import {
   artistImageUrl,
   setBaseUrl,
   trackArtUrl,
+  trackListArtUrl,
 } from "../src/api";
 
 afterEach(() => setBaseUrl(""));
@@ -57,6 +58,18 @@ describe("albumArtUrl", () => {
 
   it("passes a version through to the library cover only", () => {
     expect(albumArtUrl({ id: "a1", has_cover: true }, undefined, 5)).toBe("/api/albums/a1/cover?v=5");
+  });
+});
+
+describe("trackListArtUrl", () => {
+  it("only skips the listing's lookup, even when playback keeps the same row", () => {
+    const row = { id: "t1", skip_list_cover: true };
+    expect(trackListArtUrl(row, 64)).toBeNull();
+    expect(trackArtUrl(row, 64)).toBe("/api/tracks/t1/cover?size=64");
+    expect(trackListArtUrl({ ...row, album_id: "a1" }, 64, 42)).toBe("/api/albums/a1/cover?size=64&v=42");
+    expect(trackListArtUrl({ ...row, cover_url: "/remote.jpg" })).toBe("/remote.jpg");
+    expect(trackListArtUrl({ ...row, has_cover: true })).toBe("/api/tracks/t1/cover");
+    expect(trackListArtUrl({ id: "t1", has_cover: false })).toBeNull();
   });
 });
 
