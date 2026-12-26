@@ -37,6 +37,7 @@ import {
   useDockControls,
 } from "./dock-context";
 import { DockSurface } from "./dock-surface";
+import { trackButtonLabel } from "../../lib/track-button-label";
 import { showActionMenu, type ActionMenuItem } from "../../lib/action-menu";
 import { repeatModeIcon } from "../now-playing/repeat-mode";
 
@@ -72,14 +73,6 @@ export function useOpenNowPlaying() {
     },
     [router],
   );
-}
-
-/** The mini player's track button; a playback error stands in for the artist. */
-function trackButtonLabel(title: string, artist: string, error: string | null): string {
-  if (error) return `${title}. ${error}. Tap to open full player.`;
-  return artist
-    ? `${title} by ${artist}. Tap to open full player.`
-    : `${title}. Tap to open full player.`;
 }
 
 // Shared size for everything on the phone row so `alignItems: center`

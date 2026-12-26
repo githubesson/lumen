@@ -28,6 +28,7 @@ const h = vi.hoisted(() => {
     spinner: vi.fn(() => null),
     Player: (_: { children: ReactNode }) => null as ReactNode,
     replace: vi.fn(),
+    navigation: { isReady: () => false, getRootState: () => undefined, addListener: () => () => {} },
     play: vi.fn(),
     current: null as TrackListItem | null,
     /** What Siri has asked for and the app hasn't completed, as native keeps it. */
@@ -71,11 +72,13 @@ vi.mock("expo-router", () => ({
   }, { Screen: () => null }),
   useRouter: () => ({ replace: h.replace }),
   useSegments: () => h.segments,
+  useNavigationContainerRef: () => h.navigation,
 }));
 vi.mock("expo-router/react-navigation", () => ({ ThemeProvider: Pass, DarkTheme: {}, DefaultTheme: {} }));
 vi.mock("expo-constants", () => ({ default: { expoConfig: { version: "1" } } }));
 vi.mock("expo-status-bar", () => ({ StatusBar: () => null }));
 vi.mock("react-native-gesture-handler", () => ({ GestureHandlerRootView: Pass }));
+vi.mock("react-native-worklets", () => ({ scheduleOnUI: () => {} }));
 vi.mock("@preeternal/react-native-cookie-manager", () => ({ default: { clearAll: async () => {} } }));
 vi.mock("@react-native-community/netinfo", () => ({
   default: { addEventListener: (listener: typeof h.network) => { h.network = listener; } },

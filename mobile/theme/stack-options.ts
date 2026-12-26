@@ -1,4 +1,5 @@
 import type { ComponentProps } from "react";
+import type { ColorValue } from "react-native";
 import type { Stack } from "expo-router";
 
 /** The object form of `Stack`'s `screenOptions` prop (excludes the callback
@@ -20,15 +21,23 @@ type StackNavigationOptions = Exclude<
  *   - Same behavior on the large-title region via
  *     `headerLargeTitleShadowVisible`.
  *   - Minimal back button — no "Back" text next to the chevron.
+ *   - Titles in the text color of the navigation `ThemeProvider`
+ *     (`expo-router/react-navigation`). It has to be set here: under a
+ *     transparent header expo-router otherwise leaves it to iOS, which uses
+ *     plain black or white.
  *
  * Apply via `<Stack screenOptions={stackScreenOptions}>` in each tab's
- * `_layout.tsx`. Header text color comes from the navigation `ThemeProvider`
- * (`expo-router/react-navigation`).
+ * `_layout.tsx`.
  */
-export const stackScreenOptions: StackNavigationOptions = {
+export const stackScreenOptions = ({
+  theme,
+}: {
+  theme: { colors: { text: ColorValue } };
+}): StackNavigationOptions => ({
   headerTransparent: true,
   headerShadowVisible: true,
   headerLargeTitleShadowVisible: true,
+  headerTitleStyle: { color: theme.colors.text },
   headerLargeStyle: { backgroundColor: "transparent" },
   headerStyle: { backgroundColor: "transparent" },
   headerLargeTitle: true,
@@ -37,4 +46,4 @@ export const stackScreenOptions: StackNavigationOptions = {
   headerBlurEffect: "none",
   headerBackButtonDisplayMode: "minimal",
   contentStyle: { backgroundColor: "transparent" },
-};
+});
