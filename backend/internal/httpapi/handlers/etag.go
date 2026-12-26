@@ -63,22 +63,29 @@ func notModified(w http.ResponseWriter, r *http.Request, tag string) bool {
 	return true
 }
 
-// writeTagged answers with v and its contentTag, or a 304.
-func writeTagged(w http.ResponseWriter, r *http.Request, v any) {
+// writeTagged answers with v and its contentTag, or a 304. It reports whether
+// the response body was written successfully.
+func writeTagged(w http.ResponseWriter, r *http.Request, v any) bool {
 	data, tag, err := contentTag(v)
 	if err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
+		return false
 	}
-	if !notModified(w, r, tag) {
-		writeJSONBytes(w, data)
+	if notModified(w, r, tag) {
+		return false
 	}
-}
-
-func writeJSONBytes(w http.ResponseWriter, data []byte) {
 	w.Header().Set("Content-Type", "application/json")
+	// Report success only for the full representation. A client receiving
+	// just an update has the rows and their covers already.
+	type updateWriter interface {
+		writeUpdate(*http.Request, any, string) bool
+	}
+	if updates, ok := w.(updateWriter); ok && updates.writeUpdate(r, v, tag) {
+		return false
+	}
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(data)
+	_, err = w.Write(data)
+	return err == nil
 }
 
 // versionTag is the ETag of an answer known by the version of the data it

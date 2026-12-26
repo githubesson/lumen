@@ -414,15 +414,15 @@ func (h *Playlists) ListTracks(w http.ResponseWriter, r *http.Request) {
 	if role == "" {
 		return
 	}
-	counts := r.URL.Query().Get("play_counts") == "1"
-	if counts {
+	if r.URL.Query().Get("play_counts") == "1" {
 		w.Header().Add("Vary", "X-Lumen-Playlist-User, X-Lumen-Playlist-Base")
 		// If a proxy stripped the opt-in headers, serve the ordinary list.
-		viewer := r.Header.Get("X-Lumen-Playlist-User")
-		counts = viewer != ""
-		if counts && viewer != u.ID.String() {
-			http.Error(w, "session changed", http.StatusForbidden)
-			return
+		if viewer := r.Header.Get("X-Lumen-Playlist-User"); viewer != "" {
+			if viewer != u.ID.String() {
+				http.Error(w, "session changed", http.StatusForbidden)
+				return
+			}
+			w = &playlistCountWriter{w, u.ID, pid, role}
 		}
 	}
 	tracks, queue, err := h.Store.TracksWithQueue(r.Context(), pid, u.ID)
@@ -432,12 +432,7 @@ func (h *Playlists) ListTracks(w http.ResponseWriter, r *http.Request) {
 	}
 	// The tag covers visible track metadata: auto-downloads and edits can
 	// change rows without changing the playlist's own updated_at timestamp.
-	list := makeTracksResp(tracks, queue)
-	if counts {
-		writePlaylistUpdate(w, r, list, u.ID, pid, role)
-		return
-	}
-	writeTagged(w, r, list)
+	writeTagged(w, r, makeTracksResp(tracks, queue))
 }
 
 func makeTracksResp(tracks []playlists.TrackDetail, queue playlists.TIDALQueue) tracksResp {
