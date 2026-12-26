@@ -3,6 +3,7 @@ package ingest
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -54,6 +55,7 @@ type Service struct {
 	// writes under the read lock, and the sweep re-checks an object's age and
 	// deletes it under the write lock, so a rewrite can't land between them.
 	coverMu sync.RWMutex
+	covers  coverCache
 }
 
 // log returns the service logger, falling back to the slog default so call
@@ -120,6 +122,13 @@ func (s *Service) IngestFile(ctx context.Context, path string) Outcome {
 // IngestFileAs ingests a file owned by the given user. Pass nil for global
 // (admin-added) ingestion. Safe to call concurrently on different paths.
 func (s *Service) IngestFileAs(ctx context.Context, path string, ownerID *uuid.UUID) Outcome {
+	return s.ingestFile(ctx, path, ownerID, nil)
+}
+
+// ingestFile ingests a file. src is what a rescan already read from it, used
+// only if the file is still the same one and turns out to be a new track; nil
+// reads it here.
+func (s *Service) ingestFile(ctx context.Context, path string, ownerID *uuid.UUID, src *source) Outcome {
 	out := Outcome{Path: path}
 	if !IsSupported(path) {
 		out.Skipped = true
@@ -147,58 +156,34 @@ func (s *Service) IngestFileAs(ctx context.Context, path string, ownerID *uuid.U
 		s.recordErr(ctx, path, err)
 		return out
 	}
-	md, err := ParseFile(path)
-	if err != nil {
-		out.Err = err
-		s.recordErr(ctx, path, err)
+	readAhead := src != nil && src.path == path && sameFile(src.stat, stat) && sameChangeTime(src.stat, stat)
+	if !readAhead {
+		src = readSource(ctx, path, stat)
+		// Write the cover to storage *before* opening the transaction. A storage
+		// Put can be a network or S3 round-trip; doing it mid-transaction pinned a
+		// pool connection plus row locks for its duration, so a bulk upload of N
+		// files with covers serialized on the pool and could exhaust it.
+		src.coverPath, src.coverErr = s.saveCover(ctx, src, normalizeCoverBytes)
+	}
+	if src.err != nil {
+		out.Err = src.err
+		s.recordErr(ctx, path, src.err)
 		return out
 	}
-	shaHex, err := AudioSHA256(ctx, path)
-	if err != nil {
-		out.Err = err
-		s.recordErr(ctx, path, err)
-		return out
+	md, shaHex := src.md, src.audioSHA
+	info, perr := src.info, src.probeErr
+	coverPath, coverErr := src.coverPath, src.coverErr
+	if perr != nil && !errors.Is(perr, ErrProbeUnsupported) {
+		s.log().Debug("probe failed", "path", path, "err", perr)
+	}
+	if coverErr != nil {
+		s.log().Warn("cover save failed", "path", path, "err", coverErr)
 	}
 	shaBytes, err := hex.DecodeString(shaHex)
 	if err != nil {
 		out.Err = err
 		s.recordErr(ctx, path, err)
 		return out
-	}
-
-	// Probe the audio stream for duration / bitrate / bit depth / sample rate / channels.
-	// A failure here is non-fatal: the track still ingests, we just record
-	// zeros and log — users can see the title, play it, etc. ErrProbeUnsupported
-	// (formats without a native parser) is silently accepted.
-	info, perr := ProbeAudio(ctx, path)
-	if info == nil {
-		info = &AudioInfo{}
-	}
-	if perr != nil && !errors.Is(perr, ErrProbeUnsupported) {
-		s.log().Debug("probe failed", "path", path, "err", perr)
-	}
-
-	// Catch-all: tracks that arrive with no artist metadata AND no album tag
-	// get filed under an "Others" album so they don't vanish from the albums
-	// view. Users can still re-tag them later via the track edit dialog.
-	if len(md.Artists) == 0 && md.Album == "" {
-		md.Album = library.CatchAllAlbum
-	}
-
-	// Write the cover to storage *before* opening the transaction. A storage
-	// Put can be a network or S3 round-trip; doing it mid-transaction pinned a
-	// pool connection plus row locks for its duration, so a bulk upload of N
-	// files with covers serialized on the pool and could exhaust it.
-	var coverPath string
-	var coverErr error
-	if md.Album != "" {
-		saved, cerr := s.saveCover(ctx, md)
-		if cerr != nil {
-			coverErr = cerr
-			s.log().Warn("cover save failed", "path", path, "err", cerr)
-		} else {
-			coverPath = saved
-		}
 	}
 
 	tx, err := s.DB.BeginTx(ctx, pgx.TxOptions{})
@@ -279,6 +264,17 @@ func (s *Service) IngestFileAs(ctx context.Context, path string, ownerID *uuid.U
 		return out
 	}
 
+	// When the library already has this audio, one of the two files is removed
+	// below. That must not rest on what a rescan read a while ago: where change
+	// times aren't kept, the file may have been overwritten since unnoticed.
+	reread := func() Outcome {
+		tx.Rollback(ctx)
+		return s.ingestFile(ctx, path, ownerID, nil)
+	}
+	if readAhead && replacedPath != "" {
+		return reread()
+	}
+
 	// dropPath is the copy removed after commit: normally the incoming
 	// duplicate, but the old canonical file when the duplicate replaces it,
 	// and none when the duplicate only lends its tags.
@@ -298,6 +294,9 @@ func (s *Service) IngestFileAs(ctx context.Context, path string, ownerID *uuid.U
 			out.Err = fmt.Errorf("lookup canonical track path: %w", err)
 			s.recordErr(ctx, path, out.Err)
 			return out
+		}
+		if readAhead && !sameCleanPath(canonicalPath, path) {
+			return reread()
 		}
 		// A dedup hit folded this file into an existing track. If its tags
 		// identify the track better (an untagged original arrived first),
@@ -535,7 +534,11 @@ func (s *Service) inPrimaryRoot(p string) bool {
 // same file, size and modification time, as the rescan fingerprint assumes.
 func unchangedSince(path string, before os.FileInfo) bool {
 	after, err := os.Stat(path)
-	return err == nil && os.SameFile(before, after) &&
+	return err == nil && sameFile(before, after)
+}
+
+func sameFile(before, after os.FileInfo) bool {
+	return os.SameFile(before, after) &&
 		before.Size() == after.Size() && before.ModTime().Equal(after.ModTime())
 }
 
@@ -550,11 +553,11 @@ func sameCleanPath(a, b string) bool {
 
 // saveCover writes embedded cover art to the storage backend under
 // covers/<sha>.jpg. Returns a storage key suitable for streaming back.
-func (s *Service) saveCover(ctx context.Context, md *Metadata) (string, error) {
-	if md.Picture == nil || len(md.Picture.Data) == 0 {
+func (s *Service) saveCover(ctx context.Context, src *source, normalize normalizeFunc) (string, error) {
+	if src.err != nil || src.md.Album == "" || src.md.Picture == nil {
 		return "", nil
 	}
-	return s.StoreCoverImage(ctx, md.Picture.Data, md.Picture.MIMEType)
+	return s.storeCover(ctx, src.md.Picture.Data, normalize)
 }
 
 // StoreCoverImage normalizes raw image bytes (decode → resize → re-encode as
@@ -565,24 +568,41 @@ func (s *Service) saveCover(ctx context.Context, md *Metadata) (string, error) {
 // let admins replace album artwork with an uploaded image. Returns "" for
 // empty input.
 func (s *Service) StoreCoverImage(ctx context.Context, data []byte, _ string) (string, error) {
+	return s.storeCover(ctx, data, normalizeCoverBytes)
+}
+
+type normalizeFunc func(ctx context.Context, data []byte) ([]byte, error)
+
+func (s *Service) storeCover(ctx context.Context, data []byte, normalize normalizeFunc) (string, error) {
 	if len(data) == 0 {
 		return "", nil
 	}
-	coverBytes, err := normalizeCoverBytes(ctx, data)
+	source := sha256.Sum256(data)
+	release, err := s.covers.claim(ctx, source)
+	if err != nil {
+		return "", fmt.Errorf("cover image: %w", err)
+	}
+	defer release()
+	if key, ok := s.covers.get(source); ok && s.refreshCover(ctx, key) {
+		return key, nil
+	}
+	coverBytes, err := normalize(ctx, data)
 	if err != nil {
 		return "", fmt.Errorf("cover image: %w", err)
 	}
 	// Key by SHA of the cover bytes so identical art across an album is shared.
-	key := "covers/" + coverKey(coverBytes) + ".jpg"
-	// Always rewrite, even when the key exists: the write refreshes the
-	// object's mtime, which is what keeps SweepOrphanCovers from deleting a
-	// cover an in-flight ingest is about to reference.
+	sum := sha256.Sum256(coverBytes)
+	key := coverKey(sum[:])
+	// Rewrite even when the key exists: the write refreshes the object's
+	// mtime, which is what keeps SweepOrphanCovers from deleting a cover an
+	// in-flight ingest is about to reference.
 	s.coverMu.RLock()
 	_, err = s.Storage.Put(ctx, key, byteReader(coverBytes), int64(len(coverBytes)), "image/jpeg")
 	s.coverMu.RUnlock()
 	if err != nil {
 		return "", err
 	}
+	s.covers.add(source, key)
 	return key, nil
 }
 

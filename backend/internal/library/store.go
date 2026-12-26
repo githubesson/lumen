@@ -448,11 +448,13 @@ func InsertTrack(ctx context.Context, q pgx.Tx, t TrackInsert) (id uuid.UUID, in
 		// planner happened to return. The partial indexes in
 		// 0013_track_sha_ignore_deleted permit several live personal rows for the
 		// same audio, and the ones left behind stay personal — so those users see
-		// the track twice, forever.
+		// the track twice, forever. Joining the owners, which every personal row
+		// has, lets the planner look the audio up per user in
+		// tracks_personal_sha_uniq instead of reading the whole table.
 		err = q.QueryRow(ctx, `
-			SELECT id, file_path FROM tracks
-			WHERE audio_sha256 = $1 AND deleted_at IS NULL
-			ORDER BY created_at ASC, id ASC
+			SELECT t.id, t.file_path FROM tracks t JOIN users u ON u.id = t.owner_id
+			WHERE t.audio_sha256 = $1 AND t.deleted_at IS NULL
+			ORDER BY t.created_at ASC, t.id ASC
 			LIMIT 1`, t.AudioSHA256).Scan(&personalID, &personalPath)
 		switch {
 		case err == nil:
