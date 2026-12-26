@@ -428,6 +428,7 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
     // 120–280 ms, and most changes have none), hover fades 120 ms.
     let mut root = col()
         .key("root")
+        .on_paint(|app: &App, _| app.images.end_frame())
         .w_full()
         .h_full()
         .fill(Color::TRANSPARENT)

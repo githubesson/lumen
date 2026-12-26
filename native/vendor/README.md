@@ -90,6 +90,15 @@ library suite. This is separate from Lumen's `cargo test`. See [PERFORMANCE.md](
 Every hook in an upstream file carries a `Lumen patch` comment; `grep -rn "Lumen patch"`
 finds them all.
 
+#### Artwork visibility
+
+`El::on_paint` reads Rune's existing clipped paint decision, including the filter margin, after
+the final paint pass. The node flag pass indexes observers. They run in reverse tree order so
+Lumen can collect a whole window of visible covers before scheduling work, including virtual rows
+on scroll-only frames. The hook takes shared state and queues no action or commit. The half-area
+threshold and transition semantics of `on_visible` stay unchanged. Lumen exercises the hook in
+[`src/images/viewport.rs`](../src/images/viewport.rs).
+
 #### Hover and press tracking
 
 `src/runtime/commit/prune.rs` collects hover groups, exclusive and shared hover targets,
