@@ -493,7 +493,19 @@ func TestCatalogQueriesNeverScanTheLibrary(t *testing.T) {
 			t.Logf("%-45s %6d rows %6d blocks", op.name, rows, blocks)
 		}
 	}
+	importTitles, importCodes := make([]string, 1000), make([]string, 1000)
+	for i := range importTitles {
+		importTitles[i] = fmt.Sprintf("Unmatched recording %d", i)
+		importCodes[i] = fmt.Sprintf("ZZZZZ%07d", i)
+	}
 	check([]op{
+		{"playlist import: no matches", 1000, 6000, func() error {
+			items, err := lib.ImportCandidates(ctx, viewer, importTitles, importCodes)
+			if err == nil && len(items) != 0 {
+				return fmt.Errorf("%d matches, want none", len(items))
+			}
+			return err
+		}},
 		{"favorites: first page", 500, 2000, func() error {
 			page, err := lib.ListFavorites(ctx, viewer, 25, 0)
 			if err == nil && len(page) != 25 {
