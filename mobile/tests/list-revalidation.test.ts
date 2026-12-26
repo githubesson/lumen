@@ -397,6 +397,109 @@ describe("playlist reads during library changes", () => {
   });
 });
 
+describe("Siri playback after an interrupted playlist read", () => {
+  const options = playlistTracksOptions("user", "p");
+  const key = options.queryKey;
+  const play = (offline = false) => loadSiriMediaQueue(
+    { type: "playlist", identifier: "p", lumenId: "p", title: "Playlist" },
+    undefined, cachedSiriCatalog(state.client, "user", () => offline),
+  );
+
+  async function interrupt(warm = false) {
+    if (warm) {
+      const old = without(server.playlist, 1);
+      state.client.setQueryData(key, { ...old, etag: listTag(old) });
+    }
+    const arrive = hold("GET playlists/p/tracks");
+    const shared = state.client.fetchQuery(options);
+    await vi.advanceTimersByTimeAsync(1);
+    await state.client.invalidateQueries({ queryKey: key });
+    vi.mocked(fetch).mockResolvedValueOnce(new Response("unavailable", { status: 503 }));
+    arrive();
+    await expect(shared).rejects.toMatchObject({ status: 503 });
+    return state.client.getQueryState<PlaylistSnapshot>(key);
+  }
+
+  describe.each(["cold", "warm"])("%s cache", (start) => {
+    it("plays the preview offline and after a dropped request without publishing it", async () => {
+      const failed = await interrupt(start === "warm");
+      const expected = [{ id: "a" }, { id: "b" }, { id: "c" }];
+      await expect(play(true)).resolves.toMatchObject(expected);
+      expect(fetch).toHaveBeenCalledTimes(2);
+      vi.mocked(fetch).mockRejectedValueOnce(new TypeError("disconnected"));
+      await expect(play()).resolves.toMatchObject(expected);
+      expect(state.client.getQueryState(key)).toBe(failed);
+    });
+
+    it("uses only the confirmed validator and plays the preview at one second", async () => {
+      const failed = await interrupt(start === "warm");
+      server.playlist = without(server.playlist, 0);
+      const finish = hold("GET playlists/p/tracks");
+      const played = vi.fn();
+      const queue = play().then((rows) => played(rows.map((row) => row.id)));
+      await vi.advanceTimersByTimeAsync(999);
+      expect(played).not.toHaveBeenCalled();
+      const headers = vi.mocked(fetch).mock.lastCall![1]?.headers as Record<string, string>;
+      expect(headers["If-None-Match"]).toBe(failed?.data?.etag);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(played).toHaveBeenCalledWith(["a", "b", "c"]);
+      expect(state.client.getQueryState(key)).toBe(failed);
+      finish();
+      await queue;
+      await vi.advanceTimersByTimeAsync(1);
+      expect(state.client.getQueryData(key)?.tracks).toEqual(server.playlist.tracks);
+    });
+  });
+
+  it("plays the confirmed rows and retires the preview when Siri gets a 304", async () => {
+    await interrupt(true);
+    server.playlist = without(server.playlist, 1);
+    const confirmed = [{ id: "a" }, { id: "c" }];
+    await expect(play()).resolves.toMatchObject(confirmed);
+    await expect(play(true)).resolves.toMatchObject(confirmed);
+    expect(server.log.at(-1)).toContain("304");
+  });
+
+  it("drops the preview on refusal even when no confirmed rows existed", async () => {
+    await interrupt();
+    vi.mocked(fetch).mockResolvedValueOnce(new Response("gone", { status: 410 }));
+    await expect(play()).rejects.toMatchObject({ status: 410 });
+    await expect(play(true)).rejects.toThrow("Not available offline");
+    expect(state.client.getQueryState(key)).toBeUndefined();
+  });
+
+  it("does not revive a removed preview at the deadline or on failure", async () => {
+    await interrupt();
+    let fail!: (error: Error) => void;
+    vi.mocked(fetch).mockImplementationOnce(() => new Promise((_, reject) => { fail = reject; }));
+    const settled = vi.fn();
+    const pending = expect(play().finally(settled)).rejects.toThrow("disconnected");
+    await vi.advanceTimersByTimeAsync(1);
+    state.client.removeQueries({ queryKey: key });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(settled).not.toHaveBeenCalled();
+    fail(new TypeError("disconnected"));
+    await pending;
+    expect(state.client.getQueryData(key)).toBeUndefined();
+  });
+
+  it("follows a replacement without clearing its later invalidation", async () => {
+    await interrupt();
+    const finish = hold("GET playlists/p/tracks");
+    const playing = play();
+    await vi.advanceTimersByTimeAsync(1);
+    const next = without(server.playlist, 2);
+    state.client.setQueryData(key, { ...next, etag: listTag(next) });
+    await state.client.invalidateQueries({ queryKey: key });
+    const edited = state.client.getQueryState(key);
+    await vi.advanceTimersByTimeAsync(1_000);
+    finish();
+    await expect(playing).resolves.toMatchObject([{ id: "a" }, { id: "b" }]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(state.client.getQueryState(key)).toBe(edited);
+  });
+});
+
 describe("playlist tracks", () => {
   const key = qk.playlistTracks("user", "p");
   const shown = () => state.client.getQueryData<PlaylistSnapshot>(key)!;

@@ -3,6 +3,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import PlaylistDetailScreen from "../app/(tabs)/(playlists)/[id]";
+import { playlistTracksOptions } from "../lib/playlist-tracks-query";
 import { qk } from "../lib/query-keys";
 import { retryQuery } from "../lib/query-policy";
 import { mountHeadless } from "./fixtures/headless-root";
@@ -136,4 +137,22 @@ it("retires the preview on a refusal", async () => {
   await advance(1);
   expect(h.rows).toEqual(["error"]);
   expect(h.read).toHaveBeenCalledTimes(2);
+});
+
+it("follows a new query under the same playlist key without remounting", async () => {
+  await advance(1);
+  expect(h.rows).toEqual(["First"]);
+  await act(async () => client.removeQueries({ queryKey: key, exact: true }));
+  const again = client.fetchQuery({ ...playlistTracksOptions("u", "p"), retry: false });
+  await act(async () => { void client.invalidateQueries({ queryKey: key }); });
+  await act(async () => resolve(full("Replacement")));
+  await advance(1);
+  const displayed = h.rows;
+  const cached = client.getQueryData(key);
+  await act(async () => resolve(full("Final")));
+  await again;
+  await advance(1);
+  expect(displayed).toEqual(["Replacement"]);
+  expect(cached).toBeUndefined();
+  expect(h.rows).toEqual(["Final"]);
 });

@@ -37,7 +37,7 @@ export async function fetchPlaylistSnapshot(
   return latest;
 }
 
-/** Keep display-only rows for the lifetime of the exact query and session.
+/** Keep display and playback rows for the lifetime of the exact query and session.
  * A retry or the last observer leaving can interrupt validation. Downloads
  * and persistence only see the query's authoritative data. */
 type PlaylistQuery = Query<PlaylistSnapshot>;
@@ -93,6 +93,8 @@ export function playlistPreview(client: QueryClient, key: QueryKey) {
 
 /** Called after useQuery has created this screen's playlist query. */
 export function usePlaylistPreview(client: QueryClient, key: QueryKey) {
+  "use no memo";
+  // Eviction can replace the query (and its subscription) under the same key.
   const preview = playlistPreview(client, key)!;
   return useSyncExternalStore(preview.subscribe, preview.current);
 }
