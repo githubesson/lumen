@@ -19,7 +19,8 @@ use crate::window::chrome::mac;
 use crate::window::file_drop::{FileDrop, FileStep};
 use crate::window::keys::{map_key_event, map_mods};
 use crate::window::state::{Cover, RestEvent};
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "macos")]
+use crate::window::surface::Redraw;
 use crate::window::surface::RedrawEvent;
 use crate::window::surface::Win;
 use crate::window::{WakeEvent, gesture_phase, pointer_button, sync_screen_origin_core};
@@ -271,6 +272,10 @@ impl Host {
             WindowEvent::RedrawRequested => {
                 // Lumen patch: the frame a wake or timer asked for came.
                 self.redraw_watch.answered();
+                // Lumen patch: drawRect: and requested paints look alike. Both
+                // consume any pending move and keep their ordinary paint.
+                #[cfg(target_os = "macos")]
+                if let Some(w) = &self.win { w.redraw_step(RedrawEvent::AppKitPaint); }
                 self.paint(event_loop);
                 return;
             }
@@ -482,6 +487,18 @@ impl Host {
                         handle.send(WakeEvent::App);
                     }));
                     l.apply_cursor_core(rt, false);
+                    l.request_redraw();
+                    return;
+                }
+                // Lumen patch: deliver every move, but let a resting Mac window compare
+                // the resulting frame after winit delivers any real paints this turn.
+                #[cfg(target_os = "macos")]
+                if self.idle && self.life.uncovered() && l.rests() && l.surface_ok
+                    && (!l.paced() || l.redraw.get() == Redraw::Pointer)
+                    && !app.rt().pointer_captured() && app.rt().rests() && !app.has_compositor()
+                {
+                    l.redraw_step(RedrawEvent::PointerMoved);
+                    return;
                 }
                 l.request_redraw();
             }
