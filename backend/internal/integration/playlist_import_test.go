@@ -1,12 +1,15 @@
 package integration
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -26,6 +29,71 @@ import (
 type labTransport func(*http.Request) (*http.Response, error)
 
 func (f labTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestImportCandidates(t *testing.T) {
+	ctx, pool := openRedteamDB(t)
+	viewer, other := redteamUser(t, ctx, pool), redteamUser(t, ctx, pool)
+	lib := library.NewStore(pool)
+	// '+' is punctuation in PostgreSQL's expression but not in Go's unicode.IsPunct.
+	suffix := uuid.NewString()
+	title, query := "Café + 東\t京 "+suffix, "café東京"+suffix
+	code := "USABC" + strings.ToUpper(suffix[:7])
+	add := func(owner *uuid.UUID, name string, isrc *string, source string, visible, deleted bool) uuid.UUID {
+		t.Helper()
+		id := redteamTrack(t, ctx, pool, owner, nil)
+		if _, err := pool.Exec(ctx, `UPDATE tracks SET title=$2, isrc=$3, source=$4,
+			library_visible=$5, deleted_at=CASE WHEN $6 THEN NOW() END WHERE id=$1`,
+			id, name, isrc, source, visible, deleted); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	lower := strings.ToLower(code)
+	byTitle := add(nil, title, nil, "local", true, false)
+	both := add(&viewer, title, &lower, "local", true, false)
+	byCode := add(nil, "Different title", &code, "local", true, false)
+	add(&other, title, &code, "local", true, false)
+	add(nil, title, &code, "local", false, false)
+	add(nil, title, &code, "local", true, true)
+	add(nil, title, &code, "tidal", true, false)
+
+	check := func(titles, codes []string, want ...uuid.UUID) {
+		t.Helper()
+		rows, err := lib.ImportCandidates(ctx, viewer, titles, codes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := make([]uuid.UUID, len(rows))
+		for i, row := range rows {
+			got[i] = row.ID
+		}
+		slices.SortFunc(want, func(a, b uuid.UUID) int { return bytes.Compare(a[:], b[:]) })
+		if !slices.Equal(got, want) {
+			t.Fatalf("candidates = %v, want %v", got, want)
+		}
+	}
+	check(nil, nil)
+	check([]string{query}, nil, byTitle, both)
+	check(nil, []string{code}, byCode, both)
+	check([]string{query, title}, []string{code, code}, byTitle, both, byCode)
+
+	// The ISRC column can contain unvalidated tags larger than a B-tree key.
+	var tag strings.Builder
+	for tag.Len() < 5000 {
+		tag.WriteString(uuid.NewString())
+	}
+	long := tag.String()
+	id := add(nil, strings.Repeat("Ab", 2500)+"c", &long, "local", true, false)
+	check(nil, []string{strings.ToUpper(long)}, id)
+	check([]string{strings.Repeat("ab", 2500) + "c"}, nil, id)
+	check([]string{strings.Repeat("ab", 2500) + "d"}, []string{strings.ToUpper(long) + "X"})
+
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := lib.ImportCandidates(canceled, viewer, []string{query}, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled lookup: %v", err)
+	}
+}
 
 func TestPlaylistImport(t *testing.T) {
 	ctx, pool := openRedteamDB(t)
