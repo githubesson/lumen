@@ -16,6 +16,8 @@ interface UseTrackSelectionOptions<T> {
   toExportItems?: (items: T[]) => TrackListItem[];
   /** Disable keyboard shortcuts (e.g. when a modal is open). */
   disabled?: boolean;
+  /** Fetches the complete list while `items` is only the start of it, for Select all. */
+  loadAll?: () => Promise<T[]>;
 }
 
 interface UseTrackSelectionResult<T> {
@@ -43,12 +45,16 @@ export function useTrackSelection<T>({
   getId,
   toExportItems,
   disabled = false,
+  loadAll,
 }: UseTrackSelectionOptions<T>): UseTrackSelectionResult<T> {
   const [selectionMode, setSelectionMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [exporting, setExporting] = useState(false);
   const [exportNotice, setExportNotice] = useState<string | null>(null);
   const lastSelectedIndexRef = useRef<number | null>(null);
+  // The Select all waiting for the rest of the list, until the selection is
+  // changed some other way.
+  const selectingAllRef = useRef<object | null>(null);
 
   const itemIds = useMemo(
     () => new Set(items.map(getId)),
@@ -65,7 +71,7 @@ export function useTrackSelection<T>({
     [selectedItems, toExportItems],
   );
 
-  const allSelected = items.length > 0 && selectedIds.size === items.length;
+  const allSelected = items.length > 0 && selectedIds.size === items.length && !loadAll;
   const someSelected = selectedIds.size > 0;
 
   // Drop selections that no longer exist in the current item list.
@@ -104,6 +110,7 @@ export function useTrackSelection<T>({
     "esc",
     (e) => {
       e.preventDefault();
+      selectingAllRef.current = null;
       setSelectionMode(false);
       setSelectedIds(new Set());
       setExportNotice(null);
@@ -115,13 +122,30 @@ export function useTrackSelection<T>({
     },
   );
 
+  const selectEvery = useCallback(async () => {
+    setSelectionMode(true);
+    setExportNotice(null);
+    if (!loadAll) {
+      setSelectedIds(new Set(items.map(getId)));
+      return;
+    }
+    const request = (selectingAllRef.current = {});
+    setExportNotice("Loading every track…");
+    try {
+      const all = await loadAll();
+      if (selectingAllRef.current !== request) return;
+      setSelectedIds(new Set(all.map(getId)));
+      setExportNotice(null);
+    } catch {
+      if (selectingAllRef.current === request) setExportNotice("Could not load every track.");
+    }
+  }, [items, getId, loadAll]);
+
   useKey(
     "mod+a",
     (e) => {
       e.preventDefault();
-      setSelectedIds(new Set(items.map(getId)));
-      setSelectionMode(true);
-      setExportNotice(null);
+      void selectEvery();
     },
     {
       id: "selection:all",
@@ -131,6 +155,7 @@ export function useTrackSelection<T>({
 
   const toggleSelection = useCallback(
     (item: T, index: number, range: boolean) => {
+      selectingAllRef.current = null;
       setSelectionMode(true);
       setExportNotice(null);
       setSelectedIds((prev) => {
@@ -156,15 +181,16 @@ export function useTrackSelection<T>({
   );
 
   const selectAll = useCallback(() => {
-    setSelectedIds((prev) => {
-      if (items.length > 0 && prev.size === items.length) return new Set();
-      return new Set(items.map(getId));
-    });
-    setSelectionMode(true);
+    if (!allSelected) {
+      void selectEvery();
+      return;
+    }
+    setSelectedIds(new Set());
     setExportNotice(null);
-  }, [items, getId]);
+  }, [allSelected, selectEvery]);
 
   const clearSelection = useCallback(() => {
+    selectingAllRef.current = null;
     setSelectedIds(new Set());
     setExportNotice(null);
   }, []);

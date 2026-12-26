@@ -111,8 +111,10 @@ export function useRemotePlaybackController({
   const selectTarget = useCallback(
     (nextDeviceId: string | null) => {
       const { controls, remoteDevices, state } = selectTargetInputs.current;
-      const { isPlaying, muted, repeat, shuffle, volume } = state;
-      if (nextDeviceId && isPlaying) controls.pause();
+      const { muted, repeat, shuffle, volume } = state;
+      // Even if nothing plays here: the player may be about to go on with a
+      // list that's still loading.
+      if (nextDeviceId) controls.pause();
       setTargetDeviceId(nextDeviceId);
       seedControlled(
         controlledStateForDevice(
