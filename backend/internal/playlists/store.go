@@ -332,6 +332,7 @@ const (
 type TrackDetail struct {
 	Position        int
 	TrackID         uuid.UUID
+	TIDALOrigin     string // original TIDAL ID when this entry switched to a local copy
 	Title           string
 	AlbumID         *uuid.UUID
 	AlbumTitle      string
@@ -508,7 +509,7 @@ const visiblePlaylistTrack = `t.deleted_at IS NULL AND (t.owner_id IS NULL OR t.
 func tracksDetailed(ctx context.Context, db queryer, id, viewerID uuid.UUID, limit, offset int) ([]TrackDetail, error) {
 	rows, err := db.Query(ctx, `
 		SELECT
-			pt.position, pt.track_id, t.title, t.album_id, COALESCE(a.title, ''),
+			pt.position, pt.track_id, COALESCE(pt.tidal_origin, ''), t.title, t.album_id, COALESCE(a.title, ''),
 			COALESCE(t.track_no, 0), t.duration_ms,
 			COALESCE(
 				(SELECT STRING_AGG(ar.name, ', ' ORDER BY ta.position)
@@ -540,7 +541,7 @@ func tracksDetailed(ctx context.Context, db queryer, id, viewerID uuid.UUID, lim
 	for rows.Next() {
 		var td TrackDetail
 		if err := rows.Scan(
-			&td.Position, &td.TrackID, &td.Title, &td.AlbumID, &td.AlbumTitle,
+			&td.Position, &td.TrackID, &td.TIDALOrigin, &td.Title, &td.AlbumID, &td.AlbumTitle,
 			&td.TrackNo, &td.DurationMS, &td.Artist,
 			&td.Source, &td.ExternalID, &td.ExternalAlbumID, &td.CoverURL,
 			&td.AddedBy, &td.AddedByName, &td.AddedAt, &td.PlayCount,

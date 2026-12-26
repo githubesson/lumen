@@ -388,6 +388,7 @@ type trackItem struct {
 	Position      int    `json:"position"`
 	TrackID       string `json:"track_id"`
 	DBTrackID     string `json:"db_track_id,omitempty"`
+	TIDALOrigin   string `json:"tidal_origin,omitempty"`
 	Source        string `json:"source,omitempty"`
 	SourceID      string `json:"source_id,omitempty"`
 	SourceAlbumID string `json:"source_album_id,omitempty"`
@@ -453,6 +454,7 @@ func makeTracksResp(tracks []playlists.TrackDetail, queue playlists.TIDALQueue) 
 			Position:      t.Position,
 			TrackID:       id,
 			DBTrackID:     dbID,
+			TIDALOrigin:   t.TIDALOrigin,
 			Source:        source,
 			SourceID:      sourceID,
 			SourceAlbumID: t.ExternalAlbumID,
