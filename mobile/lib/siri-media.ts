@@ -123,7 +123,7 @@ export function cachedSiriCatalog(
       return read<PlaylistSnapshot>(
         key,
         (current) => fetchPlaylistSnapshot(userId, id, current, options, client),
-        playlistPreview(queryClient, key)?.current,
+        () => playlistPreview(queryClient, key)?.current(),
       );
     },
     listRecent: (limit, options) =>
