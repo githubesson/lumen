@@ -1120,6 +1120,18 @@ func (s *Store) ClearIngestErrorsForPath(ctx context.Context, path string) error
 	return err
 }
 
+// ClearIngestErrors does the same for many paths and returns how many of them
+// had any.
+func (s *Store) ClearIngestErrors(ctx context.Context, paths []string) (cleared int64, err error) {
+	if len(paths) == 0 {
+		return 0, nil
+	}
+	err = s.db.QueryRow(ctx, `
+		WITH d AS (DELETE FROM ingest_errors WHERE file_path = ANY($1) RETURNING file_path)
+		SELECT COUNT(DISTINCT file_path) FROM d`, cleanPaths(paths)).Scan(&cleared)
+	return cleared, err
+}
+
 // FilePathInUse reports whether any track (any owner, soft-deleted included)
 // or alias still points at path, so a file isn't removed from under one.
 func (s *Store) FilePathInUse(ctx context.Context, path string) (bool, error) {

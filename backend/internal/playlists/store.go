@@ -689,34 +689,27 @@ func mergeVisibleOrder(allEntries []reorderEntry, orderedVisible []TrackEntry) [
 }
 
 // ReplaceOrder rewrites the entries visible to viewerID from an exact
-// permutation of their current track IDs. Entries owned by another user are
-// retained in their existing relative slots, while references to soft-deleted
-// tracks are pruned because no client can include them in a reorder request.
+// permutation of their current track IDs. Entries owned by another user, and
+// those of soft-deleted tracks, which come back if their file does, are
+// retained in their existing relative slots.
 func (s *Store) ReplaceOrder(ctx context.Context, id, viewerID uuid.UUID, trackIDs []uuid.UUID) error {
 	return dbutil.WithTx(ctx, s.db, func(tx pgx.Tx) error {
 		// tidal_restore_remote_entries (migration 0020) takes this same lock
-		// so a local soft delete cannot commit between pruning and the snapshot.
+		// so a local soft delete cannot commit between the snapshot and the
+		// new order.
 		if err := lockPlaylist(ctx, tx, id); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `
-			DELETE FROM playlist_tracks pt
-			USING tracks t
-			WHERE pt.playlist_id = $1
-			  AND t.id = pt.track_id
-			  AND t.deleted_at IS NOT NULL`, id); err != nil {
-			return err
-		}
 
-		// Snapshot all remaining entries. Only the viewer-visible projection is
-		// validated/reordered; hidden personal entries keep their relative slots.
+		// Snapshot all entries. Only the viewer-visible projection is
+		// validated/reordered; hidden ones keep their relative slots.
 		allEntries := make([]reorderEntry, 0, len(trackIDs))
 		visibleEntries := make([]TrackEntry, 0, len(trackIDs))
 		rows, err := tx.Query(ctx, `
 			SELECT pt.position, pt.track_id,
-			       (t.owner_id IS NULL OR t.owner_id = $2) AS visible
+			       t.deleted_at IS NULL AND (t.owner_id IS NULL OR t.owner_id = $2) AS visible
 			FROM playlist_tracks pt
-			JOIN tracks t ON t.id = pt.track_id AND t.deleted_at IS NULL
+			JOIN tracks t ON t.id = pt.track_id
 			WHERE pt.playlist_id = $1
 			ORDER BY pt.position`, id, viewerID)
 		if err != nil {

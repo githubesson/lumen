@@ -598,7 +598,7 @@ export const ingestErrors: IngestErrors = {
   ],
 };
 
-export const rescanStatus: RescanStatus = { running: false, total: 19_649, processed: 19_649, inserted: 14, dedup: 3, errored: 2, pruned: 1 };
+export const rescanStatus: RescanStatus = { running: false, total: 19_649, processed: 19_649, inserted: 14, dedup: 3, errored: 2, pruned: 1, kept: [{ folder: "/mnt/nas/uploads", tracks: 1_204, reason: "empty" }] };
 
 export const tidalStatus: TidalStatus = {
   connected: true,

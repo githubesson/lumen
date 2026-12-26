@@ -165,8 +165,8 @@ func TestPlaylistBatchRequests(t *testing.T) {
 			}
 		}
 	}
-	wantIDs := append([]uuid.UUID{private, own, saved, shown, saved, saved}, slices.Repeat([]uuid.UUID{shown}, 50)...)
-	wantOrigins := append([]string{"", "", tid, "", tid, ""}, make([]string, 50)...)
+	wantIDs := append([]uuid.UUID{deleted, private, own, saved, shown, saved, saved}, slices.Repeat([]uuid.UUID{shown}, 50)...)
+	wantOrigins := append([]string{"", "", "", tid, "", tid, ""}, make([]string, 50)...)
 	check(wantIDs, wantOrigins)
 	// A missing file means both spellings fall back to the remote row.
 	lib.PlayableRoots = func(context.Context) []string { return nil }

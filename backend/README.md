@@ -115,8 +115,17 @@ playlists, favorites, plays and history: while the server runs, or at the next
 rescan if it was off. If its tags were rewritten as well, the new ones show,
 unless the track was edited in the app or already shows fuller ones. A track
 whose file is gone leaves the library about four seconds after the file did. It
-is only hidden at first and comes back if the file turns up; the next rescan
-that doesn't find it deletes it for good.
+is only hidden and comes back, with everything, whenever the file turns up.
+
+Missing files stay in the library while their drive may be away: when a music
+root, or a drive mounted below one, isn't there, can't be read or isn't the
+one the last rescan saw, when a folder is still there with none of its songs
+left, and when a link leads nowhere. The status lists these folders in `kept`,
+each with its number of tracks and a `reason` (`away`, `unreadable` or
+`empty`), and the admin page shows them. For files that are gone for good,
+delete the emptied folder or the link and rescan, remove the root, or rescan
+with `?gone=<folder>`, which can be repeated and takes any folder in a music
+root.
 
 Migration 0023 repairs listening timestamps from play history and temporarily
 locks play-write tables. Migration 0024 adds the nullable ingestion fingerprint

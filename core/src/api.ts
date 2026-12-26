@@ -1555,6 +1555,19 @@ export interface RescanStatus {
   dedup?: number;
   errored?: number;
   pruned?: number;
+  /** Folders whose missing files the scan left in the library. */
+  kept?: RescanKeptFolder[];
+}
+
+export interface RescanKeptFolder {
+  folder: string;
+  tracks: number;
+  /**
+   * `away`: its drive doesn't seem to be connected. `empty`: it is there, but
+   * has none of its tracks left. `unreadable`: it couldn't be read, so whether
+   * the tracks are missing isn't known.
+   */
+  reason: string;
 }
 
 export interface ArtistGridPin {

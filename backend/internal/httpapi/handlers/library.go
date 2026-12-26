@@ -310,9 +310,17 @@ func (h *Library) uploadFiles(ctx context.Context, u *models.User, scope string,
 }
 
 // Rescan starts a background scan, optionally forcing unchanged files to be read.
+// Missing files in a folder whose drive seems to be away stay in the library;
+// gone=<folder>, which can be repeated, says that they are gone for good.
 // Calling it while a scan is in progress returns 409.
 func (h *Library) Rescan(w http.ResponseWriter, r *http.Request) {
-	var options ingest.RescanOptions
+	options := ingest.RescanOptions{Gone: r.URL.Query()["gone"]}
+	for _, folder := range options.Gone {
+		if !pathsafe.WithinAnyRoot(h.Ingest.AllRoots(r.Context()), folder) {
+			http.Error(w, "gone must be a music folder", http.StatusBadRequest)
+			return
+		}
+	}
 	if raw := r.URL.Query().Get("force"); raw != "" {
 		var err error
 		options.Force, err = strconv.ParseBool(raw)
@@ -374,6 +382,9 @@ func (h *Library) RescanStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	if msg := p.FailureMessage(); msg != "" {
 		status["error"] = msg
+	}
+	if kept := p.Kept.Load(); kept != nil && len(*kept) > 0 {
+		status["kept"] = *kept
 	}
 	writeJSON(w, http.StatusOK, status)
 }
