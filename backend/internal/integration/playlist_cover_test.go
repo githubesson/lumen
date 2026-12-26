@@ -10,6 +10,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"testing"
 	"time"
 
@@ -23,6 +24,46 @@ import (
 	"github.com/githubesson/lumen/internal/storage"
 	"github.com/githubesson/lumen/internal/users"
 )
+
+func TestPlaylistCoverForCollaborator(t *testing.T) {
+	ctx, pool := openRedteamDB(t)
+	owner, viewer := redteamUser(t, ctx, pool), redteamUser(t, ctx, pool)
+	album := redteamAlbum(t, ctx, pool, "", nil)
+	private := redteamTrack(t, ctx, pool, &owner, &album)
+	deleted := redteamTrack(t, ctx, pool, nil, &album)
+	fallback := redteamTrack(t, ctx, pool, &viewer, nil)
+	first, last := redteamTrack(t, ctx, pool, nil, &album), redteamTrack(t, ctx, pool, nil, &album)
+	mustExec(t, pool, `UPDATE tracks SET deleted_at=now() WHERE id=$1`, deleted)
+	mustExec(t, pool, `UPDATE tracks SET external_meta='{"cover_url":"https://example.com/art"}' WHERE id=$1`, fallback)
+
+	pl := playlists.NewStore(pool)
+	p, err := pl.Create(ctx, owner, "shared covers", "", playlists.VisibilityCollaborative)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { pl.Delete(ctx, p.ID) })
+	mustExec(t, pool, `INSERT INTO playlist_collaborators(playlist_id,user_id,role,status) VALUES($1,$2,'viewer','accepted')`, p.ID, viewer)
+	if err := pl.AddTracks(ctx, p.ID, []uuid.UUID{private, deleted, fallback, first, last}, owner); err != nil {
+		t.Fatal(err)
+	}
+
+	check := func(user uuid.UUID, role string, want *playlists.PlaylistCover) {
+		t.Helper()
+		rows, err := pl.ListForUser(ctx, user, &first)
+		if err != nil || len(rows) != 1 || rows[0].ID != p.ID || rows[0].EffectiveRole != role || !rows[0].ContainsTrack {
+			t.Fatalf("playlist for %s = %+v, %v", role, rows, err)
+		}
+		if !reflect.DeepEqual(rows[0].Cover, want) {
+			t.Fatalf("cover for %s = %+v, want %+v", role, rows[0].Cover, want)
+		}
+	}
+	check(owner, "owner", &playlists.PlaylistCover{TrackID: private, AlbumID: &album})
+	check(viewer, "viewer", &playlists.PlaylistCover{TrackID: first, AlbumID: &album})
+	mustExec(t, pool, `UPDATE tracks SET album_id=NULL WHERE id IN ($1,$2)`, first, last)
+	check(viewer, "viewer", &playlists.PlaylistCover{TrackID: fallback, CoverURL: "https://example.com/art"})
+	mustExec(t, pool, `UPDATE tracks SET deleted_at=now() WHERE id IN ($1,$2,$3)`, fallback, first, last)
+	check(viewer, "viewer", nil)
+}
 
 func TestPlaylistCoverAPI(t *testing.T) {
 	ctx, pool := openRedteamDB(t)
