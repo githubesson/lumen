@@ -947,18 +947,25 @@ func drawTextTop(dst *image.RGBA, face font.Face, text string, x, y int, c color
 
 func ellipsizeText(face font.Face, text string, maxWidth int) string {
 	text = strings.TrimSpace(text)
-	if textWidth(face, text) <= maxWidth {
+	width := font.MeasureString(face, text)
+	if width.Ceil() <= maxWidth {
 		return text
 	}
-	r := []rune(text)
-	for len(r) > 1 {
-		next := string(r[:len(r)-1]) + "..."
-		if textWidth(face, next) <= maxWidth {
-			return next
+
+	// Undo one step of font.MeasureString per rune. Kerning with the first
+	// dot can make a longer prefix fit even when a shorter one doesn't.
+	const suffix = "..."
+	dots := font.MeasureString(face, suffix)
+	runes := []rune(text)
+	for i := len(runes) - 1; i > 0; i-- {
+		left, right := runes[i-1], runes[i]
+		advance, _ := face.GlyphAdvance(right)
+		width -= face.Kern(left, right) + advance
+		if (width + face.Kern(left, '.') + dots).Ceil() <= maxWidth {
+			return string(runes[:i]) + suffix
 		}
-		r = r[:len(r)-1]
 	}
-	return "..."
+	return suffix
 }
 
 func textWidth(face font.Face, text string) int {
