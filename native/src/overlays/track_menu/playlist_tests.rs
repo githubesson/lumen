@@ -7,6 +7,39 @@ fn playlist(n: usize, role: &str) -> Playlist {
 }
 
 #[test]
+fn prepending_a_playlist_keeps_the_top_or_the_scrolled_row_in_place() {
+    for offset in [0.0, 12.0] {
+        let mut app = App::for_tests(None);
+        app.playlists.set((0..200).map(|i| playlist(i, "editor")).collect());
+        open(&mut app, track("song"), [20.0; 2], MenuContext::default());
+        let m = app.overlays.track_menu.menu.as_mut().unwrap();
+        m.fresh = true;
+        m.highlight = Some(Item::Playlist("p0".into()));
+        let draw = |app: &App, cx: &mut rune::Cx<App>| view(app, &app.theme(), cx).unwrap();
+        let mut rt = rune::Runtime::new(app, draw, (800.0, 600.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.update(|_, tx| tx.scroll_to_instant("ctx-scroll", 0.0, offset));
+        rt.frame(0.02);
+        rt.settle_all();
+        rt.frame(0.02);
+        let row = |rt: &rune::Runtime<App>, key: &str| rt.elements().into_iter().find(|e| !e.exiting && e.key.as_deref() == Some(key)).unwrap();
+        let before = row(&rt, "ctx-pl-p0");
+        assert_eq!(before.scrolled[1], offset);
+
+        rt.update(|app, tx| {
+            app.playlists.update(|list| list.insert(0, playlist(200, "owner")));
+            tx.instant();
+        });
+        rt.frame(0.02);
+        let after = row(&rt, if offset == 0.0 { "ctx-pl-p200" } else { "ctx-pl-p0" });
+        assert!(row(&rt, "track-menu-layer").focused);
+        assert_eq!(rt.state.overlays.track_menu.menu.as_ref().unwrap().highlight, Some(Item::Playlist("p0".into())));
+        assert!((after.visible[3] - before.visible[3]).abs() < 0.5);
+        assert!((after.rect[1] - before.rect[1]).abs() < 0.5);
+    }
+}
+
+#[test]
 fn playlist_window_reveals_keyboard_targets_and_clicks_by_id_after_reorder() {
     let mut app = App::for_tests(None);
     let server = MockServer::start(vec![Res::new(204)]);

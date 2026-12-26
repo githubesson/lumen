@@ -12,6 +12,8 @@ use crate::format::display_text;
 use crate::theme::Theme;
 use crate::ui::{cover_art, cover_art_letter_size, font, ico, icons as i, line, mono, motion, track_row, with_lh};
 
+const PLAYLIST_SCROLL: &str = "ctx-scroll";
+
 /// The menu, at the pointer.
 pub fn view(app: &App, t: &Theme, cx: &mut Cx<App>) -> Option<El> {
     let m = app.overlays.track_menu.menu.as_ref()?;
@@ -122,7 +124,7 @@ pub fn view(app: &App, t: &Theme, cx: &mut Cx<App>) -> Option<El> {
     if !p.playlists.is_empty() {
         // A disabled destination must not pass a click through to the backdrop.
         let list = crate::ui::kit::takes_clicks(playlist_rows(app, t, m, p.playlists));
-        panel = panel.child(crate::ui::kit::scroll_area_with(t, "ctx-scroll", list, false).max_h(220.0).shrink());
+        panel = panel.child(crate::ui::kit::scroll_area_with(t, PLAYLIST_SCROLL, list, false).max_h(220.0).shrink());
     }
     if let Some(err) = &m.error {
         panel = panel.child(hint(err, t.c.destructive));
@@ -227,9 +229,20 @@ fn playlist_rows(app: &App, t: &Theme, m: &Menu, indices: Vec<usize>) -> El {
     // The 220 px viewport shows about eight rows. Let Rune measure them
     // as they mount, starting with the 20.3 px line and its 8 px padding.
     let revision = app.playlists.revision();
+    // Rune anchors the first surviving row even at offset zero. Give the
+    // stack a fresh key only if its first destination changes at the top.
+    // Keep the anchor when scrolled, even partway through the first row.
+    let first = &super::playlists(app)[indices[0]].id;
+    let (previous_first, stack_revision) = &mut *m.playlist_stack.borrow_mut();
+    if first != previous_first {
+        previous_first.clone_from(first);
+        if crate::ui::kit::scroll_at_top(PLAYLIST_SCROLL) {
+            *stack_revision = revision;
+        }
+    }
     let indices = std::rc::Rc::new(indices);
     let keys = indices.clone();
-    list.key("ctx-playlists")
+    list.key(format!("ctx-playlists-{stack_revision}"))
         .growth(rune::GrowthSpec { edge: rune::edge::NO_MASK, ..Default::default() })
         .virtual_rows(
             indices.len(),

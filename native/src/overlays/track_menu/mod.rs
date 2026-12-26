@@ -89,6 +89,8 @@ pub struct Menu {
     fresh: bool,
     playlists_error: Option<String>,
     playlists_changed: bool,
+    /// First editable playlist ID and the revision that started this virtual stack.
+    playlist_stack: std::cell::RefCell<(String, u64)>,
     /// Which open this is: late replies for an older menu are dropped.
     serial: u64,
 }
@@ -126,6 +128,7 @@ pub fn open(app: &mut App, track: TrackListItem, at: [f32; 2], ctx: MenuContext)
         fresh: false,
         playlists_error: None,
         playlists_changed: false,
+        playlist_stack: Default::default(),
         serial,
     });
     reload_playlists(app, serial);
