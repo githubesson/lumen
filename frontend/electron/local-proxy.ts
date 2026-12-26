@@ -3,6 +3,7 @@ import * as http from "node:http";
 import * as https from "node:https";
 import * as fsp from "node:fs/promises";
 import { createHash } from "node:crypto";
+import { pipeline } from "node:stream";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
 
@@ -29,6 +30,24 @@ const MIME: Record<string, string> = {
 const FONT_CSS_ORIGIN = "https://fonts.googleapis.com";
 const FONT_FILE_ORIGIN = "https://fonts.gstatic.com";
 
+// How long an idle connection to the server is kept for the next request.
+// Node's default of 5 s is over before the next click, and connecting again
+// costs several round trips. Kept below the idle limits of the servers it
+// talks to (load balancers 60 s, nginx 65-75 s, the backend 2 min), so that
+// this side normally closes first.
+const UPSTREAM_IDLE_MS = 55_000;
+
+// Reads that change something on the server too (a radio station is saved, a
+// TIDAL sign-in completed), so they are never sent twice.
+const READ_WITH_EFFECT = /^\/api\/(discovery\/radio|admin\/tidal\/auth\/)/;
+
+// Node's default agent with some options changed. The others carry the forward
+// proxy that NODE_USE_ENV_PROXY turns on.
+function createAgent(transport: typeof http | typeof https, options: http.AgentOptions): http.Agent {
+  const defaults = (transport.globalAgent as https.Agent).options;
+  return new transport.Agent({ ...defaults, ...options });
+}
+
 export interface LocalProxy {
   readonly port: number;
   start(preferredPort?: number): Promise<number>;
@@ -42,6 +61,8 @@ export function createLocalProxy(options: {
   let port = 0;
   let server: http.Server | null = null;
   let inlineScriptHashes: string[] | null = null;
+  const httpAgent = createAgent(http, { timeout: UPSTREAM_IDLE_MS });
+  const httpsAgent = createAgent(https, { timeout: UPSTREAM_IDLE_MS });
 
   function mimeFor(filePath: string): string {
     return MIME[path.extname(filePath).toLowerCase()] ?? "application/octet-stream";
@@ -74,27 +95,53 @@ export function createLocalProxy(options: {
     const transport = target.protocol === "https:" ? https : http;
     const headers = { ...req.headers, host: target.host };
     delete headers["content-length"];
-    const upstream = transport.request(
-      {
-        protocol: target.protocol,
-        hostname: target.hostname,
-        port: target.port || (target.protocol === "https:" ? 443 : 80),
-        path: target.pathname + target.search,
-        method: req.method,
-        headers,
-      },
-      (response) => {
-        res.writeHead(response.statusCode ?? 502, response.headers);
-        response.pipe(res);
-      },
-    );
-    upstream.on("error", (error) => {
-      if (!res.headersSent) {
+    const canRepeat =
+      (req.method === "GET" || req.method === "HEAD") && !READ_WITH_EFFECT.test(target.pathname);
+    const send = (agent: http.Agent): void => {
+      const upstream = transport.request(
+        {
+          protocol: target.protocol,
+          hostname: target.hostname,
+          port: target.port || (target.protocol === "https:" ? 443 : 80),
+          path: target.pathname + target.search,
+          method: req.method,
+          headers,
+          agent,
+        },
+        (response) => {
+          res.writeHead(response.statusCode ?? 502, response.headers);
+          // Unlike pipe(), breaks off the renderer's response when the server's
+          // is cut short. The renderer then sees a failed download, which its
+          // media stack resumes, instead of waiting for the rest forever.
+          pipeline(response, res, () => {});
+        },
+      );
+      // The renderer gave up (a skipped song, a cancelled upload), or the server
+      // answered without waiting for the rest of an upload: stop there too.
+      res.on("close", () => {
+        if (!res.writableFinished || !req.complete) upstream.destroy();
+      });
+      upstream.on("error", (error) => {
+        // A response under way is settled by the pipeline above.
+        if (res.headersSent || res.destroyed) return;
+        // The server may close a kept connection just as it is used again. The
+        // second and last try gets a new one: the others may be closed as well.
+        if (upstream.reusedSocket && canRepeat) {
+          send(createAgent(transport, { keepAlive: false }));
+          return;
+        }
+        // In mid-song an <audio> element retries a broken connection for half a
+        // minute, but gives up at the first error status.
+        if (req.headers["sec-fetch-dest"] === "audio") {
+          res.destroy();
+          return;
+        }
         res.writeHead(502, { "Content-Type": "text/plain; charset=utf-8" });
-      }
-      res.end(`Bad gateway: ${error.message}`);
-    });
-    req.pipe(upstream);
+        res.end(`Bad gateway: ${error.message}`);
+      });
+      req.pipe(upstream);
+    };
+    send(target.protocol === "https:" ? httpsAgent : httpAgent);
   }
 
   function writeRawResponseHead(socket: Duplex, response: IncomingMessage): void {
