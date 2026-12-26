@@ -31,12 +31,17 @@ interface CachedPage<T> {
   total: number | null;
 }
 
-export interface PageRequest {
+export interface PageRequest<T = unknown> {
   searchOffsets?: SearchOffsets;
   limit: number;
   offset: number;
   q?: string;
   signal: AbortSignal;
+  /**
+   * Shows the rows a first page already has while its fetcher waits for the
+   * rest. Absent on a refresh, where they'd replace a fuller list.
+   */
+  onPartial?(page: Page<T>): void;
 }
 
 /**
@@ -50,7 +55,7 @@ export interface PageRequest {
  * viewport.
  */
 export function usePaginatedList<T>(
-  fetcher: (params: PageRequest) => Promise<Page<T>>,
+  fetcher: (params: PageRequest<T>) => Promise<Page<T>>,
   query: string,
   opts: Options = {},
 ) {
@@ -69,6 +74,7 @@ export function usePaginatedList<T>(
     () => readCache<CachedPage<T>>(pageCacheKey)?.total ?? null,
   );
   const [loadingMore, setLoadingMore] = useState(false);
+  const [partial, setPartial] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const [hasMore, setHasMore] = useState(false);
@@ -105,6 +111,7 @@ export function usePaginatedList<T>(
         activeRequestRef.current?.abort();
         setLoadingMore(false);
         if (!preserve) setHasMore(false);
+        if (!preserve) setPartial(false);
         if (!preserve) nextOffsets.current = undefined;
       } else {
         if (loadingRef.current) return;
@@ -127,6 +134,12 @@ export function usePaginatedList<T>(
           offset,
           q: query.trim() || undefined,
           signal: controller.signal,
+          onPartial: !reset || target > 0 ? undefined : (first) => {
+            if (controller.signal.aborted || token !== tokenRef.current) return;
+            setItems((prev) => reconcileItems(prev ?? [], first.items));
+            setLoadedKey(key);
+            setPartial(true);
+          },
         });
         const firstPageItems = limit > pageSize ? page.items.slice(0, pageSize) : page.items;
         const collected = [...page.items];
@@ -153,9 +166,11 @@ export function usePaginatedList<T>(
           reset || !prev ? reconcileItems(prev ?? [], collected) : [...prev, ...page.items],
         );
         setLoadedKey(key);
+        setPartial(false);
         setError(null);
       } catch (err) {
         if (controller.signal.aborted || token !== tokenRef.current) return;
+        setPartial(false);
         setError(errorMessage(err, "Failed to load."));
         // Rows already on screen (cached, or kept from the previous query)
         // stay up under the error, still marked stale if they belong to
@@ -245,5 +260,5 @@ export function usePaginatedList<T>(
   }, [loadPage, items, hasMore, rootMargin]);
 
   const stale = items !== null && loadedKey !== requestKey;
-  return { items, total, hasMore, loadingMore, error, stale, sentinelRef, reload: () => loadPage(0, true, true, true) };
+  return { items, total, hasMore, loadingMore, partial, error, stale, sentinelRef, reload: () => loadPage(0, true, true, true) };
 }

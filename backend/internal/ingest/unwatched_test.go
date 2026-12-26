@@ -55,6 +55,7 @@ func (l *catchUpLibrary) limited(only func(dir string) bool) (*Watcher, *watchLi
 // run starts w for real, with inotify's events and its own checks.
 func (l *catchUpLibrary) run(w *Watcher) {
 	l.t.Helper()
+	w.removals.hold = 2 * w.debounce // as it is by default
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { defer close(done); w.Run(ctx) }()
@@ -126,6 +127,21 @@ func (l *catchUpLibrary) difference() string {
 	}
 	slices.Sort(out)
 	return strings.Join(out, "\n")
+}
+
+// dropGone does what Run does some time after files went.
+func (l *catchUpLibrary) dropGone(w *Watcher) {
+	l.t.Helper()
+	w.removals.mu.Lock()
+	held := w.removals.held
+	w.removals.held = nil
+	w.removals.mu.Unlock()
+	var paths []string
+	for _, r := range held {
+		w.svc.gone.remove(r.path)
+		paths = append(paths, r.path)
+	}
+	w.svc.dropMissing(context.Background(), paths)
 }
 
 // follow waits until the library has just the files on disk, doing check
@@ -365,6 +381,7 @@ func TestUnwatchedFoldersGetTheirWatchesBack(t *testing.T) {
 	if got := l.scheduled(w); !slices.Equal(got, want) {
 		t.Fatalf("reads %q, want %q", got, want)
 	}
+	l.dropGone(w)
 	if diff := l.difference(); strings.Contains(diff, "not on disk") {
 		t.Fatal(diff)
 	}
@@ -556,6 +573,7 @@ func TestWatchedFolderReplacedInUnwatchedOne(t *testing.T) {
 			if got := l.scheduled(w); !slices.Equal(got, tt.scanned) {
 				t.Errorf("reads %q, want %q", got, tt.scanned)
 			}
+			l.dropGone(w)
 			var live int
 			l.must(l.pool.QueryRow(context.Background(), `SELECT count(*) FROM tracks WHERE deleted_at IS NULL AND starts_with(file_path, $1)`, l.root).Scan(&live))
 			if live != tt.live {

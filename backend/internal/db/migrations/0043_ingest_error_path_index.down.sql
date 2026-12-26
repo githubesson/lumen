@@ -1,0 +1,1 @@
+DROP INDEX CONCURRENTLY ingest_errors_file_path_idx;

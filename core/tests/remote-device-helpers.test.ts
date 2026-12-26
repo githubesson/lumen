@@ -83,6 +83,8 @@ describe("playbackDeviceKind", () => {
     expect(playbackDeviceKind("iPhone")).toBe("phone");
     expect(playbackDeviceKind("Mobile")).toBe("phone");
     expect(playbackDeviceKind("Web")).toBe("web");
+    expect(playbackDeviceKind("Chrome on Windows")).toBe("web");
+    expect(playbackDeviceKind("Safari on iPhone")).toBe("phone");
     expect(playbackDeviceKind("Desktop")).toBe("desktop");
     expect(playbackDeviceKind("Living room")).toBe("desktop");
   });

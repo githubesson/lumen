@@ -1,17 +1,25 @@
 package ingest
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"time"
 
+	"golang.org/x/sync/semaphore"
+
+	"github.com/githubesson/lumen/internal/imagesafe"
 	"github.com/githubesson/lumen/internal/library"
 	"github.com/githubesson/lumen/internal/musicroots"
+	"github.com/githubesson/lumen/internal/safego"
 )
 
 // RescanProgress is updated during a walk; callers can snapshot it for
@@ -71,6 +79,16 @@ func (s *Service) RescanWithOptions(ctx context.Context, p *RescanProgress, opti
 			return fmt.Errorf("load ingest fingerprints: %w", err)
 		}
 	}
+	var started time.Time
+	if s.Library != nil {
+		deleted, err := s.Library.DeletedTracks(ctx)
+		if err != nil {
+			return fmt.Errorf("load deleted tracks: %w", err)
+		}
+		started = deleted.LoadedAt
+		s.deleted.Store(deleted)
+		defer s.deleted.Store(nil)
+	}
 	for _, root := range uniqueScanRoots(liveRoots) {
 		before := p.Processed.Load()
 		beforeInserted := p.Inserted.Load()
@@ -93,7 +111,7 @@ func (s *Service) RescanWithOptions(ctx context.Context, p *RescanProgress, opti
 			s.log().Info("adopted fuller alias metadata", "tracks", n)
 		}
 	}
-	if err := s.pruneMissing(ctx, liveRoots, p); err != nil {
+	if err := s.pruneMissing(ctx, liveRoots, started, p); err != nil {
 		s.log().Warn("prune missing failed", "err", err)
 	}
 	s.log().Info("rescan complete",
@@ -108,12 +126,113 @@ func (s *Service) RescanWithOptions(ctx context.Context, p *RescanProgress, opti
 	return nil
 }
 
+const (
+	// How far a rescan reads ahead of the file it is writing to the database:
+	// at most this many files, with at most this many bytes of pictures whose
+	// covers are still being made.
+	scanAheadFiles    = 32
+	scanAheadPictures = 32 << 20
+	// scanCoverMemory bounds what the covers being made at once may allocate.
+	// Ordinary covers fit several times; a 6000px one takes it all.
+	scanCoverMemory = 256 << 20
+)
+
+// scanFile is one file on its way through a rescan.
+type scanFile struct {
+	path string
+	src  *source // nil when it could not be read ahead
+	// ready is closed once src's cover is stored.
+	ready chan struct{}
+}
+
+// rescanRoot ingests every changed file under root. Files are read one at a
+// time and written to the database one at a time, both in walk order: a
+// spinning disk is slowest when read in several places at once, and which copy
+// of a duplicate is kept, whose spelling of an artist's name is used and which
+// cover an album gets all depend on the order. The two run side by side, and
+// covers, which only need the CPU, are made several at a time.
 func (s *Service) rescanRoot(ctx context.Context, root string, p *RescanProgress, fingerprints map[string]library.IngestFingerprint) error {
 	s.log().Info("rescan walking", "root", root)
 	// Fix non-UTF-8 names before enumerating: renaming a directory during the
 	// ingest walk would strand its already-listed children until the next
 	// rescan, while a pre-pass keeps everything ingestable in this one.
 	s.sanitizeTree(ctx, root)
+
+	readCtx, stop := context.WithCancel(ctx)
+	files := make(chan scanFile, scanAheadFiles)
+	var walkErr error
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer stop()
+	wg.Go(func() {
+		defer close(files)
+		_, walkErr = safego.Call("rescan walk", func() (struct{}, error) {
+			return struct{}{}, s.readAhead(readCtx, root, p, fingerprints, files, &wg)
+		})
+	})
+
+	for file := range files {
+		select {
+		case <-file.ready:
+		case <-ctx.Done():
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		out := s.ingestFile(ctx, file.path, nil, file.src)
+		p.Processed.Add(1)
+		switch {
+		case out.Err != nil:
+			p.Errored.Add(1)
+		case out.Skipped:
+			// File vanished between walk and ingest (hard-deleted by the
+			// service) — not an error, not a dedup hit.
+		case out.Inserted:
+			p.Inserted.Add(1)
+		default:
+			p.Dedup.Add(1)
+		}
+	}
+	return walkErr
+}
+
+// readAhead walks root and sends the files to ingest, in walk order, with
+// their contents read and their covers being stored by goroutines added to wg.
+func (s *Service) readAhead(ctx context.Context, root string, p *RescanProgress, fingerprints map[string]library.IngestFingerprint, files chan<- scanFile, wg *sync.WaitGroup) error {
+	pictures := semaphore.NewWeighted(scanAheadPictures)
+	memory := semaphore.NewWeighted(scanCoverMemory)
+	// Half the CPUs for reading and making covers, so that a scan leaves room
+	// to serve requests.
+	cpus := semaphore.NewWeighted(int64(max(1, min(4, runtime.GOMAXPROCS(0)/2))))
+	read := func(path string) (*source, error) {
+		if err := cpus.Acquire(ctx, 1); err != nil {
+			return nil, err
+		}
+		defer cpus.Release(1)
+		stat, err := os.Stat(path)
+		if err != nil {
+			return nil, nil // ingestFile handles it when its turn comes
+		}
+		return readSource(ctx, path, stat), nil
+	}
+	normalize := func(ctx context.Context, data []byte) ([]byte, error) {
+		cfg, _, err := imagesafe.DecodeConfig(bytes.NewReader(data))
+		if err != nil {
+			return nil, err
+		}
+		// The decoded picture, and the scaler's rows of four float64s.
+		need := min(int64(cfg.Height)*int64(cfg.Width*4+maxStoredCoverDimension*32), scanCoverMemory)
+		if err := memory.Acquire(ctx, need); err != nil {
+			return nil, err
+		}
+		defer memory.Release(need)
+		if err := cpus.Acquire(ctx, 1); err != nil {
+			return nil, err
+		}
+		defer cpus.Release(1)
+		return normalizeCoverBytes(ctx, data)
+	}
+
 	var supportedFound int64
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -146,20 +265,33 @@ func (s *Service) rescanRoot(ctx context.Context, root string, p *RescanProgress
 				return nil
 			}
 		}
-		out := s.IngestFile(ctx, path)
-		p.Processed.Add(1)
-		switch {
-		case out.Err != nil:
-			p.Errored.Add(1)
-		case out.Skipped:
-			// File vanished between walk and ingest (hard-deleted by the
-			// service) — not an error, not a dedup hit.
-		case out.Inserted:
-			p.Inserted.Add(1)
-		default:
-			p.Dedup.Add(1)
+
+		file := scanFile{path: path, ready: make(chan struct{})}
+		if file.src, err = read(path); err != nil {
+			return err
 		}
-		return nil
+		if src := file.src; src != nil && src.err == nil && src.md.Picture != nil {
+			held := min(int64(len(src.md.Picture.Data)), scanAheadPictures)
+			if err := pictures.Acquire(ctx, held); err != nil {
+				return err
+			}
+			wg.Go(func() {
+				defer close(file.ready)
+				defer pictures.Release(held)
+				src.coverPath, src.coverErr = safego.Call("rescan cover", func() (string, error) {
+					return s.saveCover(ctx, src, normalize)
+				})
+				src.md.Picture = nil
+			})
+		} else {
+			close(file.ready)
+		}
+		select {
+		case files <- file:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	})
 	s.log().Info("rescan walk finished", "root", root, "supported_files_found", supportedFound)
 	return err
@@ -205,10 +337,11 @@ func uniqueScanRoots(roots []string) []string {
 }
 
 // pruneMissing reconciles tracks + ingest_errors against disk: any row under a
-// live root whose file no longer exists is hard-deleted. Rows under roots
-// that are currently unavailable (e.g. an unmounted drive) are left alone so
-// a transient outage never nukes the catalog.
-func (s *Service) pruneMissing(ctx context.Context, liveRoots []string, p *RescanProgress) error {
+// live root whose file no longer exists leaves the library, unless its track
+// has another copy to play (PruneByPath). Rows under roots that are currently
+// unavailable (e.g. an unmounted drive) are left alone so a transient outage
+// never nukes the catalog. started is when the rescan did.
+func (s *Service) pruneMissing(ctx context.Context, liveRoots []string, started time.Time, p *RescanProgress) error {
 	if s.Library == nil || len(liveRoots) == 0 {
 		return nil
 	}
@@ -216,20 +349,37 @@ func (s *Service) pruneMissing(ctx context.Context, liveRoots []string, p *Resca
 	if err != nil {
 		return err
 	}
+	var missing []string
 	for _, fp := range paths {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		if _, err := os.Stat(fp); err != nil {
-			if !errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			if derr := s.Library.HardDeleteByPath(ctx, fp); derr != nil {
-				s.log().Warn("prune hard delete failed", "path", fp, "err", derr)
-				continue
-			}
+		// The watcher settles what it just saw go: the new file of a move may
+		// still be waiting to be ingested.
+		if _, err := os.Stat(fp); errors.Is(err, os.ErrNotExist) && !s.gone.has(fp) {
+			missing = append(missing, fp)
+			s.gone.add(fp)
+			defer s.gone.remove(fp)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	s.playOtherCopies(ctx, missing, nil)
+	for _, fp := range missing {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// A long rescan checked the first ones a while ago.
+		if _, err := os.Stat(fp); !errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		removed, err := s.Library.PruneByPath(ctx, fp, started)
+		if err != nil {
+			s.log().Warn("prune failed", "path", fp, "err", err)
+			continue
+		}
+		if removed {
 			p.Pruned.Add(1)
 		}
 	}

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { SEARCH_DEBOUNCE_MS, SEARCH_TYPE_OPTIONS, type SearchType } from "../../api";
+import { SEARCH_DEBOUNCE_MS, SEARCH_TYPE_OPTIONS, searchTyped, type SearchType } from "../../api";
 import { List as Bars3BottomLeftIcon, LayoutGrid as Squares2X2Icon } from "lucide-react";
 import SearchInput from "../SearchInput";
 import { Select, type SelectOption } from "../Select";
@@ -176,5 +176,5 @@ function LibrarySearchInput({ value, onQueryChange, ...props }: Omit<React.Compo
     const timer = setTimeout(() => latestChange.current(draft), SEARCH_DEBOUNCE_MS);
     return () => clearTimeout(timer);
   }, [draft, value]);
-  return <SearchInput {...props} value={draft} onChange={(event) => setDraft(event.target.value)} />;
+  return <SearchInput {...props} value={draft} onChange={(event) => { searchTyped(); setDraft(event.target.value); }} />;
 }

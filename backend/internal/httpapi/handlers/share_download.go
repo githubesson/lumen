@@ -34,7 +34,7 @@ func (h *Share) PublicPreviewAudio(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			var err error
-			videoPath, err = h.buildPublicPreview(r, t, req, "preview audio serve")
+			videoPath, err = h.buildPublicPreview(r.Context(), t, req, true, "preview audio serve")
 			if err != nil {
 				writePublicBuildError(w, err, "preview generation failed")
 				return

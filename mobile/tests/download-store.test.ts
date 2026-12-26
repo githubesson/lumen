@@ -192,7 +192,7 @@ vi.mock("@music-library/core", () => ({
   playlistEntryToTrack: (entry: { track_id: string; title: string; duration_ms: number }) => ({
     ...entry, id: entry.track_id,
   }),
-  downloadStreamUrl: (id: string) => `https://api.test/stream/${id}`,
+  offlineStreamUrl: (id: string) => `https://api.test/stream/${id}?download=raw`,
   getBaseUrl: () => h.baseUrl,
   trackCoverUrl: () => "https://api.test/cover",
   isApiOrigin: (u: string) => u.startsWith("https://api.test"),
@@ -408,6 +408,37 @@ describe("downloadStore", () => {
     expect(store.isDownloaded("a")).toBe(false);
     expect(store.isActive("a")).toBe(false);
     expect(h.files.has(partUri("a"))).toBe(false);
+  });
+
+  it("rejects an HLS playlist, whatever type it comes with", async () => {
+    const playlist = new TextEncoder().encode("#EXTM3U\n#EXT-X-VERSION:7\n");
+    const store = await freshStore();
+    for (const type of ["application/vnd.apple.mpegurl", "audio/mpeg", "application/octet-stream"]) {
+      await store.downloadTrack(t("a"), "track");
+      await finishTask(store, "a", playlist, type);
+      expect(store.isDownloaded("a"), type).toBe(false);
+    }
+  });
+
+  // Saving to Files keeps its tagged copy; see track-actions-menu.
+  it("downloads the file as stored, without a tagged copy", async () => {
+    const store = await freshStore();
+    await store.downloadTrack(t("a"), "track");
+    expect(vi.mocked(createDownloadTask).mock.lastCall?.[0].url).toBe("https://api.test/stream/a?download=raw");
+  });
+
+  // iOS adds the ETag it was sent by itself, and only when it resumes.
+  it("lets no server resume a download on Android", async () => {
+    try {
+      for (const [os, ifRange] of [["android", '"none"'], ["ios", undefined]] as const) {
+        vi.stubEnv("EXPO_OS", os);
+        const store = await freshStore();
+        await store.downloadTrack(t(os), "track");
+        expect(vi.mocked(createDownloadTask).mock.lastCall?.[0].headers?.["If-Range"], os).toBe(ifRange);
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("noteTracks backfills missing offline snapshots", async () => {
@@ -904,6 +935,48 @@ describe("journal and transfer scheduling", () => {
     expect(restored.isDownloaded("a")).toBe(true);
     await vi.waitFor(() => expect(completeHandler).toHaveBeenCalledWith(task.id));
     expect(h.tasks).toHaveLength(1);
+  });
+
+  // The response's type is gone by then, so the bytes have to do.
+  it("judges a transfer that finished while the app was closed by its bytes", async () => {
+    // 128 kbps, 44.1 kHz: a header every 417 bytes.
+    const frames = (count: number) => {
+      const bytes = new Uint8Array(417 * count);
+      for (let at = 0; at < bytes.length; at += 417) bytes.set([0xff, 0xfb, 0x90, 0x00], at);
+      return bytes;
+    };
+    const join = (...parts: Uint8Array[]) => new Uint8Array(parts.flatMap((part) => [...part]));
+    const text = (value: string) => new TextEncoder().encode(value);
+    const box = (size: number[], name: string) => join(new Uint8Array(size), text(name), new Uint8Array(24));
+    const cases: [string, Uint8Array, string | false][] = [
+      ["padding, then MP3 frames", join(new Uint8Array(5_000), frames(4)), "mp3"],
+      ["junk with a false start, then MP3 frames", join(new Uint8Array([1, 0xff, 0xfb, 0x90, 0]), frames(4)), "mp3"],
+      ["one stray frame header", join(new Uint8Array(300), frames(1), new Uint8Array(2_000)), false],
+      ["an MP4 that starts with padding", box([0, 0, 0, 32], "free"), "m4a"],
+      ["an MP4 that starts with 40 MB of audio", box([2, 0x62, 0x5a, 0], "mdat"), "m4a"],
+      ["an error page", text(`<html>${"Přihlášení ÿ ".repeat(5_000)}</html>`), false],
+      ["an error body", text("file missing on disk\n"), false],
+      ["an error body with a box name in place", text("The free plan has no downloads\n"), false],
+      ["an indented error body with a box name in place", text("\n\n\n\nfree plan only\n"), false],
+      ["an HLS playlist", text("#EXTM3U\n#EXT-X-VERSION:7\n"), false],
+    ];
+    for (const [name, bytes, extension] of cases) {
+      h.files.clear();
+      h.tasks.length = 0;
+      vi.mocked(getExistingDownloadTasks).mockResolvedValue([]);
+      const store = await freshStore();
+      await store.downloadTrack(t("a"), "track");
+      const task = { ...h.tasks[0], state: "DONE" };
+      h.files.set(task.destination, bytes);
+      vi.mocked(getExistingDownloadTasks).mockResolvedValue([
+        task as unknown as Awaited<ReturnType<typeof getExistingDownloadTasks>>[number],
+      ]);
+      const restored = await freshStore();
+      await restored.hydrate();
+      await vi.waitFor(() => expect(restored.isActive("a"), name).toBe(false));
+      expect(restored.isDownloaded("a"), name).toBe(!!extension);
+      if (extension) expect(restored.uriFor("a")?.endsWith(`/a.${extension}`), name).toBe(true);
+    }
   });
 
   it("enumerates shared files once and caches local URI objects", async () => {

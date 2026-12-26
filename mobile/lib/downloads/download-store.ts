@@ -10,8 +10,8 @@ import {
 } from "@kesha-antonov/react-native-background-downloader";
 import CookieManager from "@preeternal/react-native-cookie-manager";
 import {
-  downloadStreamUrl,
   getBaseUrl,
+  offlineStreamUrl,
   trackCoverUrl,
   isApiOrigin,
   type TrackListItem,
@@ -21,6 +21,7 @@ import {
   extensionForMediaBytes,
   isRejectedStreamContentType,
   looksLikeMediaBytes,
+  MP3_PROBE_BYTES,
 } from "../track-download";
 import {
   describeError,
@@ -576,7 +577,7 @@ export class DownloadStore {
       // can render the track, and reads cover fields from it.
       track,
     };
-    const url = downloadStreamUrl(track.id);
+    const url = offlineStreamUrl(track.id);
     const taskId = `${this.accountKey}:${track.id}`;
     const task = createDownloadTask({
       // The track id makes the task re-attachable after a restart.
@@ -585,7 +586,9 @@ export class DownloadStore {
       // The library expects a plain path (not a file:// URI); its documents
       // dir is the same container as expo-file-system's Paths.document.
       destination: `${directories.documents}/${this.directoryName}/${partName}`,
-      headers,
+      // Android's downloader resumes without naming the version it began with.
+      // This names none, so every server sends the whole file again.
+      headers: process.env.EXPO_OS === "android" ? { ...headers, "If-Range": '"none"' } : headers,
       metadata: meta,
     });
     this.observe(task, track, meta, url);
@@ -694,9 +697,10 @@ export class DownloadStore {
       // same buffer is the server's error body ("not found", "forbidden",
       // "file missing on disk"), which is what actually identifies the cause.
       // NSURLSession does not fail the task on a 4xx/5xx, so this is the only
-      // place that text is ever visible.
+      // place that text is ever visible. A download that finished while the
+      // app was closed comes without its type, so the bytes have to tell more.
       const handle = part.open();
-      const head = handle.readBytes(Math.min(size, BODY_PROBE_BYTES));
+      const head = handle.readBytes(Math.min(size, contentType ? BODY_PROBE_BYTES : MP3_PROBE_BYTES));
       handle.close();
       if (
         isRejectedStreamContentType(contentType) ||

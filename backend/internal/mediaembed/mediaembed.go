@@ -383,6 +383,10 @@ func buildArgs(inPath, outPath, coverPath string, meta Metadata, outFormat strin
 	case "mp3":
 		// ID3v2.3: what most players and file browsers read.
 		args = append(args, "-id3v2_version", "3")
+	case "ogg", "opus":
+		// A fixed stream serial instead of a random one: an interrupted
+		// download can resume only when the rebuilt copy is the same.
+		args = append(args, "-fflags", "+bitexact")
 	}
 
 	args = append(args, "-f", outFormat, "file:"+outPath)

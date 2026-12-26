@@ -1,4 +1,4 @@
-import type { LyricsResult, TrackListItem } from "./api";
+import { api, type LyricsResult, type TrackListItem } from "./api";
 import { ApiError } from "./api-transport";
 
 export interface SyncedLine {
@@ -165,6 +165,35 @@ export function lyricsRequest(
         ? Math.round(track.duration_ms / 1000)
         : undefined,
   };
+}
+
+/** How much a result has to show: word timings beat line timings, which beat plain text. */
+export function lyricsDetail(result: LyricsResult): number {
+  const content = lyricsContent(result);
+  if (content.kind === "synced") return content.lines.some((line) => line.wordTimes) ? 3 : 2;
+  return content.kind === "plain" ? 1 : 0;
+}
+
+/** `found`, unless `shown` has more to show. */
+export function betterLyrics(shown: LyricsResult | undefined, found: LyricsResult): LyricsResult {
+  return shown && lyricsDetail(found) < lyricsDetail(shown) ? shown : found;
+}
+
+/**
+ * Lyrics for a song. When a provider is slow they are provisional, and `later`
+ * gives what the server has once it has waited for it. If that is worse or
+ * nothing, it gives the same lyrics, still provisional.
+ */
+export async function fetchLyrics(
+  request: ReturnType<typeof lyricsRequest>,
+): Promise<{ lyrics: LyricsResult; later?: Promise<LyricsResult> }> {
+  const lyrics = await api.getLyrics({ ...request, provisional: true });
+  if (!lyrics.provisional) return { lyrics };
+  const later = api.getLyrics(request).then(
+    (found) => betterLyrics(lyrics, found),
+    () => lyrics,
+  );
+  return { lyrics, later };
 }
 
 /**

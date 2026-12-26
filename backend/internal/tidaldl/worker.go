@@ -22,6 +22,7 @@ import (
 	"github.com/githubesson/lumen/internal/mediaembed"
 	"github.com/githubesson/lumen/internal/musicroots"
 	"github.com/githubesson/lumen/internal/pinscan"
+	"github.com/githubesson/lumen/internal/storage"
 	"github.com/githubesson/lumen/internal/tidal"
 )
 
@@ -55,7 +56,7 @@ type Worker struct {
 	kick     chan struct{}
 
 	// Test seams; nil means TIDAL, mediaembed.Embed, mediaembed.Available,
-	// and freeBytes. saved runs after a download lands on disk.
+	// and storage.FreeBytes. saved runs after a download lands on disk.
 	source source
 	tag    tagFunc
 	ffmpeg func() bool
@@ -457,7 +458,7 @@ func (w *Worker) checkFreeSpace(dir string) error {
 	}
 	measure := w.free
 	if measure == nil {
-		measure = freeBytes
+		measure = storage.FreeBytes
 	}
 	p := dir
 	for {

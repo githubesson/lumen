@@ -245,6 +245,48 @@ hifi.make_request = _with_tidal_reason(hifi.make_request)
 hifi.authed_get_json = _with_tidal_reason(hifi.authed_get_json)
 
 
+class StopAbandonedSearches:
+    """Stop a search, and its rate-limit retries, when its caller hangs up.
+
+    Lumen drops a search when the next letter is typed. The server would still
+    run it to the end, and ask TIDAL up to three more times on a 429.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or not scope["path"].startswith(("/search/", "/lumen/search/")):
+            await self.app(scope, receive, send)
+            return
+
+        body = [{"type": "http.request", "body": b"", "more_body": False}]
+
+        async def receive_from_caller():
+            if body:
+                return body.pop()
+            await asyncio.wait({caller})
+            return {"type": "http.disconnect"}
+
+        async def hang_up():
+            while (await receive())["type"] != "http.disconnect":
+                pass
+
+        search = asyncio.create_task(self.app(scope, receive_from_caller, send))
+        caller = asyncio.create_task(hang_up())
+        try:
+            await asyncio.wait({search, caller}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            caller.cancel()
+            search.cancel()
+        await asyncio.wait({search})
+        if not search.cancelled():
+            search.result()
+
+
+app.add_middleware(StopAbandonedSearches)
+
+
 # Preserve credentials supplied exclusively through environment variables when
 # the token file changes.  File-backed credentials are rebuilt on every write.
 try:

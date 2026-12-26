@@ -483,12 +483,13 @@ export function playbackDeviceStatus(
 export type PlaybackDeviceKind = "tablet" | "phone" | "web" | "desktop";
 
 /**
- * The kind of device behind a published device name (the apps report
- * "iPhone", "iPad", "Mobile", "Desktop" or "Web"), for picking its icon.
+ * The kind of device behind a published device name, for picking its icon. The
+ * apps report "iPhone", "iPad", "Mobile" or "Desktop", browsers "Safari on
+ * iPhone" or "Chrome on Windows" ("Web" before that).
  */
 export function playbackDeviceKind(deviceName: string): PlaybackDeviceKind {
   if (/ipad|tablet/i.test(deviceName)) return "tablet";
   if (/iphone|android|mobile|phone/i.test(deviceName)) return "phone";
-  if (/web|browser/i.test(deviceName)) return "web";
+  if (/web|browser| on /i.test(deviceName)) return "web";
   return "desktop";
 }
