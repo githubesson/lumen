@@ -113,6 +113,13 @@ describe("complete favorites", () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response("<html>", { status: 200, headers: { "Content-Type": "text/html" } })));
     await expect(api.listPlaylistTracksIfChanged("playlist")).rejects.toMatchObject({ status: 200, message: "Unexpected non-JSON response from the server." });
   });
+  it("rejects a partial response on either whole-playlist reader", async () => {
+    const fetchMock = vi.fn(async () => Response.json({ counts: [1], base: "x", etag: '"v2"' }));
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(api.listPlaylistTracks("p")).rejects.toThrow("Invalid playlist");
+    await expect(api.listPlaylistTracksIfChanged("p", '"v1"')).rejects.toThrow("Invalid playlist");
+    expect(fetchMock).toHaveBeenCalledWith("/api/playlists/p/tracks", expect.any(Object));
+  });
   it("returns the whole playlist-tracks snapshot with its ETag", async () => {
     const body = { tracks: [{ position: 0, track_id: "t1", title: "A", duration_ms: 1, source: "tidal" }], tidal_queued: 0, tidal_retry_at: "2026-10-14T00:00:00Z" };
     vi.stubGlobal("fetch", vi.fn(async () => Response.json(body, { headers: { ETag: '"v2"' } })));

@@ -328,22 +328,27 @@ func (h *Playlists) DeleteCover(w http.ResponseWriter, r *http.Request) {
 // response when it isn't: 404 to anyone who can't see the playlist at all,
 // 403 to someone who can but lacks the role, and 500 when the lookup fails.
 func (h *Playlists) requireRole(w http.ResponseWriter, r *http.Request, allowed ...string) (*models.User, uuid.UUID, bool) {
+	u, pid, role := h.playlistRole(w, r, allowed...)
+	return u, pid, role != ""
+}
+
+func (h *Playlists) playlistRole(w http.ResponseWriter, r *http.Request, allowed ...string) (*models.User, uuid.UUID, string) {
 	u, ok := requireUser(w, r)
 	if !ok {
-		return nil, uuid.Nil, false
+		return nil, uuid.Nil, ""
 	}
 	pid, ok := pathUUID(w, r, "id")
 	if !ok {
-		return nil, uuid.Nil, false
+		return nil, uuid.Nil, ""
 	}
 	role, err := h.Store.EffectiveRole(r.Context(), pid, u.ID)
 	if err != nil {
 		writeStoreError(w, err)
-		return nil, uuid.Nil, false
+		return nil, uuid.Nil, ""
 	}
 	if role == "" {
 		http.Error(w, "not found", http.StatusNotFound)
-		return nil, uuid.Nil, false
+		return nil, uuid.Nil, ""
 	}
 	if len(allowed) > 0 && !slices.Contains(allowed, role) {
 		msg := "forbidden"
@@ -351,9 +356,9 @@ func (h *Playlists) requireRole(w http.ResponseWriter, r *http.Request, allowed 
 			msg = "owner-only"
 		}
 		http.Error(w, msg, http.StatusForbidden)
-		return nil, uuid.Nil, false
+		return nil, uuid.Nil, ""
 	}
-	return u, pid, true
+	return u, pid, role
 }
 
 // requireOwner is requireRole for changes only the owner may make.
@@ -405,9 +410,20 @@ type trackItem struct {
 }
 
 func (h *Playlists) ListTracks(w http.ResponseWriter, r *http.Request) {
-	u, pid, ok := h.requireRole(w, r)
-	if !ok {
+	u, pid, role := h.playlistRole(w, r)
+	if role == "" {
 		return
+	}
+	counts := r.URL.Query().Get("play_counts") == "1"
+	if counts {
+		w.Header().Add("Vary", "X-Lumen-Playlist-User, X-Lumen-Playlist-Base")
+		// If a proxy stripped the opt-in headers, serve the ordinary list.
+		viewer := r.Header.Get("X-Lumen-Playlist-User")
+		counts = viewer != ""
+		if counts && viewer != u.ID.String() {
+			http.Error(w, "session changed", http.StatusForbidden)
+			return
+		}
 	}
 	tracks, queue, err := h.Store.TracksWithQueue(r.Context(), pid, u.ID)
 	if err != nil {
@@ -416,7 +432,12 @@ func (h *Playlists) ListTracks(w http.ResponseWriter, r *http.Request) {
 	}
 	// The tag covers visible track metadata: auto-downloads and edits can
 	// change rows without changing the playlist's own updated_at timestamp.
-	writeTagged(w, r, makeTracksResp(tracks, queue))
+	list := makeTracksResp(tracks, queue)
+	if counts {
+		writePlaylistUpdate(w, r, list, u.ID, pid, role)
+		return
+	}
+	writeTagged(w, r, list)
 }
 
 func makeTracksResp(tracks []playlists.TrackDetail, queue playlists.TIDALQueue) tracksResp {

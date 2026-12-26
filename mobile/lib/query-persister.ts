@@ -105,7 +105,7 @@ type Chunk = { file: string; bytes: number };
 type Manifest = PersistedClient & {
   accountId?: string;
   chunks?: Record<string, Chunk>;
-  /** ETags of the lists that have one (see list-tags), by query. */
+  /** List validators (see list-tags), by query. */
   tags?: Record<string, string>;
 };
 

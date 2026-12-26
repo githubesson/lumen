@@ -177,6 +177,12 @@ const readIfChanged = <T>(
     },
   );
 
+// A proxy must never turn a count vector into a typed whole-list read.
+function fullPlaylist(data: PlaylistTracks): PlaylistTracks {
+  if (!Array.isArray(data?.tracks) || "counts" in data) throw new ApiError(200, "Invalid playlist response.");
+  return data;
+}
+
 /** An edit to a list, and what the server confirms about it. */
 const sendEdit = async <T extends ListReceipt>(path: string, method: string): Promise<T | void> => {
   let made = false;
@@ -792,7 +798,7 @@ export const api = {
     }),
 
   listPlaylistTracks: (id: string, options: RequestOptions = {}) =>
-    request<PlaylistTracks>(`/api/playlists/${pathID(id)}/tracks`, options),
+    request<PlaylistTracks>(`/api/playlists/${pathID(id)}/tracks`, options).then(fullPlaylist),
   /**
    * `listPlaylistTracks`, sent with the ETag of the last read so an unchanged
    * list costs a 304. `data` is null when nothing changed since `etag`.
@@ -801,7 +807,34 @@ export const api = {
     id: string,
     etag?: string,
     options: RequestOptions = {},
-  ): Promise<PlaylistTracksIfChanged> => readIfChanged(`/api/playlists/${pathID(id)}/tracks`, etag, options),
+  ): Promise<PlaylistTracksIfChanged> =>
+    readIfChanged<PlaylistTracks>(`/api/playlists/${pathID(id)}/tracks`, etag, options).then((answer) => {
+      if (answer.data !== null) fullPlaylist(answer.data);
+      return answer;
+    }),
+  /** Only readers that can reconstruct the whole list may negotiate counts.
+   * Keep these responses off the ordinary list URL, including on old servers. */
+  playlistTracksUpdate: (
+    id: string, userId: string, etag: string | undefined, base: string | undefined, options: RequestOptions = {},
+  ): Promise<PlaylistUpdate> => fetchAndRead(
+    `/api/playlists/${pathID(id)}/tracks?play_counts=1`,
+    {
+      ...options,
+      headers: {
+        "X-Lumen-Playlist-User": userId,
+        ...(etag && { "If-None-Match": etag }),
+        ...(etag && base && { "X-Lumen-Playlist-Base": base }),
+      },
+    },
+    { allowNotModified: true },
+    async (response) => {
+      const tag = response.headers.get("ETag") ?? undefined;
+      if (response.status === 304) return { data: null, etag: tag ?? etag };
+      const data = await readJson<PlaylistTracks | PlaylistCounts>(response);
+      if (!data || typeof data !== "object") throw new SyntaxError("Invalid playlist response.");
+      return { data, etag: tag, base: response.headers.get("X-Lumen-Playlist-Base") ?? undefined };
+    },
+  ),
   addPlaylistTracks: (id: string, trackIds: string[]) =>
     requestVoid(`/api/playlists/${pathID(id)}/tracks`, {
       method: "POST",
@@ -1203,6 +1236,13 @@ export interface IfChanged<T> {
   data: T | null;
 }
 export type PlaylistTracksIfChanged = IfChanged<PlaylistTracks>;
+
+interface PlaylistCounts {
+  base: string;
+  etag: string;
+  counts: number[];
+}
+export type PlaylistUpdate = IfChanged<PlaylistTracks | PlaylistCounts> & { base?: string };
 
 /** The ETag of a list after an edit: what the client's edited copy now stands for. */
 export interface ListReceipt {
