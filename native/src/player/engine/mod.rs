@@ -44,6 +44,7 @@ impl Default for OutFormat {
 }
 
 /// What the adapter, a voice's decoder and the mixer share about a voice.
+#[derive(Default)]
 pub struct VoiceState {
     pub id: u64,
     pub url: String,
@@ -66,14 +67,7 @@ impl VoiceState {
         VoiceState {
             id,
             url: url.to_string(),
-            position: AtomicU64::new(0f64.to_bits()),
-            duration: AtomicU64::new(0f64.to_bits()),
-            ready: AtomicBool::new(false),
-            failed: AtomicBool::new(false),
-            claimed: AtomicBool::new(false),
-            cancelled: Arc::new(AtomicBool::new(false)),
-            decoder_waiting: AtomicBool::new(false),
-            decoder_thread: std::sync::OnceLock::new(),
+            ..Default::default()
         }
     }
     pub fn set_decoder_thread(&self, thread: std::thread::Thread) {
