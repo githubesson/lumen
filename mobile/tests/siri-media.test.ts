@@ -197,7 +197,7 @@ describe("cachedSiriCatalog", () => {
   it("reads what the screens cached while offline", async () => {
     const queryClient = new QueryClient();
     queryClient.setQueryData(qk.playlistTracks("u-1", "p-1"), playlistTracks);
-    const client = { listPlaylistTracks: vi.fn() };
+    const client = { playlistTracksUpdate: vi.fn() };
     const catalog = cachedSiriCatalog(
       queryClient,
       "u-1",
@@ -208,15 +208,16 @@ describe("cachedSiriCatalog", () => {
     await expect(
       loadSiriMediaQueue({ identifier: "x", lumenId: "p-1", title: "Road Trip", type: "playlist" }, undefined, catalog),
     ).resolves.toMatchObject([{ id: "t-1", title: "Downloaded" }]);
-    expect(client.listPlaylistTracks).not.toHaveBeenCalled();
+    expect(client.playlistTracksUpdate).not.toHaveBeenCalled();
     // Nothing cached: fail rather than wait on a request that can't finish.
     await expect(catalog.listAlbumTracks("a-1")).rejects.toThrow("Not available offline");
   });
 
-  it("asks the server while online", async () => {
+  it("passes Siri's signal and ignores a validator without the tracks it describes", async () => {
     const queryClient = new QueryClient();
-    queryClient.setQueryData(qk.playlistTracks("u-1", "p-1"), { tracks: [] });
-    const client = { listPlaylistTracks: vi.fn().mockResolvedValue(playlistTracks) };
+    queryClient.setQueryData(qk.playlistTracks("u-1", "p-1"), { etag: "v1" });
+    const { signal } = new AbortController();
+    const client = { playlistTracksUpdate: vi.fn().mockResolvedValue({ data: playlistTracks }) };
     const catalog = cachedSiriCatalog(
       queryClient,
       "u-1",
@@ -224,8 +225,8 @@ describe("cachedSiriCatalog", () => {
       client as unknown as Parameters<typeof cachedSiriCatalog>[3],
     );
 
-    await expect(catalog.listPlaylistTracks("p-1")).resolves.toBe(playlistTracks);
-    expect(client.listPlaylistTracks).toHaveBeenCalledWith("p-1", undefined);
+    await expect(catalog.listPlaylistTracks("p-1", { signal })).resolves.toBe(playlistTracks);
+    expect(client.playlistTracksUpdate).toHaveBeenCalledWith("p-1", "u-1", undefined, undefined, { signal });
     // Kept for a later request with no network.
     expect(queryClient.getQueryData(qk.playlistTracks("u-1", "p-1"))).toEqual(playlistTracks);
   });
@@ -235,7 +236,7 @@ describe("cachedSiriCatalog", () => {
     queryClient.setQueryData(qk.playlistTracks("u-1", "p-1"), playlistTracks);
     const unreachable = new Error("Network request failed");
     const client = {
-      listPlaylistTracks: vi.fn().mockRejectedValue(unreachable),
+      playlistTracksUpdate: vi.fn().mockRejectedValue(unreachable),
       listAlbumTracks: vi.fn().mockRejectedValue(unreachable),
     };
     const catalog = cachedSiriCatalog(
@@ -252,6 +253,7 @@ describe("cachedSiriCatalog", () => {
   describe("with a server that's slow to answer", () => {
     const key = qk.playlistTracks("u-1", "p-1");
     const refreshed = { tracks: [] };
+    const cached = { ...playlistTracks, etag: "v1" };
     let queryClient: QueryClient;
     let answer: { resolve: (data: unknown) => void; reject: (error: Error) => void };
     let read: () => Promise<unknown>;
@@ -259,9 +261,9 @@ describe("cachedSiriCatalog", () => {
     beforeEach(() => {
       vi.useFakeTimers();
       queryClient = new QueryClient();
-      queryClient.setQueryData(key, playlistTracks);
+      queryClient.setQueryData(key, cached);
       const client = {
-        listPlaylistTracks: () => new Promise((resolve, reject) => { answer = { resolve, reject }; }),
+        playlistTracksUpdate: () => new Promise((resolve, reject) => { answer = { resolve, reject }; }),
       };
       const catalog = cachedSiriCatalog(
         queryClient,
@@ -276,8 +278,8 @@ describe("cachedSiriCatalog", () => {
     it("plays the cached copy well inside Siri's limit, and keeps the late answer", async () => {
       const playing = read();
       await vi.advanceTimersByTimeAsync(1_000);
-      await expect(playing).resolves.toBe(playlistTracks);
-      answer.resolve(refreshed);
+      await expect(playing).resolves.toBe(cached);
+      answer.resolve({ data: refreshed });
       await vi.advanceTimersByTimeAsync(0);
       expect(queryClient.getQueryData(key)).toEqual(refreshed);
     });
@@ -285,7 +287,7 @@ describe("cachedSiriCatalog", () => {
     it("prefers the server's answer while there's still time for it", async () => {
       const playing = read();
       await vi.advanceTimersByTimeAsync(900);
-      answer.resolve(refreshed);
+      answer.resolve({ data: refreshed });
       await expect(playing).resolves.toBe(refreshed);
       expect(vi.getTimerCount()).toBe(0);
     });
@@ -320,12 +322,53 @@ describe("cachedSiriCatalog", () => {
       await expect(playing).resolves.toEqual(refreshed);
     });
 
+    it("uses the newer copy if a 304 arrives after a refresh", async () => {
+      const playing = read();
+      const latest = queryClient.setQueryData(key, { ...refreshed, etag: "v2" });
+      answer.resolve({ data: null });
+      await expect(playing).resolves.toBe(latest);
+      expect(queryClient.getQueryData(key)).toBe(latest);
+    });
+
+    it.each([200, 304])("doesn't clear a later edit's invalidation with a late %i", async (status) => {
+      const playing = read();
+      await queryClient.invalidateQueries({ queryKey: key });
+      answer.resolve({ data: status === 304 ? null : refreshed });
+      await playing;
+      expect(queryClient.getQueryState(key)?.isInvalidated).toBe(true);
+      expect(queryClient.getQueryData(key)).toBe(cached);
+    });
+
+    it("caches a successful read started after an edit for the next offline request", async () => {
+      await queryClient.invalidateQueries({ queryKey: key });
+      const playing = read();
+      answer.resolve({ data: refreshed, etag: "v2" });
+      await playing;
+      expect(queryClient.getQueryData(key)).toEqual({ ...refreshed, etag: "v2" });
+    });
+
+    it("returns a full answer without overwriting a concurrent cache write", async () => {
+      const playing = read();
+      const latest = queryClient.setQueryData(key, { ...cached, etag: "v3" });
+      answer.resolve({ data: refreshed, etag: "v2" });
+      await expect(playing).resolves.toEqual({ ...refreshed, etag: "v2" });
+      expect(queryClient.getQueryData(key)).toBe(latest);
+    });
+
+    it("doesn't play or restore a copy removed before a 304 arrives", async () => {
+      const playing = read();
+      queryClient.removeQueries({ queryKey: key });
+      answer.resolve({ data: null });
+      await expect(playing).rejects.toThrow();
+      expect(queryClient.getQueryData(key)).toBeUndefined();
+    });
+
     it("doesn't put a late answer into the next account's cache", async () => {
       const playing = read();
       await vi.advanceTimersByTimeAsync(1_000);
       await playing;
       queryClient.clear();
-      answer.resolve(refreshed);
+      answer.resolve({ data: refreshed });
       await vi.advanceTimersByTimeAsync(0);
       expect(queryClient.getQueryData(key)).toBeUndefined();
     });
@@ -339,7 +382,7 @@ describe("cachedSiriCatalog", () => {
       queryClient,
       "u-1",
       () => false,
-      { listPlaylistTracks: vi.fn().mockRejectedValue(deleted) } as unknown as Parameters<
+      { playlistTracksUpdate: vi.fn().mockRejectedValue(deleted) } as unknown as Parameters<
         typeof cachedSiriCatalog
       >[3],
     );

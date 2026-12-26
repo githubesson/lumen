@@ -23,9 +23,7 @@ function snapshot(
   result: PlaylistUpdate, previous: PlaylistSnapshot | undefined, base: string | undefined,
 ): PlaylistSnapshot | undefined {
   const { data, etag } = result;
-  if (data === null) {
-    return previous?.etag && strong(etag) === strong(previous.etag) ? previous : undefined;
-  }
+  if (!data) return;
   if ("tracks" in data) {
     if (!Array.isArray(data.tracks) || "counts" in data) return;
     return etag ? tagList({ ...data, etag }, marker(result.base)) : data;
@@ -42,38 +40,77 @@ function snapshot(
   return tagList({ ...previous, tracks, etag: data.etag }, marker(result.base));
 }
 
-/** Use the same query for foreground reads and download reconciliation so an
- * overlapping request shares the transfer (including its cancellation). */
+/** Siri owns its request deadline, but validates the same snapshot as the
+ * playlist screen, CarPlay and download reconciliation. */
+export async function fetchPlaylistSnapshot(
+  userId: string | undefined,
+  id: string,
+  current: () => PlaylistSnapshot | undefined,
+  options?: Pick<RequestInit, "signal">,
+  client: Pick<typeof api, "playlistTracksUpdate" | "listPlaylistTracks"> = api,
+): Promise<PlaylistSnapshot> {
+  const sessionEnded = watchSession();
+  const checkSession = () => {
+    if (sessionEnded()) throw new Error("The session has ended");
+    if (options?.signal?.aborted) throw new Error("Playlist read superseded.");
+  };
+  const previous = current();
+  const etag = typeof previous?.etag === "string" && Array.isArray(previous.tracks) ? previous.etag : undefined;
+  const base = etag && marker(listTag(previous));
+  if (userId) {
+    const result = await client.playlistTracksUpdate(id, userId, etag, base, options)
+      .catch((error: unknown) => {
+        if (error instanceof SyntaxError || (error instanceof ApiError && error.status === 200)) return;
+        throw error;
+      });
+    checkSession();
+    // A full answer stands on its own, even if an older list was restored
+    // mid-request. A 304 has no rows and must not resurrect a removed copy.
+    if (result?.data === null && etag && (!result.etag || strong(result.etag) === strong(etag))) {
+      const latest = current();
+      if (!latest) throw new Error("The playlist is no longer cached");
+      return latest;
+    }
+    if (result?.data) {
+      // Only a vector depends on the exact object that sent the marker.
+      if (!("tracks" in result.data) && current() !== previous) throw new Error("Playlist read superseded.");
+      const next = snapshot(result, previous, base);
+      if (next) return next;
+    }
+  }
+  // An unusable vector or a 304 without its snapshot gets one plain read.
+  const full = await client.listPlaylistTracks(id, options);
+  checkSession();
+  return full;
+}
+
+/** Overlapping queries share the transfer (including its cancellation). */
 export function playlistTracksOptions(userId: string | undefined, id: string | undefined) {
   const queryKey = qk.playlistTracks(userId, id);
   const sessionEnded = watchSession();
   return queryOptions({
     queryKey,
     structuralSharing: sharePlaylist,
-    queryFn: async ({ client, signal }): Promise<PlaylistSnapshot> => {
-      const previous = client.getQueryData<PlaylistSnapshot>(queryKey);
-      const checkCurrent = () => {
-        if (signal.aborted || sessionEnded() || client.getQueryData(queryKey) !== previous) {
-          throw new Error("Playlist read superseded.");
-        }
-      };
-      checkCurrent();
-      if (userId) {
-        const cached = typeof previous?.etag === "string" && Array.isArray(previous.tracks) ? previous : undefined;
-        const base = cached?.etag && marker(listTag(cached));
-        const result = await api.playlistTracksUpdate(id!, userId, cached?.etag, base, { signal })
-          .catch((error: unknown) => {
-            if (error instanceof SyntaxError || (error instanceof ApiError && error.status === 200)) return;
-            throw error;
-          });
-        checkCurrent();
-        const next = result && snapshot(result, cached, base);
-        if (next) return next;
+    queryFn: async ({ client, signal }) => {
+      if (sessionEnded()) throw new Error("Playlist read superseded.");
+      const initial = client.getQueryState<PlaylistSnapshot>(queryKey);
+      const started = Date.now();
+      const result = await fetchPlaylistSnapshot(
+        userId, id!, () => client.getQueryData<PlaylistSnapshot>(queryKey), { signal },
+      );
+      // Invalidation restarts an observed list, but a CarPlay or download
+      // read can be the only one in flight. Don't clear an intervening edit
+      // by publishing its pre-edit answer as fresh. Hydration replaces data.
+      const latest = client.getQueryState<PlaylistSnapshot>(queryKey);
+      if (!initial?.isInvalidated && latest?.isInvalidated && latest.data === initial?.data) {
+        throw new Error("The playlist changed during the request");
       }
-      // An unusable vector or a 304 without its snapshot gets one plain read.
-      const full = await api.listPlaylistTracks(id!, { signal });
-      checkCurrent();
-      return full;
+      // A local write during the read wins. Restored data retains the older
+      // timestamp of the disk snapshot and must yield to the full answer.
+      if (latest && latest.data !== initial?.data && latest.data !== result && latest.dataUpdatedAt >= started) {
+        throw new Error("Playlist read superseded.");
+      }
+      return result;
     },
   });
 }

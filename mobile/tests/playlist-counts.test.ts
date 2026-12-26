@@ -1,6 +1,7 @@
 import { QueryClient } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { listTag } from "../lib/list-tags";
+import { cachedSiriCatalog } from "../lib/siri-media";
 import { playlistTracksOptions, removeFromPlaylist, type PlaylistSnapshot } from "../lib/playlist-tracks-query";
 
 let ended = false;
@@ -122,7 +123,58 @@ it.each(["edit", "sign out"])("ignores a late response after %s, including its f
   else ended = true;
   const before = cached();
   finish(Response.json(reason === "edit" ? update : {}));
-  await expect(pending).rejects.toThrow("superseded");
+  await expect(pending).rejects.toThrow(reason === "edit" ? "superseded" : "session has ended");
   expect(send).toHaveBeenCalledOnce();
   expect(cached()).toBe(before);
+});
+
+it("retains a newer complete write during a slow full response", async () => {
+  let finish!: (response: Response) => void;
+  send.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+  const pending = read();
+  const newer = client.setQueryData(options.queryKey, { ...data, tracks: [], etag: '"newer"' });
+  finish(Response.json(data, { headers: { ETag: changed, [header]: next } }));
+  await expect(pending).rejects.toThrow("superseded");
+  expect(cached()).toBe(newer);
+  expect(listTag(cached())).toBeUndefined();
+});
+
+it("keeps a background count read from clearing an edit's invalidation", async () => {
+  const before = cached();
+  let finish!: (response: Response) => void;
+  send.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+  const pending = read();
+  await client.invalidateQueries({ queryKey: options.queryKey });
+  finish(Response.json(update, { headers: { [header]: next } }));
+  await expect(pending).rejects.toThrow("playlist changed");
+  expect(cached()).toBe(before);
+  expect(listTag(cached())).toBe(base);
+  expect(client.getQueryState(options.queryKey)?.isInvalidated).toBe(true);
+});
+
+it("carries a Siri-only refresh's marker to the phone and ignores a vector for replaced rows", async () => {
+  client.clear();
+  const siri = cachedSiriCatalog(client, "user", () => false);
+  send.mockResolvedValueOnce(Response.json(data, { headers: { ETag: tag, [header]: base } }));
+  await siri.listPlaylistTracks("p");
+  send.mockResolvedValueOnce(Response.json(update, { headers: { [header]: next } }));
+  await siri.listPlaylistTracks("p");
+  expect(headers().get(header)).toBe(base);
+  expect(cached().tracks.map((row) => row.play_count)).toEqual(update.counts);
+  send.mockResolvedValueOnce(new Response(null, { status: 304 }));
+  await read();
+  expect(headers().get(header)).toBe(next);
+  expect(headers().get("If-None-Match")).toBe(changed);
+
+  let finish!: (response: Response) => void;
+  send.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+  const pending = siri.listPlaylistTracks("p");
+  const newer = client.setQueryData(options.queryKey, {
+    ...data, tracks: [...data.tracks].reverse(), etag: '"reordered"',
+  });
+  finish(Response.json({ base: next, counts: [9, 8, 7], etag: tag }, { headers: { [header]: base } }));
+  await expect(pending).resolves.toBe(newer);
+  expect(cached()).toBe(newer);
+  expect(listTag(cached())).toBeUndefined();
+  expect(send).toHaveBeenCalledTimes(4);
 });

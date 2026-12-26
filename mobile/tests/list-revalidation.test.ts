@@ -1,4 +1,4 @@
-import { focusManager, QueryClient, QueryObserver } from "@tanstack/react-query";
+import { dehydrate, focusManager, hydrate, QueryClient, QueryObserver } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PlaylistTracks, TrackListItem } from "@music-library/core";
 import { favoriteSummaryOptions, favoritesQueryOptions, useFavoriteActions } from "../context/favorites";
@@ -7,6 +7,7 @@ import {
   playlistTracksOptions, removeFromPlaylist, reorderPlaylist, type PlaylistSnapshot,
 } from "../lib/playlist-tracks-query";
 import { qk } from "../lib/query-keys";
+import { cachedSiriCatalog, loadSiriMediaQueue } from "../lib/siri-media";
 
 // How often the app downloads its long lists: against a server that sends
 // ETags, changes behind the app's back and loses answers.
@@ -312,6 +313,35 @@ describe("favorites", () => {
   });
 });
 
+describe("playlist reads during restore", () => {
+  it.each(["query", "Siri"])("uses a full %s response when older rows hydrate mid-request", async (reader) => {
+    const options = playlistTracksOptions("user", "p");
+    const disk = new QueryClient();
+    const old = without(server.playlist, 1);
+    const updatedAt = Date.now() - 86_400_000;
+    disk.setQueryData(options.queryKey, { ...old, etag: listTag(old) }, { updatedAt });
+    // The persister marks a last good copy stale after a failed refresh.
+    await disk.invalidateQueries({ queryKey: options.queryKey });
+
+    const arrive = hold("GET playlists/p/tracks");
+    const pending = reader === "Siri"
+      ? cachedSiriCatalog(state.client, "user", () => false).listPlaylistTracks("p")
+      : state.client.fetchQuery(options);
+    await vi.advanceTimersByTimeAsync(1);
+    hydrate(state.client, dehydrate(disk));
+    disk.clear();
+    expect(state.client.getQueryData(options.queryKey)?.tracks).toEqual(old.tracks);
+    arrive();
+
+    const fresh = { ...server.playlist, etag: listTag(server.playlist) };
+    await expect(pending).resolves.toEqual(fresh);
+    // Siri leaves a concurrent cache write alone, including its original age.
+    if (reader === "Siri") expect(state.client.getQueryState(options.queryKey)?.dataUpdatedAt).toBe(updatedAt);
+    else expect(state.client.getQueryData(options.queryKey)).toEqual(fresh);
+    expect(server.log).toEqual(["GET playlists/p/tracks 200"]);
+  });
+});
+
 describe("playlist tracks", () => {
   const key = qk.playlistTracks("user", "p");
   const shown = () => state.client.getQueryData<PlaylistSnapshot>(key)!;
@@ -323,6 +353,67 @@ describe("playlist tracks", () => {
     server.log = [];
   });
   afterEach(() => close());
+
+  it("keeps the added track when an earlier Siri response lands during the edit's refetch", async () => {
+    const edited = server.playlist;
+    server.playlist = without(edited, 2);
+    const initial = without(server.playlist, 1);
+    state.client.setQueryData(key, { ...initial, etag: listTag(initial) });
+    const finishSiri = hold("GET playlists/p/tracks");
+    const siri = cachedSiriCatalog(state.client, "user", () => false).listPlaylistTracks("p");
+    await vi.advanceTimersByTimeAsync(1);
+
+    server.playlist = edited;
+    const finishRefresh = hold("GET playlists/p/tracks");
+    const refreshing = state.client.invalidateQueries({ queryKey: key });
+    await vi.advanceTimersByTimeAsync(1);
+    finishSiri();
+    expect((await siri).tracks.map((row) => row.track_id)).toEqual(["a", "b"]);
+    finishRefresh();
+    await refreshing;
+
+    expect(shown()).toEqual({ ...edited, etag: listTag(edited) });
+    expect(server.log).toEqual(["GET playlists/p/tracks 200", "GET playlists/p/tracks 200"]);
+  });
+
+  it.each([200, 304])("keeps an inactive query stale when an edit overtakes its %i", async (status) => {
+    close();
+    const options = { ...playlistTracksOptions("user", "p"), staleTime: 120_000 };
+    const before = shown();
+    if (status === 200) server.playlist = without(server.playlist, 2);
+    const arrive = hold("GET playlists/p/tracks");
+    const pending = state.client.fetchQuery({ ...options, staleTime: 0 });
+    await vi.advanceTimersByTimeAsync(1);
+    server.playlist = without(server.playlist, 0);
+    await state.client.invalidateQueries({ queryKey: key });
+    arrive();
+
+    // A background download must not reconcile files against pre-edit rows.
+    await expect(pending).rejects.toThrow("playlist changed");
+    expect(shown()).toBe(before);
+    expect(state.client.getQueryState(key)?.isInvalidated).toBe(true);
+    expect((await state.client.fetchQuery(options)).tracks).toEqual(server.playlist.tracks);
+    expect(server.log).toEqual([`GET playlists/p/tracks ${status}`, "GET playlists/p/tracks 200"]);
+  });
+
+  it("keeps the playlist validator across Siri playback, changes and the next screen read", async () => {
+    const catalog = cachedSiriCatalog(state.client, "user", () => false);
+    const play = () => loadSiriMediaQueue(
+      { type: "playlist", identifier: "p", lumenId: "p", title: "Playlist" }, undefined, catalog,
+    );
+    const cached = shown();
+    expect((await play()).map((track) => track.id)).toEqual(["a", "b", "c"]);
+    expect(shown()).toBe(cached);
+    await state.client.refetchQueries({ queryKey: key });
+    server.playlist = without(server.playlist, 1);
+    expect((await play()).map((track) => track.id)).toEqual(["a", "c"]);
+    expect(shown().etag).toBe(listTag(server.playlist));
+    await state.client.refetchQueries({ queryKey: key });
+    expect(server.log).toEqual([
+      "GET playlists/p/tracks 304", "GET playlists/p/tracks 304",
+      "GET playlists/p/tracks 200", "GET playlists/p/tracks 304",
+    ]);
+  });
 
   it("reads nothing after a removal the server confirms", async () => {
     await remove(1);

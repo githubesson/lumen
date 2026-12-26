@@ -17,6 +17,8 @@ import type {
   SiriMediaKind,
   SiriPlayMediaRequest,
 } from "../modules/siri-media";
+import { listTag, tagList } from "./list-tags";
+import { fetchPlaylistSnapshot, type PlaylistSnapshot } from "./playlist-tracks-query";
 import { qk } from "./query-keys";
 import { isRefusal } from "./query-policy";
 
@@ -52,41 +54,51 @@ export function cachedSiriCatalog(
   queryClient: QueryClient,
   userId: string | undefined,
   isOffline: () => boolean,
-  client: SiriCatalogApi = api,
+  client: SiriCatalogApi & Pick<typeof api, "playlistTracksUpdate"> = api,
 ): SiriCatalogApi {
   const sessionEnded = watchSession();
-  const read = async <T>(queryKey: QueryKey, fetch: () => Promise<T>): Promise<T> => {
+  const read = async <T>(
+    queryKey: QueryKey,
+    fetch: (current: () => T | undefined) => Promise<T>,
+  ): Promise<T> => {
     if (sessionEnded()) throw new Error("The session has ended");
-    const cached = queryClient.getQueryData<T>(queryKey);
+    const current = () => queryClient.getQueryData<T>(queryKey);
+    const initial = queryClient.getQueryState<T>(queryKey);
+    const cached = initial?.data;
     if (isOffline()) {
       if (cached === undefined) throw new Error("Not available offline");
       return cached;
     }
-    // By the time a late answer lands, an account switch may have emptied the
-    // cache, or a screen may have loaded something newer.
-    const unchanged = () => queryClient.getQueryData<T>(queryKey) === cached;
-    const answer = fetch().then(
+    const answer = fetch(current).then(
       (data) => {
-        if (unchanged()) queryClient.setQueryData(queryKey, data);
+        if (sessionEnded()) throw new Error("The session has ended");
+        // An edit can invalidate a list without changing its rows. Only
+        // write if the query was idle and its state hasn't changed since.
+        if ((!initial || initial.fetchStatus === "idle") && queryClient.getQueryState(queryKey) === initial) {
+          // A Siri-only query can use default structural sharing, which
+          // assembles a new object from the response and unchanged rows.
+          tagList(queryClient.setQueryData(queryKey, data), listTag(data));
+        }
         return data;
       },
       (error: unknown) => {
         if (isRefusal(error)) {
-          if (unchanged()) queryClient.removeQueries({ queryKey, exact: true });
+          if (current() === cached) queryClient.removeQueries({ queryKey, exact: true });
           throw error;
         }
         if (sessionEnded()) throw error;
-        const fallback = queryClient.getQueryData<T>(queryKey);
+        const fallback = current();
         if (fallback === undefined) throw error;
         return fallback;
       },
     );
     if (cached === undefined) return answer;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const standIn = new Promise<T>((resolve) => {
+    const standIn = new Promise<T>((resolve, reject) => {
       timer = setTimeout(() => {
+        if (sessionEnded()) return reject(new Error("The session has ended"));
         // Gone if another read has since been refused: wait for the server.
-        const latest = queryClient.getQueryData<T>(queryKey);
+        const latest = current();
         if (latest !== undefined) resolve(latest);
       }, CACHED_AFTER_MS);
     });
@@ -103,7 +115,9 @@ export function cachedSiriCatalog(
     listPlaylists: (options) =>
       read(qk.playlists(userId), () => client.listPlaylists(options)),
     listPlaylistTracks: (id, options) =>
-      read(qk.playlistTracks(userId, id), () => client.listPlaylistTracks(id, options)),
+      read<PlaylistSnapshot>(qk.playlistTracks(userId, id), (current) =>
+        fetchPlaylistSnapshot(userId, id, current, options, client),
+      ),
     listRecent: (limit, options) =>
       read(qk.recent(userId), () => client.listRecent(limit, options)),
   };
