@@ -111,6 +111,9 @@ type Client struct {
 	mu          sync.Mutex
 	streamCache map[string]cachedStream
 	streamGroup singleflight.Group
+
+	recentMu sync.Mutex
+	recent   map[string]recentTrack
 }
 
 type cachedStream struct {
@@ -143,6 +146,7 @@ func NewClient(cfg Config) *Client {
 		stream:      cfg.MediaClient,
 		ctx:         backgroundContext(cfg.Background),
 		streamCache: map[string]cachedStream{},
+		recent:      map[string]recentTrack{},
 	}
 }
 
@@ -266,6 +270,9 @@ type Album struct {
 	// an id or title, which makes the listing incomplete.
 	pageItems       int
 	incompleteItems int
+	// listed is Tracks without what album filled in, as a lookup of each
+	// track would describe it.
+	listed []Track
 }
 
 func (t Track) Metadata() map[string]any {
@@ -314,6 +321,7 @@ func (c *Client) SearchTracks(ctx context.Context, query string, limit, offset i
 			tracks = append(tracks, track)
 		}
 	}
+	c.remember(tracks)
 	slog.Debug("tidal hifi search response", "query", query, "count", len(tracks), "version", out.Version)
 	return tracks, nil
 }
@@ -350,6 +358,7 @@ func (c *Client) Album(ctx context.Context, id string, limit, offset int) (Album
 	if album.ID == "" {
 		return Album{}, errors.New("hifi-api album response did not include an album")
 	}
+	c.remember(album.listed)
 	slog.Debug("tidal hifi album response", "album", id, "title", album.Title, "tracks", len(album.Tracks), "version", out.Version)
 	return album, nil
 }
@@ -1025,6 +1034,7 @@ func (a apiAlbum) album() Album {
 			album.incompleteItems++
 			continue
 		}
+		album.listed = append(album.listed, track)
 		if track.AlbumID == "" {
 			track.AlbumID = album.ID
 		}
