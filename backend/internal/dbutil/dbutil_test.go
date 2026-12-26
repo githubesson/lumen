@@ -1,9 +1,12 @@
 package dbutil
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -82,4 +85,28 @@ func TestUUIDPtrAndTimePtr(t *testing.T) {
 	if TimePtr(pgtype.Timestamptz{Valid: false}) != nil {
 		t.Fatal("invalid pgtype.Timestamptz should map to nil")
 	}
+}
+
+func TestOutlastGivesARequestThatEndedAFewMoreSeconds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		request, end := context.WithCancel(t.Context())
+		ctx, cancel := Outlast(request)
+		defer cancel()
+		time.Sleep(time.Hour)
+		synctest.Wait()
+		if ctx.Err() != nil {
+			t.Fatal("it ended before the request did")
+		}
+		end()
+		time.Sleep(outlastGrace - time.Second)
+		synctest.Wait()
+		if ctx.Err() != nil {
+			t.Fatal("it ended with the request")
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if ctx.Err() == nil {
+			t.Fatal("it never ended")
+		}
+	})
 }

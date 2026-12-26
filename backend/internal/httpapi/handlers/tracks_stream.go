@@ -11,7 +11,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
+	"github.com/githubesson/lumen/internal/audiocache"
 	"github.com/githubesson/lumen/internal/downloadfile"
 	"github.com/githubesson/lumen/internal/library"
 	"github.com/githubesson/lumen/internal/mediaembed"
@@ -26,7 +28,8 @@ import (
 // http.ServeContent. Authentication is enforced by the middleware chain
 // (session cookie), same as every other /api route. With ?download, the
 // file is tagged with the track's metadata first (serveTaggedLocal, and
-// streamTIDALDownload for TIDAL tracks).
+// streamTIDALDownload for TIDAL tracks). ?download=raw leaves the tags out,
+// for clients that never read them.
 func (h *Tracks) Stream(w http.ResponseWriter, r *http.Request) {
 	u, ok := requireUser(w, r)
 	if !ok {
@@ -37,10 +40,17 @@ func (h *Tracks) Stream(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad id", http.StatusBadRequest)
 		return
 	}
-	download := r.URL.Query().Has("download")
+	query := r.URL.Query()
+	download, raw := query.Has("download"), query.Get("download") == "raw"
+	if raw && r.Header.Get("If-Range") == "" {
+		// Android's downloader asks for the rest without saying of which file.
+		// It may have begun with another version, or with the tagged copy a
+		// server from before raw sends. It gets the whole file and starts over.
+		r.Header.Del("Range")
+	}
 	if ref.Source == trackref.SourceTIDAL {
 		if download {
-			h.streamTIDALDownload(w, r, ref.ID)
+			h.streamTIDALDownload(w, r, ref.ID, raw)
 		} else {
 			h.streamTIDAL(w, r, ref.ID)
 		}
@@ -79,7 +89,7 @@ func (h *Tracks) Stream(w http.ResponseWriter, r *http.Request) {
 		h.log().Debug("stream: bare uuid resolved to tidal row; rerouting",
 			"track", id, "user", u.ID, "tidal_track", t.ExternalID, "download", download)
 		if download {
-			h.streamTIDALDownload(w, r, t.ExternalID)
+			h.streamTIDALDownload(w, r, t.ExternalID, raw)
 		} else {
 			h.streamTIDAL(w, r, t.ExternalID)
 		}
@@ -107,13 +117,23 @@ func (h *Tracks) Stream(w http.ResponseWriter, r *http.Request) {
 	}
 	// A download gets the library's metadata written in, as TIDAL downloads
 	// get TIDAL's; playback and HEAD probes get the file as stored.
-	if download && r.Method != http.MethodHead && h.serveTaggedLocal(w, r, id, u.ID, t.FilePath) {
+	if download && !raw && r.Method != http.MethodHead && h.serveTaggedLocal(w, r, t.ID, u.ID, t.FilePath) {
 		return
 	}
 	w.Header().Set("Content-Type", audioContentType(t.Format, t.FilePath))
 	w.Header().Set("Accept-Ranges", "bytes")
 	w.Header().Set("Cache-Control", "private, max-age=0")
-	http.ServeContent(w, r, filepath.Base(t.FilePath), stat.ModTime(), f)
+	modified := stat.ModTime()
+	var content io.ReadSeeker = f
+	if raw {
+		state := stateOf(stat)
+		if etag := state.etag(t.FilePath); etag != "" {
+			w.Header().Set("ETag", etag)
+		}
+		// Only the ETag may resume a download: the date has whole seconds.
+		modified, content = time.Time{}, &unchangedFile{f, state}
+	}
+	http.ServeContent(w, r, filepath.Base(t.FilePath), modified, content)
 }
 
 // openLocalAudio picks the same readable, in-root file for streaming and MCP.
@@ -158,9 +178,13 @@ func (h *Tracks) streamTIDAL(w http.ResponseWriter, r *http.Request, tidalID str
 		http.Error(w, tidalStreamErrorMessage(tidal.ErrNotConfigured), http.StatusServiceUnavailable)
 		return
 	}
-	resp, err := h.TIDAL.HLSResponse(r.Context(), tidalID, r, func(rawURL string) string {
-		return tidalHLSProxyURL(tidalID, rawURL)
-	})
+	var resp *http.Response
+	var err error
+	if links := tidalHLSLinks(tidalID); h.AudioCache != nil {
+		resp, err = h.TIDAL.NamedHLSResponse(r.Context(), tidalID, r, links)
+	} else {
+		resp, err = h.TIDAL.HLSResponse(r.Context(), tidalID, r, links.Raw)
+	}
 	if err != nil {
 		h.writeTIDALStreamError(w, "stream", tidalID, err)
 		return
@@ -184,7 +208,10 @@ func (h *Tracks) streamTIDAL(w http.ResponseWriter, r *http.Request, tidalID str
 // support. Tagging is best-effort: without ffmpeg or the track's metadata
 // the assembled stream is served as is, and a failed remux serves the
 // assembled file untagged rather than fetching the track again.
-func (h *Tracks) streamTIDALDownload(w http.ResponseWriter, r *http.Request, tidalID string) {
+//
+// raw skips looking the metadata and cover up, not ffmpeg: a saved file needs
+// the plain container it writes, as TIDAL's segments are fragmented MP4 or TS.
+func (h *Tracks) streamTIDALDownload(w http.ResponseWriter, r *http.Request, tidalID string, raw bool) {
 	if h.TIDAL == nil {
 		h.log().Warn("download: tidal client not configured", "tidal_track", tidalID)
 		http.Error(w, tidalStreamErrorMessage(tidal.ErrNotConfigured), http.StatusServiceUnavailable)
@@ -194,7 +221,7 @@ func (h *Tracks) streamTIDALDownload(w http.ResponseWriter, r *http.Request, tid
 	var meta mediaembed.Metadata
 	var cover []byte
 	tag := mediaembed.Available()
-	if tag {
+	if tag && !raw {
 		meta, cover, tag = h.tidalDownloadTags(ctx, tidalID)
 	}
 	resp, err := h.TIDAL.FileResponse(ctx, tidalID, r)
@@ -352,28 +379,93 @@ func (h *Tracks) TIDALHLS(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "tidal proxy is not configured", http.StatusServiceUnavailable)
 		return
 	}
+	if name := r.URL.Query().Get("s"); name != "" {
+		h.tidalHLSEntry(w, r, ref.ID, name)
+		return
+	}
 	rawURL, err := decodeTIDALHLSURL(r.URL.Query().Get("u"))
 	if err != nil {
 		h.log().Warn("stream: tidal hls bad proxied url", "tidal_track", ref.ID, "err", err)
 		http.Error(w, "bad hls url", http.StatusBadRequest)
 		return
 	}
-	resp, err := h.TIDAL.HLSProxyResponse(r.Context(), rawURL, r, func(nextURL string) string {
-		return tidalHLSProxyURL(ref.ID, nextURL)
-	})
+	resp, err := h.TIDAL.HLSProxyResponse(r.Context(), rawURL, r, tidalHLSLinks(ref.ID).Raw)
+	// Any client can send any address, so a refusal only costs the track its
+	// stream URL, not what the server knows of its playlists.
+	h.relayTIDALHLS(w, ref.ID, h.TIDAL.ForgetStreamURL, resp, err)
+}
+
+// tidalHLSEntry serves what a playlist from NamedHLSResponse points at, from
+// disk if it was played before. That takes a playlist TIDAL gave out within
+// the last minutes: without one the entry comes from TIDAL, or not at all.
+func (h *Tracks) tidalHLSEntry(w http.ResponseWriter, r *http.Request, tidalID, name string) {
+	u, ok := requireUser(w, r)
+	if !ok {
+		return
+	}
+	ctx := r.Context()
+	entry, err := h.TIDAL.HLSEntry(ctx, tidalID, name)
+	if errors.Is(err, tidal.ErrUnknownHLSEntry) {
+		h.log().Warn("stream: tidal hls entry unknown", "tidal_track", tidalID)
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
 	if err != nil {
-		h.log().Warn("stream: tidal hls proxy failed", "tidal_track", ref.ID, "err", err)
+		h.writeTIDALStreamError(w, "stream", tidalID, err)
+		return
+	}
+	links := tidalHLSLinks(tidalID)
+	key := audiocache.Key{User: u.ID.String(), Track: tidalID, Segment: name}
+	var audio *audiocache.Audio
+	var resp *http.Response
+	if entry.Fresh {
+		audio = h.AudioCache.Get(key)
+	}
+	switch {
+	case audio != nil:
+	case entry.Fresh && r.Header.Get("Range") == "":
+		audio, resp, err = h.AudioCache.Fetch(ctx, key, func(ctx context.Context) (*http.Response, error) {
+			return h.TIDAL.HLSEntryResponse(ctx, entry, nil, links)
+		})
+	default:
+		resp, err = h.TIDAL.HLSEntryResponse(ctx, entry, r, links)
+	}
+	if audio == nil {
+		// Being refused an old address says nothing about the playlists the
+		// server has by now.
+		var forget func(string)
+		if entry.Fresh {
+			forget = h.TIDAL.ForgetPlaylists
+		}
+		h.relayTIDALHLS(w, tidalID, forget, resp, err)
+		return
+	}
+	defer audio.Close()
+	w.Header().Set("Content-Type", audio.Type)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	// A browser may keep it, but has to ask each time, so it's no use to
+	// whoever isn't signed in.
+	w.Header().Set("Cache-Control", "private, max-age=0")
+	w.Header().Set("ETag", audio.ETag)
+	http.ServeContent(w, r, "", time.Time{}, audio)
+}
+
+// relayTIDALHLS passes on TIDAL's answer to a request for something in a
+// playlist. If that's a refusal it calls forget, unless that's nil.
+func (h *Tracks) relayTIDALHLS(w http.ResponseWriter, tidalID string, forget func(tidalID string), resp *http.Response, err error) {
+	if err != nil {
+		h.log().Warn("stream: tidal hls proxy failed", "tidal_track", tidalID, "err", err)
 		http.Error(w, tidalStreamErrorMessage(err), http.StatusBadGateway)
 		return
 	}
-	if resp.StatusCode == http.StatusForbidden {
+	if resp.StatusCode == http.StatusForbidden && forget != nil {
 		// The player can't recover with these URLs; make sure reloading the
 		// track gets fresh ones.
-		h.log().Info("stream: tidal media host refused a playlist url; dropping the cached stream", "tidal_track", ref.ID)
-		h.TIDAL.ForgetStreamURL(ref.ID)
+		h.log().Info("stream: tidal media host refused a playlist url; dropping the cached stream", "tidal_track", tidalID)
+		forget(tidalID)
 	}
 	h.log().Debug("stream: tidal hls response ready",
-		"tidal_track", ref.ID,
+		"tidal_track", tidalID,
 		"status", resp.StatusCode,
 		"content_type", resp.Header.Get("Content-Type"),
 		"content_length", resp.ContentLength)
@@ -419,10 +511,14 @@ func tidalProxyContentType(upstream string) string {
 	return "application/octet-stream"
 }
 
-func tidalHLSProxyURL(tidalID, rawURL string) string {
-	q := url.Values{}
-	q.Set("u", base64.RawURLEncoding.EncodeToString([]byte(rawURL)))
-	return "/api/tracks/" + url.PathEscape(trackref.SourceTIDAL+":"+tidalID) + "/hls?" + q.Encode()
+func tidalHLSLinks(tidalID string) tidal.HLSLinks {
+	link := func(key, value string) string {
+		return "/api/tracks/" + url.PathEscape(trackref.SourceTIDAL+":"+tidalID) + "/hls?" + url.Values{key: {value}}.Encode()
+	}
+	return tidal.HLSLinks{
+		Named: func(name string) string { return link("s", name) },
+		Raw:   func(rawURL string) string { return link("u", base64.RawURLEncoding.EncodeToString([]byte(rawURL))) },
+	}
 }
 
 func decodeTIDALHLSURL(raw string) (string, error) {

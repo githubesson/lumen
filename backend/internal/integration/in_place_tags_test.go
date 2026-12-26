@@ -409,7 +409,7 @@ func TestPersonalUploadsAreLeftAlone(t *testing.T) {
 	m := newMovedLibrary(t)
 	path := filepath.Join(m.primary, ".users", m.user.String(), "song.flac")
 	writeFLAC(t, path, "Song "+m.sfx, "TITLE=Upload", "ARTIST=Artist "+m.sfx)
-	out := m.svc.IngestFileAs(m.ctx, path, &m.user)
+	out := m.svc.IngestFileAs(m.ctx, path, &m.user, true)
 	if out.Err != nil {
 		t.Fatal(out.Err)
 	}
@@ -424,7 +424,7 @@ func TestPersonalUploadsAreLeftAlone(t *testing.T) {
 	m.exec(`UPDATE tracks SET deleted_at = NOW() WHERE id = $1`, out.TrackID)
 	marked := m.ingest(m.song(m.primary, "marked.flac", "Marked", "TITLE=Marked"))
 	m.exec(`UPDATE tracks SET metadata_edited_at = NOW() - INTERVAL '1 day' WHERE id = $1`, marked)
-	if again := m.svc.IngestFileAs(m.ctx, path, &m.user); again.TrackID != out.TrackID {
+	if again := m.svc.IngestFileAs(m.ctx, path, &m.user, true); again.TrackID != out.TrackID {
 		t.Fatalf("uploaded again: %+v", again)
 	}
 	m.wantShown(out.TrackID, fileTags{Title: "Upload", Artists: "Artist " + m.sfx + ":primary"})
@@ -434,20 +434,20 @@ func TestPersonalUploadsAreLeftAlone(t *testing.T) {
 	}
 }
 
-// Until a shared file with the same audio turns up, which the track then
-// plays and follows.
+// Until the server saves a shared file with the same audio, which the track
+// then plays and follows.
 func TestAPromotedUploadFollowsTheSharedFile(t *testing.T) {
 	m := newMovedLibrary(t)
 	upload := filepath.Join(m.primary, ".users", m.user.String(), "song.flac")
 	writeFLAC(t, upload, "Song "+m.sfx, "TITLE=Upload", "ARTIST=Artist "+m.sfx)
-	out := m.svc.IngestFileAs(m.ctx, upload, &m.user)
+	out := m.svc.IngestFileAs(m.ctx, upload, &m.user, true)
 	if out.Err != nil {
 		t.Fatal(out.Err)
 	}
 	m.exec(`UPDATE tracks SET created_at = NOW() - INTERVAL '30 years' WHERE id = $1`, out.TrackID)
 	path := m.song(m.primary, "song.flac", "Song", "TITLE=Shared", "ARTIST=Artist "+m.sfx)
-	if id := m.ingest(path); id != out.TrackID {
-		t.Fatalf("the shared file got a track of its own")
+	if saved := m.svc.IngestFileAs(m.ctx, path, nil, true); saved.Err != nil || saved.TrackID != out.TrackID {
+		t.Fatalf("the shared file got a track of its own: %+v", saved)
 	}
 	m.save(path, "Song", "TITLE=Right", "ARTIST=Artist "+m.sfx)
 	m.rescan()

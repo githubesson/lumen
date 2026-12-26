@@ -2,6 +2,8 @@ package discovery
 
 import (
 	"fmt"
+	"math"
+	"math/rand/v2"
 	"reflect"
 	"slices"
 	"strings"
@@ -59,6 +61,35 @@ func TestDailyMixes(t *testing.T) {
 	other, _ := home(songs, uuid.New(), day)
 	if reflect.DeepEqual(tomorrow, mixes) || reflect.DeepEqual(other, mixes) {
 		t.Error("shuffle should depend on both listener and calendar day")
+	}
+}
+
+// The daily mixes stop ranking early. They must still pick what a full ranking
+// would, whether or not one artist dominates or few songs are familiar.
+func TestDiversifyLimit(t *testing.T) {
+	const n, limit = 4000, 25
+	rnd := rand.New(rand.NewPCG(1, 2))
+	for _, familiar := range []int{0, 3, 40, n / 2, n} {
+		for _, artists := range []int{1, 7, 900} {
+			full := make([]ranked, n)
+			for i := range full {
+				s := &song{id: uuid.NewSHA1(uuid.NameSpaceURL, []byte(fmt.Sprint(i))), favorite: rnd.IntN(n) < familiar, album: uuid.UUID{byte(rnd.IntN(200))}}
+				if a := rnd.IntN(artists + 1); a > 0 {
+					s.artist = fmt.Sprint(a)
+				}
+				// Round some scores to get ties.
+				full[i] = ranked{s, math.Round(rnd.Float64()*400) / 50}
+			}
+			limited := diversify(slices.Clone(full), limit)
+			full = diversify(full, 0)
+			seed := &song{}
+			if !slices.Equal(interleave(seed, limited, limit), interleave(seed, full, limit)) {
+				t.Errorf("%d familiar songs, %d artists: a limit changed the picks", familiar, artists)
+			}
+			if familiar == n/2 && artists == 900 && len(limited) > n/10 {
+				t.Errorf("ranked %d of %d songs for %d", len(limited), n, limit)
+			}
+		}
 	}
 }
 

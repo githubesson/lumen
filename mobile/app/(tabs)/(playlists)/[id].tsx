@@ -65,7 +65,12 @@ import {
 } from "../../../components/swipe/swipeable-track-row";
 import { SteadyReorderableList } from "../../../components/steady-reorderable-list";
 import { qk } from "../../../lib/query-keys";
-import { playlistTracksOptions } from "../../../lib/playlist-tracks-query";
+import {
+  playlistTracksOptions,
+  removeFromPlaylist,
+  reorderPlaylist,
+  type PlaylistSnapshot,
+} from "../../../lib/playlist-tracks-query";
 import { useScreenPoll } from "../../../lib/use-screen-poll";
 import { sortTrackRows } from "../../../lib/sort-track-rows";
 import {
@@ -188,8 +193,8 @@ export default function PlaylistDetailScreen() {
     if (serverTracks) downloadStore.noteTracks(serverTracks);
   }, [serverTracks]);
 
-  // Both edits resolve only after the refetch, so their per-call onSuccess
-  // runs once fresh server data is in the cache. They also bump the
+  // Both edits resolve only once fresh server data is in the cache, so that
+  // is when their per-call onSuccess runs. They also bump the
   // playlist's updated_at, which orders the playlists list, and can change
   // the first track its tile takes a cover from.
   const onTracksEdited = useCallback(() => {
@@ -198,13 +203,16 @@ export default function PlaylistDetailScreen() {
   }, [queryClient, userId, playlistTracksQueryKey]);
 
   const reorderMutation = useMutation({
-    mutationFn: (trackIds: string[]) => api.reorderPlaylist(id!, trackIds),
+    mutationFn: (trackIds: string[]) => reorderPlaylist(queryClient, userId, id!, trackIds),
     onSuccess: onTracksEdited,
   });
 
   const removeMutation = useMutation({
-    mutationFn: (position: number) => api.removePlaylistTrack(id!, position),
-    onSuccess: onTracksEdited,
+    mutationFn: ({ shown, position }: { shown: PlaylistSnapshot; position: number }) =>
+      removeFromPlaylist(queryClient, userId, id!, shown, position),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: qk.playlists(userId) });
+    },
   });
 
   // A changed snapshot retires an override on its own, but an edit the server
@@ -252,8 +260,8 @@ export default function PlaylistDetailScreen() {
   const qualityMutation = useMutation({
     mutationFn: () => api.checkPlaylistTidalQuality(id!),
     onSuccess: (check) => {
-      queryClient.setQueryData<PlaylistTracks>(playlistTracksQueryKey, (data) =>
-        data ? { ...data, tidal_quality_check: check } : data,
+      queryClient.setQueryData<PlaylistSnapshot>(playlistTracksQueryKey, (data) =>
+        data ? { ...data, tidal_quality_check: check, etag: undefined } : data,
       );
       void queryClient.invalidateQueries({ queryKey: playlistTracksQueryKey });
       if (!check.total) Alert.alert(tidalQualitySummary(check));
@@ -375,9 +383,9 @@ export default function PlaylistDetailScreen() {
         next.map((t) => t.track_id),
         {
           onSuccess: () => retireOverride(edit),
-          // Restore the pre-drag order on failure. Nothing refetches after a
-          // failed reorder, so without this the UI would keep an order the
-          // server never saved.
+          // Restore the pre-drag order on failure. Only a refused reorder
+          // refetches, so without this the UI could keep an order the server
+          // never saved.
           onError: (error) => {
             setOverride(activeOverride);
             Alert.alert(
@@ -400,7 +408,7 @@ export default function PlaylistDetailScreen() {
         tracks: removePlaylistEntry(localTracks, position),
       };
       setOverride(edit);
-      removeTrack(position, {
+      removeTrack({ shown: serverData, position }, {
         onSuccess: () => retireOverride(edit),
         onError: (error) => {
           setOverride(activeOverride);

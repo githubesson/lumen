@@ -1,0 +1,1 @@
+DROP INDEX CONCURRENTLY track_aliases_file_path_idx;

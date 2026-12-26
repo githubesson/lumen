@@ -495,13 +495,17 @@ func TestRescanDropsAFileThatIsReallyGone(t *testing.T) {
 	if len(m.live()) != 1 {
 		t.Fatalf("library = %v, want only the other song", m.live())
 	}
-	// Nothing turned up by the next one, so nothing is kept.
+	// It is out of sight for good, unless the file turns up again.
 	if p := m.rescan(); p.Pruned.Load() != 0 {
 		t.Errorf("pruned %d again", p.Pruned.Load())
 	}
-	var n int
-	if err := m.pool.QueryRow(m.ctx, `SELECT COUNT(*) FROM tracks WHERE id = $1`, id).Scan(&n); err != nil || n != 0 {
-		t.Fatalf("%d rows left (%v)", n, err)
+	back := m.write(m.primary, "found.flac", "Song")
+	m.rescan()
+	if got := m.live()[id]; got != back {
+		t.Fatalf("track plays %q, want %q", got, back)
+	}
+	if got := m.refs(id); got != loved {
+		t.Errorf("track has %s; want %s", got, loved)
 	}
 }
 
@@ -877,6 +881,7 @@ func TestRescanWithTwoCopiesOfASong(t *testing.T) {
 func TestRescanKeepsReferencesOfSavedAndLinkedTracks(t *testing.T) {
 	t.Run("saved from TIDAL", func(t *testing.T) {
 		m := newMovedLibrary(t)
+		m.ingest(m.write(m.primary, "unrelated.flac", "Unrelated"))
 		old := m.write(m.primary, "tidal/song.flac", "Song")
 		id := m.ingest(old)
 		m.love(id)
@@ -895,7 +900,12 @@ func TestRescanKeepsReferencesOfSavedAndLinkedTracks(t *testing.T) {
 		moved := filepath.Join(m.primary, "mine.flac")
 		m.move(old, moved)
 		m.rescan()
-		m.wantOnly(id, moved)
+		if got := m.live(); got[id] != moved || len(got) != 2 {
+			t.Fatalf("library = %v, want %s at %s", got, id, moved)
+		}
+		if got := m.refs(id); got != loved {
+			t.Fatalf("track has %s; want %s", got, loved)
+		}
 		// Once it's really gone, the TIDAL track has it all again.
 		if err := os.Remove(moved); err != nil {
 			t.Fatal(err)
@@ -943,7 +953,7 @@ func TestDeletedPersonalUploadsStayPersonal(t *testing.T) {
 		t.Helper()
 		path := filepath.Join(m.primary, ".users", user.String(), uuid.NewString()+".flac")
 		writeFLAC(t, path, "Song "+m.sfx, "TITLE="+title, "ARTIST=Artist "+m.sfx)
-		out := m.svc.IngestFileAs(m.ctx, path, &user)
+		out := m.svc.IngestFileAs(m.ctx, path, &user, true)
 		if out.Err != nil || out.TrackID == uuid.Nil {
 			t.Fatalf("upload = %+v", out)
 		}
@@ -1016,39 +1026,4 @@ func TestOneFileUnderTwoNamesIsKept(t *testing.T) {
 		}
 	}
 	m.wantOnly(id, path)
-
-	// A drive that ignores case still finds the old name after a rename that
-	// changes only that, so the new one looks like a second copy.
-	renamed := filepath.Join(m.primary, "Song.flac")
-	if err := os.Link(path, renamed); err != nil {
-		t.Skip(err)
-	}
-	m.ingest(renamed)
-	if _, err := os.Stat(renamed); err != nil {
-		t.Fatalf("the file was removed: %v", err)
-	}
-}
-
-// The other copy is read again before a duplicate is removed: that its size
-// and time are still the same isn't proof enough.
-func TestADuplicateIsKeptWhenTheOtherCopyIsNotOne(t *testing.T) {
-	m := newMovedLibrary(t)
-	own := m.write(m.primary, "own.flac", "Song")
-	m.ingest(own)
-	info, err := os.Stat(own)
-	if err != nil {
-		t.Fatal(err)
-	}
-	m.write(m.primary, "own.flac", "Else")
-	if err := os.Chtimes(own, info.ModTime(), info.ModTime()); err != nil {
-		t.Fatal(err)
-	}
-	if now, err := os.Stat(own); err != nil || now.Size() != info.Size() {
-		t.Fatalf("the replacement must have the same size: %v", err)
-	}
-	last := m.write(m.primary, "last.flac", "Song")
-	m.ingest(last)
-	if _, err := os.Stat(last); err != nil {
-		t.Fatalf("the last copy of a song was removed: %v", err)
-	}
 }

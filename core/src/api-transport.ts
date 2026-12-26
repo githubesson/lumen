@@ -120,7 +120,7 @@ function abortReason(signal: AbortSignal): unknown {
 }
 
 /** Settle with `work`, or reject as soon as `signal` aborts. */
-function untilAborted<T>(signal: AbortSignal, work: Promise<T>): Promise<T> {
+export function untilAborted<T>(signal: AbortSignal, work: Promise<T>): Promise<T> {
   if (signal.aborted) {
     work.catch(() => {});
     return Promise.reject(abortReason(signal));
@@ -167,21 +167,22 @@ export async function fetchAndRead<T>(
 
   const send = isForm && formFetch ? formFetch : fetch;
   try {
-    const response = await send(apiUrl(path), {
-      ...init,
-      signal: controller.signal,
-      credentials: "include",
-      headers: {
-        Accept: "application/json",
-        ...(isForm ? {} : { "Content-Type": "application/json" }),
-        ...(init.headers ?? {}),
-      },
-    });
-    // Browsers fail an aborted body read by themselves; racing the signal
-    // also covers runtimes whose bodies don't.
+    // Browsers fail an aborted request or body read with an AbortError by
+    // themselves; racing the signal also covers runtimes that don't, like
+    // Expo, whose fetch rejects with an ordinary Error.
     return await untilAborted(
       controller.signal,
       (async () => {
+        const response = await send(apiUrl(path), {
+          ...init,
+          signal: controller.signal,
+          credentials: "include",
+          headers: {
+            Accept: "application/json",
+            ...(isForm ? {} : { "Content-Type": "application/json" }),
+            ...(init.headers ?? {}),
+          },
+        });
         await throwIfFailed(response, behavior, generation);
         return read(response);
       })(),

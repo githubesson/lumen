@@ -244,16 +244,16 @@ func TestLyricsPrefersWordTimings(t *testing.T) {
 	}
 }
 
-func TestWordLyricsCacheExpiresAndStaysBounded(t *testing.T) {
+func TestLyricsCacheExpiresAndStaysBounded(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		var cache wordLyricsCache
+		var cache lyricsCache
 		cache.put("first", nil)
-		for i := range wordLyricsCacheMax {
+		for i := range lyricsCacheMax {
 			time.Sleep(time.Second)
 			cache.put(string(rune('a'+i)), nil)
 		}
-		if len(cache.entries) != wordLyricsCacheMax {
-			t.Errorf("entries = %d, want %d", len(cache.entries), wordLyricsCacheMax)
+		if len(cache.entries) != lyricsCacheMax {
+			t.Errorf("entries = %d, want %d", len(cache.entries), lyricsCacheMax)
 		}
 		if _, ok := cache.get("first"); ok {
 			t.Error("the oldest entry should have made room")
@@ -261,7 +261,7 @@ func TestWordLyricsCacheExpiresAndStaysBounded(t *testing.T) {
 		if _, ok := cache.get("a"); !ok {
 			t.Error("a newer entry is missing")
 		}
-		time.Sleep(wordLyricsCacheTTL)
+		time.Sleep(lyricsCacheTTL)
 		if _, ok := cache.get("a"); ok {
 			t.Error("an expired entry was served")
 		}

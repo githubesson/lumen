@@ -879,6 +879,46 @@ func TestWatcherWinningIngestStillGetsTIDALArtists(t *testing.T) {
 	}
 }
 
+// Someone copies the song into the library while it is being saved: it plays
+// their file, and the download goes.
+func TestDownloadGoesWhenTheSongTurnsUpMeanwhile(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	tid := "tu" + uuid.NewString()[:8]
+	optedInPlaylist(t, pool, tid)
+	root := t.TempDir()
+	t.Cleanup(func() { pool.Exec(context.Background(), `DELETE FROM tracks WHERE file_path LIKE $1`, root+"%") })
+	w := testWorker(t, pool, root, &fakeSource{tracks: map[string]tidal.Track{tid: {ID: tid, Title: "Meanwhile " + tid}}})
+	var download, theirs string
+	w.beforeIngest = func(path string) {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		download, theirs = path, filepath.Join(root, "theirs"+filepath.Ext(path))
+		if err := os.WriteFile(theirs, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if out := w.Ingest.IngestFile(ctx, theirs); !out.Inserted {
+			t.Fatalf("ingest = %+v", out)
+		}
+	}
+	w.drain(ctx)
+	saved, err := w.Library.DownloadedTIDALTrack(ctx, tid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := w.Library.TrackHasFilePath(ctx, saved, theirs); err != nil || !ok {
+		t.Errorf("the track doesn't play %s (%v)", theirs, err)
+	}
+	if _, err := os.Stat(theirs); err != nil {
+		t.Error(err)
+	}
+	if _, err := os.Stat(download); !os.IsNotExist(err) {
+		t.Errorf("the download is still there: %v", err)
+	}
+}
+
 // A saved copy that is deleted — hard (file gone, admin delete) or soft (root
 // purge) — must hand its playlist entries back to the TIDAL row, not drop
 // or hide them.

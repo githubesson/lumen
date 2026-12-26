@@ -21,8 +21,10 @@ import { useListeningRoom } from "@music-library/core/player/listening-room";
 import { ListeningRoomContext } from "./ListeningRoom";
 import { useHtmlAudioAdapter } from "../adapters/html-audio-adapter";
 import { AudioOutputProvider } from "../lib/audioOutput";
+import { BROWSER_NAME } from "../lib/browserName";
 import { useKey } from "../lib/keybindings";
 import { isElectron } from "../lib/platform";
+import { tabDeviceStorage } from "../lib/tabDeviceStorage";
 import { useMediaSession } from "../lib/useMediaSession";
 import { usePageVisible } from "../lib/usePageVisible";
 import { useAuth } from "./Auth";
@@ -71,8 +73,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   usePlaybackActivityPublisher({
     state,
     time,
-    storage: webStorage,
-    deviceName: isElectron() ? "Desktop" : "Web",
+    ...(isElectron()
+      ? { storage: webStorage, deviceName: "Desktop" }
+      : { storage: tabDeviceStorage, browserStorage: webStorage, deviceName: BROWSER_NAME }),
     adapter,
     controls,
     controlEnabled: true,

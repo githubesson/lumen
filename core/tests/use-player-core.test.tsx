@@ -5,6 +5,7 @@ import type { TrackListItem } from "../src/api";
 import { api } from "../src/api";
 import { ApiError } from "../src/api-transport";
 import type { AudioAdapter, AudioAdapterEvent } from "../src/player/audio-adapter";
+import type { PlayerControls } from "../src/player/player-core";
 import type { Storage } from "../src/storage";
 import {
   usePlayerCore,
@@ -574,6 +575,175 @@ describe("usePlayerCore", () => {
       "d",
     ]);
     expect(result.current.state.index).toBe(1);
+  });
+
+  describe("a queue whose list is still loading", () => {
+    /** Plays "a" from the first two tracks; `finish` brings the whole list. */
+    async function playStart(options?: Partial<UsePlayerCoreOptions>) {
+      const fake = await setup(options);
+      let finish!: (list: TrackListItem[]) => void;
+      let fail!: (reason: Error) => void;
+      const list = new Promise<TrackListItem[]>((yes, no) => { finish = yes; fail = no; });
+      return {
+        ...fake,
+        play: () => act(() => { fake.result.current.controls.play(t("a"), [t("a"), t("b")], { rest: () => list }); }),
+        finish: (tracks: TrackListItem[]) => act(async () => finish(tracks)),
+        fail: () => act(async () => fail(new Error("offline"))),
+      };
+    }
+
+    it("plays at once and adds the rest behind it, once each", async () => {
+      const { result, adapter, play, finish } = await playStart();
+      play();
+      expect(result.current.state).toMatchObject({ isPlaying: true, current: { id: "a" } });
+      expect(adapter.play).toHaveBeenCalledOnce();
+      act(() => { result.current.controls.playNext([t("x")]); });
+      await finish([...queue4(), { ...t("gone"), unavailable: true }]);
+      expect(ids(result.current.state.queue)).toEqual(["a", "x", "b", "c", "d"]);
+      expect(result.current.state).toMatchObject({ index: 0, current: { id: "a" }, isPlaying: true });
+      // Playback wasn't touched.
+      expect(adapter.play).toHaveBeenCalledOnce();
+      expect(adapter.load).toHaveBeenCalledOnce();
+    });
+
+    it("mixes it into what's still to play when shuffled, behind Play Next", async () => {
+      const { result, play, finish } = await playStart();
+      act(() => result.current.controls.setShuffle(true));
+      play();
+      act(() => { result.current.controls.playNext([t("x")]); });
+      // Draws that move "b" from the front of what's left, where it would
+      // stay if the rest were only added behind it.
+      const random = vi.spyOn(Math, "random").mockReturnValue(0);
+      await finish(queue4());
+      random.mockRestore();
+      const queue = ids(result.current.state.queue);
+      expect(queue.slice(0, 2)).toEqual(["a", "x"]);
+      expect(queue[2]).not.toBe("b");
+      expect([...queue].sort()).toEqual(["a", "b", "c", "d", "x"]);
+      act(() => result.current.controls.setShuffle(false));
+      expect(ids(result.current.state.queue)).toEqual(["a", "x", "b", "c", "d"]);
+    });
+
+    it("leaves a queue started since alone, and stays as it is when the list can't be had", async () => {
+      const first = await playStart();
+      first.play();
+      act(() => { first.result.current.controls.play(t("z"), [t("z")]); });
+      await first.finish(queue4());
+      expect(ids(first.result.current.state.queue)).toEqual(["z"]);
+
+      const second = await playStart();
+      second.play();
+      await second.fail();
+      expect(ids(second.result.current.state.queue)).toEqual(["a", "b"]);
+      expect(second.result.current.state.isPlaying).toBe(true);
+    });
+
+    it("doesn't undo a pause or a skip made while the list was loading", async () => {
+      const { result, adapter, play, finish } = await playStart();
+      play();
+      act(() => result.current.controls.next());
+      act(() => result.current.controls.pause());
+      vi.mocked(adapter.play).mockClear();
+      vi.mocked(adapter.load).mockClear();
+      await finish(queue4());
+      expect(ids(result.current.state.queue)).toEqual(["a", "b", "c", "d"]);
+      expect(result.current.state).toMatchObject({ index: 1, current: { id: "b" }, isPlaying: false });
+      expect(adapter.play).not.toHaveBeenCalled();
+      expect(adapter.load).not.toHaveBeenCalled();
+    });
+
+    it("leaves out what the list has above where it started, which would play out of turn", async () => {
+      const { result, play, finish } = await playStart();
+      play();
+      await finish([t("new"), ...queue4()]);
+      expect(ids(result.current.state.queue)).toEqual(["a", "b", "c", "d"]);
+    });
+
+    /** Plays the last loaded track to its end, or skips it. */
+    function runOut({ result, play, emit }: Awaited<ReturnType<typeof playStart>>, how = "ended") {
+      play();
+      act(() => result.current.controls.next());
+      if (how === "ended") act(() => emit("ended"));
+      else act(() => result.current.controls.next());
+      expect(result.current.state).toMatchObject({ current: { id: "b" }, isPlaying: false });
+    }
+
+    it.each(["ended", "next"])("goes on when it arrives after the loaded tracks ran out (%s)", async (how) => {
+      const player = await playStart();
+      runOut(player, how);
+      await player.finish(queue4());
+      expect(player.result.current.state).toMatchObject({ index: 2, current: { id: "c" }, isPlaying: true });
+      expect(player.adapter.load).toHaveBeenLastCalledWith("test://stream/c");
+      // Once: the end of the list is the end.
+      act(() => player.result.current.controls.next());
+      act(() => player.emit("ended"));
+      expect(player.result.current.state).toMatchObject({ current: { id: "d" }, isPlaying: false });
+    });
+
+    it.each<[string, (controls: PlayerControls) => void]>([
+      ["pause", (controls) => controls.pause()],
+      ["seek", (controls) => controls.seek(3)],
+      ["prev", (controls) => controls.prev()],
+      ["resume", (controls) => controls.resume()],
+      ["jumpTo", (controls) => controls.jumpTo(0)],
+      ["play", (controls) => controls.play(t("b"), [t("b")])],
+      ["setFollowingRoom", (controls) => controls.setFollowingRoom?.(true)],
+    ])("stays where %s left it once the loaded tracks ran out", async (_name, command) => {
+      const player = await playStart();
+      runOut(player);
+      act(() => command(player.result.current.controls));
+      const { current, isPlaying } = player.result.current.state;
+      vi.mocked(player.adapter.load).mockClear();
+      await player.finish(queue4());
+      expect(player.result.current.state).toMatchObject({ current, isPlaying });
+      expect(player.adapter.load).not.toHaveBeenCalled();
+    });
+
+    it("starts over with repeat only when there's no more of the list", async () => {
+      const player = await playStart();
+      act(() => player.result.current.controls.setRepeat("all"));
+      runOut(player);
+      await player.fail();
+      expect(player.result.current.state).toMatchObject({ current: { id: "a" }, isPlaying: true });
+    });
+
+    it("neither fades into the start nor cuts the last loaded track short", async () => {
+      const { result, adapter, state, emit, play, finish } = await playStart({ crossfadeSeconds: 10 });
+      adapter.crossfadeToPrepared = vi.fn(() => true);
+      act(() => result.current.controls.setRepeat("all"));
+      play();
+      act(() => result.current.controls.next());
+      state.dur = 100;
+      state.time = 95;
+      act(() => emit("timeupdate"));
+      act(() => emit("timeupdate"));
+      expect(adapter.crossfadeToPrepared).not.toHaveBeenCalled();
+      await finish(queue4());
+      expect(result.current.state).toMatchObject({ current: { id: "b" }, isPlaying: true });
+    });
+
+    it("stays quiet when it's unmounted before the list arrives", async () => {
+      const player = await playStart();
+      act(() => player.result.current.controls.setRepeat("all"));
+      runOut(player);
+      player.unmount();
+      vi.mocked(player.adapter.load).mockClear();
+      vi.mocked(player.adapter.play).mockClear();
+      await player.fail();
+      expect(player.adapter.load).not.toHaveBeenCalled();
+      expect(player.adapter.play).not.toHaveBeenCalled();
+    });
+
+    it("prepares the first added track when the last loaded one was playing", async () => {
+      const { result, adapter, state, emit, play, finish } = await playStart();
+      play();
+      act(() => result.current.controls.next());
+      await finish(queue4());
+      state.dur = 100;
+      state.time = 90;
+      act(() => emit("timeupdate"));
+      expect(adapter.prepareNext).toHaveBeenLastCalledWith("test://stream/c");
+    });
   });
 
   it("jumpTo() ignores taps on gated tracks", async () => {

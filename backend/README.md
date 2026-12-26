@@ -73,6 +73,12 @@ Migrations run automatically on boot. `COOKIE_SECURE=false` is needed over
 plain HTTP so the session cookie isn't dropped. All knobs are listed in
 [.env.example](./.env.example).
 
+The backend opens at most as many database connections as it has CPU cores,
+with a minimum of 4. On a small server with several listeners, raise this by
+adding `pool_max_conns` to `DATABASE_URL`, for example
+`?sslmode=disable&pool_max_conns=20`. Keep it below the `max_connections`
+setting in Postgres (100 by default).
+
 Configuration is validated strictly at startup: booleans must be accepted by
 Go's `strconv.ParseBool`, durations must parse and be greater than zero, and
 `TRUSTED_PROXIES` entries must be IP literals or CIDR ranges. Invalid values
@@ -135,8 +141,23 @@ playlists, favorites, plays and history: while the server runs, or at the next
 rescan if it was off. If its tags were rewritten as well, the new ones show,
 unless the track was edited in the app or already shows fuller ones. A track
 whose file is gone leaves the library about four seconds after the file did. It
-is only hidden at first and comes back if the file turns up; the next rescan
-that doesn't find it deletes it for good.
+is only hidden and comes back, with everything, whenever the file turns up.
+
+Several files with the same audio are one track. It plays one of them, and
+another one if that is deleted. The server only deletes such a duplicate if it
+has just written the file itself, for an upload or a download: any other may be
+what is left once files are moved to another drive. Duplicates that stay are
+read again at every rescan.
+
+Missing files stay in the library while their drive may be away: when a music
+root, or a drive mounted below one, isn't there, can't be read or isn't the
+one the last rescan saw, when a folder is still there with none of its songs
+left, and when a link leads nowhere. The status lists these folders in `kept`,
+each with its number of tracks and a `reason` (`away`, `unreadable` or
+`empty`), and the admin page shows them. For files that are gone for good,
+delete the emptied folder or the link and rescan, remove the root, or rescan
+with `?gone=<folder>`, which can be repeated and takes any folder in a music
+root.
 
 Migration 0023 repairs listening timestamps from play history and temporarily
 locks play-write tables. Migration 0024 adds the nullable ingestion fingerprint
@@ -195,6 +216,12 @@ return up to six times `limit`. A source failure leaves successful results in
 the response and adds a warning; retry the search to retry failed sources.
 Unconfigured TIDAL is skipped by default; an explicit TIDAL source request
 returns a configuration warning.
+
+One response waits for every source, so a slow TIDAL holds back the library's
+results. The apps send `sources=local` and `sources=tidal` as two requests and
+show the first at once (`api.searchLocalFirst`). `tidal` in every response says
+whether the server has TIDAL configured, so they skip the second when it's
+`false`.
 
 `next_offsets` contains only streams that may have more results. Track streams
 retain the `local` / `tidal` keys; album and artist streams use `local_album`,

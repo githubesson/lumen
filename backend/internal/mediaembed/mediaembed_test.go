@@ -351,6 +351,18 @@ func TestEmbedFileRetagsLibraryFiles(t *testing.T) {
 				if err != nil {
 					t.Fatalf("EmbedFile(cover %v): %v", cover != nil, err)
 				}
+				// A download is built anew for each request, and resumes only
+				// when it comes out the same.
+				again, err := EmbedFile(context.Background(), path, cover, meta, hint)
+				if err != nil {
+					t.Fatal(err)
+				}
+				first, _ := os.ReadFile(res.File.Name())
+				second, _ := os.ReadFile(again.File.Name())
+				again.Cleanup()
+				if !bytes.Equal(first, second) {
+					t.Errorf("cover %v: a second copy differs", cover != nil)
+				}
 				if res.Size < 1000 {
 					t.Fatalf("output is %d bytes; no audio?", res.Size)
 				}

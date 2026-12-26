@@ -509,7 +509,7 @@ func (s *Scanner) previousStillPresent(ctx context.Context, run *scanRun, source
 			return false
 		}
 		if prev.TrackID == nil {
-			trackID, inserted := s.ingestPath(ctx, prev.FilePath)
+			trackID, inserted := s.ingestPath(ctx, prev.FilePath, false)
 			if applied, _ := s.applyTrackerMetadataForFile(ctx, trackID, prev.FilePath, trackCtx); applied {
 				s.applyEraCover(ctx, &run.covers, trackID, trackCtx.Album)
 			}
@@ -657,7 +657,7 @@ func (s *Scanner) downloadOne(
 	if err != nil {
 		return "", resolvedURL, target, nil, false, err
 	}
-	trackID, ingestInserted = s.ingestPath(ctx, target)
+	trackID, ingestInserted = s.ingestPath(ctx, target, !existing)
 	status = StatusDownloaded
 	if existing {
 		status = StatusExisting
@@ -675,11 +675,13 @@ func (s *Scanner) downloadClient() *http.Client {
 	return httpx.NewDownloadClient(s.downloadURLPolicy, net.DefaultResolver)
 }
 
-func (s *Scanner) ingestPath(ctx context.Context, p string) (*uuid.UUID, bool) {
+// ingestPath ingests a file of the library. written says that this scan saved
+// it, so that nothing else uses it yet.
+func (s *Scanner) ingestPath(ctx context.Context, p string, written bool) (*uuid.UUID, bool) {
 	if s.Ingest == nil || !ingest.IsSupported(p) {
 		return nil, false
 	}
-	out := s.Ingest.IngestFile(ctx, p)
+	out := s.Ingest.IngestFileAs(ctx, p, nil, written)
 	if out.Err != nil || out.TrackID == uuid.Nil {
 		return nil, false
 	}

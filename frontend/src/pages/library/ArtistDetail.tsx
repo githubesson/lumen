@@ -102,7 +102,7 @@ export function ArtistDetailView({
     <div className="view artist-page">
       <ArtistHero
         name={artist.name}
-        imageUrl={artistImageUrl(artist, tracks)}
+        imageUrl={artistImageUrl(artist, tracks, 384)}
         kind="Artist"
         meta={artistMetaParts(artist)}
       />

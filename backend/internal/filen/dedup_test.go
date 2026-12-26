@@ -2,6 +2,9 @@ package filen
 
 import (
 	"context"
+	"fmt"
+	"io"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -9,6 +12,9 @@ import (
 	"testing"
 
 	"github.com/githubesson/lumen/internal/db"
+	"github.com/githubesson/lumen/internal/ingest"
+	"github.com/githubesson/lumen/internal/library"
+	"github.com/githubesson/lumen/internal/storage"
 	"github.com/google/uuid"
 )
 
@@ -142,6 +148,62 @@ func TestReadEventsRejectsInvalidRetainedFiles(t *testing.T) {
 		}
 		if summary.Existing != 0 {
 			t.Fatal("counted invalid retained event")
+		}
+	}
+}
+
+// A download of a song the library has goes again. A file the helper finds on
+// disk may be anyone's.
+func TestOnlyADuplicateDownloadIsRemoved(t *testing.T) {
+	url := os.Getenv("LUMEN_REVIEW_TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("set LUMEN_REVIEW_TEST_DATABASE_URL to an isolated PostgreSQL database")
+	}
+	if err := db.Migrate(url); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	pool, err := db.Open(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	root, store, lib := t.TempDir(), NewStore(pool), library.NewStore(pool)
+	pin, err := store.AddPin(ctx, AddPinInput{RootPath: root, ShareURL: "https://drive.filen.io/f/test#key"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		store.DeletePin(context.Background(), pin.ID)
+		pool.Exec(context.Background(), `DELETE FROM tracks WHERE starts_with(file_path,$1)`, root)
+	})
+	scanner := Scanner{Store: store, Ingest: &ingest.Service{
+		DB: pool, Library: lib, Storage: storage.NewLocal(root), MusicRoot: root,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}}
+	// An untagged FLAC: a stream info block, 16 bit stereo at 44.1 kHz, and
+	// what counts as its audio.
+	song := []byte("fLaC\x80\x00\x00\x22" + strings.Repeat("\x00", 10) + "\x0a\xc4\x42\xf0\x00\x01\x58\x88" + strings.Repeat("\x00", 16) + uuid.NewString())
+	write := func(name string) string {
+		t.Helper()
+		path := filepath.Join(root, name)
+		if err := os.WriteFile(path, song, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	if out := scanner.Ingest.IngestFile(ctx, write("song.flac")); !out.Inserted {
+		t.Fatalf("ingest = %+v", out)
+	}
+	for status, removed := range map[string]bool{StatusExisting: false, StatusDownloaded: true} {
+		again := write(status + ".flac")
+		event := fmt.Sprintf(`{"event":"file","status":%q,"relPath":%q,"path":%q,"size":%d}`, status, status+".flac", again, len(song))
+		summary := ScanSummary{}
+		if err := scanner.readEvents(ctx, pin, root, strings.NewReader(event), &summary, nil); err != nil || summary.Failed != 0 {
+			t.Fatalf("%s: %+v, %v", status, summary, err)
+		}
+		if _, err := os.Stat(again); os.IsNotExist(err) != removed {
+			t.Errorf("%s: the duplicate: %v", status, err)
 		}
 	}
 }

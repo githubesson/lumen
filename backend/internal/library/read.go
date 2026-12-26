@@ -5,8 +5,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"math"
 	"slices"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -539,26 +542,52 @@ type ArtistListItem struct {
 // or owned by the viewer. An album or artist is visible if at least one such
 // track exists.
 
+// albumVisible is whether album `a` has a track visible to the viewer in $1.
+const albumVisible = `EXISTS (SELECT 1 FROM tracks t WHERE t.album_id = a.id AND ` + artistPageTrackP1 + `)`
+
+// albumSearch selects the visible albums whose title, or album artist's name,
+// contains the text in the placeholder q. An OR across the two tables could
+// use neither trigram index. top is appended to both halves: the order and
+// limit of the page wanted, or nothing.
+func albumSearch(q, top string) string {
+	return `
+		(SELECT a.id, a.title FROM albums a
+		 WHERE a.title ILIKE '%' || ` + q + ` || '%' AND ` + albumVisible + top + `)
+		UNION
+		(SELECT a.id, a.title FROM albums a
+		 WHERE a.album_artist_id IN (SELECT id FROM artists WHERE name ILIKE '%' || ` + q + ` || '%')
+		   AND ` + albumVisible + top + `)`
+}
+
 // ListAlbums returns albums sorted by title with pagination + optional query.
 // Only albums with at least one track visible to viewerID are included.
 func (s *Store) ListAlbums(ctx context.Context, viewerID uuid.UUID, limit, offset int, query string) ([]AlbumListItem, error) {
 	limit, offset = clampListPage(limit, offset, 60)
+	matches := `SELECT a.id, a.title FROM albums a WHERE ` + albumVisible
+	args := []any{viewerID, limit, offset}
+	if query != "" {
+		matches = albumSearch("$4", ` ORDER BY a.title ASC, a.id ASC LIMIT $2::bigint + $3::bigint`)
+		args = append(args, query)
+	}
 	rows, err := s.db.Query(ctx, `
+		WITH page AS MATERIALIZED (
+			SELECT a.id FROM (`+matches+`) a
+			ORDER BY a.title ASC, a.id ASC
+			LIMIT $2 OFFSET $3
+		)
 		SELECT a.id, a.title, a.album_artist_id, COALESCE(aa.name, ''),
 		       a.is_compilation, COALESCE(a.release_year, 0),
-		       COUNT(t.id)::int, COALESCE(SUM(t.duration_ms), 0)::bigint,
+		       c.track_count, c.duration_ms,
 		       `+albumHasCoverFor("$1")+` AS has_cover
-		FROM albums a
+		FROM page
+		JOIN albums a ON a.id = page.id
 		LEFT JOIN artists aa ON aa.id = a.album_artist_id
-		INNER JOIN tracks t ON t.album_id = a.id
-		    AND t.deleted_at IS NULL
-		    AND t.library_visible = TRUE
-		    AND `+trackVisibleP1+`
-		WHERE $2 = '' OR a.title ILIKE '%' || $2 || '%' OR aa.name ILIKE '%' || $2 || '%'
-		GROUP BY a.id, aa.name
-		ORDER BY a.title ASC, a.id ASC
-		LIMIT $3 OFFSET $4`,
-		viewerID, query, limit, offset)
+		CROSS JOIN LATERAL (
+			SELECT COUNT(*)::int AS track_count, COALESCE(SUM(t.duration_ms), 0)::bigint AS duration_ms
+			FROM tracks t
+			WHERE t.album_id = a.id AND `+artistPageTrackP1+`
+		) c
+		ORDER BY a.title ASC, a.id ASC`, s.planned(args...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -579,18 +608,13 @@ func (s *Store) ListAlbums(ctx context.Context, viewerID uuid.UUID, limit, offse
 // ListAlbums.
 func (s *Store) CountAlbums(ctx context.Context, viewerID uuid.UUID, query string) (int64, error) {
 	var total int64
+	if query != "" {
+		err := s.db.QueryRow(ctx, `SELECT COUNT(*) FROM (`+albumSearch("$2", "")+`) a`, s.planned(viewerID, query)...).Scan(&total)
+		return total, err
+	}
 	err := s.db.QueryRow(ctx, `
-		SELECT COUNT(*) FROM (
-			SELECT a.id
-			FROM albums a
-			LEFT JOIN artists aa ON aa.id = a.album_artist_id
-			INNER JOIN tracks t ON t.album_id = a.id
-			    AND t.deleted_at IS NULL
-			    AND t.library_visible = TRUE
-			    AND `+trackVisibleP1+`
-			WHERE $2 = '' OR a.title ILIKE '%' || $2 || '%' OR aa.name ILIKE '%' || $2 || '%'
-			GROUP BY a.id
-		) _`, viewerID, query).Scan(&total)
+		SELECT COUNT(DISTINCT t.album_id) FROM tracks t
+		WHERE `+artistPageTrackP1, viewerID).Scan(&total)
 	return total, err
 }
 
@@ -709,7 +733,8 @@ func artistHasPage(artistID, pageTrack string) string {
 
 // clampListPage applies the standard list-pagination bounds shared by the
 // paginated list endpoints: a non-positive limit falls back to def, the limit
-// is capped at 500, and a negative offset is floored at 0.
+// is capped at 500, and a negative offset is floored at 0. An offset past any
+// library is capped too, so that limit + offset can't overflow in SQL.
 func clampListPage(limit, offset, def int) (int, int) {
 	if limit <= 0 {
 		limit = def
@@ -717,10 +742,24 @@ func clampListPage(limit, offset, def int) (int, int) {
 	if limit > 500 {
 		limit = 500
 	}
-	if offset < 0 {
-		offset = 0
+	return limit, min(max(offset, 0), math.MaxInt32)
+}
+
+// planned prepares args for a catalog query that Postgres should plan anew for
+// them. The best plan depends on how common the searched text is, how deep the
+// page lies and how much the viewer can see. For a prepared statement, pgx's
+// default, Postgres may settle after five runs on one plan made without any of
+// it, and it does here: up to a full scan for every page.
+func (s *Store) planned(args ...any) []any {
+	cfg := s.db.Config().ConnConfig
+	if cfg.DefaultQueryExecMode != pgx.QueryExecModeCacheStatement {
+		return args // no other mode prepares statements
 	}
-	return limit, offset
+	mode := pgx.QueryExecModeCacheDescribe
+	if cfg.DescriptionCacheCapacity == 0 {
+		mode = pgx.QueryExecModeDescribeExec
+	}
+	return append([]any{mode}, args...)
 }
 
 // akaSubquery aggregates alternate titles from track_aliases, and from the
@@ -738,48 +777,75 @@ const akaSubquery = `
 		''
 	)`
 
-// Search fragments bind the query to $2 and share metadata/alias matching
-// between page selection and counting.
-const trackSearchMetadata = `t.title ILIKE '%' || $2 || '%'
-			OR a.title ILIKE '%' || $2 || '%'`
+// trackSearch returns the ways a track `t` can match query, bound to the
+// placeholder q: by its title, its album's, an artist in any role, the tags or
+// path of a file deduplicated into it, or a track linked to it, whose own row
+// is hidden. They are separate because each can then use its column's trigram
+// index; one OR over them checks every track.
+//
+// The indexes look up three letters at a time. For a shorter query every track
+// is checked either way, and should be checked once: then short is that OR,
+// and else empty. It needs the track's album joined as `a`, which also keeps
+// Postgres' cost estimate low. Above 100,000 it would spend longer compiling
+// the query (JIT) than running it.
+func trackSearch(query, q string) (hits []string, short string) {
+	like := ` ILIKE '%' || ` + q + ` || '%'`
+	aliased := []string{`title` + like, `artist_names` + like, `album_title` + like, `file_path` + like}
+	const aliases = `SELECT track_id FROM track_aliases WHERE `
+	aliasedAny := `(` + strings.Join(aliased, ` OR `) + `)`
+	isShort := utf8.RuneCountInString(query) < 3
+	alias := aliases + aliasedAny
+	if !isShort {
+		alias = aliases + strings.Join(aliased, ` UNION ALL `+aliases)
+	}
+	title, album := `t.title`+like, `EXISTS (SELECT 1 FROM albums sa WHERE sa.id = t.album_id AND sa.title`+like+`)`
+	others := []string{
+		`EXISTS (SELECT 1 FROM track_artists sta
+			JOIN artists sar ON sar.id = sta.artist_id
+			WHERE sta.track_id = t.id AND sar.name` + like + `)`,
+		`EXISTS (SELECT 1 FROM (` + alias + `) al WHERE al.track_id = t.id)`,
+		// Few tracks are linked, so OFFSET 0 has Postgres look up the aliases
+		// of each. Else it may search all aliases a second time for them.
+		`EXISTS (SELECT 1 FROM tracks lt
+			WHERE lt.linked_to = t.id AND lt.linked_to IS NOT NULL AND lt.deleted_at IS NULL
+			  AND (lt.title` + like + ` OR lt.file_path` + like + `
+			    OR EXISTS (` + aliases + `track_id = lt.id AND ` + aliasedAny + ` OFFSET 0)))`,
+	}
+	if isShort {
+		short = `(` + strings.Join(append([]string{title, `a.title` + like}, others...), ` OR `) + `)`
+	}
+	return append([]string{title, album}, others...), short
+}
 
-const trackSearchAliases = `EXISTS (
-			  SELECT 1 FROM track_aliases al
-			  WHERE al.track_id = t.id
-			    AND (
-			      al.title ILIKE '%' || $2 || '%'
-			      OR al.artist_names ILIKE '%' || $2 || '%'
-			      OR al.album_title ILIKE '%' || $2 || '%'
-			      OR al.file_path ILIKE '%' || $2 || '%'
-			    )
-			) OR EXISTS (
-			  SELECT 1 FROM tracks lt
-			  WHERE lt.linked_to = t.id AND lt.deleted_at IS NULL
-			    AND (
-			      lt.title ILIKE '%' || $2 || '%'
-			      OR lt.file_path ILIKE '%' || $2 || '%'
-			      OR EXISTS (
-			        SELECT 1 FROM track_aliases lal
-			        WHERE lal.track_id = lt.id
-			          AND (
-			            lal.title ILIKE '%' || $2 || '%'
-			            OR lal.artist_names ILIKE '%' || $2 || '%'
-			            OR lal.album_title ILIKE '%' || $2 || '%'
-			            OR lal.file_path ILIKE '%' || $2 || '%'
-			          )
-			      )
-			    )
-			)`
-
-// trackSearchFilter selects matching tracks without filtering the artist rows
-// used for display or sorting. ListTracks and CountTracks share this predicate.
-const trackSearchFilter = ` AND (` + trackSearchMetadata + `
-			OR EXISTS (
-				SELECT 1 FROM track_artists search_ta
-				JOIN artists search_ar ON search_ar.id = search_ta.artist_id
-				WHERE search_ta.track_id = t.id AND search_ar.name ILIKE '%' || $2 || '%'
-			)
-			OR ` + trackSearchAliases + `)`
+// trackSearchHits selects columns, t.id among them, of the visible tracks
+// matching query, bound to the placeholder q, each track once. With order
+// set, a trackOrder over the track's own columns, it leaves out matches that
+// can't be in the first $2 + $3 by that order, so a common word doesn't read
+// everything it matches.
+func trackSearchHits(query, q, columns, order string) string {
+	hits, short := trackSearch(query, q)
+	if short != "" && order == "" {
+		return `SELECT ` + columns + ` FROM tracks t LEFT JOIN albums a ON a.id = t.album_id
+			WHERE ` + artistPageTrackP1 + ` AND ` + short
+	}
+	for i, match := range hits {
+		top := ""
+		if order != "" {
+			top = `$2::bigint + $3::bigint`
+			if i == 0 {
+				// For a few rows Postgres walks the library in order until it
+				// has them, taking matches to be spread evenly. Titles with a
+				// word in common were often added together, long ago, and it
+				// walks all the way. Asking for more has it walk only for
+				// words common enough to turn up soon.
+				top = `GREATEST(` + top + `, 500)`
+			}
+			top = ` ORDER BY ` + order + ` LIMIT ` + top
+		}
+		hits[i] = `(SELECT ` + columns + ` FROM tracks t WHERE ` + artistPageTrackP1 + ` AND ` + match + top + `)`
+	}
+	return strings.Join(hits, ` UNION `)
+}
 
 // scanTrackListItems drains rows whose projection matches the standard
 // TrackListItem column order (id, title, album_id, album_title, track_no,
@@ -801,25 +867,38 @@ func scanTrackListItems(rows pgx.Rows, capHint int) ([]TrackListItem, error) {
 	return out, rows.Err()
 }
 
+// artistVisible is whether artist `ar` has a track visible to the viewer in $1.
+const artistVisible = `EXISTS (
+	SELECT 1 FROM track_artists ta
+	JOIN tracks t ON t.id = ta.track_id
+	WHERE ta.artist_id = ar.id AND ` + artistPageTrackP1 + `)`
+
 // ListArtists returns artists with track/album counts, paginated + optional
 // name search. Only artists with at least one visible track are included.
 func (s *Store) ListArtists(ctx context.Context, viewerID uuid.UUID, limit, offset int, query string) ([]ArtistListItem, error) {
 	limit, offset = clampListPage(limit, offset, 60)
+	filter := ""
+	args := []any{viewerID, limit, offset}
+	if query != "" {
+		filter = ` AND ar.name ILIKE '%' || $4 || '%'`
+		args = append(args, query)
+	}
 	rows, err := s.db.Query(ctx, `
-		SELECT ar.id, ar.name,
-		       COUNT(DISTINCT t.id)::int AS track_count,
-		       COUNT(DISTINCT t.album_id) FILTER (WHERE t.album_id IS NOT NULL)::int AS album_count
-		FROM artists ar
-		INNER JOIN track_artists ta ON ta.artist_id = ar.id
-		INNER JOIN tracks t ON t.id = ta.track_id
-		    AND t.deleted_at IS NULL
-		    AND t.library_visible = TRUE
-		    AND `+trackVisibleP1+`
-		WHERE $2 = '' OR ar.name ILIKE '%' || $2 || '%'
-		GROUP BY ar.id
-		ORDER BY LOWER(ar.name) ASC, ar.id ASC
-		LIMIT $3 OFFSET $4`,
-		viewerID, query, limit, offset)
+		WITH page AS MATERIALIZED (
+			SELECT ar.id, ar.name FROM artists ar
+			WHERE `+artistVisible+filter+`
+			ORDER BY LOWER(ar.name) ASC, ar.id ASC
+			LIMIT $2 OFFSET $3
+		)
+		SELECT page.id, page.name, c.track_count, c.album_count
+		FROM page
+		CROSS JOIN LATERAL (
+			SELECT COUNT(DISTINCT t.id)::int AS track_count, COUNT(DISTINCT t.album_id)::int AS album_count
+			FROM track_artists ta
+			JOIN tracks t ON t.id = ta.track_id
+			WHERE ta.artist_id = page.id AND `+artistPageTrackP1+`
+		) c
+		ORDER BY LOWER(page.name) ASC, page.id ASC`, s.planned(args...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -838,18 +917,20 @@ func (s *Store) ListArtists(ctx context.Context, viewerID uuid.UUID, limit, offs
 // CountArtists matches ListArtists.
 func (s *Store) CountArtists(ctx context.Context, viewerID uuid.UUID, query string) (int64, error) {
 	var total int64
+	if query != "" {
+		err := s.db.QueryRow(ctx, `
+			SELECT COUNT(*) FROM artists ar
+			WHERE ar.name ILIKE '%' || $2 || '%' AND `+artistVisible, s.planned(viewerID, query)...).Scan(&total)
+		return total, err
+	}
+	// Not COUNT(DISTINCT), which Postgres can't split between workers.
 	err := s.db.QueryRow(ctx, `
 		SELECT COUNT(*) FROM (
-			SELECT ar.id
-			FROM artists ar
-			INNER JOIN track_artists ta ON ta.artist_id = ar.id
-			INNER JOIN tracks t ON t.id = ta.track_id
-			    AND t.deleted_at IS NULL
-			    AND t.library_visible = TRUE
-			    AND `+trackVisibleP1+`
-			WHERE $2 = '' OR ar.name ILIKE '%' || $2 || '%'
-			GROUP BY ar.id
-		) _`, viewerID, query).Scan(&total)
+			SELECT DISTINCT ta.artist_id
+			FROM track_artists ta
+			JOIN tracks t ON t.id = ta.track_id
+			WHERE `+artistPageTrackP1+`
+		) a`, s.planned(viewerID)...).Scan(&total)
 	return total, err
 }
 
@@ -914,124 +995,89 @@ func (s *Store) ListArtistTracks(ctx context.Context, artistID, viewerID uuid.UU
 func (s *Store) CountTracks(ctx context.Context, viewerID uuid.UUID, query string) (int64, error) {
 	var total int64
 	if query != "" {
-		err := s.db.QueryRow(ctx, `
-			SELECT COUNT(*)
-			FROM tracks t
-			LEFT JOIN albums a ON a.id = t.album_id
-			WHERE t.deleted_at IS NULL
-			  AND t.library_visible = TRUE
-			  AND `+trackVisibleP1+trackSearchFilter, viewerID, query).Scan(&total)
+		err := s.db.QueryRow(ctx, `SELECT COUNT(*) FROM (`+trackSearchHits(query, "$2", "t.id", "")+`) hits`, s.planned(viewerID, query)...).Scan(&total)
 		return total, err
 	}
 	err := s.db.QueryRow(ctx, `
 		SELECT COUNT(*) FROM tracks t
-		WHERE t.deleted_at IS NULL
-		  AND t.library_visible = TRUE
-		  AND `+trackVisibleP1+``, viewerID).Scan(&total)
+		WHERE `+artistPageTrackP1, viewerID).Scan(&total)
 	return total, err
 }
 
 // ListTracks returns a paginated list of tracks visible to ViewerID, most
 // recently added first. When Query is non-empty, filters by substring match
-// against title, album title, or any artist name.
+// against title, album title, any artist name, or the versions and linked
+// tracks behind a track (see trackSearch).
 func (s *Store) ListTracks(ctx context.Context, p ListTracksParams) ([]TrackListItem, error) {
-	if p.Limit <= 0 {
-		p.Limit = 100
+	limit, offset := clampListPage(p.Limit, p.Offset, 100)
+	order := trackOrder(p.Sort)
+	args := []any{p.ViewerID, limit, offset}
+	if p.Query != "" {
+		args = s.planned(append(args, p.Query)...)
 	}
-	if p.Limit > 500 {
-		p.Limit = 500
-	}
-	if p.Offset < 0 {
-		p.Offset = 0
-	}
-	var (
-		rows pgx.Rows
-		err  error
-	)
-	if p.Query != "" && p.Sort == "artist" {
-		rows, err = s.db.Query(ctx, `
-			SELECT
-				t.id, t.title, t.album_id, COALESCE(a.title, ''),
-				COALESCE(t.track_no, 0), t.duration_ms,
-				COALESCE(STRING_AGG(ar.name, ', ' ORDER BY ta.position) FILTER (WHERE ta.role = 'primary'), ''),
-				`+akaSubquery+`,
-				COALESCE(t.owner_id = $1, FALSE) AS owned,
-				t.source, t.external_id, COALESCE(t.external_meta->>'cover_url', ''),
-				t.created_at
-			FROM tracks t
-			LEFT JOIN albums a ON a.id = t.album_id
-			LEFT JOIN track_artists ta ON ta.track_id = t.id
-			LEFT JOIN artists ar ON ar.id = ta.artist_id
-			WHERE t.deleted_at IS NULL
-			  AND t.library_visible = TRUE
-			  AND `+trackVisibleP1+trackSearchFilter+`
-			GROUP BY t.id, a.title
-			ORDER BY `+trackOrder(p.Sort)+`
-			LIMIT $3 OFFSET $4`, p.ViewerID, p.Query, p.Limit, p.Offset)
-	} else if p.Sort != "artist" {
+	fields := `
+			t.id, t.title, t.album_id, COALESCE(a.title, ''),
+			COALESCE(t.track_no, 0), t.duration_ms,
+			COALESCE(STRING_AGG(ar.name, ', ' ORDER BY ta.position) FILTER (WHERE ta.role = 'primary'), ''),
+			` + akaSubquery + `,
+			COALESCE(t.owner_id = $1, FALSE) AS owned,
+			t.source, t.external_id, COALESCE(t.external_meta->>'cover_url', ''),
+			t.created_at`
+	const joins = `
+		LEFT JOIN albums a ON a.id = t.album_id
+		LEFT JOIN track_artists ta ON ta.track_id = t.id
+		LEFT JOIN artists ar ON ar.id = ta.artist_id`
+	var sql string
+	if p.Sort == "artist" {
+		filter := artistPageTrackP1
+		if p.Query != "" {
+			filter = `t.id IN (` + trackSearchHits(p.Query, "$4", "t.id", "") + `)`
+			// This checks every track, so not twice: first for the IN, then here.
+			if _, short := trackSearch(p.Query, "$4"); short != "" {
+				filter = artistPageTrackP1 + ` AND ` + short
+			}
+		}
+		sql = `
+		SELECT ` + fields + `
+		FROM tracks t` + joins + `
+		WHERE ` + filter + `
+		GROUP BY t.id, a.title
+		ORDER BY ` + order + `
+		LIMIT $2 OFFSET $3`
+	} else {
 		// These sorts use track/album columns, so select the page before
 		// joining and aggregating artists. Artist sorting still needs the
 		// aggregate over the complete visible result set.
-		pageFilter := ""
-		limitParam, offsetParam := "$2", "$3"
-		args := []any{p.ViewerID}
+		const columns = `t.id, t.title, t.created_at, t.duration_ms, t.album_id, t.disc_no, t.track_no`
+		matches := `SELECT ` + columns + ` FROM tracks t WHERE ` + artistPageTrackP1
 		if p.Query != "" {
-			pageFilter = trackSearchFilter
-			limitParam, offsetParam = "$3", "$4"
-			args = append(args, p.Query)
+			// The first matches by an order are only worth picking while they
+			// are few. And for the album order, the title is the album's.
+			ownOrder := order
+			if p.Sort == "album" || offset > 10000 {
+				ownOrder = ""
+			}
+			matches = trackSearchHits(p.Query, "$4", columns, ownOrder)
 		}
-		args = append(args, p.Limit, p.Offset)
-		rows, err = s.db.Query(ctx, `
-			WITH page AS MATERIALIZED (
-				SELECT t.id
-				FROM tracks t
-				LEFT JOIN albums a ON a.id = t.album_id
-				WHERE t.deleted_at IS NULL
-				  AND t.library_visible = TRUE
-				  AND `+trackVisibleP1+pageFilter+`
-				ORDER BY `+trackOrder(p.Sort)+`
-				LIMIT `+limitParam+` OFFSET `+offsetParam+`
-			)
-			SELECT
-				t.id, t.title, t.album_id, COALESCE(a.title, ''),
-				COALESCE(t.track_no, 0), t.duration_ms,
-				COALESCE(STRING_AGG(ar.name, ', ' ORDER BY ta.position) FILTER (WHERE ta.role = 'primary'), ''),
-				`+akaSubquery+`,
-				COALESCE(t.owner_id = $1, FALSE) AS owned,
-				t.source, t.external_id, COALESCE(t.external_meta->>'cover_url', ''),
-				t.created_at
-			FROM page
-			JOIN tracks t ON t.id = page.id
+		sql = `
+		WITH page AS MATERIALIZED (
+			SELECT t.id
+			FROM (` + matches + `) t
 			LEFT JOIN albums a ON a.id = t.album_id
-			LEFT JOIN track_artists ta ON ta.track_id = t.id
-			LEFT JOIN artists ar ON ar.id = ta.artist_id
-			GROUP BY t.id, a.title
-			ORDER BY `+trackOrder(p.Sort), args...)
-	} else {
-		rows, err = s.db.Query(ctx, `
-			SELECT
-				t.id, t.title, t.album_id, COALESCE(a.title, ''),
-				COALESCE(t.track_no, 0), t.duration_ms,
-				COALESCE(STRING_AGG(ar.name, ', ' ORDER BY ta.position) FILTER (WHERE ta.role = 'primary'), ''),
-				`+akaSubquery+`,
-				COALESCE(t.owner_id = $1, FALSE) AS owned,
-				t.source, t.external_id, COALESCE(t.external_meta->>'cover_url', ''),
-				t.created_at
-			FROM tracks t
-			LEFT JOIN albums a ON a.id = t.album_id
-			LEFT JOIN track_artists ta ON ta.track_id = t.id
-			LEFT JOIN artists ar ON ar.id = ta.artist_id
-			WHERE t.deleted_at IS NULL
-			  AND t.library_visible = TRUE
-			  AND `+trackVisibleP1+`
-			GROUP BY t.id, a.title
-			ORDER BY `+trackOrder(p.Sort)+`
-			LIMIT $2 OFFSET $3`, p.ViewerID, p.Limit, p.Offset)
+			ORDER BY ` + order + `
+			LIMIT $2 OFFSET $3
+		)
+		SELECT ` + fields + `
+		FROM page
+		JOIN tracks t ON t.id = page.id` + joins + `
+		GROUP BY t.id, a.title
+		ORDER BY ` + order
 	}
+	rows, err := s.db.Query(ctx, sql, args...)
 	if err != nil {
 		return nil, err
 	}
-	return scanTrackListItems(rows, p.Limit)
+	return scanTrackListItems(rows, limit)
 }
 
 // SetFavorite toggles the favorite flag on a user_track_stats row, upserting
@@ -1139,7 +1185,68 @@ func (s *Store) FavoriteSummary(ctx context.Context, userID uuid.UUID, seed stri
 // ListFavorites returns the user's favorited tracks that are still visible
 // to them (global or their own personal), most-recently-favorited first.
 func (s *Store) ListFavorites(ctx context.Context, userID uuid.UUID, limit, offset int) ([]TrackListItem, error) {
-	return favoriteTracks(ctx, s.db, userID, limit, offset, nil)
+	if limit <= 0 || limit > 500 {
+		limit = 200
+	}
+	return favoriteTracks(ctx, s.db, userID, limit, max(offset, 0), nil)
+}
+
+// favoritesVersion condenses everything ListFavorites reads for $1 into one
+// row, for a fraction of the cost of reading it: any change to the list, its
+// order or a value it shows gives another version. The parts are sums, which
+// need no sorting, so each hash holds the track it's about. A column added to
+// listStatsTracks belongs here too (TestListRevalidation).
+const favoritesVersion = `
+	WITH page AS MATERIALIZED (
+		SELECT t.id, t.album_id, hashtextextended(ROW(
+			t.id, uts.favorited_at, t.title, t.album_id, t.track_no, t.duration_ms,
+			t.owner_id, t.source, t.external_id, t.external_meta->>'cover_url')::text, 0) AS hash
+		FROM user_track_stats uts
+		JOIN tracks t ON t.id = uts.track_id
+		WHERE uts.user_id = $1 AND uts.favorited
+		  AND t.deleted_at IS NULL AND ` + trackVisibleP1 + `
+	)
+	SELECT (SELECT COUNT(*) FROM page), ROW(
+		(SELECT COUNT(*) FROM page),
+		(SELECT SUM(hash) FROM page),
+		(SELECT SUM(hashtextextended(ROW(p.id, a.title)::text, 0))
+		 FROM page p JOIN albums a ON a.id = p.album_id),
+		(SELECT SUM(hashtextextended(ROW(p.id, ta.position, ar.name)::text, 0))
+		 FROM page p JOIN track_artists ta ON ta.track_id = p.id AND ta.role = 'primary'
+		 JOIN artists ar ON ar.id = ta.artist_id),
+		(SELECT SUM(hashtextextended(ROW(p.id, al.title)::text, 0))
+		 FROM page p JOIN track_aliases al ON al.track_id = p.id),
+		(SELECT SUM(hashtextextended(ROW(p.id, lt.title)::text, 0))
+		 FROM page p JOIN tracks lt ON lt.linked_to = p.id AND lt.deleted_at IS NULL)
+	)::text`
+
+// AllFavorites is ListFavorites without pages. It first asks known about the
+// list's version, and returns a nil list if the caller has that one already.
+// Both are read from one snapshot, so a version never names another's list.
+func (s *Store) AllFavorites(ctx context.Context, userID uuid.UUID, known func(version string) bool) ([]TrackListItem, error) {
+	tx, err := s.db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	// A long list is costly enough for Postgres to compile the queries, which
+	// takes longer than running them.
+	if _, err := tx.Exec(ctx, `SET LOCAL jit = off`); err != nil {
+		return nil, err
+	}
+	var count int
+	var version string
+	if err := tx.QueryRow(ctx, favoritesVersion, userID).Scan(&count, &version); err != nil {
+		return nil, err
+	}
+	if known(version) {
+		return nil, tx.Commit(ctx)
+	}
+	tracks, err := favoriteTracks(ctx, tx, userID, count, 0, nil)
+	if err != nil {
+		return nil, err
+	}
+	return tracks, tx.Commit(ctx)
 }
 
 type statsQueryer interface {
@@ -1147,12 +1254,6 @@ type statsQueryer interface {
 }
 
 func favoriteTracks(ctx context.Context, q statsQueryer, userID uuid.UUID, limit, offset int, sample []uuid.UUID) ([]TrackListItem, error) {
-	if limit <= 0 || limit > 500 {
-		limit = 200
-	}
-	if offset < 0 {
-		offset = 0
-	}
 	filter := ""
 	var extra []any
 	if sample != nil {

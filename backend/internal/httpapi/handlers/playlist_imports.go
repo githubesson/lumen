@@ -345,14 +345,15 @@ func (h *PlaylistImports) Save(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
+	var added []library.RemoteTrackInput
 	for id, t := range selected {
-		if _, exists := known[id]; exists {
-			continue
+		if _, exists := known[id]; !exists {
+			added = append(added, tidalTrackInput(t))
 		}
-		if err := h.library.InsertRemoteTrack(ctx, tidalTrackInput(t)); err != nil {
-			writeStoreError(w, err)
-			return
-		}
+	}
+	if _, err := h.library.InsertRemoteTracks(ctx, added); err != nil {
+		writeStoreError(w, err)
+		return
 	}
 	rows, err := resolveTrackEntries(ctx, h.library, h.tidal, j.owner, req.IDs, true)
 	if err != nil {

@@ -156,10 +156,14 @@ func (s *Service) playOtherCopies(ctx context.Context, paths, folders []string) 
 // then and are no longer at these paths; the others are soft-deleted.
 func (s *Service) dropMissing(ctx context.Context, paths []string) {
 	var gone, back, files, folders []string
+	hadDrive := s.hadDrive(ctx)
 	for _, p := range paths {
 		if _, err := os.Lstat(p); err == nil {
 			back = append(back, p)
 			continue
+		}
+		if !IsSupported(p) && hadDrive(p) {
+			continue // that went first, with its songs
 		}
 		gone = append(gone, p)
 		if IsSupported(p) {

@@ -54,6 +54,25 @@ func TestNonnegintenv(t *testing.T) {
 	}
 }
 
+func TestTIDALCache(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://localhost/test")
+	t.Setenv("TRANSCODE_CACHE", "/cache")
+	for raw, want := range map[string]int64{"": 5 << 30, "0": 0, "100": 100 << 20} {
+		t.Setenv("TIDAL_CACHE_MAX_MB", raw)
+		cfg, err := FromEnv()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.TIDALCacheMaxBytes != want || cfg.TIDALCacheDir != "/cache/tidal-audio" {
+			t.Errorf("TIDAL_CACHE_MAX_MB=%q: %d bytes in %s, want %d", raw, cfg.TIDALCacheMaxBytes, cfg.TIDALCacheDir, want)
+		}
+	}
+	t.Setenv("TIDAL_CACHE_MAX_MB", "-1")
+	if _, err := FromEnv(); err == nil || !strings.Contains(err.Error(), "TIDAL_CACHE_MAX_MB") {
+		t.Errorf("negative size: %v", err)
+	}
+}
+
 func TestAudioAnalysisConcurrency(t *testing.T) {
 	t.Setenv("DATABASE_URL", "postgres://localhost/test")
 	for raw, want := range map[string]int{"": 4, "1": 1, "8": 8, "0": 0, "9": 0, "-1": 0, "2.5": 0} {

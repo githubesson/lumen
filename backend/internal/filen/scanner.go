@@ -340,7 +340,7 @@ func (s *Scanner) readEvents(ctx context.Context, pin Pin, destBase string, r io
 					ev.Error = err.Error()
 				}
 			} else {
-				trackID, inserted = s.ingestPath(ctx, ev.Path)
+				trackID, inserted = s.ingestPath(ctx, ev.Path, status == StatusDownloaded)
 				if inserted {
 					summary.Ingested++
 				}
@@ -424,11 +424,13 @@ func eventMetadata(pin Pin, ev helperEvent) json.RawMessage {
 	return b
 }
 
-func (s *Scanner) ingestPath(ctx context.Context, p string) (*uuid.UUID, bool) {
+// ingestPath ingests a file of the library. written says that this scan saved
+// it, so that nothing else uses it yet.
+func (s *Scanner) ingestPath(ctx context.Context, p string, written bool) (*uuid.UUID, bool) {
 	if s.Ingest == nil || !ingest.IsSupported(p) {
 		return nil, false
 	}
-	out := s.Ingest.IngestFile(ctx, p)
+	out := s.Ingest.IngestFileAs(ctx, p, nil, written)
 	if out.Err != nil || out.TrackID == uuid.Nil {
 		return nil, false
 	}

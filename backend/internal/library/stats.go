@@ -114,44 +114,31 @@ func (s *Store) ReplayTrackStats(ctx context.Context, p ReplayStatsParams) (*Rep
 		return nil, errors.New("ReplayStats: ViewerID required")
 	}
 	data := &ReplayData{}
-	if err := s.replaySummary(ctx, p, data); err != nil {
-		return nil, fmt.Errorf("summary: %w", err)
-	}
-	if data.Summary.TotalPlays > 0 {
-		if err := s.replayTopTracks(ctx, p, data); err != nil {
-			return nil, fmt.Errorf("top tracks: %w", err)
-		}
+	if err := s.db.QueryRow(ctx, replayPlays("t.duration_ms")+`
+		SELECT `+replayTotals+`
+		FROM played`,
+		p.ViewerID, p.From, p.To,
+	).Scan(&data.Summary.TotalPlays, &data.Summary.UniqueTracks, &data.Summary.TotalMs, &data.TopTracks); err != nil {
+		return nil, fmt.Errorf("totals: %w", err)
 	}
 	return data, nil
 }
 
 // ReplayStats produces the full Replay payload for a user and time window.
 func (s *Store) ReplayStats(ctx context.Context, p ReplayStatsParams) (*ReplayData, error) {
-	data, err := s.ReplayTrackStats(ctx, p)
-	if err != nil {
-		return nil, err
+	if p.ViewerID == uuid.Nil {
+		return nil, errors.New("ReplayStats: ViewerID required")
 	}
-	data.Bucket = p.Bucket
+	data := &ReplayData{Bucket: p.Bucket}
 	if !data.Bucket.valid() {
 		data.Bucket = chooseBucket(p.From, p.To)
 	}
-	if data.Summary.TotalPlays > 0 {
-		if err := s.replayTopArtists(ctx, p, data); err != nil {
-			return nil, fmt.Errorf("top artists: %w", err)
-		}
-		if len(data.TopArtists) > 0 {
-			first := data.TopArtists[0]
-			data.Summary.HeadlineArtist = &ReplayHeadlineArtist{ID: first.ID, Name: first.Name, Plays: first.Plays}
-		}
-		if err := s.replayTopAlbums(ctx, p, data); err != nil {
-			return nil, fmt.Errorf("top albums: %w", err)
-		}
-		if err := s.replayTopGenres(ctx, p, data); err != nil {
-			return nil, fmt.Errorf("top genres: %w", err)
-		}
-		if err := s.replayActivity(ctx, p, data.Bucket, data); err != nil {
-			return nil, fmt.Errorf("activity: %w", err)
-		}
+	if err := s.replayBreakdowns(ctx, p, data); err != nil {
+		return nil, fmt.Errorf("breakdowns: %w", err)
+	}
+	if len(data.TopArtists) > 0 {
+		first := data.TopArtists[0]
+		data.Summary.HeadlineArtist = &ReplayHeadlineArtist{ID: first.ID, Name: first.Name, Plays: first.Plays}
 	}
 	// The year picker spans all history, even for an empty window.
 	if err := s.replayAvailableYears(ctx, p.ViewerID, data); err != nil {
@@ -177,221 +164,190 @@ func chooseBucket(from, to *time.Time) ReplayBucket {
 	}
 }
 
-func (s *Store) replaySummary(ctx context.Context, p ReplayStatsParams, out *ReplayData) error {
-	return s.db.QueryRow(ctx, `
-		SELECT
-			COUNT(*)::int,
-			COUNT(DISTINCT ph.track_id)::int,
-			COALESCE(SUM((t.duration_ms)::bigint * COALESCE(ph.completion, 1.0)::numeric)::bigint, 0)
-		FROM play_history ph
-		JOIN tracks t ON t.id = ph.track_id AND t.deleted_at IS NULL
-		    AND `+trackVisibleP1+`
-		WHERE ph.user_id = $1
-		  AND ($2::timestamptz IS NULL OR ph.played_at >= $2)
-		  AND ($3::timestamptz IS NULL OR ph.played_at <  $3)`,
-		p.ViewerID, p.From, p.To,
-	).Scan(&out.Summary.TotalPlays, &out.Summary.UniqueTracks, &out.Summary.TotalMs)
-}
+// replayWindow selects the viewer's plays between $2 and $3. The bounds sit in
+// scalar subqueries so that every plan, custom or generic, uses them as an
+// index range and none is priced on the length of the window: an all-time plan
+// would otherwise cost enough to be JIT-compiled.
+const replayWindow = `ph.user_id = $1
+			  AND ph.played_at >= (SELECT COALESCE($2::timestamptz, '-infinity'))
+			  AND ph.played_at <  (SELECT COALESCE($3::timestamptz, 'infinity'))`
 
-func (s *Store) replayTopTracks(ctx context.Context, p ReplayStatsParams, out *ReplayData) error {
-	rows, err := s.db.Query(ctx, `
-		WITH counts AS (
-			SELECT ph.track_id, COUNT(*)::int AS plays
-			FROM play_history ph
-			JOIN tracks t ON t.id = ph.track_id AND t.deleted_at IS NULL
-			    AND `+trackVisibleP1+`
-			WHERE ph.user_id = $1
-			  AND ($2::timestamptz IS NULL OR ph.played_at >= $2)
-			  AND ($3::timestamptz IS NULL OR ph.played_at <  $3)
+// replayPlays starts the queries of the page and the card: the window's plays
+// counted once per track, so each breakdown adds up tracks instead of reading
+// the history again. Plays of deleted tracks and of other users' uploads stay
+// out of played, and are listed in unseen.
+//
+// How much of a track was heard counts to six digits, which from a tenth up are
+// whole millionths. Adding those as integers takes a fraction of the time of a
+// numeric sum per track. The few shorter plays are added up exactly in rest.
+func replayPlays(columns string) string {
+	return `
+		WITH counted AS MATERIALIZED (
+			SELECT ph.track_id, COUNT(*)::int AS plays,
+			       SUM(CASE WHEN heard BETWEEN 0.1 AND 1 THEN (heard::float8 * 1000000)::int ELSE 0 END) AS millionths,
+			       SUM(heard::numeric) FILTER (WHERE heard <> 0 AND heard NOT BETWEEN 0.1 AND 1) AS rest
+			FROM play_history ph CROSS JOIN LATERAL (SELECT COALESCE(ph.completion, 1.0) AS heard) c
+			WHERE ` + replayWindow + `
 			GROUP BY ph.track_id
-			ORDER BY plays DESC, ph.track_id ASC
-			LIMIT 25
+		), diverse AS MATERIALIZED (
+			SELECT COUNT(*) > (SELECT reltuples / 8 FROM pg_class WHERE oid = 'tracks'::regclass) AS yes
+			FROM counted
+		), found AS MATERIALIZED (
+			` + replayJoin("counted", "t.id, "+columns, "tracks t", "t.id", "t.deleted_at IS NULL AND "+trackVisibleP1) + `
+		), played AS NOT MATERIALIZED (
+			SELECT * FROM found WHERE id IS NOT NULL
+		), unseen AS (
+			SELECT track_id FROM found WHERE id IS NULL
+		)`
+}
+
+// replayJoin looks up the rows of a table for each track in from. One index
+// probe per track is fast for a few of them. A listener who played a good part
+// of the library is better off with one pass over the table. Postgres can't
+// tell which it will be, since it plans before the plays are counted, so both
+// are in the query and only one runs. OFFSET 0 keeps each the way it is written.
+func replayJoin(from, columns, table, trackID, where string) string {
+	return `SELECT f.*, r.* FROM ` + from + ` f
+			LEFT JOIN LATERAL (
+				SELECT ` + columns + ` FROM ` + table + ` WHERE ` + trackID + ` = f.track_id AND ` + where + ` OFFSET 0
+			) r ON TRUE
+			WHERE NOT (SELECT yes FROM diverse)
+			UNION ALL
+			SELECT f.*, r.* FROM ` + from + ` f
+			LEFT JOIN (
+				SELECT ` + columns + ` FROM ` + table + ` WHERE ` + where + ` OFFSET 0
+			) r ON r.id = f.track_id
+			WHERE (SELECT yes FROM diverse)`
+}
+
+// replayTotals are the summary columns and the top tracks, selected from
+// played. A list is one JSON array whose keys are the field names of its Go
+// type. Loading it here, not in a query of its own, keeps it in step with the
+// totals when a track is deleted and hands its plays to a linked copy.
+var replayTotals = `
+			COALESCE(SUM(plays), 0)::int,
+			COUNT(*)::int,
+			(COALESCE(SUM(duration_ms * millionths) * 0.000001, 0) + COALESCE(SUM(duration_ms * rest), 0))::bigint,
+			(SELECT JSON_AGG(top_track) FROM (
+				SELECT
+					t.id AS "ID", t.title AS "Title", t.album_id AS "AlbumID", COALESCE(a.title, '') AS "AlbumTitle",
+					COALESCE(t.track_no, 0) AS "TrackNo", t.duration_ms AS "DurationMS",
+					COALESCE(STRING_AGG(ar.name, ', ' ORDER BY ta.position, ar.id) FILTER (WHERE ta.role = 'primary'), '') AS "Artist",
+					` + akaSubquery + ` AS "Aka",
+					COALESCE(t.owner_id = $1, FALSE) AS "Owned",
+					t.source AS "Source",
+					t.external_id AS "ExternalID",
+					COALESCE(t.external_meta->>'cover_url', '') AS "CoverURL",
+					t.created_at AS "CreatedAt",
+					c.plays AS "Plays",
+					-- Each artist goes as one object of id, name and page flag, so
+					-- the three stay paired when legacy rows tie on position. The keys
+					-- are the field names of ReplayTrackArtist. The order matches the
+					-- names above; ar.id is unique among the primary artists of a track.
+					COALESCE(JSON_AGG(JSON_BUILD_OBJECT(
+						'ID', ar.id,
+						'Name', ar.name,
+						'HasPage', ` + artistHasPage("ar.id", artistPageTrackP1) + `
+					) ORDER BY ta.position, ar.id) FILTER (WHERE ta.role = 'primary'), '[]') AS "PrimaryArtists"
+				FROM (
+					SELECT track_id, plays FROM played ORDER BY plays DESC, track_id ASC LIMIT 25
+				) c
+				JOIN tracks t ON t.id = c.track_id
+				LEFT JOIN albums a ON a.id = t.album_id
+				LEFT JOIN track_artists ta ON ta.track_id = t.id
+				LEFT JOIN artists ar ON ar.id = ta.artist_id
+				GROUP BY t.id, a.title, c.plays
+				ORDER BY c.plays DESC, t.title ASC, t.id ASC
+			) top_track)`
+
+// replayBreakdowns fills in everything that is counted from the window's
+// plays. Ties end on an id, so equal plays and names always come in the same
+// order.
+func (s *Store) replayBreakdowns(ctx context.Context, p ReplayStatsParams, out *ReplayData) error {
+	return s.db.QueryRow(ctx, replayPlays(`t.album_id, t.genre, t.duration_ms, t.source = 'tidal' AS tidal,
+				       CASE WHEN t.source = 'tidal' THEN NULLIF(t.external_meta->>'album_id', '') END AS source_album_id`)+`, by_artist AS MATERIALIZED (
+			SELECT artist_id, SUM(plays)::int AS plays
+			FROM (
+			`+replayJoin("(SELECT track_id, plays FROM played)", "ta.track_id AS id, ta.artist_id", "track_artists ta", "ta.track_id", "ta.role = 'primary'")+`
+			) credits
+			WHERE artist_id IS NOT NULL
+			GROUP BY artist_id
 		)
-		SELECT
-			t.id, t.title, t.album_id, COALESCE(a.title, ''),
-			COALESCE(t.track_no, 0), t.duration_ms,
-			COALESCE(STRING_AGG(ar.name, ', ' ORDER BY ta.position, ar.id) FILTER (WHERE ta.role = 'primary'), ''),
-			`+akaSubquery+`,
-			COALESCE(t.owner_id = $1, FALSE) AS owned,
-			t.source,
-			t.external_id,
-			COALESCE(t.external_meta->>'cover_url', ''),
-			t.created_at,
-			c.plays,
-			-- Each artist goes as one object of id, name and page flag, so
-			-- the three stay paired when legacy rows tie on position. The keys
-			-- are the field names of ReplayTrackArtist. The order matches the
-			-- names above; ar.id is unique among the primary artists of a track.
-			COALESCE(JSON_AGG(JSON_BUILD_OBJECT(
-				'ID', ar.id,
-				'Name', ar.name,
-				'HasPage', `+artistHasPage("ar.id", artistPageTrackP1)+`
-			) ORDER BY ta.position, ar.id) FILTER (WHERE ta.role = 'primary'), '[]')
-		FROM counts c
-		JOIN tracks t ON t.id = c.track_id
-		LEFT JOIN albums a ON a.id = t.album_id
-		LEFT JOIN track_artists ta ON ta.track_id = t.id
-		LEFT JOIN artists ar ON ar.id = ta.artist_id
-		GROUP BY t.id, a.title, c.plays
-		ORDER BY c.plays DESC, t.title ASC`,
-		p.ViewerID, p.From, p.To)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var it ReplayTrack
-		if err := rows.Scan(&it.ID, &it.Title, &it.AlbumID, &it.AlbumTitle,
-			&it.TrackNo, &it.DurationMS, &it.Artist, &it.Aka, &it.Owned,
-			&it.Source, &it.ExternalID, &it.CoverURL, &it.CreatedAt, &it.Plays,
-			&it.PrimaryArtists); err != nil {
-			return err
-		}
-		out.TopTracks = append(out.TopTracks, it)
-	}
-	return rows.Err()
+		SELECT `+replayTotals+`,
+			(SELECT COUNT(*)::int FROM by_artist),
+			(SELECT JSON_AGG(top_artist) FROM (
+				SELECT top.*, `+artistHasPage(`top."ID"`, artistPageTrackP1)+` AS "HasPage"
+				FROM (
+					SELECT ar.id AS "ID", ar.name AS "Name", b.plays AS "Plays"
+					FROM by_artist b
+					JOIN artists ar ON ar.id = b.artist_id
+					ORDER BY b.plays DESC, ar.name ASC, ar.id ASC
+					LIMIT 12
+				) top
+			) top_artist),
+			(SELECT JSON_AGG(top_album) FROM (
+				SELECT al.id AS "ID", al.title AS "Title", COALESCE(aa.name, '') AS "Artist",
+				       CASE WHEN b.tidal THEN 'tidal' ELSE 'local' END AS "Source",
+				       CASE WHEN b.tidal THEN COALESCE(b.source_album_id, '') ELSE '' END AS "SourceAlbumID",
+				       b.plays AS "Plays"
+				FROM (
+					SELECT album_id, SUM(plays)::int AS plays, BOOL_AND(tidal) AS tidal,
+					       MAX(source_album_id) AS source_album_id
+					FROM played
+					GROUP BY album_id
+				) b
+				JOIN albums al ON al.id = b.album_id
+				LEFT JOIN artists aa ON aa.id = al.album_artist_id
+				ORDER BY b.plays DESC, al.title ASC, al.id ASC
+				LIMIT 12
+			) top_album),
+			(SELECT JSON_AGG(top_genre) FROM (
+				SELECT genre AS "Genre", SUM(plays)::int AS "Plays"
+				FROM played
+				WHERE genre <> ''
+				GROUP BY genre
+				ORDER BY "Plays" DESC, genre ASC
+				LIMIT 8
+			) top_genre),
+			(SELECT JSON_AGG(bucket) FROM (
+				SELECT date_trunc($4, ph.played_at) AS "BucketStart", COUNT(*)::int AS "Plays"
+				FROM play_history ph
+				WHERE `+replayWindow+`
+				  AND ph.track_id NOT IN (SELECT track_id FROM unseen)
+				GROUP BY 1
+				ORDER BY 1 ASC
+				LIMIT $5
+			) bucket)
+		FROM played`,
+		p.ViewerID, p.From, p.To, string(out.Bucket), maxReplayBuckets,
+	).Scan(&out.Summary.TotalPlays, &out.Summary.UniqueTracks, &out.Summary.TotalMs, &out.TopTracks,
+		&out.Summary.UniqueArtists, &out.TopArtists, &out.TopAlbums, &out.TopGenres, &out.Activity)
 }
 
-func (s *Store) replayTopArtists(ctx context.Context, p ReplayStatsParams, out *ReplayData) error {
-	// Count all artist groups before LIMIT, reusing the ranking query's
-	// history scan. No groups leaves UniqueArtists at its zero value.
-	rows, err := s.db.Query(ctx, `
-		SELECT ar.id, ar.name, COUNT(*)::int AS plays, COUNT(*) OVER () AS unique_artists,
-		       `+artistHasPage("ar.id", artistPageTrackP1)+` AS has_page
-		FROM play_history ph
-		JOIN tracks t ON t.id = ph.track_id AND t.deleted_at IS NULL
-		    AND `+trackVisibleP1+`
-		JOIN track_artists ta ON ta.track_id = t.id AND ta.role = 'primary'
-		JOIN artists ar ON ar.id = ta.artist_id
-		WHERE ph.user_id = $1
-		  AND ($2::timestamptz IS NULL OR ph.played_at >= $2)
-		  AND ($3::timestamptz IS NULL OR ph.played_at <  $3)
-		GROUP BY ar.id, ar.name
-		ORDER BY plays DESC, ar.name ASC
-		LIMIT 12`,
-		p.ViewerID, p.From, p.To)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var a ReplayArtist
-		if err := rows.Scan(&a.ID, &a.Name, &a.Plays, &out.Summary.UniqueArtists, &a.HasPage); err != nil {
-			return err
-		}
-		out.TopArtists = append(out.TopArtists, a)
-	}
-	return rows.Err()
-}
-
-func (s *Store) replayTopAlbums(ctx context.Context, p ReplayStatsParams, out *ReplayData) error {
-	rows, err := s.db.Query(ctx, `
-		SELECT
-			al.id,
-			al.title,
-			COALESCE(aa.name, ''),
-			CASE WHEN BOOL_AND(t.source = 'tidal') THEN 'tidal' ELSE 'local' END AS source,
-			CASE
-				WHEN BOOL_AND(t.source = 'tidal') THEN COALESCE(
-					MAX(NULLIF(t.external_meta->>'album_id', '')),
-					''
-				)
-				ELSE ''
-			END AS source_album_id,
-			COUNT(*)::int AS plays
-		FROM play_history ph
-		JOIN tracks t ON t.id = ph.track_id AND t.deleted_at IS NULL
-		    AND `+trackVisibleP1+`
-		JOIN albums al ON al.id = t.album_id
-		LEFT JOIN artists aa ON aa.id = al.album_artist_id
-		WHERE ph.user_id = $1
-		  AND ($2::timestamptz IS NULL OR ph.played_at >= $2)
-		  AND ($3::timestamptz IS NULL OR ph.played_at <  $3)
-		GROUP BY al.id, al.title, aa.name
-		ORDER BY plays DESC, al.title ASC
-		LIMIT 12`,
-		p.ViewerID, p.From, p.To)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var a ReplayAlbum
-		if err := rows.Scan(
-			&a.ID,
-			&a.Title,
-			&a.Artist,
-			&a.Source,
-			&a.SourceAlbumID,
-			&a.Plays,
-		); err != nil {
-			return err
-		}
-		out.TopAlbums = append(out.TopAlbums, a)
-	}
-	return rows.Err()
-}
-
-func (s *Store) replayTopGenres(ctx context.Context, p ReplayStatsParams, out *ReplayData) error {
-	rows, err := s.db.Query(ctx, `
-		SELECT t.genre, COUNT(*)::int AS plays
-		FROM play_history ph
-		JOIN tracks t ON t.id = ph.track_id AND t.deleted_at IS NULL
-		    AND `+trackVisibleP1+`
-		WHERE ph.user_id = $1
-		  AND t.genre IS NOT NULL AND t.genre <> ''
-		  AND ($2::timestamptz IS NULL OR ph.played_at >= $2)
-		  AND ($3::timestamptz IS NULL OR ph.played_at <  $3)
-		GROUP BY t.genre
-		ORDER BY plays DESC, t.genre ASC
-		LIMIT 8`,
-		p.ViewerID, p.From, p.To)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var g ReplayGenreSlice
-		if err := rows.Scan(&g.Genre, &g.Plays); err != nil {
-			return err
-		}
-		out.TopGenres = append(out.TopGenres, g)
-	}
-	return rows.Err()
-}
-
-func (s *Store) replayActivity(ctx context.Context, p ReplayStatsParams, bucket ReplayBucket, out *ReplayData) error {
-	rows, err := s.db.Query(ctx, `
-		SELECT date_trunc($4, ph.played_at) AS bucket_start, COUNT(*)::int AS plays
-		FROM play_history ph
-		JOIN tracks t ON t.id = ph.track_id AND t.deleted_at IS NULL
-		    AND `+trackVisibleP1+`
-		WHERE ph.user_id = $1
-		  AND ($2::timestamptz IS NULL OR ph.played_at >= $2)
-		  AND ($3::timestamptz IS NULL OR ph.played_at <  $3)
-		GROUP BY bucket_start
-		ORDER BY bucket_start ASC
-		LIMIT $5`,
-		p.ViewerID, p.From, p.To, string(bucket), maxReplayBuckets)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var b ReplayActivityBucket
-		if err := rows.Scan(&b.BucketStart, &b.Plays); err != nil {
-			return err
-		}
-		out.Activity = append(out.Activity, b)
-	}
-	return rows.Err()
-}
-
+// replayAvailableYears steps from the newest play of one year to the newest
+// play before it: one index probe per year instead of a read of every play.
 func (s *Store) replayAvailableYears(ctx context.Context, viewerID uuid.UUID, out *ReplayData) error {
 	rows, err := s.db.Query(ctx, `
-		SELECT DISTINCT EXTRACT(YEAR FROM ph.played_at)::int AS y
-		FROM play_history ph
-		WHERE ph.user_id = $1
+		WITH RECURSIVE newest(at) AS (
+			SELECT (
+				SELECT ph.played_at FROM play_history ph
+				WHERE ph.user_id = $1
+				ORDER BY ph.played_at DESC
+				LIMIT 1
+			)
+			UNION ALL
+			SELECT (
+				SELECT ph.played_at FROM play_history ph
+				WHERE ph.user_id = $1 AND ph.played_at < date_trunc('year', newest.at)
+				ORDER BY ph.played_at DESC
+				LIMIT 1
+			)
+			FROM newest
+			WHERE newest.at IS NOT NULL
+		)
+		SELECT EXTRACT(YEAR FROM at)::int AS y
+		FROM newest
+		WHERE at IS NOT NULL
 		ORDER BY y DESC
 		LIMIT $2`, viewerID, maxReplayYearBuckets)
 	if err != nil {

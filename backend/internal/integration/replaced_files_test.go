@@ -658,14 +658,23 @@ func TestAFileReplacedByAKnownRecording(t *testing.T) {
 		name  string
 		moved bool
 		title string
-	}{{"copied", false, "Song"}, {"moved", true, "Song"}, {"copied, another song", false, "Other"}, {"moved, another song", true, "Other"}} {
+		main  bool // in the folder where Lumen may remove files
+	}{
+		{"copied", false, "Song", false}, {"moved", true, "Song", false},
+		{"copied, another song", false, "Other", false}, {"moved, another song", true, "Other", false},
+		{"copied in the main folder", false, "Song", true}, {"moved in the main folder", true, "Song", true},
+		{"copied in the main folder, another song", false, "Other", true},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := newMovedLibrary(t)
-			// In a root where Lumen leaves duplicates alone.
-			path := m.song(m.extra, "song.flac", "Old rip", m.tags("Song")...)
+			root := m.extra
+			if tc.main {
+				root = m.primary
+			}
+			path := m.song(root, "song.flac", "Old rip", m.tags("Song")...)
 			old := m.ingest(path)
 			m.love(old)
-			from := m.song(m.extra, "better/song.flac", "New rip", "TITLE="+tc.title, "ARTIST=Artist "+m.sfx, "ALBUM=Better album "+m.sfx, "TRACKNUMBER=7")
+			from := m.song(root, "better/song.flac", "New rip", "TITLE="+tc.title, "ARTIST=Artist "+m.sfx, "ALBUM=Better album "+m.sfx, "TRACKNUMBER=7")
 			now := m.ingest(from)
 			look := m.shown(now)
 			want := from
@@ -685,6 +694,7 @@ func TestAFileReplacedByAKnownRecording(t *testing.T) {
 			if live := m.live(); len(live) != 1 || live[now] != want {
 				t.Fatalf("library = %v, want only %s at %s", live, now, want)
 			}
+			m.wantFiles(path)
 			m.wantShown(now, look)
 			if tc.title == "Song" {
 				m.wantRefs(now, loved)
@@ -746,7 +756,7 @@ func TestReplacedFilesLeavePersonalUploadsAlone(t *testing.T) {
 	path := m.song(m.primary, "song.flac", "Old rip", m.tags("Song")...)
 	m.ingest(path)
 	upload := m.song(m.primary, ".users/"+m.user.String()+"/song.flac", "Upload", m.tags("Song")...)
-	out := m.svc.IngestFileAs(m.ctx, upload, &m.user)
+	out := m.svc.IngestFileAs(m.ctx, upload, &m.user, true)
 	if out.Err != nil {
 		t.Fatal(out.Err)
 	}
