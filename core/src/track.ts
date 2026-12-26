@@ -76,6 +76,7 @@ export function albumDownloadState(
 export function playlistEntryToTrack(entry: PlaylistTrackEntry): TrackListItem {
   return {
     id: entry.track_id,
+    unavailable: entry.unavailable,
     title: entry.title,
     album_id: entry.album_id,
     album_title: entry.album_title,

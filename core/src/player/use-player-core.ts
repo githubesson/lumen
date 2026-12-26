@@ -19,6 +19,7 @@ import {
   fisherYatesWithAnchor,
   nextRepeatMode,
   shouldReportPlay,
+  trackIndex,
   withPlayNext,
   type PlaybackError,
   type PlaybackErrorDetails,
@@ -92,13 +93,6 @@ function firstPlayableIndex(
     if (canStartTrack(track, isPlayable)) return i;
   }
   return -1;
-}
-
-// A row picked from a playlist can be the second copy of the same song.
-// Some callers supply a separate track object, so still accept an ID match.
-function trackIndex(queue: TrackListItem[], track: TrackListItem): number {
-  const row = queue.indexOf(track);
-  return row >= 0 ? row : queue.findIndex((entry) => entry.id === track.id);
 }
 
 // Skip a prepend only if the list grew enough to explain the gap and at

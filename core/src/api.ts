@@ -1165,6 +1165,7 @@ export interface PlaylistCover {
 export interface PlaylistTrackEntry {
   position: number;
   track_id: string;
+  unavailable?: boolean;
   db_track_id?: string;
   source?: TrackSource;
   source_id?: string;

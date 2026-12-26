@@ -103,6 +103,14 @@ describe("buildRemoteQueue", () => {
     expect(buildRemoteQueue(t("c"), queue).map((track) => track.id)).toEqual(["a", "c"]);
   });
 
+  it("only trims earlier IDs the device could mistake for the pick", () => {
+    const uuid = "577db709-ea72-4a80-86d5-fbfdf9e11b1a";
+    const pick = t(`local:${uuid}`);
+    const queue = [t(pick.id), t("before"), t(uuid), t(pick.id, true), pick, t("next"), t(pick.id)];
+    expect(buildRemoteQueue(pick, queue)).toEqual([queue[1], queue[2], pick, queue[5], queue[6]]);
+    expect(buildRemoteQueue({ ...pick }, queue)).toEqual(queue.filter((row) => !row.unavailable));
+  });
+
   it("spends the 50-track window on playable tracks", () => {
     const queue = Array.from({ length: 120 }, (_, i) => t(String(i), i % 2 === 1));
     const window = buildRemoteQueue(queue[100], queue);

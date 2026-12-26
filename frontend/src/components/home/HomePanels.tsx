@@ -66,6 +66,8 @@ const EMPTY_TRACKS: TrackListItem[] = [];
 export const ON_REPEAT_ROWS = 8;
 export const LIST_ROWS = 5;
 export const PLAYLIST_ROWS = 4;
+// Leave room for tall, two-column panels without loading a whole playlist.
+export const PLAYLIST_PREVIEW = 32;
 export const GENRE_ROWS = 5;
 export const A_ROW = (columns: number) => Math.max(4, columns);
 
@@ -83,6 +85,8 @@ export interface SourceState<T> {
 export interface PlaylistPreview {
   tracks: TrackListItem[];
   total: number;
+  /** Already contains a device window for every displayed row. */
+  remote?: boolean;
 }
 
 export interface PanelContext {
@@ -475,7 +479,12 @@ function TrackRowsPanel({
   const player = usePlayFromList(ctx.play, tracks, rest, playAll);
   const first = playAll ? tracks.find((track) => !track.unavailable) : undefined;
   const title = panelTitle(panel, ctx.playlists.data);
-  const shown = tracks.slice(0, fill.count);
+  const shown = tracks.slice(0, playAll ? Math.min(fill.count, PLAYLIST_PREVIEW) : fill.count);
+  const play = (track: TrackListItem) => {
+    // A menu can outlive the preview it was opened on when switching devices.
+    if (playAll && !player.getQueue().includes(track)) return;
+    player.playTrack(track);
+  };
   const placeholders = ctx.pending(tracks.length, loading, error);
   return (
     <BoardPanel
@@ -485,7 +494,7 @@ function TrackRowsPanel({
       alert={alert}
       status={ctx.ownsSource(panel.id) && <PanelStatus title={title} loading={loading} error={error} reload={reload} />}
       footer={first && (
-        <Button onClick={() => player.playTrack(first)} leadingIcon={<PlayIcon className="size-4" />}>
+        <Button onClick={() => play(first)} leadingIcon={<PlayIcon className="size-4" />}>
           {`Play all ${playAll}`}
         </Button>
       )}
@@ -497,8 +506,8 @@ function TrackRowsPanel({
           <BoardTrackList
             tracks={shown}
             meta={(t) => fmtDurationMs(t.duration_ms)}
-            onPlay={player.playTrack}
-            onContextMenu={(t) => ctx.bindCtx(t, { queue: tracks, onPlay: () => player.playTrack(t) })}
+            onPlay={play}
+            onContextMenu={(t) => ctx.bindCtx(t, { queue: tracks, onPlay: () => play(t) })}
           />
         )}
       </div>
@@ -566,7 +575,7 @@ function PlaylistPanel({ panel, ctx }: PanelProps) {
   const pending = useRef<{ tracks: TrackListItem[]; queue: Promise<TrackListItem[]> } | null>(null);
   // A second pick while the list loads can share the read. The player owns
   // the queue even after leaving Home, and ignores a superseded pick.
-  const rest = id && tracks.length < total ? async () => {
+  const rest = id && !source.data?.remote && tracks.length < total ? async () => {
     if (pending.current?.tracks === tracks) return pending.current.queue;
     setFailed(null);
     const queue = api.listPlaylistTracks(id).then((list) => list.tracks.map(playlistEntryToTrack));

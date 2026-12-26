@@ -16,9 +16,12 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import type { PlaybackQueueSnapshot } from "./queue-sync";
 import type { PlaybackActivity, TrackListItem } from "../api";
 import { displayText } from "../format";
+import { canonicalTrackId, playableTracks, playlistKey } from "../track";
 import {
   clampVolume,
   extrapolatePosition,
+  fisherYatesWithAnchor,
+  trackIndex,
   type PlayerClock,
   type PlayerState,
   type RepeatMode,
@@ -146,31 +149,74 @@ export function optimisticControlledState(
   }
 }
 
-/**
- * A window of at most 50 tracks around the selected one, for sending as the
- * remote queue. Whole libraries are far too large to push over a command, and
- * the receiving device only needs enough context to run next/previous.
- *
- * The window starts 24 tracks back so "previous" works immediately after a
- * hand-off. If the selected track somehow falls outside the window, the queue
- * degrades to just that track rather than silently playing something else.
- *
- * Unavailable tracks are left out: no device can play them, and the command
- * schema (strictly decoded by the server) has no field to flag them with.
- */
+/** The server accepts at most this many tracks in a play_track command. */
+export const REMOTE_QUEUE_LIMIT = 50;
+
+// A fresh read can give every row a new object and every copy of a TIDAL
+// song a local ID. Find the same occurrence, even if other rows moved.
+function previewPick(track: TrackListItem, preview: TrackListItem[], list: TrackListItem[]) {
+  const same = list.indexOf(track);
+  if (same >= 0 && list.lastIndexOf(track) === same) return same;
+  const at = Math.max(0, trackIndex(preview, track));
+  const key = playlistKey(track);
+  const id = canonicalTrackId(track.id);
+  const matches = (item: TrackListItem) => playlistKey(item) === key || canonicalTrackId(item.id) === id;
+  let earlier = 0;
+  for (let i = 0; i < at; i++) if (matches(preview[i])) earlier++;
+  for (let i = 0; i < list.length; i++) {
+    if (!matches(list[i])) continue;
+    if (earlier === 0) return i;
+    earlier--;
+  }
+  // An earlier copy can lose its local ID or disappear. Keep a match in
+  // place, or one row up if its previous neighbour moved with it.
+  if (list[at] && matches(list[at])) return at;
+  if (at >= 2 && list[at - 1] && matches(list[at - 1]) &&
+      playlistKey(list[at - 2]) === playlistKey(preview[at - 1])) return at - 1;
+  // The pick disappeared. Keep it between the neighbours at its old position.
+  const insert = Math.min(at, list.length);
+  list.splice(insert, 0, track);
+  return insert;
+}
+
+/** Unavailable rows cannot be flagged on the wire and must stay out of the window. */
+export function remotePlayWindow(
+  track: TrackListItem,
+  queue: TrackListItem[] = [],
+  shuffle = false,
+  preview?: TrackListItem[],
+) {
+  const source = playableTracks(queue);
+  const at = preview ? previewPick(track, playableTracks(preview), source) : trackIndex(source, track);
+  if (at < 0) return { track, queue: [track], atEnd: true };
+  const selected = preview ? source[at] : track;
+  if (shuffle) {
+    source.splice(at, 1);
+    const rest = fisherYatesWithAnchor(source, null);
+    return {
+      track: selected,
+      queue: [selected, ...rest.slice(0, REMOTE_QUEUE_LIMIT - 1)],
+      atEnd: rest.length < REMOTE_QUEUE_LIMIT,
+    };
+  }
+  // JSON loses object identity. The receiver starts at the first exact ID,
+  // so retain every neighbour after the last earlier match and fill forwards.
+  let start = Math.max(0, Math.min(at - 24, source.length - REMOTE_QUEUE_LIMIT));
+  for (let i = at - 1; i >= start; i--) {
+    if (source[i].id === selected.id) {
+      start = i + 1;
+      break;
+    }
+  }
+  const end = start + REMOTE_QUEUE_LIMIT;
+  return { track: selected, queue: source.slice(start, end), atEnd: end >= source.length };
+}
+
 export function buildRemoteQueue(
   track: TrackListItem,
   queue?: TrackListItem[],
 ): TrackListItem[] {
-  const playable = queue?.filter((item) => !item.unavailable);
-  const source = playable?.length ? playable : [track];
-  const selectedIndex = Math.max(
-    0,
-    source.findIndex((item) => item.id === track.id),
-  );
-  const start = Math.max(0, Math.min(selectedIndex - 24, source.length - 50));
-  const window = source.slice(start, start + 50);
-  return window.some((item) => item.id === track.id) ? window : [track];
+  return remotePlayWindow(track, queue).queue;
 }
 
 export { compactRemoteTrack } from "./queue-sync";

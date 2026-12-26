@@ -19,6 +19,7 @@ import {
   A_ROW,
   HomePanelView,
   LIST_ROWS,
+  PLAYLIST_PREVIEW,
   replayError,
   replayRequest,
   type PanelContext,
@@ -28,7 +29,7 @@ import {
 import { DEFAULT_PERIOD, PANEL_KINDS, type PanelKind } from "../components/home/panelKinds";
 import { useTrackContextMenu } from "../lib/useTrackContextMenu";
 import { useTheme } from "../context/Theme";
-import { usePlayerControls } from "../context/Player";
+import { usePlayerControls, useRemotePlayback } from "../context/Player";
 import { useFavorites } from "../context/Favorites";
 import { usePlaylists } from "../context/Playlists";
 import { useApiResource, type ApiResource } from "../lib/useApiResource";
@@ -36,6 +37,7 @@ import { readCache } from "../lib/resourceCache";
 import { REPLAY_YEARS_KEY, fetchReplay, readReplayCache, storeReplay } from "../lib/replayData";
 import { displayText } from "../lib/format";
 import { startListPlayback } from "@music-library/core/player/play-list";
+import { REMOTE_QUEUE_LIMIT } from "@music-library/core/player/remote-control";
 import { playableTracks, playlistEntryToTrack } from "@music-library/core/track";
 import { periodKey, type Period } from "@music-library/core/replay/period";
 
@@ -44,8 +46,6 @@ const EMPTY_TRACKS: TrackListItem[] = [];
 // Recently played is asked for in steps of this many, enough to fill its
 // panel; so is Recently added, from the newest tracks.
 const RECENT_STEP = 20;
-// Leave room for tall, two-column panels without loading a whole playlist.
-const PLAYLIST_PREVIEW = 32;
 // The newest tracks, per six album covers: usually enough to find them.
 const TRACKS_PER_SIX_ALBUMS = 80;
 // The most tracks the server sends in one page.
@@ -124,7 +124,7 @@ export default function Home() {
   useReloadWhenLarger(tracksResource.reload, trackLimit, trackSent);
   const favorites = useFavorites();
   const playlistResource = usePlaylists();
-  const { bind: bindCtx, menu: ctxMenu } = useTrackContextMenu();
+  const { bind: bindCtx, menu: ctxMenu, close: closeMenu } = useTrackContextMenu();
   const { playFetched, failure } = useFetchAndPlay();
 
   // A Replay period's numbers and a playlist's tracks load once each,
@@ -354,7 +354,7 @@ export default function Home() {
         <ReplaySource key={key} name={key} period={period} publish={publish} />
       ))}
       {pinned.map((id) => (
-        <PlaylistSource key={id} id={id} publish={publish} />
+        <PlaylistSource key={id} id={id} publish={publish} closeMenu={closeMenu} />
       ))}
     </>
   );
@@ -475,16 +475,33 @@ function ReplaySource({ name, period, publish }: { name: string; period: Period;
   );
 }
 
-function PlaylistSource({ id, publish }: { id: string; publish: Publish }) {
+function PlaylistSource({ id, publish, closeMenu }: { id: string; publish: Publish; closeMenu: () => void }) {
+  // Only this loader observes device heartbeats. Remount the resource on a
+  // mode change and dismiss any menu still holding the old queue or pick.
+  const { targetDeviceId } = useRemotePlayback();
+  useLayoutEffect(() => closeMenu, [targetDeviceId, closeMenu]);
+  const remote = targetDeviceId !== null;
+  // Even the last visible row might need the whole window going forwards
+  // (an identical ID just before it). A remote click must send immediately:
+  // another controller could take over while a full playlist was loading.
+  const limit = remote ? PLAYLIST_PREVIEW + REMOTE_QUEUE_LIMIT - 1 : PLAYLIST_PREVIEW;
+  const key = `home:playlist:${id}:${limit}`;
   return (
     <Source
+      key={key}
       name={playlistSource(id)}
       publish={publish}
       fallback="Could not load the playlist."
-      cacheKey={`home:playlist:${id}`}
+      cacheKey={key}
       load={async (signal) => {
-        const { tracks, total } = await api.previewPlaylistTracks(id, PLAYLIST_PREVIEW, { signal });
-        return { tracks: tracks.map(playlistEntryToTrack), total: total ?? tracks.length };
+        const page = await api.previewPlaylistTracks(id, limit, { signal });
+        const tracks = page.tracks.map(playlistEntryToTrack);
+        const total = page.total ?? tracks.length;
+        if (remote && tracks.length < total && playableTracks(tracks).length < limit) {
+          const full = await api.listPlaylistTracks(id, { signal });
+          return { tracks: full.tracks.map(playlistEntryToTrack), total: full.tracks.length, remote };
+        }
+        return { tracks, total, remote };
       }}
     />
   );

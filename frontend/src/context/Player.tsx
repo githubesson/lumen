@@ -1,7 +1,7 @@
 import {
   createContext,
   useContext,
-  useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   type ReactNode,
@@ -105,7 +105,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const shownVolume = displayedState.volume;
 
   const latestControls = useRef(routedControls);
-  useEffect(() => { latestControls.current = routedControls; }, [routedControls]);
+  // Rows for the new target must route there as soon as they're clickable.
+  useLayoutEffect(() => { latestControls.current = routedControls; }, [routedControls]);
   const stableControls = useMemo<PlayerControls>(() => ({
     play: (...args) => latestControls.current.play(...args),
     playNext: (...args) => latestControls.current.playNext(...args),

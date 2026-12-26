@@ -116,6 +116,13 @@ export interface PlayerClock extends TimeState {
   position: () => number;
 }
 
+// A row picked from a playlist can be the second copy of the same song.
+// Some callers supply a separate track object, so still accept an ID match.
+export function trackIndex(queue: TrackListItem[], track: TrackListItem): number {
+  const row = queue.indexOf(track);
+  return row >= 0 ? row : queue.findIndex((entry) => entry.id === track.id);
+}
+
 /**
  * Fisher-Yates shuffle of `items`, with the track whose id is `anchorId`
  * pinned to index 0 so it stays playing when shuffle toggles on mid-track.
