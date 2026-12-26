@@ -3,13 +3,14 @@ import { PixelRatio, StyleSheet, View } from "react-native";
 import type { ImageProps } from "expo-image";
 import { CachedArtwork } from "./cached-artwork";
 import { useAlbumCoverRevision } from "../lib/album-cover-revisions";
-import { albumArtUrl, trackArtUrl, type TrackSource } from "@music-library/core";
+import { albumArtUrl, trackArtUrl, trackListArtUrl, type TrackArtSource, type TrackSource } from "@music-library/core";
 import { useTheme } from "../theme/theme";
 import { downloadStore } from "../lib/downloads";
 
 interface Props {
-  /** Track source; cover URL comes from the shared `trackArtUrl` helper. */
-  track?: { id: string; album_id?: string | null; has_cover?: boolean; cover_url?: string | null };
+  track?: TrackArtSource;
+  /** Honor the browse response's thumbnail hint only in the track list. */
+  listRow?: boolean;
   /** Album source; cover URL comes from `albumArtUrl`. */
   album?: { id: string; has_cover?: boolean; cover_url?: string; source?: TrackSource };
   size: number;
@@ -34,6 +35,7 @@ interface Props {
  */
 function CoverArtImpl({
   track,
+  listRow,
   album,
   size,
   transitionMs = 120,
@@ -58,12 +60,13 @@ function CoverArtImpl({
     localArtwork,
     localArtwork,
   );
+  const resolveTrackArt = listRow ? trackListArtUrl : trackArtUrl;
   // An album edit supersedes an older downloaded image. Keep the local
   // copy available offline until its replacement has been downloaded.
   const uri = localCover && !revision
     ? localCover
     : (track
-        ? trackArtUrl(track, requestSize, revision)
+        ? resolveTrackArt(track, requestSize, revision)
         : album
           ? albumArtUrl(album, requestSize, revision)
           : null) ?? localCover;

@@ -8,7 +8,7 @@ import {
   type ReactNode,
 } from "react";
 import { SquarePen as PencilSquareIcon } from "lucide-react";
-import { trackCoverUrl, type TrackListItem } from "../api";
+import { trackListArtUrl, type TrackListItem } from "../api";
 import { displayText, fmtDurationMs } from "../lib/format";
 import { isLocalTrack } from "../lib/track";
 import { trackActions } from "@music-library/core/track";
@@ -405,7 +405,7 @@ export const TrackRow = memo(function TrackRow({
         <td className="col-art">
           <CoverArt
             className="mini-art"
-            src={trackCoverUrl(track, 64)}
+            src={trackListArtUrl(track, 64)}
             label={track.album_title || track.title}
           />
         </td>
