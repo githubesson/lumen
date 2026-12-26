@@ -61,8 +61,10 @@ const ENQUEUE_BATCH = 16;
  *  its last owner is removed. Playlists own their tracks as `playlist:<id>`. */
 export type DownloadOwner = string;
 
+const PLAYLIST_OWNER_PREFIX = "playlist:";
+
 export function playlistOwner(playlistId: string): DownloadOwner {
-  return `playlist:${playlistId}`;
+  return PLAYLIST_OWNER_PREFIX + playlistId;
 }
 
 export interface DownloadRecord {
@@ -124,6 +126,7 @@ export class DownloadStore {
     this.records.clear();
     this.catalog.restore([]);
     this.ownerCounts.clear();
+    this.playlistTrackIds.clear();
     this.queued.clear();
     this.audioURIs.clear();
     this.coverURIs.clear();
@@ -175,6 +178,9 @@ export class DownloadStore {
   /** Bumped on every mutation; used as the external-store snapshot. */
   private version = 0;
   private ownerCounts = new Map<DownloadOwner, number>();
+  /** All playlist memberships, including pending transfers. A successful
+   * transfer keeps its memberships and only then contributes to ownerCounts. */
+  private playlistTrackIds = new Map<DownloadOwner, Set<string>>();
   private changes = new Set<string>();
   private changeListeners = new Set<ChangeListener>();
 
@@ -301,6 +307,28 @@ export class DownloadStore {
     else this.ownerCounts.delete(owner);
   }
 
+  private indexPlaylistTrack(trackId: string, owner: DownloadOwner) {
+    if (typeof owner !== "string" || !owner.startsWith(PLAYLIST_OWNER_PREFIX)) return;
+    let ids = this.playlistTrackIds.get(owner);
+    if (!ids) this.playlistTrackIds.set(owner, ids = new Set());
+    ids.add(trackId);
+  }
+
+  private unindexPlaylistTrack(trackId: string, owner: DownloadOwner) {
+    const ids = this.playlistTrackIds.get(owner);
+    if (ids?.delete(trackId) && !ids.size) this.playlistTrackIds.delete(owner);
+  }
+
+  private replacePendingOwners(trackId: string, owners?: DownloadOwner[]) {
+    for (const owner of this.pendingOwners.get(trackId) ?? []) this.unindexPlaylistTrack(trackId, owner);
+    if (owners) {
+      this.pendingOwners.set(trackId, new Set(owners));
+      for (const owner of owners) this.indexPlaylistTrack(trackId, owner);
+    } else {
+      this.pendingOwners.delete(trackId);
+    }
+  }
+
   /** Snapshots of `owner`'s downloaded tracks, in stored order. Only records
    *  carrying a snapshot appear; returns a fresh array (memoize by version). */
   tracksForOwner(owner: DownloadOwner): TrackListItem[] {
@@ -369,7 +397,10 @@ export class DownloadStore {
         record.size ||= this.fileFor(record.filename).size || 0;
         record.downloadedAt ||= Date.now();
         if (!Array.isArray(record.owners) || !record.owners.length) record.owners = ["track"];
-        for (const owner of record.owners) this.countOwner(owner, 1);
+        for (const owner of record.owners) {
+          this.countOwner(owner, 1);
+          this.indexPlaylistTrack(record.trackId, owner);
+        }
         if (record.coverFilename) this.retainCover(record.coverFilename, record);
         else if (record.track && record.track.has_cover !== false) this.missingCovers.add(record);
         this.records.set(record.trackId, record);
@@ -379,7 +410,7 @@ export class DownloadStore {
         const owners = restoredOwners.get(id);
         if (!owners?.length || this.records.has(id)) continue;
         this.queued.set(id, track);
-        this.pendingOwners.set(id, new Set(owners));
+        this.replacePendingOwners(id, owners);
       }
 
       this.indexUnreadable = false;
@@ -415,7 +446,7 @@ export class DownloadStore {
             continue;
           }
           this.active.add(trackId);
-          this.pendingOwners.set(trackId, new Set(owners));
+          this.replacePendingOwners(trackId, owners);
           this.queued.set(trackId, meta.track);
           this.observe(task, meta.track, meta);
         }
@@ -785,7 +816,7 @@ export class DownloadStore {
     this.active.delete(trackId);
     this.tasks.delete(trackId);
     this.queued.delete(trackId);
-    this.pendingOwners.delete(trackId);
+    this.replacePendingOwners(trackId);
     this.mark(trackId);
     void this.persist();
     this.emit();
@@ -810,6 +841,7 @@ export class DownloadStore {
 
   /** Synchronous mutation; callers persist and notify once after a batch. */
   private removeOwnerRecord(trackId: string, owner: DownloadOwner): boolean {
+    this.unindexPlaylistTrack(trackId, owner);
     const pendingChanged = this.pendingOwners.get(trackId)?.delete(owner) ?? false;
     if (pendingChanged) {
       this.mark(trackId);
@@ -935,7 +967,7 @@ export class DownloadStore {
     }
     if (options?.reconcile) {
       const keep = new Set(tracks.map((track) => track.id));
-      for (const trackId of new Set([...this.records.keys(), ...this.pendingOwners.keys()])) {
+      for (const trackId of this.playlistTrackIds.get(owner) ?? []) {
         if (!keep.has(trackId)) changed = this.removeOwnerRecord(trackId, owner) || changed;
       }
     }
@@ -993,7 +1025,7 @@ export class DownloadStore {
     if (!this.enabled) return;
     const owner = playlistOwner(playlistId);
     let changed = false;
-    for (const trackId of trackIds ?? new Set([...this.records.keys(), ...this.pendingOwners.keys()])) {
+    for (const trackId of trackIds ?? this.playlistTrackIds.get(owner) ?? []) {
       changed = this.removeOwnerRecord(trackId, owner) || changed;
     }
     if (changed) {
@@ -1011,6 +1043,7 @@ export class DownloadStore {
     if (!record.owners.includes(owner)) {
       record.owners = [...record.owners, owner];
       this.countOwner(owner, 1);
+      this.indexPlaylistTrack(record.trackId, owner);
       changed = true;
     }
     if (changed) this.mark(track.id);
@@ -1056,6 +1089,7 @@ export class DownloadStore {
     this.mark(trackId);
     owners.add(owner);
     this.pendingOwners.set(trackId, owners);
+    this.indexPlaylistTrack(trackId, owner);
     return true;
   }
 

@@ -592,6 +592,35 @@ function coverResponse() {
 }
 
 describe("batched download mutations", () => {
+  it("only checks obsolete playlist IDs for removal, including pending transfers", async () => {
+    seedDownloads(["unrelated", "shared", "kept"], "track", true);
+    const store = await freshStore();
+    await store.downloadPlaylist("p", [t("shared"), t("kept"), t("pending")]);
+    await store.downloadTrack(t("other"), "playlist:other");
+    const remove = vi.fn(store["removeOwnerRecord"]);
+    store["removeOwnerRecord"] = remove;
+    h.writes.length = 0;
+
+    await store.downloadPlaylist("p", [t("kept"), t("pending"), t("shared")], { reconcile: true });
+    expect(remove).not.toHaveBeenCalled();
+    expect(h.writes).toHaveLength(0);
+
+    // Two entries can refer to the same song while another song disappears.
+    await store.downloadPlaylist("p", [t("kept"), t("kept"), t("pending")], { reconcile: true });
+    expect(remove.mock.calls).toEqual([["shared", "playlist:p"]]);
+    expect(store.isDownloaded("shared")).toBe(true);
+    remove.mockClear();
+
+    await store.removePlaylist("p");
+    expect(remove.mock.calls.map(([id]) => id).sort()).toEqual(["kept", "pending"]);
+    expect(store.isDownloaded("kept")).toBe(true);
+    expect(store.isActive("pending")).toBe(false);
+    expect(store.isActive("other")).toBe(true);
+    remove.mockClear();
+    await store.removePlaylist("p");
+    expect(remove).not.toHaveBeenCalled();
+  });
+
   it("removes a large playlist with one write and notification while preserving shared files", async () => {
     const ids = Array.from({ length: 200 }, (_, i) => `track${i}`);
     seedDownloads(ids, "playlist:p1", true);
@@ -845,6 +874,32 @@ describe("automatic ownership reconciliation", () => {
     expect(store.isDownloaded("a")).toBe(true);
   });
 
+  it("waits for reconnect before pruning and forgets failed transfers", async () => {
+    seedDownloads(["saved"], "playlist:p2", true);
+    const store = await freshStore();
+    const auto = await autoStore(store);
+    await store.downloadPlaylist("p2", [t("pending"), t("failed")]);
+    h.tasks[1].cbs.error?.({ error: "connection lost" });
+    const remove = vi.fn(store["removeOwnerRecord"]);
+    store["removeOwnerRecord"] = remove;
+    h.listPlaylistTracks.mockImplementationOnce(async () => {
+      h.suspended = true;
+      return serverTracks([]);
+    });
+    await auto.syncAll();
+    expect(store.isDownloaded("saved")).toBe(true);
+    expect(store.isActive("pending")).toBe(true);
+    expect(store.isActive("failed")).toBe(false);
+    expect(remove).not.toHaveBeenCalled();
+
+    h.suspended = false;
+    h.listPlaylistTracks.mockResolvedValueOnce(serverTracks([]));
+    await auto.syncAll();
+    expect(remove.mock.calls.map(([id]) => id).sort()).toEqual(["pending", "saved"]);
+    expect(store.isDownloaded("saved")).toBe(false);
+    expect(h.tasks[0].stop).toHaveBeenCalledOnce();
+  });
+
   it("ignores an in-flight response after automatic downloads are disabled", async () => {
     seedDownloads(["a"], "playlist:p2");
     const store = await freshStore();
@@ -863,6 +918,31 @@ describe("automatic ownership reconciliation", () => {
 
 
 describe("pending ownership after restart", () => {
+  it("reconciles journaled and reattached transfers while preserving shared work", async () => {
+    const store = await freshStore();
+    await store.downloadPlaylist("p", [t("native"), t("queued"), t("shared")]);
+    await store.downloadTrack(t("shared"), "track");
+    const native = h.tasks[0];
+    vi.mocked(getExistingDownloadTasks).mockResolvedValueOnce([native] as never);
+    h.suspended = true;
+    const { DownloadStore } = await import("../lib/downloads/download-store");
+    const restored = new DownloadStore("alice", () => h.suspended);
+    await restored.hydrate();
+    expect(restored.hasOwner("playlist:p")).toBe(false);
+    await restored.downloadPlaylist("p", [], { reconcile: true });
+    expect(native.stop).toHaveBeenCalledOnce();
+    expect(restored.isActive("native")).toBe(false);
+    expect(restored.isActive("queued")).toBe(false);
+    expect(restored.isActive("shared")).toBe(true);
+    h.suspended = false;
+    h.tasks.length = 0;
+    await restored.resumePending();
+    expect(h.tasks.map((task) => task.metadata?.owners)).toEqual([["track"]]);
+    await finishTask(restored, "shared", MP3_HEAD);
+    expect(restored.hasOwner("track")).toBe(true);
+    expect(restored.hasOwner("playlist:p")).toBe(false);
+  });
+
   it.each([false, true])("restores pending owner removals (remaining owner: %s)", async (keepSecondOwner) => {
     const store = await freshStore();
     await store.downloadTrack(t("a"), "playlist:p1");
@@ -1264,6 +1344,7 @@ describe("conditional download reads", () => {
     h.listPlaylistTracks.mockResolvedValueOnce(serverTracks(["b"]));
     await auto.syncAll();
     expect(h.listPlaylistTracks).toHaveBeenCalledOnce();
+    expect(store.isActive("a")).toBe(false);
     expect(store.isActive("b")).toBe(true);
     client.clear();
   });
