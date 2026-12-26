@@ -47,6 +47,7 @@ import {
 } from "../../context/favorites";
 import { useCanPlayNext, usePlayNext } from "../../context/player";
 import { closeOpenSwipeRow, registerOpenSwipeRow } from "../../lib/open-swipe-row";
+import { useCallFromUI } from "../../lib/use-call-from-ui";
 import type { TrackRowPresentation } from "../../lib/use-track-row-presentation";
 import {
   COMET_LAP_MS,
@@ -134,6 +135,18 @@ function armHaptic(armed: boolean) {
   else void Haptics.selectionAsync();
 }
 
+/** The track whose row rests open, and the side its button shows on. */
+interface OpenFor {
+  trackId: string;
+  side: "lead" | "trail";
+}
+
+/** What the swipe gesture, on the UI thread, tells the row. */
+type GestureMessage =
+  | { type: "began" | "started" | "ended" }
+  | { type: "rested"; openFor: OpenFor | null }
+  | { type: "committed"; trackId: string; kind: SwipeActionKind };
+
 interface Glow {
   id: number;
   trackId: string;
@@ -215,9 +228,7 @@ export function SwipeableTrackRow({
   const containerRef = useAnimatedRef<Animated.View>();
 
   // Keyed by track: a recycled cell must not inherit another track's state.
-  const [openFor, setOpenFor] = useState<{ trackId: string; side: "lead" | "trail" } | null>(
-    null,
-  );
+  const [openFor, setOpenFor] = useState<OpenFor | null>(null);
   // Play Next went away under a row open on it (the track started, say).
   if (openFor?.trackId === trackId && openFor.side === "lead" && !canPlayNext) {
     setOpenFor(null);
@@ -268,11 +279,6 @@ export function SwipeableTrackRow({
     armProgress.set(withTiming(0, ARM_TIMING));
     setOpenFor(null);
   }, [armProgress, settle]);
-
-  const setOpen = useCallback(
-    (side: "lead" | "trail" | null) => setOpenFor(side ? { trackId, side } : null),
-    [trackId],
-  );
 
   const clearGlow = useCallback(() => setGlow(null), []);
 
@@ -365,12 +371,28 @@ export function SwipeableTrackRow({
     [armProgress, inFavorites, perform, settle],
   );
 
-  const touchBegan = useCallback(() => {
-    notePeekTouch(true);
-    closeOpenSwipeRow(closeRow);
-  }, [closeRow]);
-  const startSwipe = useCallback(() => setActionsMounted(true), []);
-  const touchEnded = useCallback(() => notePeekTouch(false), []);
+  // Tracks go by id: a cell recycled in between must not act on the one it
+  // shows now.
+  const onGesture = useCallFromUI((message: GestureMessage) => {
+    switch (message.type) {
+      case "began":
+        notePeekTouch(true);
+        closeOpenSwipeRow(closeRow);
+        break;
+      case "started":
+        setActionsMounted(true);
+        break;
+      case "rested":
+        setOpenFor(message.openFor);
+        break;
+      case "committed":
+        if (message.trackId === trackId) perform(message.kind, true);
+        break;
+      case "ended":
+        notePeekTouch(false);
+        break;
+    }
+  });
 
   const pan = useMemo(
     () =>
@@ -381,10 +403,10 @@ export function SwipeableTrackRow({
         // The left edge belongs to the stack's back swipe.
         .hitSlop({ left: -SWIPE_EDGE_INSET })
         .onBegin(() => {
-          scheduleOnRN(touchBegan);
+          onGesture({ type: "began" });
         })
         .onStart(() => {
-          scheduleOnRN(startSwipe);
+          onGesture({ type: "started" });
           cancelAnimation(offset);
           dragStart.set(offset.get());
         })
@@ -410,22 +432,27 @@ export function SwipeableTrackRow({
           armed.set(false);
           if (release === "commit" && !lead && removesInPlace) {
             slideOut();
-            scheduleOnRN(setOpen, null);
-            scheduleOnRN(perform, trailKind, true);
+            onGesture({ type: "rested", openFor: null });
+            onGesture({ type: "committed", trackId, kind: trailKind });
             return;
           }
           armProgress.set(withTiming(0, ARM_TIMING));
           if (release === "open") {
             settle(lead ? SWIPE_OPEN_DISTANCE : -SWIPE_OPEN_DISTANCE);
-            scheduleOnRN(setOpen, lead ? "lead" : "trail");
+            onGesture({
+              type: "rested",
+              openFor: { trackId, side: lead ? "lead" : "trail" },
+            });
             return;
           }
           settle(0);
-          scheduleOnRN(setOpen, null);
-          if (release === "commit") scheduleOnRN(perform, lead ? "next" : trailKind, true);
+          onGesture({ type: "rested", openFor: null });
+          if (release === "commit") {
+            onGesture({ type: "committed", trackId, kind: lead ? "next" : trailKind });
+          }
         })
         .onFinalize(() => {
-          scheduleOnRN(touchEnded);
+          onGesture({ type: "ended" });
         }),
     [
       armProgress,
@@ -433,16 +460,13 @@ export function SwipeableTrackRow({
       canPlayNext,
       dragStart,
       offset,
-      perform,
+      onGesture,
       removesInPlace,
       rowWidth,
-      setOpen,
       settle,
       slideOut,
       swipeable,
-      startSwipe,
-      touchBegan,
-      touchEnded,
+      trackId,
       trailKind,
     ],
   );

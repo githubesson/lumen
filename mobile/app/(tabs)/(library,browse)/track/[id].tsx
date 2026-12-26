@@ -5,7 +5,6 @@ import Animated, {
   useReducedMotion,
   useSharedValue,
 } from "react-native-reanimated";
-import { scheduleOnRN } from "react-native-worklets";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useQuery } from "@tanstack/react-query";
 import { Stack, useLocalSearchParams, useRouter } from "expo-router";
@@ -36,6 +35,7 @@ import {
 import { qk } from "../../../../lib/query-keys";
 import { trackInfoHref, trackInfoListItem } from "../../../../lib/track-info";
 import { FOLD, trackInfoFold } from "../../../../lib/track-info-fold";
+import { useCallFromUI } from "../../../../lib/use-call-from-ui";
 import { useTheme, type ThemeTokens } from "../../../../theme/theme";
 
 const FACTS_GAP = 20;
@@ -110,6 +110,7 @@ export default function TrackInfoScreen() {
   // Which row is in use, for touches and VoiceOver; the motion itself stays
   // on the UI thread.
   const [pinned, setPinned] = useState(false);
+  const pin = useCallFromUI(setPinned);
   const pinAt = fold.pin;
   const onScroll = useAnimatedScrollHandler(
     (event) => {
@@ -118,10 +119,10 @@ export default function TrackInfoScreen() {
       const next = y >= pinAt;
       if (next !== pinnedOnUI.get()) {
         pinnedOnUI.set(next);
-        scheduleOnRN(setPinned, next);
+        pin(next);
       }
     },
-    [pinAt],
+    [pin, pinAt],
   );
 
   const t = trackQuery.data;
