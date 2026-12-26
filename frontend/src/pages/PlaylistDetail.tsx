@@ -963,6 +963,7 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
             const check = await api.checkPlaylistTidalQuality(playlist.id);
             setTrackState((prior) => ({
               tracks: prior.tracks,
+              optimistic: prior.optimistic,
               download: { ...prior.download, tidal_quality_check: check },
             }));
             void load();

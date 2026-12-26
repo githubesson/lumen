@@ -206,6 +206,22 @@ it.each(["revisit", "poll", "removal", "failed removal", "early failure"])(
   },
 );
 
+it("discards a failed removal after leaving even if a quality check updated the cache", async () => {
+  await renderPage();
+  let fail!: () => void;
+  mock.removePlaylistTrack.mockImplementationOnce(() => new Promise((_, reject) => {
+    fail = () => reject(new TypeError("fetch failed"));
+  }));
+  await act(async () => { fireEvent.click(screen.getByText("Remove first track")); });
+  mock.checkPlaylistTidalQuality.mockResolvedValueOnce({ total: 2, pending: 0, upgraded: 0, failed: 0 });
+  fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Check for upgrades" })); });
+  expect(mock.checkPlaylistTidalQuality).toHaveBeenCalledOnce();
+  cleanup();
+  await act(async () => { fail(); });
+  expect(readCache("playlist:p1")).toBeUndefined();
+});
+
 it("can still load after an unsuccessful sign-out leaves the same page mounted", async () => {
   await renderPage();
   advanceAuthGeneration();
