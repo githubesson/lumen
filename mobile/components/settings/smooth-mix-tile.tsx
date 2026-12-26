@@ -8,7 +8,6 @@ import Animated, {
   withSpring,
 } from "react-native-reanimated";
 import { Gesture, GestureDetector } from "react-native-gesture-handler";
-import { scheduleOnRN } from "react-native-worklets";
 import { SymbolView } from "expo-symbols";
 import * as Haptics from "expo-haptics";
 import { displayText, type TrackListItem } from "@music-library/core";
@@ -26,6 +25,7 @@ import {
   timelineGeometry,
 } from "../../lib/settings/crossfade-timeline";
 import { smoothMixStore, useSmoothMix } from "../../lib/smooth-mix";
+import { useCallFromUI } from "../../lib/use-call-from-ui";
 import { useTheme, withAlpha } from "../../theme/theme";
 
 const MAX_SECONDS = CROSSFADE_DETENTS[CROSSFADE_DETENTS.length - 1];
@@ -110,18 +110,18 @@ export function SmoothMixTile() {
     overlap.set(reducedMotion ? seconds : withSpring(seconds, SNAP_SPRING));
   }, [seconds, reducedMotion, committed, dragged, target, overlap]);
 
-  const onDetent = (detent: number) => {
+  const onDetent = useCallFromUI((detent: number) => {
     void Haptics.selectionAsync();
     setPreview(detent);
-  };
-  const onRelease = (detent: number | null) => {
+  });
+  const onRelease = useCallFromUI((detent: number | null) => {
     setPreview(null);
     if (detent !== null) smoothMixStore.set(detent);
-  };
-  const onTapDetent = (detent: number) => {
+  });
+  const onTapDetent = useCallFromUI((detent: number) => {
     void Haptics.selectionAsync();
     smoothMixStore.set(detent);
-  };
+  });
 
   /** Snaps to the detent under the finger. Crosses into React only when the
    *  detent changes, never per frame. */
@@ -131,7 +131,7 @@ export function SmoothMixTile() {
     if (detent === dragged.get()) return;
     dragged.set(detent);
     animateTo(detent);
-    scheduleOnRN(onDetent, detent);
+    onDetent(detent);
   };
 
   /** Puts the fade back on the saved length after a cancelled drag. */
@@ -139,7 +139,7 @@ export function SmoothMixTile() {
     "worklet";
     dragged.set(-1);
     animateTo(committed.get());
-    scheduleOnRN(onRelease, null);
+    onRelease(null);
   };
 
   const pan = Gesture.Pan()
@@ -163,7 +163,7 @@ export function SmoothMixTile() {
         return;
       }
       dragged.set(-1);
-      scheduleOnRN(onRelease, detent);
+      onRelease(detent);
     })
     .onFinalize(() => {
       "worklet";
@@ -180,7 +180,7 @@ export function SmoothMixTile() {
       const detent = nearestDetent(event.x, layout.get(), CROSSFADE_DETENTS);
       if (detent === target.get()) return;
       animateTo(detent);
-      scheduleOnRN(onTapDetent, detent);
+      onTapDetent(detent);
     });
 
   const gesture = Gesture.Exclusive(pan, tap);

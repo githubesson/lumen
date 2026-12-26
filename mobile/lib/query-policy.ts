@@ -19,6 +19,14 @@ export function isRefusal(error: unknown): boolean {
   return error instanceof ApiError && REFUSAL_STATUSES.has(error.status);
 }
 
+/**
+ * Whether to try a failed read again, once. A refusal is an answer: asking
+ * again only keeps the reader waiting, for example on "no lyrics".
+ */
+export function retryQuery(failures: number, error: unknown): boolean {
+  return failures < 1 && !isRefusal(error);
+}
+
 export const QUERY_STALE_TIME = {
   default: 2 * 60 * 1000,
   libraryList: 5 * 60 * 1000,

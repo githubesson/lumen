@@ -3,8 +3,8 @@ import ReorderableList, {
   type ReorderableListProps,
   type ReorderableListReorderEvent,
 } from "react-native-reorderable-list";
-import { scheduleOnRN } from "react-native-worklets";
 import { rebaseDrop } from "../lib/reorder-drop";
+import { useCallFromUI } from "../lib/use-call-from-ui";
 
 /** The library's default `animationDuration`: how long a dropped row takes to settle. */
 const DROP_ANIMATION_MS = 200;
@@ -52,25 +52,29 @@ export function SteadyReorderableList<T>({
   const letGoTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
   useEffect(() => () => clearTimeout(letGoTimer.current), []);
 
-  const hold = useCallback(() => {
-    clearTimeout(letGoTimer.current);
-    dragRows.current = latest.current.shown;
-    setHeld(dragRows.current);
-  }, []);
+  const hold = useCallFromUI(
+    useCallback(() => {
+      clearTimeout(letGoTimer.current);
+      dragRows.current = latest.current.shown;
+      setHeld(dragRows.current);
+    }, []),
+  );
   // The library calls onReorder once the dropped row has settled, except for
   // a row put back where it was, or a finger lifted exactly on the new slot.
   // Let go a little after the drop animation unless the drop came first.
-  const settle = useCallback(() => {
-    clearTimeout(letGoTimer.current);
-    letGoTimer.current = setTimeout(() => setHeld(null), latest.current.letGoMs);
-  }, []);
+  const settle = useCallFromUI(
+    useCallback(() => {
+      clearTimeout(letGoTimer.current);
+      letGoTimer.current = setTimeout(() => setHeld(null), latest.current.letGoMs);
+    }, []),
+  );
   const onDragStart = useCallback(() => {
     "worklet";
-    scheduleOnRN(hold);
+    hold();
   }, [hold]);
   const onDragEnd = useCallback(() => {
     "worklet";
-    scheduleOnRN(settle);
+    settle();
   }, [settle]);
   const handleReorder = useCallback(({ from, to }: ReorderableListReorderEvent) => {
     clearTimeout(letGoTimer.current);

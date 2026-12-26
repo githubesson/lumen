@@ -315,7 +315,7 @@ function applyCarPlayInfoPlist(infoPlist) {
 function applyCarPlayPodfileProperties(properties) {
   return {
     ...properties,
-    // The CarPlay compatibility fixes in patches/react-native+0.86.0.patch
+    // The CarPlay compatibility fixes in patches/react-native+0.86.3.patch
     // modify React Native source. Expo's precompiled React-Core would bypass
     // them and crash when APIs enumerate CPTemplateApplicationScene as if it
     // were a UIWindowScene.
