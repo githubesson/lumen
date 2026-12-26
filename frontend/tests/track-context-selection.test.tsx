@@ -11,7 +11,7 @@ const mock = vi.hoisted(() => ({
   add: vi.fn(),
   play: vi.fn(),
   shuffle: false,
-  toggle: vi.fn(),
+  setFavorite: vi.fn(),
   favorites: new Set<string>(),
   reload: () => Promise.resolve(),
   playlists: [] as Playlist[],
@@ -25,7 +25,7 @@ vi.mock("../src/context/Auth", () => ({
 }));
 vi.mock("../src/context/Player", () => ({ usePlayer: () => ({ play: mock.play, shuffle: mock.shuffle }) }));
 vi.mock("../src/context/Favorites", () => ({
-  useFavorites: () => ({ isFavorite: (id: string) => mock.favorites.has(id), toggle: mock.toggle }),
+  useFavorites: () => ({ isFavorite: (id: string) => mock.favorites.has(id), setFavorite: mock.setFavorite }),
 }));
 vi.mock("../src/context/Playlists", () => ({
   usePlaylists: () => ({ data: mock.playlists, error: null, loading: false, reload: mock.reload }),
@@ -67,7 +67,7 @@ beforeEach(() => {
   mock.favorites = new Set();
   mock.playlists = [playlist("mine", "Mine"), playlist("shared", "Shared", { effective_role: "editor", owner_name: "jonas" })];
   mock.add.mockResolvedValue(undefined);
-  mock.toggle.mockResolvedValue(undefined);
+  mock.setFavorite.mockResolvedValue(undefined);
 });
 afterEach(cleanup);
 
@@ -122,16 +122,16 @@ it("favorites the rest of a partly favorited selection, and unfavorites a fully 
   const favorite = screen.getByRole("menuitemcheckbox", { name: "Favorite" });
   expect(favorite.getAttribute("aria-checked")).toBe("mixed");
   await act(async () => { fireEvent.click(favorite); });
-  expect(mock.toggle.mock.calls.map(([id]) => id)).toEqual(["b", "c"]);
+  expect(mock.setFavorite.mock.calls).toEqual([["b", true], ["c", true]]);
 
   cleanup();
-  mock.toggle.mockClear();
+  mock.setFavorite.mockClear();
   mock.favorites = new Set(["a", "b", "c"]);
   renderMenu({});
   const all = screen.getByRole("menuitemcheckbox", { name: "Favorite" });
   expect(all.getAttribute("aria-checked")).toBe("true");
   await act(async () => { fireEvent.click(all); });
-  expect(mock.toggle.mock.calls.map(([id]) => id)).toEqual(["a", "b", "c"]);
+  expect(mock.setFavorite.mock.calls).toEqual([["a", false], ["b", false], ["c", false]]);
 });
 
 it("exports through the selection's own export, unless nothing can be", async () => {

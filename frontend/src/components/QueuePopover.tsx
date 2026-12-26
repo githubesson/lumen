@@ -1,5 +1,5 @@
-import { memo, useEffect, useRef } from "react";
-import { createPortal } from "react-dom";
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal, flushSync } from "react-dom";
 import { Music as MusicalNoteIcon, X as XMarkIcon } from "lucide-react";
 import { queueProgress } from "@music-library/core";
 import { trackCoverUrl, type TrackListItem } from "../api";
@@ -166,8 +166,6 @@ const QueueContents = memo(function QueueContents({ queue, index, current, jumpT
   bindCtx?: BindTrackContext;
   onJumped?: () => void;
 }) {
-  const upcoming = queue.slice(index + 1);
-
   if (!current && queue.length === 0) {
     return (
       <div className="queue-pop-list">
@@ -191,29 +189,168 @@ const QueueContents = memo(function QueueContents({ queue, index, current, jumpT
         />
       )}
 
-      <div className="queue-pop-list">
-        {upcoming.length > 0 ? (
-          <>
-            <div className="queue-pop-heading">Up next · {upcomingTotal}</div>
-            {upcoming.map((t, i) => (
-              <QueueRow
-                key={`${t.id}-${index + 1 + i}`}
-                title={t.title}
-                artist={t.artist}
-                coverUrl={trackCoverUrl(t, 64)}
-                onClick={() => {
-                  jumpTo(index + 1 + i);
-                  onJumped?.();
-                }}
-                onContextMenu={bindCtx?.(t, { queue, onPlay: () => jumpTo(index + 1 + i) })}
-              />
-            ))}
-          </>
-        ) : (
+      {index + 1 < queue.length ? (
+        <UpNextList
+          queue={queue}
+          first={index + 1}
+          total={upcomingTotal}
+          jumpTo={jumpTo}
+          bindCtx={bindCtx}
+          onJumped={onJumped}
+        />
+      ) : (
+        <div className="queue-pop-list">
           <div className="queue-pop-hint">Nothing queued after this.</div>
-        )}
-      </div>
+        </div>
+      )}
     </>
+  );
+});
+
+/** Height of a .queue-pop-row under "Up next": a 32px cover with 4px around it. */
+const ROW_HEIGHT = 40;
+
+/** A list up to this long is rendered whole, so the browser's find covers it. */
+const WHOLE_LIST_MAX = 50;
+
+/** Rows rendered above and below the ones in view of a longer list. */
+const OVERSCAN = 8;
+
+/**
+ * The queue from `first` on. A queue can hold thousands of tracks, so of a
+ * long one only the rows near the viewport are rendered, in a box as tall as
+ * all of them, with a margin in place of the rows left out.
+ */
+function UpNextList({ queue, first, total, jumpTo, bindCtx, onJumped }: {
+  queue: TrackListItem[];
+  /** Queue index of the first upcoming track. */
+  first: number;
+  /** Upcoming tracks in the whole queue, beyond any remote window. */
+  total: number;
+  jumpTo: (index: number) => void;
+  bindCtx?: BindTrackContext;
+  onJumped?: () => void;
+}) {
+  const listRef = useRef<HTMLDivElement>(null);
+  const rowsRef = useRef<HTMLDivElement>(null);
+  const count = queue.length - first;
+
+  // Until it scrolls, a list shows its first rows: enough here to fill it.
+  const [range, setRange] = useState({ start: 0, end: 20 });
+  const scrollTop = useRef(0);
+  const updateRange = useCallback(() => {
+    const list = listRef.current;
+    const rows = rowsRef.current;
+    if (!list || !rows) return;
+    scrollTop.current = list.scrollTop;
+    const top = list.scrollTop - rows.offsetTop;
+    const start = Math.floor(top / ROW_HEIGHT) - OVERSCAN;
+    const end = Math.ceil((top + list.clientHeight) / ROW_HEIGHT) + OVERSCAN;
+    setRange((prev) => (prev.start === start && prev.end === end ? prev : { start, end }));
+  }, []);
+
+  useEffect(() => {
+    if (!listRef.current || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(updateRange);
+    observer.observe(listRef.current);
+    return () => observer.disconnect();
+  }, [updateRange]);
+
+  // When playback moves, rows leave or join above the ones in view. Those
+  // stay where they are on screen, unless the list is at its top. The
+  // browser's scroll anchoring (off for this list) loses them on a long jump,
+  // when none of the rendered rows survive. The offset is the one from before
+  // the change: a shorter list may have clamped it already.
+  const shown = useRef({ queue, first });
+  useLayoutEffect(() => {
+    const before = shown.current;
+    shown.current = { queue, first };
+    const list = listRef.current;
+    const rows = rowsRef.current;
+    if (!list || !rows || !scrollTop.current) return;
+    const moved = (before.first - first) * ROW_HEIGHT;
+    const above = Math.floor((scrollTop.current - rows.offsetTop) / ROW_HEIGHT);
+    const inView = Math.max(first, before.first + above);
+    if (moved && above >= 0 && queue[inView]?.id === before.queue[inView]?.id) {
+      list.scrollTop = scrollTop.current + moved;
+    }
+    updateRange();
+  }, [queue, first, updateRange]);
+
+  // Rows outside the window that stay rendered: the one last focused or
+  // right-clicked, so scrolling away can't drop focus or the place a closing
+  // menu returns it to, and the rows Tab goes to from there and from either
+  // side of the list.
+  const [held, setHeld] = useState(-1);
+  const wanted = new Set([0, held - first - 1, held - first, held - first + 1, count - 1]);
+  const whole = count <= WHOLE_LIST_MAX;
+  for (let i = whole ? 0 : range.start; i < (whole ? count : range.end); i++) wanted.add(i);
+  const rendered = [...wanted].filter((i) => i >= 0 && i < count).sort((a, b) => a - b);
+
+  return (
+    <div
+      ref={listRef}
+      className="queue-pop-list"
+      // In the same frame, so a jump down the list never paints without rows.
+      onScroll={() => flushSync(updateRange)}
+    >
+      <div className="queue-pop-heading">Up next · {total}</div>
+      <div ref={rowsRef} role="list" style={{ height: count * ROW_HEIGHT }}>
+        {rendered.map((i, n) => (
+          <UpNextRow
+            key={`${queue[first + i].id}-${first + i}`}
+            queue={queue}
+            at={first + i}
+            position={i + 1}
+            total={total}
+            skipped={n > 0 ? i - rendered[n - 1] - 1 : 0}
+            jumpTo={jumpTo}
+            bindCtx={bindCtx}
+            onJumped={onJumped}
+            onHold={setHeld}
+          />
+        ))}
+      </div>
+    </div>
+  );
+}
+
+// Memoized: a scrolled frame renders only the rows it brings in.
+const UpNextRow = memo(function UpNextRow({ queue, at, position, total, skipped, jumpTo, bindCtx, onJumped, onHold }: {
+  queue: TrackListItem[];
+  /** Queue index of the row's track. */
+  at: number;
+  /** 1-based place under "Up next". */
+  position: number;
+  total: number;
+  /** Rows left out between this one and the one rendered before it. */
+  skipped: number;
+  jumpTo: (index: number) => void;
+  bindCtx?: BindTrackContext;
+  onJumped?: () => void;
+  onHold: (at: number) => void;
+}) {
+  const t = queue[at];
+  return (
+    <div
+      role="listitem"
+      aria-setsize={total}
+      aria-posinset={position}
+      style={skipped ? { marginTop: skipped * ROW_HEIGHT } : undefined}
+      onFocus={() => onHold(at)}
+      onContextMenu={() => onHold(at)}
+    >
+      <QueueRow
+        title={t.title}
+        artist={t.artist}
+        coverUrl={trackCoverUrl(t, 64)}
+        onClick={() => {
+          jumpTo(at);
+          onJumped?.();
+        }}
+        onContextMenu={bindCtx?.(t, { queue, onPlay: () => jumpTo(at) })}
+      />
+    </div>
   );
 });
 

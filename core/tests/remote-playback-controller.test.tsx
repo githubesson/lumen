@@ -147,10 +147,17 @@ describe("useRemotePlaybackController", () => {
   });
 
   it("selectTarget reads the latest local state despite its stable identity", () => {
+    const { result, rerender, options } = setup(device({ activity: activity({ volume: undefined }) }));
+    rerender({ ...options, state: { ...localState, volume: 0.3 } });
+    act(() => result.current.remote.selectTarget("desktop"));
+    expect(result.current.displayedState.volume).toBe(0.3);
+  });
+
+  it("keeps a local player that's waiting for its next track from starting", () => {
     const { result, rerender, options } = setup();
     rerender({ ...options, state: { ...localState, isPlaying: false } });
     act(() => result.current.remote.selectTarget("desktop"));
-    expect(options.controls.pause).not.toHaveBeenCalled();
+    expect(options.controls.pause).toHaveBeenCalledOnce();
   });
 
   it("ignores a jump on a target without a queue snapshot instead of replacing its queue", () => {

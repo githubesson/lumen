@@ -1,6 +1,6 @@
 import { ApiError } from "@music-library/core";
 import { QueryClient } from "@tanstack/react-query";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   cachedSiriCatalog,
@@ -247,6 +247,88 @@ describe("cachedSiriCatalog", () => {
 
     await expect(catalog.listPlaylistTracks("p-1")).resolves.toBe(playlistTracks);
     await expect(catalog.listAlbumTracks("a-1")).rejects.toBe(unreachable);
+  });
+
+  describe("with a server that's slow to answer", () => {
+    const key = qk.playlistTracks("u-1", "p-1");
+    const refreshed = { tracks: [] };
+    let queryClient: QueryClient;
+    let answer: { resolve: (data: unknown) => void; reject: (error: Error) => void };
+    let read: () => Promise<unknown>;
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+      queryClient = new QueryClient();
+      queryClient.setQueryData(key, playlistTracks);
+      const client = {
+        listPlaylistTracks: () => new Promise((resolve, reject) => { answer = { resolve, reject }; }),
+      };
+      const catalog = cachedSiriCatalog(
+        queryClient,
+        "u-1",
+        () => false,
+        client as unknown as Parameters<typeof cachedSiriCatalog>[3],
+      );
+      read = () => catalog.listPlaylistTracks("p-1");
+    });
+    afterEach(() => vi.useRealTimers());
+
+    it("plays the cached copy well inside Siri's limit, and keeps the late answer", async () => {
+      const playing = read();
+      await vi.advanceTimersByTimeAsync(1_000);
+      await expect(playing).resolves.toBe(playlistTracks);
+      answer.resolve(refreshed);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(queryClient.getQueryData(key)).toEqual(refreshed);
+    });
+
+    it("prefers the server's answer while there's still time for it", async () => {
+      const playing = read();
+      await vi.advanceTimersByTimeAsync(900);
+      answer.resolve(refreshed);
+      await expect(playing).resolves.toBe(refreshed);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it("drops the cached copy when the late answer refuses it", async () => {
+      const playing = read();
+      await vi.advanceTimersByTimeAsync(1_000);
+      await playing;
+      answer.reject(new ApiError(404, "not found"));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(queryClient.getQueryData(key)).toBeUndefined();
+    });
+
+    it("waits for the server when another read finds the cached copy gone", async () => {
+      const playing = read();
+      const { reject } = answer;
+      const settled = vi.fn();
+      const gone = expect(playing.finally(settled)).rejects.toThrow("Network request failed");
+      const again = expect(read()).rejects.toMatchObject({ status: 404 });
+      answer.reject(new ApiError(404, "not found"));
+      await again;
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(settled).not.toHaveBeenCalled();
+      reject(new Error("Network request failed"));
+      await gone;
+    });
+
+    it("plays what another read has since refreshed", async () => {
+      const playing = read();
+      queryClient.setQueryData(key, refreshed);
+      await vi.advanceTimersByTimeAsync(1_000);
+      await expect(playing).resolves.toEqual(refreshed);
+    });
+
+    it("doesn't put a late answer into the next account's cache", async () => {
+      const playing = read();
+      await vi.advanceTimersByTimeAsync(1_000);
+      await playing;
+      queryClient.clear();
+      answer.resolve(refreshed);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(queryClient.getQueryData(key)).toBeUndefined();
+    });
   });
 
   it("doesn't play a cached copy of something the server refuses", async () => {

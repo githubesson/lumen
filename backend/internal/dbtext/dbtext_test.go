@@ -1,6 +1,7 @@
 package dbtext
 
 import (
+	"strings"
 	"testing"
 	"unicode/utf8"
 )
@@ -33,5 +34,19 @@ func TestCleanReplacesInvalidUTF8(t *testing.T) {
 	}
 	if got != "H\uFFFDy.mp3" {
 		t.Fatalf("unexpected cleaned string: %q", got)
+	}
+}
+
+func TestNameFitsAnIndex(t *testing.T) {
+	short := strings.Repeat("é", maxNameBytes/2)
+	if got := Name(short + "\x00"); got != short {
+		t.Errorf("a name at the limit became %d bytes", len(got))
+	}
+	for _, s := range []string{strings.Repeat("a", 5000), strings.Repeat("é", 5000), "a" + strings.Repeat("音", 5000), strings.Repeat("a ", 5000)} {
+		got := Name(s)
+		cut, ok := strings.CutSuffix(got, "…")
+		if !ok || !utf8.ValidString(got) || !strings.HasPrefix(s, cut) || strings.HasSuffix(cut, " ") || len(got) > maxNameBytes || len(got) < maxNameBytes-8 {
+			t.Errorf("%q... became %d bytes ending in %q", s[:4], len(got), got[len(got)-8:])
+		}
 	}
 }

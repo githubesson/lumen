@@ -74,6 +74,29 @@ it("asks again for lyrics saved without word timings, and keeps the rest", () =>
   ).toBe(Number.POSITIVE_INFINITY);
 });
 
+it("shows provisional lyrics until the slow provider has answered, and keeps only its answer", async () => {
+  render();
+  const { queryKey, queryFn, staleTime } = mock.options as Options;
+  const provisional = lyrics({ plainLyrics: "Hi", provisional: true });
+  const timed = lyrics({ syncedLyrics: "[00:01]Hi" });
+  expect(staleTime({ state: { data: provisional } })).toBe(0);
+  for (const saved of [undefined, provisional]) {
+    const client = new QueryClient();
+    if (saved) client.setQueryData(queryKey, saved);
+    let answer!: (result: LyricsResult) => void;
+    vi.spyOn(api, "getLyrics")
+      .mockResolvedValueOnce(provisional)
+      .mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+    const refresh = client.fetchQuery({ queryKey, queryFn });
+    await vi.waitFor(() => expect(answer).toBeDefined());
+    await Promise.resolve();
+    expect(client.getQueryData(queryKey)).toEqual(provisional);
+    answer(timed);
+    await refresh;
+    expect(client.getQueryState(queryKey)).toMatchObject({ status: "success", fetchStatus: "idle", data: timed });
+  }
+});
+
 it("keeps showing saved lyrics when asking again fails", () => {
   const error = new ApiError(502, "bad gateway");
   mock.query = {

@@ -140,7 +140,7 @@ func TestDuplicateWithFullerMetadataBecomesCanonical(t *testing.T) {
 	}
 	ingestOK := func(path string, owner *uuid.UUID) ingest.Outcome {
 		t.Helper()
-		out := svc.IngestFileAs(ctx, path, owner)
+		out := svc.IngestFileAs(ctx, path, owner, owner != nil)
 		if out.Err != nil {
 			t.Fatalf("ingest %s: %v", path, out.Err)
 		}
@@ -188,11 +188,10 @@ func TestDuplicateWithFullerMetadataBecomesCanonical(t *testing.T) {
 	if got := snapshotTrack(t, ctx, pool, first.TrackID); !reflect.DeepEqual(got, want) {
 		t.Fatalf("after tagged copy:\n got %+v\nwant %+v", got, want)
 	}
-	if _, err := os.Stat(og); !os.IsNotExist(err) {
-		t.Fatalf("replaced original still on disk: %v", err)
-	}
-	if _, err := os.Stat(tagged); err != nil {
-		t.Fatalf("adopted copy removed: %v", err)
+	for _, p := range []string{og, tagged} {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("one of two copies removed: %v", err)
+		}
 	}
 	// Tags the tagged copy lacks keep the original's values, except the
 	// track number, which belonged to the album it no longer is on.
@@ -263,8 +262,7 @@ func TestDuplicateWithFullerMetadataBecomesCanonical(t *testing.T) {
 		t.Fatalf("edited track:\n got %+v\nwant %+v", got, wantEdited)
 	}
 
-	// The replaced copy is removed only while it still holds the track's
-	// audio: rewritten since it was ingested, it stays.
+	// A tagged copy also takes over from a file rewritten since.
 	changedAudio := audio + "-changed"
 	changedOriginal := filepath.Join(primary, "changed original.flac")
 	writeFLAC(t, changedOriginal, changedAudio)
@@ -275,9 +273,6 @@ func TestDuplicateWithFullerMetadataBecomesCanonical(t *testing.T) {
 	ingestOK(changedTagged, nil)
 	if got := snapshotTrack(t, ctx, pool, changedID); got.FilePath != changedTagged {
 		t.Fatalf("changed original: tagged copy not adopted: %+v", got)
-	}
-	if _, err := os.Stat(changedOriginal); err != nil {
-		t.Fatalf("rewritten original was removed: %v", err)
 	}
 
 	// A fuller copy in a read-only root lends its tags, but the managed copy
@@ -368,7 +363,7 @@ func TestDuplicateWithFullerMetadataBecomesCanonical(t *testing.T) {
 	}
 	globalBare := filepath.Join(primary, "promo.flac")
 	writeFLAC(t, globalBare, promoAudio)
-	if out := ingestOK(globalBare, nil); out.TrackID != personal.TrackID || !out.Inserted || !out.Promoted {
+	if out := svc.IngestFileAs(ctx, globalBare, nil, true); out.Err != nil || out.TrackID != personal.TrackID || !out.Inserted || !out.Promoted {
 		t.Fatalf("promotion = %+v", out)
 	}
 	globalTagged := filepath.Join(primary, "promo tagged.flac")
@@ -701,7 +696,7 @@ func TestDuplicateFillsMissingISRC(t *testing.T) {
 	audio := "isrc-audio-" + sfx
 	og := filepath.Join(primary, "song.flac")
 	writeFLAC(t, og, audio, "TITLE=Song")
-	first := svc.IngestFileAs(ctx, og, nil)
+	first := svc.IngestFile(ctx, og)
 	if first.Err != nil || !first.Inserted {
 		t.Fatalf("first ingest = %+v", first)
 	}
@@ -709,7 +704,7 @@ func TestDuplicateFillsMissingISRC(t *testing.T) {
 	user := redteamUser(t, ctx, pool)
 	upload := filepath.Join(primary, ".users", user.String(), "upload.flac")
 	writeFLAC(t, upload, audio, "TITLE=Song", "ISRC=GBAYE0600009")
-	if out := svc.IngestFileAs(ctx, upload, &user); out.Err != nil || out.TrackID != first.TrackID {
+	if out := svc.IngestFileAs(ctx, upload, &user, true); out.Err != nil || out.TrackID != first.TrackID {
 		t.Fatalf("personal upload = %+v", out)
 	}
 	if got := isrcOf(first.TrackID); got != "" {
@@ -718,7 +713,7 @@ func TestDuplicateFillsMissingISRC(t *testing.T) {
 
 	dup := filepath.Join(extra, "song.flac")
 	writeFLAC(t, dup, audio, "TITLE=Song", "ISRC=GB-AYE-06-00001")
-	if out := svc.IngestFileAs(ctx, dup, nil); out.Err != nil || out.TrackID != first.TrackID {
+	if out := svc.IngestFile(ctx, dup); out.Err != nil || out.TrackID != first.TrackID {
 		t.Fatalf("duplicate = %+v", out)
 	}
 	if got := isrcOf(first.TrackID); got != "GBAYE0600001" {
@@ -727,7 +722,7 @@ func TestDuplicateFillsMissingISRC(t *testing.T) {
 
 	other := filepath.Join(extra, "again.flac")
 	writeFLAC(t, other, audio, "TITLE=Song", "ISRC=GBAYE0600002")
-	if out := svc.IngestFileAs(ctx, other, nil); out.Err != nil {
+	if out := svc.IngestFile(ctx, other); out.Err != nil {
 		t.Fatal(out.Err)
 	}
 	if got := isrcOf(first.TrackID); got != "GBAYE0600001" {

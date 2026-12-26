@@ -147,5 +147,6 @@ func (c *Client) artist(ctx context.Context, id string, releasesOnly bool) (Arti
 			result.Tracks = append(result.Tracks, item.track())
 		}
 	}
+	c.remember(result.Tracks)
 	return result, nil
 }

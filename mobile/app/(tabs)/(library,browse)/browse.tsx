@@ -25,6 +25,7 @@ import {
   api,
   nextPageParam,
   SEARCH_DEBOUNCE_MS,
+  searchTyped,
   type Page,
   type SearchOffsets,
   type Album,
@@ -304,7 +305,10 @@ export default function BrowseScreen() {
         allowToolbarIntegration={false}
         autoCapitalize="none"
         tintColor={theme.color.accent}
-        onChangeText={(e) => setSearch(e.nativeEvent.text)}
+        onChangeText={(e) => {
+          searchTyped();
+          setSearch(e.nativeEvent.text);
+        }}
         onCancelButtonPress={() => setSearch("")}
         onFocus={onSearchFocus}
       />

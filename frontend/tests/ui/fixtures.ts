@@ -32,6 +32,7 @@ import type {
   TidalStatus,
   TrackDetail,
   TrackListItem,
+  TrackSource,
 } from "@music-library/core/api";
 
 export const me: Me = { id: "u-maya", username: "maya", role: "admin", must_reset_password: false };
@@ -597,7 +598,7 @@ export const ingestErrors: IngestErrors = {
   ],
 };
 
-export const rescanStatus: RescanStatus = { running: false, total: 19_649, processed: 19_649, inserted: 14, dedup: 3, errored: 2, pruned: 1 };
+export const rescanStatus: RescanStatus = { running: false, total: 19_649, processed: 19_649, inserted: 14, dedup: 3, errored: 2, pruned: 1, kept: [{ folder: "/mnt/nas/uploads", tracks: 1_204, reason: "empty" }] };
 
 export const tidalStatus: TidalStatus = {
   connected: true,
@@ -706,8 +707,9 @@ export function lyrics(track: TrackListItem): LyricsResult {
 const matches = (q: string, ...values: (string | undefined)[]) =>
   values.some((v) => v?.toLowerCase().includes(q.toLowerCase()));
 
-export function search(q: string, type: string): SearchResponse {
-  const want = (t: string) => type === "all" || type === t;
+export function search(q: string, type: string, sources = "local,tidal"): SearchResponse {
+  const from = (source: TrackSource) => sources.split(",").includes(source);
+  const want = (t: string) => from("local") && (type === "all" || type === t);
   const albumHits: SearchAlbum[] = want("album")
     ? albums.filter((a) => matches(q, a.title, a.artist_name)).map((a) => ({ ...a, source: "local" }))
     : [];
@@ -715,9 +717,10 @@ export function search(q: string, type: string): SearchResponse {
     ? artists.filter((a) => matches(q, a.name)).map((a) => ({ ...a, source: "local" }))
     : [];
   const trackHits = want("track")
-    ? [...tracks.filter((t) => matches(q, t.title, t.artist, t.album_title)).map(listItem), ...(matches(q, tidalTrack.title, tidalTrack.artist) ? [tidalTrack] : [])]
+    ? tracks.filter((t) => matches(q, t.title, t.artist, t.album_title)).map(listItem)
     : [];
-  return { albums: albumHits, artists: artistHits, tracks: trackHits, sources: ["local", "tidal"], next_offsets: {} };
+  if (from("tidal") && (type === "all" || type === "track") && matches(q, tidalTrack.title, tidalTrack.artist)) trackHits.push(tidalTrack);
+  return { albums: albumHits, artists: artistHits, tracks: trackHits, sources: sources.split(",") as TrackSource[], next_offsets: {}, tidal: true };
 }
 
 const DAY_MS = 24 * 60 * 60 * 1000;

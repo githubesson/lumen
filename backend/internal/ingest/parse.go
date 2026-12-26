@@ -31,6 +31,7 @@ type Metadata struct {
 	ISRC        string // normalized, "" when absent or malformed
 	Format      string // "MP3", "FLAC", "M4A", "OGG", "WAV", ...
 	Picture     *Picture
+	Untitled    bool // Title is the file's name, for lack of a tag
 }
 
 type ArtistRef struct {
@@ -138,6 +139,7 @@ func fromTags(m tag.Metadata, path string) (_ *Metadata, err error) {
 		md.Picture = &Picture{MIMEType: p.MIMEType, Data: append([]byte(nil), p.Data...)}
 	}
 	if md.Title == "" {
+		md.Untitled = true
 		md.Title = strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
 	}
 	return md, nil
@@ -146,8 +148,9 @@ func fromTags(m tag.Metadata, path string) (_ *Metadata, err error) {
 func fallbackFromFilename(path string) *Metadata {
 	base := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
 	return &Metadata{
-		Title:  base,
-		Format: strings.TrimPrefix(strings.ToUpper(filepath.Ext(path)), "."),
+		Title:    base,
+		Untitled: true,
+		Format:   strings.TrimPrefix(strings.ToUpper(filepath.Ext(path)), "."),
 	}
 }
 

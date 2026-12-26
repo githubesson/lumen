@@ -252,6 +252,7 @@ func (h *Share) Create(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "personal uploads can't be shared; only tracks in the shared library can", http.StatusForbidden)
 		return
 	}
+	id = t.ID // another one if its file was replaced
 	durationSec, hasDurationSec, err := requestedPreviewDuration(r.URL.Query().Get("d"), t.DurationMS)
 	if err != nil {
 		http.Error(w, "bad d", http.StatusBadRequest)
@@ -289,13 +290,6 @@ func (h *Share) Create(w http.ResponseWriter, r *http.Request) {
 		slog.Warn("preview prewarm skipped: file outside configured roots",
 			"track_id", id.String(), "file_path", t.FilePath)
 	default:
-		in := preview.Input{
-			TrackID:     id.String(),
-			StartSec:    startSec,
-			DurationSec: durationSec,
-			Title:       t.Title,
-			Artist:      primaryArtistName(t),
-		}
 		// Renders are cached per (track, start, duration) and served to anyone
 		// with a share link, so build from the public view of the track: a
 		// global track must not carry the sharer's personal album art.
@@ -305,7 +299,8 @@ func (h *Share) Create(w http.ResponseWriter, r *http.Request) {
 				"track_id", id.String(), "err", err)
 			break
 		}
-		job := func() { h.prewarmPreview(pub, in) }
+		clip := signedMediaRequest{id: id, startSec: startSec, durationSec: durationSec}
+		job := func() { h.prewarmPreview(pub, clip) }
 		if h.StartJob != nil {
 			h.StartJob(job)
 		} else {
@@ -322,64 +317,28 @@ func (h *Share) Create(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// prewarmPreview materializes the audio (TIDAL tracks are assembled to a
-// temp file) and cover, then triggers a preview build off-request. Uses a
-// detached context with a generous deadline — the request goroutine is gone
-// by the time ffmpeg finishes, so binding to r.Context() would kill the
-// build as soon as we respond.
-func (h *Share) prewarmPreview(t *library.TrackDetail, in preview.Input) {
-	// A 120-second story render can take several times longer than the original
-	// 30-second job. TIDAL tracks also download the full file before ffmpeg can
-	// slice it.
-	timeout := 4 * time.Minute
-	if isTIDALTrack(t) {
-		timeout = 7 * time.Minute
+// prewarmPreview builds a new share's preview MP4 off-request. Its story video
+// isn't prewarmed: that takes several times the CPU, and only the mobile app's
+// Instagram share needs one, so it is rendered when asked for (see
+// servePublicStory).
+func (h *Share) prewarmPreview(t *library.TrackDetail, clip signedMediaRequest) {
+	if _, ok := h.Preview.CachedPreview(clip.id.String(), clip.startSec, clip.durationSec); ok {
+		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-
 	slog.Info("preview prewarm starting",
-		"track_id", in.TrackID,
-		"start_sec", in.StartSec,
-		"duration_sec", in.DurationSec,
+		"track_id", clip.id.String(),
+		"start_sec", clip.startSec,
+		"duration_sec", clip.durationSec,
 		"source", t.Source,
 		"cover_key", t.CoverArtPath)
-
-	audioPath, cleanupAudio, err := h.audioPathForBuild(ctx, t)
+	// Not bound to the request, which is over before ffmpeg is. A failure is
+	// logged by the build and not remembered, so the first request for the clip
+	// gets a try of its own.
+	out, err := h.buildPublicPreview(context.Background(), t, clip, false, "preview prewarm")
 	if err != nil {
-		slog.Error("preview prewarm: audio materialize failed",
-			"track_id", in.TrackID, "source", t.Source, "err", err)
 		return
 	}
-	defer cleanupAudio()
-	in.AudioPath = audioPath
-
-	if coverPath, cleanupCover, cerr := h.coverToTemp(ctx, t); cerr == nil {
-		in.CoverPath = coverPath
-		defer cleanupCover()
-	} else if t.CoverArtPath != "" || t.CoverURL != "" {
-		slog.Warn("preview prewarm: cover materialize failed",
-			"track_id", in.TrackID, "cover_key", t.CoverArtPath, "err", cerr)
-	}
-	out, err := h.Preview.EnsureBuilt(ctx, in)
-	if err != nil {
-		slog.Error("preview prewarm failed",
-			"track_id", in.TrackID,
-			"start_sec", in.StartSec,
-			"err", err)
-		return
-	}
-	slog.Info("preview prewarm built", "track_id", in.TrackID, "path", out)
-
-	storyOut, err := h.Preview.EnsureStoryBackgroundBuilt(ctx, in)
-	if err != nil {
-		slog.Error("story background prewarm failed",
-			"track_id", in.TrackID,
-			"start_sec", in.StartSec,
-			"err", err)
-		return
-	}
-	slog.Info("story background prewarm built", "track_id", in.TrackID, "path", storyOut)
+	slog.Info("preview prewarm built", "track_id", clip.id.String(), "path", out)
 }
 
 // Page renders the HTML scraped by Discord / chat apps when the share URL
@@ -620,7 +579,7 @@ func (h *Share) parseSignedMediaRequest(w http.ResponseWriter, r *http.Request, 
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return req, false
 		}
-		return req, true
+		return h.currentMediaRequest(w, r, req)
 	}
 	if req.hasDurationSec {
 		err = auth.VerifyShareURLWithDuration(h.ShareSignKey, id.String(), req.startSec, req.durationSec, sig)
@@ -631,6 +590,20 @@ func (h *Share) parseSignedMediaRequest(w http.ResponseWriter, r *http.Request, 
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return req, false
 	}
+	return h.currentMediaRequest(w, r, req)
+}
+
+// currentMediaRequest points req at the track that took the place of the
+// shared one, if its file was replaced: clips are stored by track id, and one
+// of the old recording may still be there.
+func (h *Share) currentMediaRequest(w http.ResponseWriter, r *http.Request, req signedMediaRequest) (signedMediaRequest, bool) {
+	now, err := h.Library.CurrentTrack(r.Context(), req.id)
+	if err != nil {
+		slog.Error("share: track lookup failed", "track_id", req.id.String(), "err", err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return req, false
+	}
+	req.id = now
 	return req, true
 }
 
@@ -675,58 +648,56 @@ func (h *Share) requirePublicTrack(w http.ResponseWriter, r *http.Request, id uu
 	return true
 }
 
-// audioPathForBuild resolves a local audio path for a preview build. Local
-// tracks point straight at their file on disk; TIDAL tracks are assembled
-// (segment fetch + decrypt + concat) to a temp file first. That assembly is
-// the expensive path — callers should check the preview cache before asking
-// for it. The returned cleanup is always safe to call.
-func (h *Share) audioPathForBuild(ctx context.Context, t *library.TrackDetail) (string, func(), error) {
+// resolveBuildAudio points in at a local file with the audio for the window it
+// selects. Local tracks point straight at their file on disk; for TIDAL
+// tracks the segments covering the window are assembled (fetch + decrypt +
+// concat) to a temp file first. That assembly is the expensive path, so
+// callers should check the preview cache before asking for it. The returned
+// cleanup is always safe to call.
+func (h *Share) resolveBuildAudio(ctx context.Context, t *library.TrackDetail, in *preview.Input) (func(), error) {
 	noop := func() {}
 	if !isTIDALTrack(t) {
-		return t.FilePath, noop, nil
+		in.AudioPath = t.FilePath
+		return noop, nil
 	}
 	if h.TIDAL == nil {
-		return "", noop, tidal.ErrNotConfigured
+		return noop, tidal.ErrNotConfigured
 	}
-	// The slot is held until cleanup so the number of full-track temp files
-	// alive at once stays bounded, not just the number of downloads.
+	// The slot is held until cleanup so the number of temp files alive at once
+	// stays bounded, not just the number of downloads.
 	if err := tidalAudioSem.Acquire(ctx, 1); err != nil {
-		return "", noop, err
+		return noop, err
 	}
 	var releaseOnce sync.Once
 	release := func() { releaseOnce.Do(func() { tidalAudioSem.Release(1) }) }
-	resp, err := h.TIDAL.FileResponse(ctx, t.ExternalID, nil)
-	if err != nil {
-		release()
-		return "", noop, err
-	}
-	defer resp.Body.Close()
 	tmp, err := os.CreateTemp("", "lumen-tidal-audio-*")
 	if err != nil {
 		release()
-		return "", noop, err
+		return noop, err
 	}
 	cleanup := func() {
 		_ = os.Remove(tmp.Name())
 		release()
 	}
-	// Bounded: three of the four callers are signature-only (no cookie), and
-	// the temp dir is commonly tmpfs — i.e. RAM. A misbehaving proxy that
-	// streams indefinitely, or a handful of concurrent preview builds for long
+	// Bounded: most callers are signature-only (no cookie), and the temp dir
+	// is commonly tmpfs — i.e. RAM. A misbehaving proxy that streams
+	// indefinitely, or a handful of concurrent preview builds for long
 	// lossless tracks, would otherwise fill it.
-	if _, err := copyFileLimited(tmp, resp.Body, maxPreviewSourceBytes); err != nil {
-		_ = tmp.Close()
-		cleanup()
-		return "", noop, err
+	begins, err := h.TIDAL.SaveWindow(ctx, t.ExternalID,
+		time.Duration(in.StartSec)*time.Second, time.Duration(in.DurationSec)*time.Second,
+		tmp, maxPreviewSourceBytes)
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
 	}
-	if err := tmp.Close(); err != nil {
+	if err != nil {
 		cleanup()
-		return "", noop, err
+		return noop, err
 	}
-	return tmp.Name(), cleanup, nil
+	in.AudioPath, in.AudioStart = tmp.Name(), begins
+	return cleanup, nil
 }
 
-// writeAudioResolveError maps an audioPathForBuild failure to a response.
+// writeAudioResolveError maps a resolveBuildAudio failure to a response.
 func writeAudioResolveError(w http.ResponseWriter, err error) {
 	if !writeTIDALUnavailable(w, err, "TIDAL refused this track") {
 		http.Error(w, "preview generation failed", http.StatusInternalServerError)
@@ -795,7 +766,7 @@ func (h *Share) PublicPreviewVideo(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var err error
-		outPath, err = h.buildPublicPreview(r, t, req, "preview video serve")
+		outPath, err = h.buildPublicPreview(r.Context(), t, req, true, "preview video serve")
 		if err != nil {
 			writePublicBuildError(w, err, "preview generation failed")
 			return
@@ -906,7 +877,7 @@ func (h *Share) PublicPreview(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	outPath, err := h.buildPublicPreview(r, t, req, "preview serve")
+	outPath, err := h.buildPublicPreview(r.Context(), t, req, true, "preview serve")
 	if err != nil {
 		writePublicBuildError(w, err, "preview generation failed")
 		return
@@ -916,10 +887,21 @@ func (h *Share) PublicPreview(w http.ResponseWriter, r *http.Request) {
 
 // buildPublicPreview materializes the audio and cover for t and builds the
 // square preview MP4, coalescing concurrent requests for the same output.
-func (h *Share) buildPublicPreview(r *http.Request, t *library.TrackDetail, req signedMediaRequest, logPrefix string) (string, error) {
+// useFailures is runPublicBuild's.
+func (h *Share) buildPublicPreview(ctx context.Context, t *library.TrackDetail, req signedMediaRequest, useFailures bool, logPrefix string) (string, error) {
 	key := publicBuildKey("preview", req.id.String(), req.startSec, req.durationSec)
-	return buildPublicMedia(r, key, func(ctx context.Context) (string, error) {
-		audioPath, cleanupAudio, err := h.audioPathForBuild(ctx, t)
+	return runPublicBuild(ctx, key, useFailures, func(ctx context.Context) (string, error) {
+		// Another build may have finished since the caller looked, and TIDAL
+		// audio is expensive to fetch for nothing.
+		if outPath, ok := h.Preview.CachedPreview(req.id.String(), req.startSec, req.durationSec); ok {
+			return outPath, nil
+		}
+		in := preview.Input{
+			TrackID:     req.id.String(),
+			StartSec:    req.startSec,
+			DurationSec: req.durationSec,
+		}
+		cleanupAudio, err := h.resolveBuildAudio(ctx, t, &in)
 		if err != nil {
 			slog.Error(logPrefix+": audio materialize failed",
 				"track_id", req.id.String(), "source", t.Source, "err", err)
@@ -930,19 +912,14 @@ func (h *Share) buildPublicPreview(r *http.Request, t *library.TrackDetail, req 
 		coverFSPath, cleanupCover := h.coverPathWithFallback(ctx, t, req.id,
 			logPrefix+": cover materialize failed; falling back to audio-only")
 		defer cleanupCover()
+		in.CoverPath = coverFSPath
 
-		outPath, err := h.Preview.EnsureBuilt(ctx, preview.Input{
-			TrackID:     req.id.String(),
-			AudioPath:   audioPath,
-			CoverPath:   coverFSPath,
-			StartSec:    req.startSec,
-			DurationSec: req.durationSec,
-		})
+		outPath, err := h.Preview.EnsureBuilt(ctx, in)
 		if err != nil {
 			slog.Error(logPrefix+": EnsureBuilt failed",
 				"track_id", req.id.String(),
 				"start_sec", req.startSec,
-				"audio_path", audioPath,
+				"audio_path", in.AudioPath,
 				"cover_path", coverFSPath,
 				"err", err)
 			return "", err

@@ -22,6 +22,7 @@ import {
   musicRootKey,
   musicRootName,
   musicRootRemoval,
+  rescanKeptLines,
   rescanProgress,
   rootRemovalChangedLibrary,
   type MusicRoot,
@@ -266,6 +267,11 @@ function RescanHeader({
           Scan all enabled roots for new or changed tracks
         </Text>
       )}
+      {rescanKeptLines(status).map((line) => (
+        <Text key={line} selectable style={{ color: theme.color.fgMuted, fontSize: 12 }}>
+          {line}
+        </Text>
+      ))}
     </Card>
   );
 }

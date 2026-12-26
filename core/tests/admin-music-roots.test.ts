@@ -7,6 +7,7 @@ import {
   musicRootName,
   musicRootRemoval,
   rescanChangedLibrary,
+  rescanKeptLines,
   rescanProgress,
   rootRemovalChangedLibrary,
   watchRescan,
@@ -211,5 +212,40 @@ describe("watchRescan", () => {
     await vi.advanceTimersByTimeAsync(0);
     idle.abort();
     await expect(waiting).resolves.toBeNull();
+  });
+});
+
+describe("rescanKeptLines", () => {
+  const away = { folder: "/music/nas", tracks: 1200, reason: "away" };
+
+  it("says which folders kept their missing files, and why", () => {
+    expect(
+      rescanKeptLines({
+        running: false,
+        kept: [
+          away,
+          { folder: "/music/Artist", tracks: 1, reason: "empty" },
+          { folder: "/mnt/usb", tracks: 2, reason: "unreadable" },
+        ],
+      }),
+    ).toEqual([
+      `Not removed: ${(1200).toLocaleString()} tracks missing from /music/nas. Its drive doesn't seem to be connected.`,
+      "Not removed: 1 track missing from /music/Artist. The folder is still there without any of its tracks, as if its drive isn't connected. If they are gone for good, delete the folder and scan again.",
+      "Not checked: 2 tracks in /mnt/usb, which couldn't be read.",
+    ]);
+  });
+
+  it("leaves a reason it doesn't know out, and sums up a long list", () => {
+    const kept = Array.from({ length: 5 }, (_, i) => ({ folder: `/${i}`, tracks: 1, reason: "new" }));
+    const lines = rescanKeptLines({ running: false, kept });
+    expect(lines).toHaveLength(4);
+    expect(lines[0]).toBe("Not removed: 1 track missing from /0.");
+    expect(lines[3]).toBe("The same goes for 2 more folders.");
+  });
+
+  it("has nothing to say while scanning, or for a server that doesn't tell", () => {
+    expect(rescanKeptLines({ running: true, kept: [away] })).toEqual([]);
+    expect(rescanKeptLines({ running: false, processed: 3 })).toEqual([]);
+    expect(rescanKeptLines(null)).toEqual([]);
   });
 });
