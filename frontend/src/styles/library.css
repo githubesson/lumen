@@ -13,6 +13,13 @@
 [data-density="dense"] .card-title { font-size: 12px; }
 [data-density="dense"] .card-sub { font-size: 12px; }
 
+/* Play is a track card's only tab stop. Let focus reveal it just like
+   hover, without an invisible button taking pointer clicks. */
+.track-grid .card-play { visibility: visible; }
+@media (hover: hover) {
+  .track-grid .card:not(:hover):not(:focus-within) .card-play { pointer-events: none; }
+}
+
 /* A list showing the previous query's or sort's results while the next ones
    load. The dim waits a beat so fast responses never flicker; the new results
    come back at full opacity straight away. */
