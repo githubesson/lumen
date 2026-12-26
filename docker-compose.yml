@@ -94,6 +94,8 @@ services:
     pids_limit: 1024
     environment:
       HTTP_ADDR: ":8080"
+      # Append &pool_max_conns=20 to change how many connections the backend
+      # may open (default: its CPU cores, at least 4).
       DATABASE_URL: postgres://${POSTGRES_USER:-mlib}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-mlib}?sslmode=disable
       MUSIC_PATH: /mnt/music
       TRANSCODE_CACHE: /cache
@@ -108,6 +110,10 @@ services:
       TIDAL_COUNTRY_CODE: ${TIDAL_COUNTRY_CODE:-US}
       TIDAL_QUALITY: ${TIDAL_QUALITY:-LOSSLESS}
       TIDAL_HIFI_API_URL: http://hifi-api:${HIFI_API_PORT:-8000}
+      # Copies of recently played TIDAL audio, in MiB (0 keeps none).
+      TIDAL_CACHE_MAX_MB: ${TIDAL_CACHE_MAX_MB:-5120}
+      # Free space, in MiB, to leave on the volume (0 disables).
+      TIDAL_DOWNLOAD_MIN_FREE_MB: ${TIDAL_DOWNLOAD_MIN_FREE_MB:-5120}
       LASTFM_API_KEY: ${LASTFM_API_KEY:-}
       LASTFM_SHARED_SECRET: ${LASTFM_SHARED_SECRET:-}
       TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}

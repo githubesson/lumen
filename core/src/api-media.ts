@@ -22,6 +22,15 @@ export function downloadStreamUrl(id: string): string {
 }
 
 /**
+ * A track's file to keep for offline playback: as stored, without the tags,
+ * which the app never reads and the server would build a copy for. A server
+ * from before `raw` sends the tagged copy.
+ */
+export function offlineStreamUrl(id: string): string {
+  return apiUrl(`/api/tracks/${pathID(id)}/stream?download=raw`);
+}
+
+/**
  * The URL that tells what a track's file is (its Content-Type) without the
  * server building a download: a local track's stored file, or for a TIDAL
  * track its assembled download, since playback serves an HLS playlist.
@@ -101,11 +110,19 @@ export function playlistArtUrl(
   );
 }
 
+// TIDAL has album covers at 80, 640 and 1280px only (tidalCoverSize in
+// tracks_covers.go), and links the 640px one. Every size it stands in for uses
+// the linked URL, so the image cache holds that file once.
+const TIDAL_ALBUM_COVER = /^\/api\/covers\/remote\?url=[^&#]*(?:%2F|\/)640x640\.jpg$/i;
+
 const RESIZABLE_COVER = /^\/api\/(?:covers\/remote|tidal\/cover|(?:albums|playlists|tracks)\/[^/?#]+\/cover)(?:[?#]|$)/;
 
 export function resolveCoverUrl(coverURL: string, size?: number): string {
   // Our cover endpoints support resizing. Leave signed and external URLs intact.
   const pixels = coverRequestSize(size);
+  if (pixels && pixels > 64 && pixels <= 512 && TIDAL_ALBUM_COVER.test(coverURL)) {
+    return apiUrl(coverURL);
+  }
   if (pixels && RESIZABLE_COVER.test(coverURL) && !coverURL.includes("sig=")) {
     const url = new URL(coverURL, "https://lumen.invalid");
     url.searchParams.set("size", String(pixels));
@@ -402,6 +419,8 @@ export interface LyricsResult {
    * without usable times.
    */
   wordLyrics?: { time: number; text: string; words?: (number | null)[] }[] | null;
+  /** A provider with timed lyrics was slow: show these, but don't keep them. See fetchLyrics. */
+  provisional?: boolean;
   lang?: string | null;
   isrc?: string | null;
   spotifyId?: string | null;

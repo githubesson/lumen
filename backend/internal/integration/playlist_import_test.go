@@ -152,7 +152,7 @@ func TestPlaylistImport(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { pool.Exec(context.Background(), "DELETE FROM playlists WHERE id=$1", second.ID) })
-	if err := library.NewStore(pool).InsertRemoteTrack(ctx, library.RemoteTrackInput{Source: "tidal", ExternalID: remoteID, Title: "Partial"}); err != nil {
+	if _, err := library.NewStore(pool).InsertRemoteTracks(ctx, []library.RemoteTrackInput{{Source: "tidal", ExternalID: remoteID, Title: "Partial"}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM tracks WHERE source='tidal' AND external_id=$1 AND title='Remote' AND year=2022 AND isrc='USABC2200002'`, remoteID).Scan(&count); err != nil || count != 1 {

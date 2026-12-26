@@ -1,9 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "../src/api-transport";
-import type { LyricsResult } from "../src/api";
+import { api, type LyricsResult } from "../src/api";
 import {
   activeLineIndex,
   activeLyric,
+  fetchLyrics,
   lyricsContent,
   lyricsErrorMessage,
   lyricsRequest,
@@ -111,6 +112,34 @@ describe("lyricsRequest", () => {
   it("leaves out a missing or zero duration", () => {
     expect(lyricsRequest({ title: "Song", duration_ms: 0 }).duration).toBeUndefined();
     expect(lyricsRequest({ title: "Song" }).duration).toBeUndefined();
+  });
+});
+
+describe("fetchLyrics", () => {
+  afterEach(() => void vi.restoreAllMocks());
+  const lyrics = (fields: Partial<LyricsResult>): LyricsResult => ({ id: 1, trackName: "Song", artistName: "Artist", ...fields });
+  const provisional = lyrics({ plainLyrics: "Hi", provisional: true });
+  const request = { track_name: "Song" };
+
+  it("asks once when the answer is final", async () => {
+    const getLyrics = vi.spyOn(api, "getLyrics").mockResolvedValue(lyrics({ plainLyrics: "Hi" }));
+    expect(await fetchLyrics(request)).toEqual({ lyrics: lyrics({ plainLyrics: "Hi" }) });
+    expect(getLyrics.mock.calls).toEqual([[{ track_name: "Song", provisional: true }]]);
+  });
+
+  it.each<[string, LyricsResult | Error, LyricsResult]>([
+    ["timed lyrics", lyrics({ syncedLyrics: "[00:01]Hi" }), lyrics({ syncedLyrics: "[00:01]Hi" })],
+    ["the same lyrics, now final", lyrics({ plainLyrics: "Hi" }), lyrics({ plainLyrics: "Hi" })],
+    ["nothing to read", lyrics({ instrumental: true }), provisional],
+    ["an error", new ApiError(404, "lyrics_not_found"), provisional],
+  ])("waits for the slow provider after provisional lyrics: %s", async (_, answer, want) => {
+    const getLyrics = vi.spyOn(api, "getLyrics").mockResolvedValueOnce(provisional);
+    if (answer instanceof Error) getLyrics.mockRejectedValueOnce(answer);
+    else getLyrics.mockResolvedValueOnce(answer);
+    const { lyrics: first, later } = await fetchLyrics(request);
+    expect(first).toEqual(provisional);
+    expect(await later).toEqual(want);
+    expect(getLyrics.mock.calls[1]).toEqual([request]);
   });
 });
 

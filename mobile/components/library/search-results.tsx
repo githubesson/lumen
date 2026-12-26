@@ -1,7 +1,7 @@
 import { useCallback, useMemo, useState } from "react";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import { FlashList } from "@shopify/flash-list";
-import { useInfiniteQuery } from "@tanstack/react-query";
+import { useInfiniteQuery, type InfiniteData } from "@tanstack/react-query";
 import { useRouter } from "expo-router";
 import { useHeaderHeight } from "expo-router/react-navigation";
 import {
@@ -14,6 +14,7 @@ import {
   type SearchAlbum,
   type SearchArtist,
   type SearchOffsets,
+  type SearchPage,
   type SearchResult,
   type SearchType,
 } from "@music-library/core";
@@ -39,7 +40,10 @@ export function SearchResults({ search }: { search: string }) {
   const query = useInfiniteQuery({
     queryKey: qk.search(me?.id, search, type),
     enabled: !!search && !!me,
-    staleTime: QUERY_STALE_TIME.libraryList,
+    // A page TIDAL's results are missing from is shown, but asked for again
+    // the next time the search is opened or the connection returns.
+    staleTime: (query: { state: { data?: { pages: SearchPage[] } } }) =>
+      query.state.data?.pages[0]?.partial ? 0 : QUERY_STALE_TIME.libraryList,
     // Preserve the full result set while viewing or briefly navigating back.
     gcTime: 2 * 60_000,
     refetchOnWindowFocus: false,
@@ -47,11 +51,33 @@ export function SearchResults({ search }: { search: string }) {
       offset: number;
       searchOffsets?: SearchOffsets;
     },
-    queryFn: ({ pageParam, signal }) =>
-      api.searchPage({ q: search, type, limit: 25, ...pageParam, signal }),
+    queryFn: ({ pageParam, signal, client, queryKey }) => {
+      const shown = client.getQueryData<InfiniteData<SearchPage>>(queryKey);
+      return api.searchPage({
+        q: search,
+        type,
+        limit: 25,
+        ...pageParam,
+        signal,
+        // The library's results are shown while the query keeps fetching,
+        // unless they already are. A whole list is refreshed in one request,
+        // so that losing the connection leaves it as it was.
+        onLocal: shown && !shown.pages[0]?.partial
+          ? undefined
+          : (page) => {
+              if (!shown) client.setQueryData(queryKey, { pages: [page], pageParams: [pageParam] });
+            },
+      });
+    },
     getNextPageParam: (last, pages) =>
       nextPageParam(last, pages.reduce((sum, page) => sum + page.items.length, 0)),
   });
+  // TIDAL's results are still on their way in among the library's. Once the
+  // list has been scrolled its rows stay put as they land; until then it
+  // shows from the top.
+  const partial = query.isFetching && !!query.data?.pages[0]?.partial;
+  const listKey = `${type}:${search}`;
+  const [scrolledList, setScrolledList] = useState("");
   const results = useMemo(
     () => query.data?.pages.flatMap((page) => page.items) ?? [],
     [query.data],
@@ -106,7 +132,9 @@ export function SearchResults({ search }: { search: string }) {
   return (
     <FlashList
       {...dockScroll}
-      key={`${type}:${search}`}
+      key={listKey}
+      onScrollBeginDrag={() => setScrolledList(listKey)}
+      maintainVisibleContentPosition={{ disabled: scrolledList !== listKey }}
       data={results}
       renderItem={renderItem}
       keyExtractor={searchResultKey}
@@ -143,7 +171,7 @@ export function SearchResults({ search }: { search: string }) {
               {warning}
             </Text>
           ))}
-          {query.isError && results.length > 0 && (
+          {query.isFetchNextPageError && (
             <Text
               selectable
               style={{ color: theme.color.fgMuted }}
@@ -171,7 +199,7 @@ export function SearchResults({ search }: { search: string }) {
         ) : null
       }
       ListFooterComponent={
-        query.isFetchingNextPage ? (
+        query.isFetchingNextPage || partial ? (
           <ActivityIndicator color={theme.color.fgMuted} />
         ) : null
       }

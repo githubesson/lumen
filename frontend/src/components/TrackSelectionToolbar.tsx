@@ -10,7 +10,8 @@ import clsx from "clsx";
 interface TrackSelectionToolbarProps {
   selectionMode: boolean;
   selectedCount: number;
-  totalCount: number;
+  /** Null while it isn't known yet. */
+  totalCount: number | null;
   exportNotice: string | null;
   allSelected: boolean;
   someSelected: boolean;
@@ -63,7 +64,7 @@ export default function TrackSelectionToolbar({
       <div className="track-selectbar-status" aria-live="polite">
         {selectionMode
           ? `${selectedCount} selected`
-          : `${totalCount} track${totalCount === 1 ? "" : "s"}`}
+          : totalCount !== null && `${totalCount} track${totalCount === 1 ? "" : "s"}`}
         {exportNotice && <span>{exportNotice}</span>}
       </div>
       {selectionMode ? (

@@ -1,14 +1,15 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { onlineManager, QueryClient, QueryObserver } from "@tanstack/react-query";
+import { onlineManager, QueryClient, QueryClientProvider, QueryObserver } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ApiError, type TrackListItem } from "@music-library/core";
+import { api, ApiError, type TrackListItem } from "@music-library/core";
 import {
   favoriteSummaryOptions,
   favoritesQueryOptions,
   FAVORITE_REMOVAL_CLOSE_MS,
   FAVORITE_UNDO_MS,
   flushPendingFavoriteRemovals,
+  useFavorite,
   useFavoriteActions,
   usePendingFavoriteRemoval,
   type PendingRemovalPhase,
@@ -32,10 +33,16 @@ vi.mock("react-native", () => ({
   },
 }));
 // The hook only needs stable callbacks; call it outside a renderer.
-vi.mock("react", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("react")>()),
-  useCallback: <T,>(fn: T) => fn,
-}));
+vi.mock("react", async (importOriginal) => {
+  const react = await importOriginal<typeof import("react")>();
+  return {
+    ...react,
+    useCallback: <T,>(fn: T) => fn,
+    // A probe is rendered to a string, which wants the third argument.
+    useSyncExternalStore: <T,>(subscribe: (listener: () => void) => () => void, snapshot: () => T) =>
+      react.useSyncExternalStore(subscribe, snapshot, snapshot),
+  };
+});
 vi.mock("@tanstack/react-query", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@tanstack/react-query")>()),
   useQueryClient: () => state.client,
@@ -43,8 +50,15 @@ vi.mock("@tanstack/react-query", async (importOriginal) => ({
 vi.mock("@music-library/core", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@music-library/core")>()),
   api: { favorite: state.favorite, unfavorite: state.unfavorite, listFavorites: state.list, favoriteSummary: state.summary },
-  useAuth: () => ({ me: { id: "user" } }),
+  useAuth: () => ({ status: "authed", me: { id: "user" } }),
 }));
+
+// As from a server without ETags; list-revalidation.test.ts has one with them.
+Object.assign(api, {
+  favoriteSummaryIfChanged: async (seed: string, _etag?: string, options?: object) =>
+    ({ data: await state.summary(seed, options) }),
+  listFavoritesIfChanged: async (_etag?: string, options?: object) => ({ data: await state.list(options) }),
+});
 
 const track: TrackListItem = { id: "t1", title: "Song", duration_ms: 1 };
 const rows = () => state.client.getQueryData<TrackListItem[]>(qk.favorites("user"));
@@ -104,6 +118,39 @@ it("rolls back a failed toggle and accepts the next one", async () => {
   expect(rows()).toEqual([]);
   await toggle(track);
   expect(state.favorite).toHaveBeenCalledTimes(2);
+});
+
+it("knows a library track, whose id comes without its source, as the same favorite", async () => {
+  const id = "0d9c7a3e-5b1f-4c62-9f0a-2f6f1f0c9b11";
+  const fromLibrary: TrackListItem = { id, title: "Song", duration_ms: 1 };
+  const listed: TrackListItem = { ...fromLibrary, id: `local:${id}` };
+  state.client.setQueryData(qk.favorites("user"), [listed]);
+  state.unfavorite.mockResolvedValue(undefined);
+  state.favorite.mockResolvedValue(undefined);
+  const favorite = () => {
+    let seen = false;
+    function Probe() {
+      seen = useFavorite(id);
+      return null;
+    }
+    renderToStaticMarkup(createElement(QueryClientProvider, { client: state.client }, createElement(Probe)));
+    return seen;
+  };
+  expect(favorite()).toBe(true);
+
+  const { toggle, canToggle } = useFavoriteActions();
+  const first = toggle(fromLibrary);
+  // One request at a time, whichever screen it's pressed on.
+  expect(canToggle(listed)).toBe(false);
+  await first;
+  expect(state.unfavorite).toHaveBeenCalledTimes(1);
+  expect(rows()).toEqual([]);
+  expect(favorite()).toBe(false);
+
+  await toggle(fromLibrary);
+  expect(state.favorite).toHaveBeenCalledTimes(1);
+  expect(rows()).toEqual([listed]);
+  expect(favorite()).toBe(true);
 });
 
 describe("removing with Undo", () => {

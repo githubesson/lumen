@@ -2,10 +2,11 @@
  * The optimistic-toggle transition, as pure functions.
  *
  * The two clients store favorites differently and should keep doing so: the
- * web holds a `Set<string>` in context, while mobile holds the full rows in a
- * React Query cache so a single row can subscribe to its own boolean without
- * re-rendering the list. What they must agree on is the *transition* — and
- * that is where both copies had subtly different rollback logic.
+ * web holds a `Set<string>` in its favorites store, while mobile holds the
+ * full rows in a React Query cache so a single row can subscribe to its own
+ * boolean without re-rendering the list. What they must agree on is the
+ * *transition* — and that is where both copies had subtly different rollback
+ * logic.
  *
  * Both are expressed as "set membership to `favorited`" rather than "flip it",
  * which is what makes them idempotent: a toggle that lands twice, or a
@@ -13,15 +14,20 @@
  * flipping back and forth.
  */
 
-/** Set-of-ids form, for the context-backed provider. */
+/**
+ * Set-of-ids form, for the web's favorites store. The set is in the server's
+ * most-recent-first order, so a newly favorited track goes to the front.
+ * Returns the original set when nothing changes.
+ */
 export function withFavoriteId(
   ids: ReadonlySet<string>,
   id: string,
   favorited: boolean,
-): Set<string> {
+): ReadonlySet<string> {
+  if (ids.has(id) === favorited) return ids;
+  if (favorited) return new Set([id, ...ids]);
   const next = new Set(ids);
-  if (favorited) next.add(id);
-  else next.delete(id);
+  next.delete(id);
   return next;
 }
 

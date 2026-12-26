@@ -62,7 +62,7 @@ func NewStore(db *pgxpool.Pool) *Store { return &Store{db: db} }
 // resolve to the same row. The stored name keeps whatever casing the first
 // ingest used.
 func UpsertArtist(ctx context.Context, q pgx.Tx, name string) (uuid.UUID, error) {
-	name = dbtext.Clean(name)
+	name = dbtext.Name(name)
 	var id uuid.UUID
 	err := q.QueryRow(ctx, `
 		INSERT INTO artists (name) VALUES ($1)
@@ -93,7 +93,7 @@ const albumHasGlobalTrack = `SELECT 1 FROM tracks g
 // year / compilation on albums that have no global tracks. For the first
 // global track of an album, global metadata wins over personal uploads'.
 func UpsertAlbum(ctx context.Context, q pgx.Tx, title string, albumArtistID *uuid.UUID, year int, isCompilation bool, coverPath string, ownerID *uuid.UUID) (uuid.UUID, error) {
-	title = dbtext.Clean(title)
+	title = dbtext.Name(title)
 	coverPath = dbtext.Clean(coverPath)
 	var ptrYear *int
 	if year > 0 {
@@ -201,24 +201,105 @@ type RemoteTrackInput struct {
 // UpsertRemoteTrack materializes a streamed catalog item as a hidden track row.
 // The row is not shown in the local library, but it gives playlists, favorites,
 // and play history the same stable FK target that local files already use.
-func (s *Store) UpsertRemoteTrack(ctx context.Context, in RemoteTrackInput) (uuid.UUID, error) {
-	return s.writeRemoteTrack(ctx, in, true)
+func (s *Store) UpsertRemoteTrack(ctx context.Context, in RemoteTrackInput) (id uuid.UUID, err error) {
+	save := func(tx pgx.Tx) error {
+		id, err = writeRemoteTrack(ctx, tx, in, true)
+		return err
+	}
+	err = dbutil.WithTx(ctx, s.db, save)
+	if dbutil.IsUniqueViolation(err) {
+		// Somebody saved the track in the same instant (writeRemoteTrack has
+		// more on it). Its row can be seen now, so this updates it.
+		err = dbutil.WithTx(ctx, s.db, save)
+	}
+	if err != nil {
+		return uuid.Nil, err
+	}
+	return id, nil
 }
 
-// InsertRemoteTrack uses search metadata only for new rows. Another request
-// may have populated the full recording during a playlist preview or save.
-func (s *Store) InsertRemoteTrack(ctx context.Context, in RemoteTrackInput) error {
-	_, err := s.writeRemoteTrack(ctx, in, false)
-	return err
+// remoteTrackBatch bounds how many rows one transaction adds, and so how long
+// it keeps a library scan waiting for the artists and albums they share.
+const remoteTrackBatch = 50
+
+// errRemoteTrackExists rolls back an insert that another request won, along
+// with its album and artist changes.
+var errRemoteTrackExists = errors.New("remote track already exists")
+
+// InsertRemoteTracks adds rows for catalog items and returns their ids in
+// order. An item that already has a row keeps it as it is: another request
+// may have saved more about the recording than a listing says. On an error,
+// the items before the one that failed are saved, and theirs are the ids
+// returned. A batch that was started is saved even if ctx ends meanwhile.
+func (s *Store) InsertRemoteTracks(ctx context.Context, in []RemoteTrackInput) ([]uuid.UUID, error) {
+	saving, cancel := dbutil.Outlast(ctx)
+	defer cancel()
+	ids := make([]uuid.UUID, 0, len(in))
+	for batch := range slices.Chunk(in, remoteTrackBatch) {
+		if len(ids) > 0 && ctx.Err() != nil {
+			return ids, ctx.Err()
+		}
+		added, err := s.insertRemoteTracks(saving, batch)
+		if err != nil {
+			added, err = s.insertRemoteTracksSingly(saving, batch)
+		}
+		ids = append(ids, added...)
+		if err != nil {
+			return ids, err
+		}
+	}
+	return ids, nil
 }
 
-func (s *Store) writeRemoteTrack(ctx context.Context, in RemoteTrackInput, update bool) (uuid.UUID, error) {
+// insertRemoteTracksSingly is for when a whole batch was undone, by one bad
+// item, one that got a row meanwhile or a lock somebody else holds. That way
+// it costs only the item at fault.
+func (s *Store) insertRemoteTracksSingly(ctx context.Context, in []RemoteTrackInput) ([]uuid.UUID, error) {
+	ids := make([]uuid.UUID, 0, len(in))
+	for i, t := range in {
+		added, err := s.insertRemoteTracks(ctx, in[i:i+1])
+		if errors.Is(err, errRemoteTrackExists) {
+			var id uuid.UUID
+			id, err = s.TrackIDForExternal(ctx, t.Source, t.ExternalID)
+			added = []uuid.UUID{id}
+		}
+		if err != nil {
+			return ids, err
+		}
+		ids = append(ids, added...)
+	}
+	return ids, nil
+}
+
+func (s *Store) insertRemoteTracks(ctx context.Context, in []RemoteTrackInput) ([]uuid.UUID, error) {
+	ids := make([]uuid.UUID, len(in))
+	err := dbutil.WithTx(ctx, s.db, func(tx pgx.Tx) (err error) {
+		// A batch holds many artists and albums at once, so it can deadlock
+		// with a scan or another request that saves one track. Postgres looks
+		// for deadlocks after a second and fails whoever noticed. The batch
+		// gives up before that, as it's the one that can start over.
+		if len(in) > 1 {
+			if _, err = tx.Exec(ctx, `SET LOCAL lock_timeout = '500ms'`); err != nil {
+				return err
+			}
+		}
+		for i, t := range in {
+			if ids[i], err = writeRemoteTrack(ctx, tx, t, false); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return ids, err
+}
+
+func writeRemoteTrack(ctx context.Context, tx pgx.Tx, in RemoteTrackInput, update bool) (uuid.UUID, error) {
 	source := strings.ToLower(dbtext.Clean(in.Source))
 	externalID := dbtext.Clean(strings.TrimSpace(in.ExternalID))
 	if source == "" || source == "local" || externalID == "" {
 		return uuid.Nil, fmt.Errorf("%w: remote source and external id are required", ErrInvalidInput)
 	}
-	title := dbtext.Clean(in.Title)
+	title := dbtext.Name(in.Title)
 	if title == "" {
 		title = source + ":" + externalID
 	}
@@ -242,12 +323,6 @@ func (s *Store) writeRemoteTrack(ctx context.Context, in RemoteTrackInput, updat
 		return uuid.Nil, fmt.Errorf("marshal remote metadata: %w", err)
 	}
 	sum := sha256.Sum256([]byte(source + ":" + externalID))
-
-	tx, err := s.db.BeginTx(ctx, pgx.TxOptions{})
-	if err != nil {
-		return uuid.Nil, err
-	}
-	defer tx.Rollback(ctx)
 
 	var albumID *uuid.UUID
 	if albumTitle != "" {
@@ -297,9 +372,10 @@ func (s *Store) writeRemoteTrack(ctx context.Context, in RemoteTrackInput, updat
 		source+":"+externalID, source, sum[:],
 		source, externalID, string(metaJSON), update,
 	).Scan(&id)
-	if !update && errors.Is(err, pgx.ErrNoRows) {
-		// Roll back album and artist changes for the losing insert too.
-		return uuid.Nil, nil
+	// Two inserts of one track in the same instant don't see each other as a
+	// conflict of ON CONFLICT's index. The later one fails on the hash's.
+	if !update && (errors.Is(err, pgx.ErrNoRows) || dbutil.IsUniqueViolation(err)) {
+		return uuid.Nil, errRemoteTrackExists
 	}
 	if err != nil {
 		return uuid.Nil, err
@@ -308,9 +384,6 @@ func (s *Store) writeRemoteTrack(ctx context.Context, in RemoteTrackInput, updat
 		if err := ReplaceTrackArtists(ctx, tx, id, in.ArtistNames); err != nil {
 			return uuid.Nil, fmt.Errorf("replace remote artists: %w", err)
 		}
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return uuid.Nil, err
 	}
 	return id, nil
 }
@@ -429,7 +502,7 @@ func (s *Store) ResolveSavedTIDAL(ctx context.Context, id uuid.UUID) (uuid.UUID,
 // `inserted` is true when a brand-new row was written or a personal row was
 // promoted and rewritten; either way the caller must link artists.
 func InsertTrack(ctx context.Context, q pgx.Tx, t TrackInsert) (id uuid.UUID, inserted bool, replacedPath string, err error) {
-	t.Title = dbtext.Clean(t.Title)
+	t.Title = dbtext.Name(t.Title)
 	t.Genre = dbtext.Clean(t.Genre)
 	t.Composer = dbtext.Clean(t.Composer)
 	t.ISRC = dbtext.Clean(t.ISRC)
@@ -465,11 +538,13 @@ func InsertTrack(ctx context.Context, q pgx.Tx, t TrackInsert) (id uuid.UUID, in
 		// planner happened to return. The partial indexes in
 		// 0013_track_sha_ignore_deleted permit several live personal rows for the
 		// same audio, and the ones left behind stay personal — so those users see
-		// the track twice, forever.
+		// the track twice, forever. Joining the owners, which every personal row
+		// has, lets the planner look the audio up per user in
+		// tracks_personal_sha_uniq instead of reading the whole table.
 		err = q.QueryRow(ctx, `
-			SELECT id, file_path FROM tracks
-			WHERE audio_sha256 = $1 AND deleted_at IS NULL
-			ORDER BY created_at ASC, id ASC
+			SELECT t.id, t.file_path FROM tracks t JOIN users u ON u.id = t.owner_id
+			WHERE t.audio_sha256 = $1 AND t.deleted_at IS NULL
+			ORDER BY t.created_at ASC, t.id ASC
 			LIMIT 1`, t.AudioSHA256).Scan(&personalID, &personalPath)
 		switch {
 		case err == nil:
@@ -653,7 +728,7 @@ func ReplaceTrackArtists(ctx context.Context, q pgx.Tx, trackID uuid.UUID, names
 		if name == "" {
 			continue
 		}
-		kept = append(kept, dbtext.Clean(name))
+		kept = append(kept, dbtext.Name(name))
 		positions = append(positions, int32(i))
 		if i == 0 {
 			roles = append(roles, "primary")
@@ -768,7 +843,7 @@ func (s *Store) UpdateTrack(ctx context.Context, id uuid.UUID, p TrackPatch) err
 		if *p.Title == "" {
 			return fmt.Errorf("%w: title cannot be empty", ErrInvalidInput)
 		}
-		set.Add("title = $%d", *p.Title)
+		set.Add("title = $%d", dbtext.Name(*p.Title))
 	}
 	if p.Year != nil {
 		set.Add("year = NULLIF($%d::int, 0)", *p.Year)
@@ -890,7 +965,7 @@ func (s *Store) UpdateAlbum(ctx context.Context, id uuid.UUID, p AlbumPatch) err
 		if *p.Title == "" {
 			return fmt.Errorf("%w: title cannot be empty", ErrInvalidInput)
 		}
-		set.Add("title = $%d", *p.Title)
+		set.Add("title = $%d", dbtext.Name(*p.Title))
 	}
 	if p.ReleaseYear != nil {
 		set.Add("release_year = NULLIF($%d::int, 0)", *p.ReleaseYear)
@@ -1249,7 +1324,7 @@ func (s *Store) DeleteGlobalTrack(ctx context.Context, trackID uuid.UUID) ([]str
 			UNION ALL
 			SELECT al.file_path FROM track_aliases al
 			WHERE al.track_id = $1
-			   OR al.track_id IN (SELECT id FROM tracks WHERE linked_to = $1 AND deleted_at IS NULL)`, trackID)
+			   OR al.track_id = ANY(ARRAY(SELECT id FROM tracks WHERE linked_to = $1 AND deleted_at IS NULL))`, trackID)
 		if err != nil {
 			return err
 		}
@@ -1294,14 +1369,11 @@ func (s *Store) DistinctPathsUnder(ctx context.Context, prefixes []string) ([]st
 		cleaned[i] = dbtext.Clean(pfx)
 	}
 	rows, err := s.db.Query(ctx, `
-		SELECT DISTINCT file_path FROM (
-			SELECT file_path FROM tracks
-			UNION ALL
-			SELECT file_path FROM ingest_errors
-		) p
-		WHERE EXISTS (
-			SELECT 1 FROM unnest($1::text[]) pfx WHERE starts_with(file_path, pfx)
-		)`, cleaned)
+		SELECT file_path FROM tracks
+		WHERE EXISTS (SELECT 1 FROM unnest($1::text[]) pfx WHERE starts_with(file_path, pfx))
+		UNION
+		SELECT file_path FROM ingest_errors
+		WHERE EXISTS (SELECT 1 FROM unnest($1::text[]) pfx WHERE starts_with(file_path, pfx))`, cleaned)
 	if err != nil {
 		return nil, err
 	}
@@ -1319,11 +1391,13 @@ func (s *Store) DistinctPathsUnder(ctx context.Context, prefixes []string) ([]st
 
 // SoftDeleteTracksUnderPath marks every live track whose file_path starts with
 // `prefix` as deleted. Used when a watched directory disappears from disk.
+// ^@ is starts_with as an operator, which can use tracks_file_path_idx
+// whatever plan Postgres caches.
 func (s *Store) SoftDeleteTracksUnderPath(ctx context.Context, prefix string) (int64, error) {
 	prefix = dbtext.Clean(prefix)
 	tag, err := s.db.Exec(ctx, `
 		UPDATE tracks SET deleted_at = NOW()
-		WHERE deleted_at IS NULL AND source = 'local' AND starts_with(file_path, $1)`, prefix)
+		WHERE deleted_at IS NULL AND source = 'local' AND file_path ^@ $1`, prefix)
 	if err != nil {
 		return 0, err
 	}

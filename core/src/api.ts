@@ -6,6 +6,7 @@ import {
   readJson,
   request,
   requestVoid,
+  untilAborted,
 } from "./api-transport";
 import type { PageParams, RequestOptions, SearchOffsets } from "./api-transport";
 import { markAlbumCoverChanged, type LyricsResult, type ReplayBucket, type ReplayData } from "./api-media";
@@ -83,6 +84,22 @@ export function isSearchType(value: string | null): value is SearchType {
 /** How long typing pauses before a search box fires its query. */
 export const SEARCH_DEBOUNCE_MS = 250;
 /**
+ * The same pause for asking TIDAL, which is slower and rate-limits: long
+ * enough that steady typing doesn't send it a search per letter.
+ */
+export const TIDAL_SEARCH_DEBOUNCE_MS = 350;
+let typedAt = 0;
+/** Search boxes call this on every edit: `searchLocalFirst` asks TIDAL once they stop. */
+export function searchTyped(): void {
+  typedAt = Date.now();
+}
+/** Milliseconds until typing has paused for long enough to ask TIDAL. */
+function typingLeft(): number {
+  const since = Date.now() - typedAt;
+  // Below zero the clock was set back: don't wait for it to catch up.
+  return since < 0 ? 0 : TIDAL_SEARCH_DEBOUNCE_MS - since;
+}
+/**
  * Warnings to show for a search after another page lands: the ones already
  * shown plus the new page's, each once. Pass no `previous` for a first page.
  */
@@ -99,6 +116,35 @@ export type SearchParams = PageParams & {
   sources?: TrackSource[];
 };
 
+/** A page of mixed search results. */
+export type SearchPage = Page<SearchResult> & {
+  warnings?: string[];
+  /** Lacks TIDAL's results: they're still on their way, or never made it here. */
+  partial?: boolean;
+};
+
+function searchPage(result: LocalFirstResponse, offset = 0): SearchPage {
+  const items: SearchResult[] = [
+    ...(result.artists ?? []).map((item): SearchResult => ({ type: "artist", item })),
+    ...(result.albums ?? []).map((item): SearchResult => ({ type: "album", item })),
+    ...(result.tracks ?? []).map((item): SearchResult => ({ type: "track", item })),
+  ];
+  return {
+    items,
+    total: offset + items.length,
+    nextOffsets: result.next_offsets ?? {},
+    warnings: result.warnings,
+    partial: result.partial,
+  };
+}
+
+// Whether the server last said it can search TIDAL; false until a search has
+// answered. While false, a search hears the library's answer before it asks.
+let serverHasTidal = false;
+// What servers that don't report `tidal` answer an explicit TIDAL search with
+// when they have none. A search that never named a source isn't told.
+const TIDAL_NOT_CONFIGURED = "TIDAL is not configured.";
+
 /**
  * Percent-encode a value destined for a URL *path* segment.
  *
@@ -111,6 +157,39 @@ function pathID(value: string | number): string {
 }
 
 const trackPathID = pathID;
+
+/** A read sent with the ETag of the last one, if there was one. */
+const readIfChanged = <T>(
+  path: string,
+  etag: string | undefined,
+  options: RequestOptions,
+): Promise<IfChanged<T>> =>
+  fetchAndRead(
+    path,
+    { ...options, headers: etag ? { "If-None-Match": etag } : {} },
+    { allowNotModified: true },
+    async (response) => {
+      const nextEtag = response.headers.get("ETag") ?? undefined;
+      if (response.status === 304) return { etag: nextEtag ?? etag, data: null };
+      return { etag: nextEtag, data: await readJson<T>(response) };
+    },
+  );
+
+/** An edit to a list, and what the server confirms about it. */
+const sendEdit = async <T extends ListReceipt>(path: string, method: string): Promise<T | void> => {
+  let made = false;
+  try {
+    return await fetchAndRead(path, { method }, {}, (response) => {
+      made = true;
+      return response.status === 200 ? readJson<T>(response) : undefined;
+    });
+  } catch (error) {
+    // Once the server has accepted the edit, a receipt that's broken or that
+    // stalls past the deadline mustn't look like a failure: whoever tries a
+    // removal again would remove the entry that moved up.
+    if (!made) throw error;
+  }
+};
 
 export const api = {
   login: (username: string, password: string) =>
@@ -345,14 +424,66 @@ export const api = {
     const streams = params.searchOffsets === undefined ? "" : `&streams=${encodeURIComponent(Object.keys(params.searchOffsets).join(","))}`;
     return request<SearchResponse>(`/api/search${query}${streams}`, { signal: params.signal });
   },
-  searchPage: async (params: SearchParams = {}): Promise<Page<SearchResult> & { warnings?: string[] }> => {
-    const result = await api.search({ ...params, limit: Math.min(params.limit ?? 25, 50) });
-    const items: SearchResult[] = [
-      ...(result.artists ?? []).map((item): SearchResult => ({ type: "artist", item })),
-      ...(result.albums ?? []).map((item): SearchResult => ({ type: "album", item })),
-      ...(result.tracks ?? []).map((item): SearchResult => ({ type: "track", item })),
-    ];
-    return { items, total: (params.offset ?? 0) + items.length, nextOffsets: result.next_offsets ?? {}, warnings: result.warnings };
+  /**
+   * The first page of `search`, without the library's results waiting for
+   * TIDAL's: `onLocal` gets them once they are in, unless there are none, and
+   * the promise resolves with the same lists in the same order as `search`.
+   * TIDAL failing adds a warning; the library failing rejects. TIDAL is asked
+   * once typing has paused (see `searchTyped`).
+   */
+  searchLocalFirst: async (
+    params: Omit<SearchParams, "sources" | "offset" | "searchOffsets">,
+    onLocal: (local: LocalFirstResponse) => void,
+  ): Promise<LocalFirstResponse> => {
+    const abandoned = new AbortController();
+    const localSearch = api.search({ ...params, sources: ["local"] }).then((result) => {
+      serverHasTidal = result.tidal !== false;
+      return result;
+    });
+    const askTidal = async (): Promise<Partial<LocalFirstResponse>> => {
+      while (!abandoned.signal.aborted && typingLeft() > 0) {
+        await new Promise((resolve) => setTimeout(resolve, typingLeft()));
+      }
+      if (!serverHasTidal) await localSearch;
+      if (!serverHasTidal || abandoned.signal.aborted) return {};
+      return api.search({ ...params, sources: ["tidal"], signal: abandoned.signal });
+    };
+    const tidalSearch = askTidal().catch((): Partial<LocalFirstResponse> => ({
+      warnings: ["TIDAL search is unavailable. Try again later."],
+      partial: true,
+    }));
+    try {
+      const local = await localSearch;
+      if (local.tidal === false) return local;
+      if (local.tracks?.length || local.albums?.length || local.artists?.length) onLocal({ ...local, partial: true });
+      const tidal = await (params.signal ? untilAborted(params.signal, tidalSearch) : tidalSearch);
+      return {
+        tracks: [...(local.tracks ?? []), ...(tidal.tracks ?? [])],
+        albums: [...(local.albums ?? []), ...(tidal.albums ?? [])],
+        artists: [...(local.artists ?? []), ...(tidal.artists ?? [])],
+        sources: [...(local.sources ?? []), ...(tidal.sources ?? [])],
+        next_offsets: { ...local.next_offsets, ...tidal.next_offsets },
+        warnings: mergeSearchWarnings(local.warnings, tidal.warnings).filter((warning) => warning !== TIDAL_NOT_CONFIGURED),
+        partial: tidal.partial,
+      };
+    } finally {
+      // The library failed or the caller has gone: nobody is left to show
+      // TIDAL's results to.
+      abandoned.abort();
+    }
+  },
+  /**
+   * With `onLocal`, a first page from every source brings the library's
+   * results ahead of TIDAL's (see `searchLocalFirst`); others come whole.
+   */
+  searchPage: async (
+    { onLocal, ...params }: SearchParams & { onLocal?: (page: SearchPage) => void } = {},
+  ): Promise<SearchPage> => {
+    const limited = { ...params, limit: Math.min(params.limit ?? 25, 50) };
+    const result = onLocal && params.searchOffsets === undefined && params.sources === undefined
+      ? await api.searchLocalFirst(limited, (local) => onLocal({ ...searchPage(local), nextOffsets: {} }))
+      : await api.search(limited);
+    return searchPage(result, params.offset);
   },
   // Song-only callers (playlist pickers, Siri, etc.) never receive other types.
   searchTracks: (params: Omit<SearchParams, "type"> = {}) => {
@@ -496,23 +627,49 @@ export const api = {
     });
   },
 
-  favorite: (id: string) =>
-    requestVoid(`/api/tracks/${trackPathID(id)}/favorite`, { method: "POST" }),
-  unfavorite: (id: string) =>
-    requestVoid(`/api/tracks/${trackPathID(id)}/favorite`, { method: "DELETE" }),
+  /** With `edit`, resolves to a receipt if the edited copy is now the server's list. */
+  favorite: (id: string, edit?: FavoriteEdit) =>
+    sendEdit<FavoriteReceipt>(`/api/tracks/${trackPathID(id)}/favorite${buildQuery({ ...edit })}`, "POST"),
+  unfavorite: (id: string, edit?: FavoriteEdit) =>
+    sendEdit<FavoriteReceipt>(`/api/tracks/${trackPathID(id)}/favorite${buildQuery({ ...edit })}`, "DELETE"),
   favoriteSummary: (seed: string, options: RequestOptions = {}) =>
     request<{ ids: string[]; tracks: TrackListItem[] }>(
       `/api/favorites/summary${buildQuery({ seed })}`, options,
     ),
+  /** One page of favorites, most recent first. The server sends at most 500. */
+  listFavoritesPage: (limit: number, offset: number, options: RequestOptions = {}) =>
+    request<TrackListItem[]>(`/api/favorites${buildQuery({ limit, offset })}`, options),
   listFavorites: async (options: RequestOptions = {}) => {
     const tracks: TrackListItem[] = [];
     // The server's largest page; fewer round trips for long lists.
     const limit = 500;
     for (let offset = 0; ; offset += limit) {
-      const page = await request<TrackListItem[]>(`/api/favorites?limit=${limit}&offset=${offset}`, options);
+      const page = await api.listFavoritesPage(limit, offset, options);
       tracks.push(...page);
       if (page.length < limit) return tracks;
     }
+  },
+  /** `favoriteSummary`, unless it's still what `etag` came with. */
+  favoriteSummaryIfChanged: (seed: string, etag?: string, options: RequestOptions = {}) =>
+    readIfChanged<{ ids: string[]; tracks: TrackListItem[] }>(
+      `/api/favorites/summary${buildQuery({ seed })}`, etag, options,
+    ),
+  /** `listFavorites` as one answer, unless it's still what `etag` came with. */
+  listFavoritesIfChanged: async (
+    etag?: string,
+    options: RequestOptions = {},
+  ): Promise<IfChanged<TrackListItem[]>> => {
+    const all = await readIfChanged<TrackListItem[]>("/api/favorites?limit=all", etag, options)
+      .catch((error: Error) => {
+        if (error.name === "AbortError" && !options.signal?.aborted) return null;
+        throw error;
+      });
+    // Servers from before `limit=all` answer it with their default page of
+    // 200, and no ETag.
+    if (all && (all.etag || !all.data || all.data.length < 200)) return all;
+    // Those, and connections too slow for a long list to beat the deadline,
+    // get it page by page.
+    return { data: await api.listFavorites(options) };
   },
   getDiscovery: (options: RequestOptions = {}) =>
     request<DiscoveryHome>("/api/discovery", options),
@@ -641,24 +798,20 @@ export const api = {
     id: string,
     etag?: string,
     options: RequestOptions = {},
-  ): Promise<PlaylistTracksIfChanged> =>
-    fetchAndRead(
-      `/api/playlists/${pathID(id)}/tracks`,
-      { ...options, headers: etag ? { "If-None-Match": etag } : {} },
-      { allowNotModified: true },
-      async (response) => {
-        const nextEtag = response.headers.get("ETag") ?? undefined;
-        if (response.status === 304) return { etag: nextEtag, data: null };
-        return { etag: nextEtag, data: await readJson<PlaylistTracks>(response) };
-      },
-    ),
+  ): Promise<PlaylistTracksIfChanged> => readIfChanged(`/api/playlists/${pathID(id)}/tracks`, etag, options),
   addPlaylistTracks: (id: string, trackIds: string[]) =>
     requestVoid(`/api/playlists/${pathID(id)}/tracks`, {
       method: "POST",
       body: JSON.stringify({ track_ids: trackIds }),
     }),
-  removePlaylistTrack: (id: string, position: number) =>
-    requestVoid(`/api/playlists/${pathID(id)}/tracks/${pathID(position)}`, { method: "DELETE" }),
+  /**
+   * With `base`, the ETag of the list as shown, resolves to a receipt if that
+   * list without the entry is now the server's. With `track`, the entry's
+   * `db_track_id`, the server answers 409 if another track is there by now;
+   * older servers remove that one.
+   */
+  removePlaylistTrack: (id: string, position: number, shown?: { base?: string; track?: string }) =>
+    sendEdit(`/api/playlists/${pathID(id)}/tracks/${pathID(position)}${buildQuery({ ...shown })}`, "DELETE"),
   reorderPlaylist: (id: string, trackIds: string[]) =>
     requestVoid(`/api/playlists/${pathID(id)}/order`, {
       method: "PUT",
@@ -734,6 +887,8 @@ export const api = {
     artist_name?: string;
     album_name?: string;
     duration?: number;
+    /** Take provisional lyrics rather than wait for a slow provider. */
+    provisional?: boolean;
   }, options: RequestOptions = {}) =>
     request<LyricsResult>(
       `/api/lyrics${buildQuery({
@@ -741,6 +896,7 @@ export const api = {
         artist_name: params.artist_name,
         album_name: params.album_name,
         duration: params.duration,
+        provisional: params.provisional ? 1 : undefined,
       })}`,
       options,
     ),
@@ -862,7 +1018,14 @@ export interface SearchResponse {
   next_offsets?: SearchOffsets;
   tracks: TrackListItem[];
   sources: TrackSource[];
+  /** Whether the server can search TIDAL; older servers don't say. */
+  tidal?: boolean;
   warnings?: string[];
+}
+
+/** `partial`: see `SearchPage`. */
+export interface LocalFirstResponse extends SearchResponse {
+  partial?: boolean;
 }
 
 export interface TrackArtist {
@@ -1030,11 +1193,30 @@ export interface PlaylistTracks {
   tidal_retry_at?: string;
 }
 
-/** A conditional playlist-tracks read; see `api.listPlaylistTracksIfChanged`. */
-export interface PlaylistTracksIfChanged {
+/** A conditional read; see `api.listPlaylistTracksIfChanged`. */
+export interface IfChanged<T> {
   etag?: string;
   /** The whole snapshot, or null when it hasn't changed since the ETag sent. */
-  data: PlaylistTracks | null;
+  data: T | null;
+}
+export type PlaylistTracksIfChanged = IfChanged<PlaylistTracks>;
+
+/** The ETag of a list after an edit: what the client's edited copy now stands for. */
+export interface ListReceipt {
+  etag: string;
+}
+
+/** Which favorites a toggle was made to: their summary's ETag and seed. */
+export interface FavoriteEdit {
+  base: string;
+  seed: string;
+  /** Where in `ids` the track was, for a removal. A new one goes first. */
+  at?: number;
+}
+
+export interface FavoriteReceipt extends ListReceipt {
+  /** The summary's shelf after the toggle. Left out when it's empty. */
+  tracks?: TrackListItem[];
 }
 
 export interface TidalStatus {

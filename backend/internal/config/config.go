@@ -46,9 +46,14 @@ type Config struct {
 	// TIDALDownloadMinFreeBytes pauses auto-downloads below this much free
 	// space on the destination volume. Set via TIDAL_DOWNLOAD_MIN_FREE_MB.
 	TIDALDownloadMinFreeBytes int64
-	LastFMAPIKey              string
-	LastFMSharedSecret        string
-	TrustedProxies            []string
+	// TIDALCacheMaxBytes caps the TIDAL audio kept on disk after it was
+	// played. Set via TIDAL_CACHE_MAX_MB; 0 keeps none.
+	TIDALCacheMaxBytes int64
+	// TIDALCacheDir is {TranscodeCache}/tidal-audio.
+	TIDALCacheDir      string
+	LastFMAPIKey       string
+	LastFMSharedSecret string
+	TrustedProxies     []string
 	// PublicHosts allowlists the hostnames that may appear in generated
 	// share/embed/og:url absolute URLs. Set via PUBLIC_HOSTS
 	// (comma-separated); docker-compose requires it. Empty trusts the
@@ -121,6 +126,10 @@ func FromEnv() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	tidalCacheMaxMB, err := nonnegintenv("TIDAL_CACHE_MAX_MB", 5<<10)
+	if err != nil {
+		return nil, err
+	}
 	trustedProxies, err := proxyenv("TRUSTED_PROXIES")
 	if err != nil {
 		return nil, err
@@ -159,6 +168,7 @@ func FromEnv() (*Config, error) {
 		TIDALDownloadPollInterval:  tidalDownloadPoll,
 		TIDALDownloadFileTimeout:   tidalDownloadFileTimeout,
 		TIDALDownloadMinFreeBytes:  tidalDownloadMinFreeMB << 20,
+		TIDALCacheMaxBytes:         tidalCacheMaxMB << 20,
 		LastFMAPIKey:               getenv("LASTFM_API_KEY", ""),
 		LastFMSharedSecret:         getenv("LASTFM_SHARED_SECRET", ""),
 		TrustedProxies:             trustedProxies,
@@ -176,6 +186,7 @@ func FromEnv() (*Config, error) {
 	c.CoverSignKeyEphemeral = ephemeral
 	c.AdminPasswordFile = os.Getenv("ADMIN_PASSWORD_FILE")
 	c.PreviewCacheDir = getenv("PREVIEW_CACHE", filepath.Join(c.TranscodeCache, "previews"))
+	c.TIDALCacheDir = filepath.Join(c.TranscodeCache, "tidal-audio")
 	return c, nil
 }
 

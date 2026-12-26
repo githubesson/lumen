@@ -245,6 +245,8 @@ This is intentionally a passthrough setup:
 - Playlists can contain both local tracks and TIDAL tracks.
 - TIDAL playlist entries store track metadata plus the remote TIDAL id, not an
   audio file.
+- Audio that was played recently stays in a cache of limited size, outside the
+  library (see [Cache of played TIDAL audio](#cache-of-played-tidal-audio)).
 - One or more subscribed TIDAL accounts power playback for all invite-only users.
 
 No TIDAL developer app, OAuth client id, client secret, redirect URL, or scopes
@@ -369,10 +371,32 @@ destination volume has less free space than that. Anyone who can edit an
 opted-in playlist can add tracks to it, so only opt in playlists whose editors
 you trust with library space.
 
+### Cache of played TIDAL audio
+
+The server keeps copies of the TIDAL audio it streamed recently, also of songs
+that were only played and never saved. Playing a song again, seeking back or a
+second listener then doesn't fetch it from TIDAL again. The copies are pieces
+of songs in `tidal-audio` inside the transcode cache, not in a music folder:
+they aren't part of the library, and downloads don't use them.
+
+- `TIDAL_CACHE_MAX_MB` (default `5120`) is the most space they take. `0` turns
+  the cache off and deletes them at the next start.
+- A song goes after 7 days without a play, and after 30 days in any case.
+  When space runs out, the one that wasn't played for longest goes first.
+- One user's plays take at most a quarter of the space, and write at most half
+  of it per day. Past that, a user's new songs push out their own older ones or
+  aren't kept, and play as they would without the cache.
+- Nothing is written while the volume has less than
+  `TIDAL_DOWNLOAD_MIN_FREE_MB` free, and the oldest songs go if it runs low.
+- TIDAL is still asked for the song's playlist each time it's played. A song it
+  refuses doesn't play from the cache.
+
+Deleting the folder is safe at any time, also while the server runs.
+
 ### Tagged downloads
 
-Saving a track (web/desktop **Download**, playlist export, mobile offline
-downloads) asks for `GET /api/tracks/{id}/stream?download=1`. For a local file
+Saving a track (web/desktop **Download**, playlist export, **Download file** in
+the app) asks for `GET /api/tracks/{id}/stream?download=1`. For a local file
 the server returns a copy tagged with what the library shows: title, artists,
 album, album artist, year, track and disc number, genre, composer, comment,
 ISRC, and the album cover (the file's own art stays when the album has none).
@@ -386,6 +410,12 @@ streams it as stored.
 - WAV, raw AAC and WebM, a server without ffmpeg, or a failed remux: the file
   is served as stored.
 - At most four downloads are retagged at a time; others wait their turn.
+- Songs the mobile app keeps for offline playback use `?download=raw`, since
+  the app never reads the tags: a local file is served as stored, without
+  ffmpeg. For a TIDAL track the server still builds a single file, untagged.
+- An interrupted download can resume with `Range` and its `ETag` in `If-Range`.
+  If the file changed in the meantime, it starts over. A raw download also
+  starts over without the `ETag`.
 
 ## Putting it on the internet
 

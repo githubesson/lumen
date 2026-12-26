@@ -1,6 +1,7 @@
 import {
   memo,
   useCallback,
+  useEffect,
   useMemo,
   useRef,
   useState,
@@ -64,6 +65,17 @@ interface Props {
     className?: string;
   };
   selectionControlsHostId?: string;
+  /** For a list that loads as it's scrolled, `tracks` being the start of it. */
+  partial?: PartialList;
+}
+
+export interface PartialList {
+  /** How many tracks the whole list has; null until that's known. */
+  total: number | null;
+  /** Called with how many rows are reached, each time that changes. */
+  loadTo: (count: number) => void;
+  /** Fetches the whole list, for playing or selecting all of it. Left out once it's here. */
+  loadAll?: () => Promise<TrackListItem[]>;
 }
 
 const trackId = (track: TrackListItem) => track.id;
@@ -83,6 +95,7 @@ export default function TrackList({
   omitArtists,
   extraColumn,
   selectionControlsHostId,
+  partial,
 }: Props) {
   const { current, isPlaying } = usePlayer();
   const { play } = usePlayerControls();
@@ -111,6 +124,7 @@ export default function TrackList({
     getId: trackId,
     toExportItems: exportTracks,
     disabled: !selectable,
+    loadAll: partial?.loadAll,
   });
 
   const selectedLocalTracks = useMemo(
@@ -125,6 +139,7 @@ export default function TrackList({
   const { playTrack: handlePlay, getQueue } = usePlayFromList(
     play,
     queueSource ?? tracks,
+    partial?.loadAll,
   );
   const handleToggleFav = useCallback(
     (id: string) => void toggle(id),
@@ -151,13 +166,13 @@ export default function TrackList({
       // falls back to the app-wide dialog when we don't override it here.
       bind(t, {
         queue: getQueue(),
-        onPlay: onPlayTrack ? () => onPlayTrack(t) : undefined,
+        onPlay: () => (onPlayTrack ?? handlePlay)(t),
         onEdit: actions.editMetadata ? () => setEditId(t.id) : undefined,
         onMoveToAlbum: actions.moveToAlbum ? () => setMoveTrack(t) : undefined,
         selection: menuSelection(t.id),
       })(e);
     },
-    [bind, getQueue, isAdmin, menuSelection, onPlayTrack],
+    [bind, getQueue, handlePlay, isAdmin, menuSelection, onPlayTrack],
   );
   // The click that dismisses the menu only dismisses it: it doesn't also
   // play a row or change the selection.
@@ -168,6 +183,10 @@ export default function TrackList({
     tableRef,
     tracks.length,
   );
+  const loadTo = partial?.loadTo;
+  useEffect(() => {
+    loadTo?.(end);
+  }, [loadTo, end]);
 
   if (tracks.length === 0) {
     return <>{emptyState}</>;
@@ -192,7 +211,7 @@ export default function TrackList({
         <TrackSelectionToolbar
           selectionMode={selectionMode}
           selectedCount={selectedIds.size}
-          totalCount={tracks.length}
+          totalCount={partial ? partial.total : tracks.length}
           exportNotice={exportNotice}
           allSelected={allSelected}
           someSelected={someSelected}

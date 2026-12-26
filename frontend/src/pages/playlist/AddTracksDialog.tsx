@@ -6,6 +6,7 @@ import {
   type TrackListItem,
 } from "../../api";
 import { Button } from "../../components/Button";
+import CoverArt from "../../components/CoverArt";
 import DialogFooter from "../../components/DialogFooter";
 import { DialogShell } from "../../components/DialogShell";
 import SearchInput from "../../components/SearchInput";
@@ -171,13 +172,11 @@ export default function AddTracksDialog({
                     onChange={() => toggle(t.id)}
                     style={{ accentColor: "var(--primary)" }}
                   />
-                  <div
-                    className="mini-art"
-                    style={{
-                      backgroundImage: `url(${trackCoverUrl(t)})`,
-                      width: 32,
-                      height: 32,
-                    }}
+                  <CoverArt
+                    src={trackCoverUrl(t, 64)}
+                    label={t.album_title || t.title}
+                    size={32}
+                    radius="var(--radius-md)"
                   />
                   <div style={{ flex: 1, minWidth: 0 }}>
                     <div

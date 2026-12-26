@@ -119,7 +119,7 @@ func AdoptDuplicate(ctx context.Context, q pgx.Tx, trackID uuid.UUID, full Fulln
 	}
 	cur := st.cur
 
-	t.Title = dbtext.Clean(t.Title)
+	t.Title = dbtext.Name(t.Title)
 	t.Genre = dbtext.Clean(t.Genre)
 	t.Composer = dbtext.Clean(t.Composer)
 	t.Comments = dbtext.Clean(t.Comments)
@@ -375,7 +375,7 @@ func adoptAlias(ctx context.Context, tx pgx.Tx, trackID uuid.UUID, aliasID int64
 	if _, err := tx.Exec(ctx, `
 		UPDATE tracks SET title = COALESCE(NULLIF($2, ''), title), album_id = $3,
 			composer = COALESCE(NULLIF($4, ''), composer), updated_at = NOW()
-		WHERE id = $1`, trackID, alias.Title, albumID, composer); err != nil {
+		WHERE id = $1`, trackID, dbtext.Name(alias.Title), albumID, composer); err != nil {
 		return false, err
 	}
 	if _, err := tx.Exec(ctx, `

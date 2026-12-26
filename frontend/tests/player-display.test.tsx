@@ -67,7 +67,7 @@ it("shows the provider's displayed state while controlling another device", () =
 it("names the device when nothing plays there", () => {
   mock.player = { ...mock.player, current: null, queue: [], isPlaying: false };
   const { result } = renderHook(() => usePlayerDisplay());
-  expect(result.current.displayTitle).toBe("Nothing playing on Desktop");
+  expect(result.current.displayTitle).toBe("Nothing playing");
   expect(result.current.displayArtist).toBe("Desktop");
   expect(result.current.transportDisabled).toBe(true);
 });

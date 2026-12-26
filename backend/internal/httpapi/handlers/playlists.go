@@ -2,12 +2,10 @@ package handlers
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"path"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -416,6 +414,12 @@ func (h *Playlists) ListTracks(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
+	// The tag covers visible track metadata: auto-downloads and edits can
+	// change rows without changing the playlist's own updated_at timestamp.
+	writeTagged(w, r, makeTracksResp(tracks, queue))
+}
+
+func makeTracksResp(tracks []playlists.TrackDetail, queue playlists.TIDALQueue) tracksResp {
 	out := tracksResp{Tracks: make([]trackItem, 0, len(tracks))}
 	for _, t := range tracks {
 		source := sourceOrLocal(t.Source)
@@ -452,31 +456,7 @@ func (h *Playlists) ListTracks(w http.ResponseWriter, r *http.Request) {
 	if queue.RetryAt != nil {
 		out.TIDALRetryAt = queue.RetryAt.UTC().Format(time.RFC3339)
 	}
-	writePlaylistTracks(w, r, out)
-}
-
-// Include visible track metadata in the validator: auto-downloads and edits
-// can change rows without changing the playlist's own updated_at timestamp.
-
-func writePlaylistTracks(w http.ResponseWriter, r *http.Request, out tracksResp) {
-	data, err := json.Marshal(out)
-	if err != nil {
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
-	}
-	tag := fmt.Sprintf("\"%x\"", sha256.Sum256(data))
-	w.Header().Set("ETag", tag)
-	w.Header().Set("Cache-Control", "private, no-cache")
-	for _, candidate := range strings.Split(r.Header.Get("If-None-Match"), ",") {
-		candidate = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(candidate), "W/"))
-		if candidate == tag || candidate == "*" {
-			w.WriteHeader(http.StatusNotModified)
-			return
-		}
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(data)
+	return out
 }
 
 type addTracksReq struct {
@@ -581,8 +561,13 @@ func (h *Playlists) CheckTIDALQuality(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, check)
 }
 
+// RemoveTrack answers 204, or for a client that names the list it removed the
+// entry from (`base`, the ETag it was sent with) and still has the current
+// one, with the ETag of what's left: the client's own copy, less that entry.
+// It refuses to remove any other track than the one the client says is there
+// (`track`, its db_track_id): the entries may have moved since it looked.
 func (h *Playlists) RemoveTrack(w http.ResponseWriter, r *http.Request) {
-	_, pid, ok := h.requireRole(w, r, "owner", "editor")
+	u, pid, ok := h.requireRole(w, r, "owner", "editor")
 	if !ok {
 		return
 	}
@@ -591,11 +576,68 @@ func (h *Playlists) RemoveTrack(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad position", http.StatusBadRequest)
 		return
 	}
-	if err := h.Store.RemoveTrackAt(r.Context(), pid, pos); err != nil {
+	var track *uuid.UUID
+	if value := r.URL.Query().Get("track"); value != "" {
+		id, err := uuid.Parse(value)
+		if err != nil {
+			http.Error(w, "bad track", http.StatusBadRequest)
+			return
+		}
+		track = &id
+	}
+	base := strongTag(r.URL.Query().Get("base"))
+	var tracks []playlists.TrackDetail
+	var queue, left playlists.TIDALQueue
+	switch {
+	case base != "":
+		tracks, queue, left, err = h.Store.RemoveTrackFrom(r.Context(), pid, u.ID, pos, track)
+	case track != nil:
+		err = h.Store.RemoveMatchingTrack(r.Context(), pid, pos, *track)
+	default:
+		err = h.Store.RemoveTrackAt(r.Context(), pid, pos)
+	}
+	if track != nil && errors.Is(err, playlists.ErrNotFound) {
+		http.Error(w, "This playlist has changed. Check it and try again.", http.StatusConflict)
+		return
+	}
+	if err != nil {
 		writeStoreError(w, err)
 		return
 	}
+	if base == "" {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	list := makeTracksResp(tracks, queue)
+	// The client's copy keeps the queue it came with.
+	if _, tag, err := contentTag(list); err == nil && tag == base && reflect.DeepEqual(queue, left) && list.remove(pos) {
+		if _, tag, err = contentTag(list); err == nil {
+			writeJSON(w, http.StatusOK, listReceipt{ETag: tag})
+			return
+		}
+	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// listReceipt confirms an edit made to a known version of a list: the client
+// made the same one, so its copy is now what ETag stands for.
+type listReceipt struct {
+	ETag   string              `json:"etag"`
+	Tracks []trackListItemResp `json:"tracks,omitempty"`
+}
+
+// remove is what clients do to their copy of the list: it drops the entry at
+// position and moves later ones up. False if no listed entry is there.
+func (l *tracksResp) remove(position int) bool {
+	at := slices.IndexFunc(l.Tracks, func(t trackItem) bool { return t.Position == position })
+	if at < 0 {
+		return false
+	}
+	l.Tracks = slices.Delete(l.Tracks, at, at+1)
+	for i := at; i < len(l.Tracks); i++ {
+		l.Tracks[i].Position--
+	}
+	return true
 }
 
 type reorderReq struct {
