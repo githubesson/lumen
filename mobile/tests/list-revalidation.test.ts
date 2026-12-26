@@ -315,6 +315,31 @@ describe("favorites", () => {
 });
 
 describe("playlist reads during library changes", () => {
+  it.each(["older", "matching"])("only applies a recheck 304 to its own rows (%s write)", async (write) => {
+    const options = playlistTracksOptions("user", "p");
+    const key = options.queryKey;
+    const old = without(server.playlist, 1);
+    const before = state.client.setQueryData(key, { ...old, etag: listTag(old) })!;
+    const arrive = hold("GET playlists/p/tracks");
+    const pending = state.client.fetchQuery(options);
+    await vi.advanceTimersByTimeAsync(1);
+    invalidateLibrary(state.client);
+    const finish = hold("GET playlists/p/tracks");
+    arrive();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(server.log).toEqual(["GET playlists/p/tracks 200", "GET playlists/p/tracks 304"]);
+
+    const fresh = { ...server.playlist, etag: listTag(server.playlist) };
+    const replacement = state.client.setQueryData(key, write === "older" ? { ...before } : fresh);
+    finish();
+    if (write === "older") {
+      expect(replacement).toBe(before);
+      await expect(pending).rejects.toThrow("superseded");
+    } else await expect(pending).resolves.toEqual(fresh);
+    expect(state.client.getQueryData(key)).toBe(replacement);
+    expect(state.client.getQueryState(key)?.isInvalidated).toBe(write === "older");
+  });
+
   it.each(["cold", "invalidated"])("doesn't let a late %s Siri read hide a library edit", async (start) => {
     const key = qk.playlistTracks("user", "p");
     if (start === "invalidated") {
@@ -358,8 +383,13 @@ describe("playlist reads during library changes", () => {
         state.client.setQueryData(options.queryKey, replacement);
       }
       finish();
-      const expected = scenario === "newer edit" ? replacement
-        : server.old ? server.playlist : { ...server.playlist, etag: listTag(server.playlist) };
+      if (scenario === "newer edit") {
+        await expect(pending).rejects.toThrow("superseded");
+        expect(state.client.getQueryData(options.queryKey)).toEqual(replacement);
+        expect(state.client.getQueryState(options.queryKey)?.isInvalidated).toBe(true);
+        return;
+      }
+      const expected = server.old ? server.playlist : { ...server.playlist, etag: listTag(server.playlist) };
       await expect(pending).resolves.toEqual(expected);
       expect(state.client.getQueryData(options.queryKey)).toEqual(expected);
     },

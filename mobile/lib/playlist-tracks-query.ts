@@ -34,6 +34,7 @@ export async function fetchPlaylistSnapshot(
   // A 304 has no rows. Don't resurrect a removed or replaced snapshot.
   const latest = current();
   if (!latest) throw new Error("The playlist is no longer cached");
+  if (latest !== previous && latest.etag !== etag) throw new Error("Playlist read superseded.");
   return latest;
 }
 
