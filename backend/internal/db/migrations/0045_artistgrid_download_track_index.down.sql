@@ -1,0 +1,1 @@
+DROP INDEX CONCURRENTLY artistgrid_downloads_track_idx;
