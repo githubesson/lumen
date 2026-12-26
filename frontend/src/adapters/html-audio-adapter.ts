@@ -11,6 +11,14 @@ import { usesNativeHls } from "../lib/nativeHls";
 // How often a crossfade steps the volumes.
 const FADE_STEP_MS = 50;
 
+// hls.js can scale its forward buffer up to minutes of audio to fill its
+// byte budget. Cap it in seconds on both paths, since a prepared track
+// keeps its hls.js instance when it starts playing.
+const HLS_BUFFER = {
+  maxBufferLength: 20,
+  maxMaxBufferLength: 30,
+};
+
 /**
  * Wraps an `HTMLAudioElement` in the shared `AudioAdapter` interface. The
  * hook exposes the adapter alongside a ref the caller must attach to an
@@ -245,7 +253,7 @@ export function useHtmlAudioAdapter(): {
                 return;
               }
               if (HlsRuntime.isSupported()) {
-                const hls = new HlsRuntime();
+                const hls = new HlsRuntime(HLS_BUFFER);
                 hlsRef.current = hls;
                 hls.attachMedia(a);
                 hls.loadSource(url);
@@ -318,10 +326,7 @@ export function useHtmlAudioAdapter(): {
                 return;
               }
               if (HlsRuntime.isSupported()) {
-                const hls = new HlsRuntime({
-                  maxBufferLength: 20,
-                  maxMaxBufferLength: 30,
-                });
+                const hls = new HlsRuntime(HLS_BUFFER);
                 preparedHlsRef.current = hls;
                 hls.attachMedia(next);
                 hls.loadSource(url);
