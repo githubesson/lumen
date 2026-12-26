@@ -1,6 +1,8 @@
 import { api, ApiError, removePlaylistEntry, watchSession, type PlaylistTracks } from "@music-library/core";
+import { useSyncExternalStore } from "react";
 import { hashKey, queryOptions, type Query, type QueryClient, type QueryKey } from "@tanstack/react-query";
 import { qk } from "./query-keys";
+import { isRefusal } from "./query-policy";
 
 export type PlaylistSnapshot = PlaylistTracks & { etag?: string };
 
@@ -35,18 +37,64 @@ export async function fetchPlaylistSnapshot(
   return latest;
 }
 
-/** A display-only answer while a second read checks for an intervening edit.
- * Keep it on the pending query, outside the cache used for downloads. */
-type PlaylistPreview = { ready: Promise<void>; current: () => PlaylistSnapshot | undefined };
-const previews = new WeakMap<Query<PlaylistSnapshot>, PlaylistPreview>();
+/** Keep display-only rows for the lifetime of the exact query and session.
+ * A retry or the last observer leaving can interrupt validation. Downloads
+ * and persistence only see the query's authoritative data. */
+type PlaylistQuery = Query<PlaylistSnapshot>;
+type Listener = (rows: PlaylistSnapshot | undefined) => void;
+const previews = new WeakMap<PlaylistQuery, ReturnType<typeof createPreview>>();
 
-function playlistQuery(client: QueryClient, key: QueryKey) {
-  return client.getQueryCache().get<PlaylistSnapshot>(hashKey(key));
+function createPreview(client: QueryClient, query: PlaylistQuery) {
+  const listeners = new Set<Listener>();
+  let first: PlaylistSnapshot | undefined;
+  let sessionEnded: (() => boolean) | undefined;
+  let stop: (() => void) | undefined;
+  return {
+    current: () => sessionEnded?.() ? undefined : first,
+    subscribe(listener: Listener) {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+    show(data: PlaylistSnapshot, ended: () => boolean, startedAt: number) {
+      first = data;
+      sessionEnded = ended;
+      stop?.();
+      // Only listen while there's a preview. Neither a cancelled refetch
+      // nor a late restore of older disk data supersedes the first answer.
+      const previous = query.state.data;
+      stop = client.getQueryCache().subscribe((event) => {
+        if (event.query !== query) return;
+        const action = event.type === "updated" ? event.action : undefined;
+        const refused = action?.type === "error" && isRefusal(action.error);
+        const replaced = action?.type === "success"
+          ? !action.manual || query.state.dataUpdatedAt >= startedAt
+          : action?.type === "setState" && query.state.data !== previous && query.state.dataUpdatedAt >= startedAt;
+        if (!replaced && !refused && event.type !== "removed" && !ended()) return;
+        stop?.();
+        stop = undefined;
+        first = undefined;
+        for (const listener of listeners) listener(replaced && !ended() ? query.state.data : undefined);
+      });
+      for (const listener of listeners) listener(data);
+    },
+  };
 }
 
-export function pendingPlaylistPreview(client: QueryClient, queryKey: QueryKey) {
-  const query = playlistQuery(client, queryKey);
-  return query && previews.get(query);
+export function playlistPreview(client: QueryClient, key: QueryKey) {
+  const query = client.getQueryCache().get<PlaylistSnapshot>(hashKey(key));
+  if (!query) return;
+  let preview = previews.get(query);
+  if (!preview) {
+    preview = createPreview(client, query);
+    previews.set(query, preview);
+  }
+  return preview;
+}
+
+/** Called after useQuery has created this screen's playlist query. */
+export function usePlaylistPreview(client: QueryClient, key: QueryKey) {
+  const preview = playlistPreview(client, key)!;
+  return useSyncExternalStore(preview.subscribe, preview.current);
 }
 
 /** Overlapping queries share the transfer (including its cancellation). */
@@ -56,37 +104,21 @@ export function playlistTracksOptions(userId: string | undefined, id: string | u
     queryKey,
     queryFn: async ({ client, signal }) => {
       const sessionEnded = watchSession();
-      const query = playlistQuery(client, queryKey)!;
       const startedAt = Date.now();
-      const initial = query.state;
-      let first: PlaylistSnapshot | undefined;
-      let notify!: () => void;
-      const preview = {
-        ready: new Promise<void>((resolve) => { notify = resolve; }),
-        current: () => {
-          if (!first || signal.aborted || sessionEnded()) return undefined;
-          // Keep a newer local edit on 304 or failure, but don't let a
-          // late restore from disk displace the rows we just received.
-          const { data, dataUpdatedAt } = query.state;
-          return data !== initial.data && dataUpdatedAt >= startedAt ? data : first;
-        },
-      };
-      previews.set(query, preview);
-      try {
-        const result = await fetchPlaylistSnapshot(id!, () => query.state.data, { signal });
-        // Invalidation doesn't restart a cold or unobserved query. Hydrating
-        // older rows replaces the data and mustn't displace a full response.
-        if (initial.isInvalidated || !query.state.isInvalidated || query.state.data !== initial.data) return result;
-        if (signal.aborted || sessionEnded()) throw new Error("The playlist request was cancelled");
+      const initial = client.getQueryState<PlaylistSnapshot>(queryKey);
+      const current = () => client.getQueryData<PlaylistSnapshot>(queryKey);
+      const result = await fetchPlaylistSnapshot(id!, current, { signal });
+      // Invalidation doesn't restart a cold or unobserved query. Hydrating
+      // older rows replaces the data and mustn't displace a full response.
+      const latest = client.getQueryState<PlaylistSnapshot>(queryKey);
+      if (initial?.isInvalidated || !latest?.isInvalidated || latest.data !== initial?.data) return result;
+      if (signal.aborted || sessionEnded()) throw new Error("The playlist request was cancelled");
 
-        first = result;
-        notify();
-        // Validate the first answer once. A failed recheck must still
-        // reject the shared query so downloads can't reconcile against it.
-        return await fetchPlaylistSnapshot(id!, preview.current, { signal });
-      } finally {
-        if (previews.get(query) === preview) previews.delete(query);
-      }
+      const preview = playlistPreview(client, queryKey)!;
+      preview.show(result, sessionEnded, startedAt);
+      // A 304 validates the first answer. A failed recheck still rejects
+      // the shared query so downloads can't reconcile against that answer.
+      return fetchPlaylistSnapshot(id!, () => preview.current() ?? current(), { signal });
     },
   });
 }
