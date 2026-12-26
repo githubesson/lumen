@@ -2,11 +2,14 @@ package handlers
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -233,7 +236,8 @@ func (h *Tracks) List(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
-// Favorite sets the favorite flag on a track for the current user.
+// Favorite sets the favorite flag on a track for the current user. It and
+// Unfavorite answer 204, or a favoriteReceipt where they can.
 func (h *Tracks) Favorite(w http.ResponseWriter, r *http.Request) {
 	u, ok := requireUser(w, r)
 	if !ok {
@@ -248,7 +252,7 @@ func (h *Tracks) Favorite(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	w.WriteHeader(http.StatusNoContent)
+	h.writeFavoriteReceipt(w, r, u.ID, true)
 }
 
 // Unfavorite clears the favorite flag.
@@ -274,7 +278,37 @@ func (h *Tracks) Unfavorite(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	w.WriteHeader(http.StatusNoContent)
+	h.writeFavoriteReceipt(w, r, u.ID, false)
+}
+
+type favoriteSummaryResp struct {
+	IDs    []string            `json:"ids"`
+	Tracks []trackListItemResp `json:"tracks"`
+}
+
+// favoriteSummary reads the summary and its ETag, which is in two halves, so
+// that a client's list of ids can be recognized whatever its shelf shows.
+func (h *Tracks) favoriteSummary(ctx context.Context, userID uuid.UUID, seed string) (out favoriteSummaryResp, tag string, err error) {
+	ids, items, err := h.Library.FavoriteSummary(ctx, userID, seed)
+	if err != nil {
+		return out, "", err
+	}
+	out = favoriteSummaryResp{IDs: ids, Tracks: makeFavoriteResps(items)}
+	shelf, err := json.Marshal(out.Tracks)
+	return out, `"` + idsDigest(ids) + "-" + digest(shelf) + `"`, err
+}
+
+func idsDigest(ids []string) string {
+	data, _ := json.Marshal(ids)
+	return digest(data)
+}
+
+func makeFavoriteResps(items []library.TrackListItem) []trackListItemResp {
+	out := make([]trackListItemResp, 0, len(items))
+	for _, it := range items {
+		out = append(out, makeTrackListItemResp(it, true, true))
+	}
+	return out
 }
 
 // FavoriteSummary powers the mobile Home shelf and per-track membership checks.
@@ -283,39 +317,78 @@ func (h *Tracks) FavoriteSummary(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	ids, items, err := h.Library.FavoriteSummary(r.Context(), u.ID, r.URL.Query().Get("seed"))
+	out, tag, err := h.favoriteSummary(r.Context(), u.ID, r.URL.Query().Get("seed"))
 	if err != nil {
 		writeStoreError(w, err)
 		return
 	}
-	tracks := make([]trackListItemResp, 0, len(items))
-	for _, it := range items {
-		tracks = append(tracks, makeTrackListItemResp(it, true, true))
+	if !notModified(w, r, tag) {
+		writeJSON(w, http.StatusOK, out)
 	}
-	writeJSON(w, http.StatusOK, struct {
-		IDs    []string            `json:"ids"`
-		Tracks []trackListItemResp `json:"tracks"`
-	}{ids, tracks})
 }
 
-// ListFavorites returns the user's favorited tracks.
+// writeFavoriteReceipt confirms a toggle to a client that says which summary
+// it made it to: `base` is that one's ETag, `seed` its shelf's, and for a
+// removal `at` is where the track was. If undoing the toggle in the summary
+// as it is now gives the ids the client had, then what it shows is exactly
+// what's here, and the ETag and shelf are all it lacks. It doesn't matter
+// what else was written meanwhile: any difference changes the ids.
+func (h *Tracks) writeFavoriteReceipt(w http.ResponseWriter, r *http.Request, userID uuid.UUID, added bool) {
+	q := r.URL.Query()
+	base, _, _ := strings.Cut(strings.Trim(strongTag(q.Get("base")), `"`), "-")
+	at, atErr := strconv.Atoi(q.Get("at"))
+	id, idErr := url.PathUnescape(chi.URLParam(r, "id"))
+	if base == "" || (atErr != nil && !added) || idErr != nil {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	out, tag, err := h.favoriteSummary(r.Context(), userID, q.Get("seed"))
+	if err == nil {
+		var before []string
+		if added && len(out.IDs) > 0 && out.IDs[0] == id {
+			before = out.IDs[1:]
+		} else if !added && at >= 0 && at <= len(out.IDs) {
+			before = slices.Insert(slices.Clone(out.IDs), at, id)
+		}
+		if before != nil && idsDigest(before) == base {
+			writeJSON(w, http.StatusOK, listReceipt{ETag: tag, Tracks: out.Tracks})
+			return
+		}
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// ListFavorites returns the user's favorited tracks: a page of them, or with
+// `limit=all` every one. Servers without that take it for no limit and send
+// their first page, without an ETag.
 func (h *Tracks) ListFavorites(w http.ResponseWriter, r *http.Request) {
 	u, ok := requireUser(w, r)
 	if !ok {
 		return
 	}
 	q := r.URL.Query()
+	if q.Get("limit") == "all" {
+		var tag string
+		items, err := h.Library.AllFavorites(r.Context(), u.ID, func(version string) bool {
+			tag = versionTag(version)
+			return clientHas(r, tag)
+		})
+		if err != nil {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		if !notModified(w, r, tag) {
+			writeJSON(w, http.StatusOK, makeFavoriteResps(items))
+		}
+		return
+	}
 	limit, offset := pageParams(q)
 	items, err := h.Library.ListFavorites(r.Context(), u.ID, limit, offset)
 	if err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	out := make([]trackListItemResp, 0, len(items))
-	for _, it := range items {
-		out = append(out, makeTrackListItemResp(it, true, true))
-	}
-	writeJSON(w, http.StatusOK, out)
+	writeTagged(w, r, makeFavoriteResps(items))
 }
 
 // ListRecent returns recently played tracks for the current user.

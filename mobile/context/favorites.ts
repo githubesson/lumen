@@ -19,11 +19,12 @@ import {
 import {
   favoriteIds,
   knownFavorites,
-  shareFavoriteRows,
+  shareFavorites,
   summarizeFavorites,
   updateFavoriteSummary,
   type FavoriteSummary,
 } from "../lib/favorite-data";
+import { listTag, tagList } from "../lib/list-tags";
 import { qk } from "../lib/query-keys";
 
 /**
@@ -88,8 +89,8 @@ function updateLoadedFavorites(
   const queryKey = qk.favorites(userId);
   const loaded = client.getQueryCache().find({ queryKey, exact: true });
   if (!loaded?.state.data) return;
-  if (loaded.options.structuralSharing !== shareFavoriteRows) {
-    loaded.setOptions({ ...loaded.options, structuralSharing: shareFavoriteRows });
+  if (loaded.options.structuralSharing !== shareFavorites) {
+    loaded.setOptions({ ...loaded.options, structuralSharing: shareFavorites });
   }
   client.setQueryData<TrackListItem[]>(queryKey, (rows) => rows && update(rows), { updatedAt });
 }
@@ -97,10 +98,12 @@ function updateLoadedFavorites(
 export function favoritesQueryOptions(userId: string | undefined) {
   return queryOptions({
     queryKey: qk.favorites(userId),
-    structuralSharing: shareFavoriteRows,
+    structuralSharing: shareFavorites,
     queryFn: async ({ client, signal }) => {
       await waitForWrites(userId);
-      const rows = await api.listFavorites({ signal });
+      const previous = client.getQueryData<TrackListItem[]>(qk.favorites(userId));
+      const answer = await api.listFavoritesIfChanged(listTag(previous), { signal });
+      const rows = answer.data ? tagList(answer.data, answer.etag) : previous!;
       if (!signal.aborted) {
         const key = qk.favoriteSummary(userId);
         const summary = client.getQueryData<FavoriteSummary>(key);
@@ -120,6 +123,7 @@ export function favoriteSummaryOptions(client: QueryClient, userId: string | und
   const fullKey = qk.favorites(userId);
   return queryOptions({
     queryKey: qk.favoriteSummary(userId),
+    structuralSharing: shareFavorites,
     // A previous app version persisted only the complete list. Show it
     // immediately offline, but fetch the compact daily shelf when online.
     initialData: () => {
@@ -130,9 +134,10 @@ export function favoriteSummaryOptions(client: QueryClient, userId: string | und
     queryFn: async ({ signal }): Promise<FavoriteSummary> => {
       await waitForWrites(userId);
       const seed = new Date().toDateString();
-      let summary;
+      const previous = client.getQueryData<FavoriteSummary>(qk.favoriteSummary(userId));
+      let answer;
       try {
-        summary = await api.favoriteSummary(seed, { signal });
+        answer = await api.favoriteSummaryIfChanged(seed, listTag(previous), { signal });
       } catch (error) {
         // Older deployments may serve the SPA shell for an unknown GET.
         if (signal.aborted || !(error instanceof ApiError) || ![200, 404, 405, 501].includes(error.status)) {
@@ -141,6 +146,7 @@ export function favoriteSummaryOptions(client: QueryClient, userId: string | und
         const rows = await client.fetchQuery({ ...favoritesQueryOptions(userId), staleTime: 0 });
         return summarizeFavorites(rows, seed);
       }
+      const summary = answer.data ?? previous!;
       const full = client.getQueryState<TrackListItem[]>(fullKey);
       if (!signal.aborted && full?.data && full.fetchStatus === "idle" && !sameOrder(full.data, summary.ids)) {
         // Reorder and remove by ID. Only a genuinely new, unknown track needs
@@ -152,7 +158,7 @@ export function favoriteSummaryOptions(client: QueryClient, userId: string | und
           void client.invalidateQueries({ queryKey: fullKey, exact: true });
         }
       }
-      return { ...summary, seed };
+      return tagList({ ...summary, seed }, answer.etag);
     },
   });
 }
@@ -371,14 +377,18 @@ function reconcileFavorites(client: QueryClient, userId: string) {
     if ([...inFlight.keys()].some((key) => key.startsWith(userId + ":"))) return;
     const fullKey = qk.favorites(userId);
     const summaryKey = qk.favoriteSummary(userId);
-    const full = client.getQueryCache().find({ queryKey: fullKey, exact: true });
-    const summary = client.getQueryCache().find({ queryKey: summaryKey, exact: true });
+    const full = client.getQueryCache().find<TrackListItem[]>({ queryKey: fullKey, exact: true });
+    const summary = client.getQueryCache().find<FavoriteSummary>({ queryKey: summaryKey, exact: true });
     // The account may have signed out, clearing both caches.
     if (!full && !summary) return;
     if (full?.isActive() && !full.state.data) {
       // The write interrupted the first load of the visible Favorites tab.
       void client.invalidateQueries({ queryKey: fullKey, exact: true });
     }
+    // With the last edit confirmed, a read would only give the same summary.
+    // It's still needed if an edit stopped the full list from catching up.
+    const confirmed = listTag(summary?.state.data) ? summary?.state.data : undefined;
+    if (confirmed && (!full?.state.data || sameOrder(full.state.data, confirmed.ids))) return;
     if (!summary?.isActive() && full?.isActive()) {
       void client.prefetchQuery({ ...favoriteSummaryOptions(client, userId), staleTime: 0 });
     } else {
@@ -431,11 +441,21 @@ async function changeFavorite(
     });
   }
   apply(false);
+  const edited = client.getQueryData<FavoriteSummary>(summaryKey);
+  // Only an unedited copy has a tag, so this names the list on both sides.
+  const base = listTag(summary);
+  const edit = base ? [{ base, seed: before.seed, at: wasFavorite ? idAt : undefined }] as const : [];
+  let receipt;
   try {
-    if (wasFavorite) await api.unfavorite(track.id);
-    else await api.favorite(track.id);
+    receipt = await (wasFavorite ? api.unfavorite(track.id, ...edit) : api.favorite(track.id, ...edit));
   } catch {
     apply(true);
+    return;
+  }
+  // Another toggle since then has made a list the receipt isn't for.
+  if (receipt && edited && client.getQueryData(summaryKey) === edited) {
+    const confirmed = { ...edited, tracks: receipt.tracks ?? [] };
+    tagList(client.setQueryData<FavoriteSummary>(summaryKey, confirmed), receipt.etag);
   }
 }
 

@@ -158,6 +158,39 @@ function pathID(value: string | number): string {
 
 const trackPathID = pathID;
 
+/** A read sent with the ETag of the last one, if there was one. */
+const readIfChanged = <T>(
+  path: string,
+  etag: string | undefined,
+  options: RequestOptions,
+): Promise<IfChanged<T>> =>
+  fetchAndRead(
+    path,
+    { ...options, headers: etag ? { "If-None-Match": etag } : {} },
+    { allowNotModified: true },
+    async (response) => {
+      const nextEtag = response.headers.get("ETag") ?? undefined;
+      if (response.status === 304) return { etag: nextEtag ?? etag, data: null };
+      return { etag: nextEtag, data: await readJson<T>(response) };
+    },
+  );
+
+/** An edit to a list, and what the server confirms about it. */
+const sendEdit = async <T extends ListReceipt>(path: string, method: string): Promise<T | void> => {
+  let made = false;
+  try {
+    return await fetchAndRead(path, { method }, {}, (response) => {
+      made = true;
+      return response.status === 200 ? readJson<T>(response) : undefined;
+    });
+  } catch (error) {
+    // Once the server has accepted the edit, a receipt that's broken or that
+    // stalls past the deadline mustn't look like a failure: whoever tries a
+    // removal again would remove the entry that moved up.
+    if (!made) throw error;
+  }
+};
+
 export const api = {
   login: (username: string, password: string) =>
     request<Me>("/api/auth/login", {
@@ -594,10 +627,11 @@ export const api = {
     });
   },
 
-  favorite: (id: string) =>
-    requestVoid(`/api/tracks/${trackPathID(id)}/favorite`, { method: "POST" }),
-  unfavorite: (id: string) =>
-    requestVoid(`/api/tracks/${trackPathID(id)}/favorite`, { method: "DELETE" }),
+  /** With `edit`, resolves to a receipt if the edited copy is now the server's list. */
+  favorite: (id: string, edit?: FavoriteEdit) =>
+    sendEdit<FavoriteReceipt>(`/api/tracks/${trackPathID(id)}/favorite${buildQuery({ ...edit })}`, "POST"),
+  unfavorite: (id: string, edit?: FavoriteEdit) =>
+    sendEdit<FavoriteReceipt>(`/api/tracks/${trackPathID(id)}/favorite${buildQuery({ ...edit })}`, "DELETE"),
   favoriteSummary: (seed: string, options: RequestOptions = {}) =>
     request<{ ids: string[]; tracks: TrackListItem[] }>(
       `/api/favorites/summary${buildQuery({ seed })}`, options,
@@ -614,6 +648,28 @@ export const api = {
       tracks.push(...page);
       if (page.length < limit) return tracks;
     }
+  },
+  /** `favoriteSummary`, unless it's still what `etag` came with. */
+  favoriteSummaryIfChanged: (seed: string, etag?: string, options: RequestOptions = {}) =>
+    readIfChanged<{ ids: string[]; tracks: TrackListItem[] }>(
+      `/api/favorites/summary${buildQuery({ seed })}`, etag, options,
+    ),
+  /** `listFavorites` as one answer, unless it's still what `etag` came with. */
+  listFavoritesIfChanged: async (
+    etag?: string,
+    options: RequestOptions = {},
+  ): Promise<IfChanged<TrackListItem[]>> => {
+    const all = await readIfChanged<TrackListItem[]>("/api/favorites?limit=all", etag, options)
+      .catch((error: Error) => {
+        if (error.name === "AbortError" && !options.signal?.aborted) return null;
+        throw error;
+      });
+    // Servers from before `limit=all` answer it with their default page of
+    // 200, and no ETag.
+    if (all && (all.etag || !all.data || all.data.length < 200)) return all;
+    // Those, and connections too slow for a long list to beat the deadline,
+    // get it page by page.
+    return { data: await api.listFavorites(options) };
   },
   getDiscovery: (options: RequestOptions = {}) =>
     request<DiscoveryHome>("/api/discovery", options),
@@ -742,24 +798,20 @@ export const api = {
     id: string,
     etag?: string,
     options: RequestOptions = {},
-  ): Promise<PlaylistTracksIfChanged> =>
-    fetchAndRead(
-      `/api/playlists/${pathID(id)}/tracks`,
-      { ...options, headers: etag ? { "If-None-Match": etag } : {} },
-      { allowNotModified: true },
-      async (response) => {
-        const nextEtag = response.headers.get("ETag") ?? undefined;
-        if (response.status === 304) return { etag: nextEtag, data: null };
-        return { etag: nextEtag, data: await readJson<PlaylistTracks>(response) };
-      },
-    ),
+  ): Promise<PlaylistTracksIfChanged> => readIfChanged(`/api/playlists/${pathID(id)}/tracks`, etag, options),
   addPlaylistTracks: (id: string, trackIds: string[]) =>
     requestVoid(`/api/playlists/${pathID(id)}/tracks`, {
       method: "POST",
       body: JSON.stringify({ track_ids: trackIds }),
     }),
-  removePlaylistTrack: (id: string, position: number) =>
-    requestVoid(`/api/playlists/${pathID(id)}/tracks/${pathID(position)}`, { method: "DELETE" }),
+  /**
+   * With `base`, the ETag of the list as shown, resolves to a receipt if that
+   * list without the entry is now the server's. With `track`, the entry's
+   * `db_track_id`, the server answers 409 if another track is there by now;
+   * older servers remove that one.
+   */
+  removePlaylistTrack: (id: string, position: number, shown?: { base?: string; track?: string }) =>
+    sendEdit(`/api/playlists/${pathID(id)}/tracks/${pathID(position)}${buildQuery({ ...shown })}`, "DELETE"),
   reorderPlaylist: (id: string, trackIds: string[]) =>
     requestVoid(`/api/playlists/${pathID(id)}/order`, {
       method: "PUT",
@@ -1141,11 +1193,30 @@ export interface PlaylistTracks {
   tidal_retry_at?: string;
 }
 
-/** A conditional playlist-tracks read; see `api.listPlaylistTracksIfChanged`. */
-export interface PlaylistTracksIfChanged {
+/** A conditional read; see `api.listPlaylistTracksIfChanged`. */
+export interface IfChanged<T> {
   etag?: string;
   /** The whole snapshot, or null when it hasn't changed since the ETag sent. */
-  data: PlaylistTracks | null;
+  data: T | null;
+}
+export type PlaylistTracksIfChanged = IfChanged<PlaylistTracks>;
+
+/** The ETag of a list after an edit: what the client's edited copy now stands for. */
+export interface ListReceipt {
+  etag: string;
+}
+
+/** Which favorites a toggle was made to: their summary's ETag and seed. */
+export interface FavoriteEdit {
+  base: string;
+  seed: string;
+  /** Where in `ids` the track was, for a removal. A new one goes first. */
+  at?: number;
+}
+
+export interface FavoriteReceipt extends ListReceipt {
+  /** The summary's shelf after the toggle. Left out when it's empty. */
+  tracks?: TrackListItem[];
 }
 
 export interface TidalStatus {

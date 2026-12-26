@@ -378,15 +378,20 @@ func (s *Store) TracksWithQueue(ctx context.Context, id, viewerID uuid.UUID) ([]
 		return nil, TIDALQueue{}, err
 	}
 	defer tx.Rollback(ctx)
+	tracks, queue, err := tracksWithQueue(ctx, tx, id, viewerID)
+	if err != nil {
+		return nil, TIDALQueue{}, err
+	}
+	return tracks, queue, tx.Commit(ctx)
+}
+
+func tracksWithQueue(ctx context.Context, tx pgx.Tx, id, viewerID uuid.UUID) ([]TrackDetail, TIDALQueue, error) {
 	tracks, err := tracksDetailed(ctx, tx, id, viewerID, maxPlaylistTrackRows, 0)
 	if err != nil {
 		return nil, TIDALQueue{}, err
 	}
 	queue, err := tidalQueue(ctx, tx, id)
-	if err != nil {
-		return nil, TIDALQueue{}, err
-	}
-	return tracks, queue, tx.Commit(ctx)
+	return tracks, queue, err
 }
 
 // tidalQueue reports the playlist's TIDAL entries auto-download has yet to
@@ -566,47 +571,72 @@ func (s *Store) AddEntries(ctx context.Context, id uuid.UUID, trackIDs []uuid.UU
 
 // RemoveTrackAt deletes one position then compacts remaining positions.
 func (s *Store) RemoveTrackAt(ctx context.Context, id uuid.UUID, position int) error {
-	return s.removeTrackAt(ctx, id, position, nil)
+	return dbutil.WithTx(ctx, s.db, func(tx pgx.Tx) error {
+		return removeTrackAt(ctx, tx, id, position, nil)
+	})
+}
+
+// RemoveTrackFrom is RemoveTrackAt, or RemoveMatchingTrack if a track is
+// expected, that also returns the list the entry was removed from, as
+// TracksWithQueue has it for viewerID, and the queue that's left. The
+// playlist's lock keeps other edits from coming between them. There are no
+// tracks if the list was cut short: removing one lets in another.
+func (s *Store) RemoveTrackFrom(ctx context.Context, id, viewerID uuid.UUID, position int, expected *uuid.UUID) (tracks []TrackDetail, queue, left TIDALQueue, err error) {
+	err = dbutil.WithTx(ctx, s.db, func(tx pgx.Tx) (err error) {
+		if err = lockPlaylist(ctx, tx, id); err != nil {
+			return err
+		}
+		if tracks, queue, err = tracksWithQueue(ctx, tx, id, viewerID); err != nil {
+			return err
+		}
+		if len(tracks) >= maxPlaylistTrackRows {
+			tracks = nil
+		}
+		if err = removeTrackAt(ctx, tx, id, position, expected); err != nil {
+			return err
+		}
+		left, err = tidalQueue(ctx, tx, id)
+		return err
+	})
+	return tracks, queue, left, err
 }
 
 // RemoveMatchingTrack refuses a stale position after an intervening edit.
 // The match and the removal happen under the same playlist lock.
 func (s *Store) RemoveMatchingTrack(ctx context.Context, id uuid.UUID, position int, expected uuid.UUID) error {
-	return s.removeTrackAt(ctx, id, position, &expected)
+	return dbutil.WithTx(ctx, s.db, func(tx pgx.Tx) error {
+		return removeTrackAt(ctx, tx, id, position, &expected)
+	})
 }
 
-func (s *Store) removeTrackAt(ctx context.Context, id uuid.UUID, position int, expected *uuid.UUID) error {
-	return dbutil.WithTx(ctx, s.db, func(tx pgx.Tx) error {
-		if err := lockPlaylist(ctx, tx, id); err != nil {
-			return err
-		}
-		tag, err := tx.Exec(ctx, `DELETE FROM playlist_tracks WHERE playlist_id = $1 AND position = $2
-			AND ($3::uuid IS NULL OR track_id = $3)`, id, position, expected)
-		if err != nil {
-			return err
-		}
-		if tag.RowsAffected() == 0 {
-			return ErrNotFound
-		}
-		// Shift in two steps via negative positions: the PK on
-		// (playlist_id, position) is checked per row, so a direct
-		// position-1 update collides whenever rows aren't scanned in
-		// ascending position order.
-		if _, err := tx.Exec(ctx, `
-			UPDATE playlist_tracks SET position = -position
-			WHERE playlist_id = $1 AND position > $2`, id, position); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `
-			UPDATE playlist_tracks SET position = -position - 1
-			WHERE playlist_id = $1 AND position < 0`, id); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `UPDATE playlists SET updated_at = NOW() WHERE id = $1`, id); err != nil {
-			return err
-		}
-		return nil
-	})
+func removeTrackAt(ctx context.Context, tx pgx.Tx, id uuid.UUID, position int, expected *uuid.UUID) error {
+	if err := lockPlaylist(ctx, tx, id); err != nil {
+		return err
+	}
+	tag, err := tx.Exec(ctx, `DELETE FROM playlist_tracks WHERE playlist_id = $1 AND position = $2
+		AND ($3::uuid IS NULL OR track_id = $3)`, id, position, expected)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	// Shift in two steps via negative positions: the PK on
+	// (playlist_id, position) is checked per row, so a direct
+	// position-1 update collides whenever rows aren't scanned in
+	// ascending position order.
+	if _, err := tx.Exec(ctx, `
+		UPDATE playlist_tracks SET position = -position
+		WHERE playlist_id = $1 AND position > $2`, id, position); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE playlist_tracks SET position = -position - 1
+		WHERE playlist_id = $1 AND position < 0`, id); err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `UPDATE playlists SET updated_at = NOW() WHERE id = $1`, id)
+	return err
 }
 
 // orderedEntries returns the current entries in the requested order. For
