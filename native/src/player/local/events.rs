@@ -142,12 +142,12 @@ impl LocalPlayer {
         if let Some(i) = next
             && d > 0.0
             && now / d >= NEXT_TRACK_PREPARE_RATIO
-            && self.prepared_next.as_ref().map(|p| &p.0) != Some(&self.queue[i].id)
+            && self.prepared_next.as_ref().map(|p| &p.id) != Some(&self.queue[i].id)
         {
             let id = self.queue[i].id.clone();
             let uri = self.stream_url(&id);
-            self.prepared_next = Some((id, uri.clone()));
             self.adapter.prepare_next(&uri);
+            self.prepared_next = Some(PreparedTrack { id, uri, index: i, queue_rev: self.queue_rev });
         }
         if let Some(cur) = &self.current
             && self.playback_reported.as_ref() != Some(&cur.id)
@@ -178,7 +178,7 @@ impl LocalPlayer {
             let next_seconds = next.duration_ms as f64 / 1000.0;
             let fade_length = if next_seconds > 0.0 { fade.min(next_seconds / 2.0) } else { fade };
             if fade > 0.0
-                && self.prepared_next.as_ref().map(|p| &p.0) == Some(&next.id)
+                && self.prepared_next.as_ref().map(|p| &p.id) == Some(&next.id)
                 && d > 0.0
                 && remaining <= fade_length
                 && remaining >= MIN_CROSSFADE_SEC

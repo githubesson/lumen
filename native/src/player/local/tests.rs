@@ -260,6 +260,112 @@ fn changing_whats_next_drops_the_prepared_track() {
     assert_eq!(r.a.calls(), vec![format!("prepare {}", url("b"))]);
 }
 
+fn prepared_queue(ids: &[&str]) -> Rig {
+    let mut r = rig();
+    r.start(ids, 0, 100.0);
+    r.at(75.0);
+    r.a.set(|s| s.prepared_ready = true);
+    r.p.take_effects();
+    r.a.calls();
+    r
+}
+
+#[test]
+fn queue_click_reuses_only_the_load_and_starts_a_fresh_listen() {
+    let mut r = prepared_queue(&["a", "b", "c"]);
+    let rev = r.p.queue_rev;
+    let current = r.p.current_rev();
+    r.p.crossfade_seconds = 6.0;
+    r.p.set_muted(true);
+    r.a.calls();
+    r.p.jump_to(1);
+    assert_eq!(r.a.calls(), [format!("load_prepared {}", url("b")), "play".into()]);
+    assert_eq!((r.p.index(), r.p.queue_rev, r.p.current_rev()), (1, rev, current + 1));
+    assert!(r.p.is_playing() && r.p.muted() && r.p.prepared_next.is_none());
+    assert_eq!((r.p.current_time(), r.p.duration(), r.p.listened_seconds), (0.0, 0.0, 0.0));
+    assert_eq!(r.p.take_effects(), [Effect::NowPlaying { track_id: "b".into() }]);
+    r.p.handle(AdapterEvent::LoadedMetadata);
+    r.p.handle(AdapterEvent::Play);
+    r.at(30.0);
+    assert_eq!(r.p.take_effects(), [Effect::RecordPlay { track_id: "b".into(), completion: 0.3 }]);
+    r.at(50.0);
+    assert_eq!(r.p.take_effects(), [Effect::Scrobble { track_id: "b".into(), started_at: 1_700_000_075, listened_seconds: 50.0 }]);
+    r.at(75.0);
+    assert_eq!(r.a.calls(), [format!("prepare {}", url("c"))]);
+}
+
+#[test]
+fn queue_click_preserves_duplicate_entries_and_the_loaded_playhead() {
+    let mut r = prepared_queue(&["a", "b", "b"]);
+    r.p.jump_to(2);
+    assert_eq!(r.p.index(), 2);
+    assert_eq!(r.a.calls(), ["clear_prepared".to_string(), format!("load {}", url("b")), "play".into()]);
+
+    let mut r = prepared_queue(&["a", "a", "b"]);
+    r.p.jump_to(1);
+    assert_eq!(r.p.index(), 1);
+    assert_eq!(r.p.current_time(), 75.0);
+    assert!(r.p.take_effects().is_empty());
+    assert_eq!(r.a.calls(), ["clear_prepared", "play"]);
+}
+
+#[test]
+fn queue_click_ignores_invalid_rows_and_can_use_the_next_playable_row() {
+    let mut r = rig();
+    let mut tracks = list(&["a", "missing", "b"]);
+    tracks[1].unavailable = Some(true);
+    r.p.play(&tracks[0], &tracks, PlayOptions::default());
+    r.a.set(|s| { s.duration = 100.0; s.prepared_ready = true; });
+    r.at(75.0);
+    r.a.calls();
+    r.p.jump_to(1);
+    r.p.jump_to(3);
+    assert!(r.a.calls().is_empty());
+    assert_eq!(r.p.index(), 0);
+    r.p.jump_to(2);
+    assert_eq!(r.p.index(), 2);
+    assert_eq!(r.a.calls(), [format!("load_prepared {}", url("b")), "play".into()]);
+}
+
+#[test]
+fn queue_click_reloads_when_preparation_no_longer_applies() {
+    for change in [
+        |r: &mut Rig| r.p.pause(),
+        |r: &mut Rig| r.p.set_repeat(Repeat::One),
+        |r: &mut Rig| r.p.set_following_room(true),
+        |r: &mut Rig| r.a.set(|s| s.prepared_ready = false),
+        |r: &mut Rig| r.a.set(|s| s.prepared = None),
+        |r: &mut Rig| r.p.handle(AdapterEvent::Error),
+        |r: &mut Rig| { r.p.play(&track("a"), &list(&["a", "b", "d"]), PlayOptions::default()); },
+    ] {
+        let mut r = prepared_queue(&["a", "b", "c"]);
+        change(&mut r);
+        r.p.take_effects();
+        r.a.calls();
+        r.p.jump_to(1);
+        assert_eq!(r.a.calls(), ["clear_prepared".to_string(), format!("load {}", url("b")), "play".into()]);
+        assert!(r.p.is_playing() && r.p.error().is_none());
+        assert_eq!(r.p.take_effects(), [Effect::NowPlaying { track_id: "b".into() }]);
+    }
+    let mut r = prepared_queue(&["a", "b"]);
+    r.p.set_base("http://other");
+    r.p.jump_to(1);
+    assert_eq!(r.a.calls(), ["clear_prepared", "load http://other/api/tracks/b/stream", "play"]);
+}
+
+#[test]
+fn queue_click_uses_the_prepared_repeat_all_entry_without_reshuffling() {
+    let mut r = rig();
+    r.start(&["a", "b"], 1, 100.0);
+    r.p.set_repeat(Repeat::All);
+    r.at(75.0);
+    r.a.set(|s| s.prepared_ready = true);
+    r.a.calls();
+    r.p.jump_to(0);
+    assert_eq!(r.a.calls(), [format!("load_prepared {}", url("a")), "play".into()]);
+    assert_eq!((r.p.index(), r.p.repeat()), (0, Repeat::All));
+}
+
 /// A new selection loads its track, and `load` drops the prepared source:
 /// the next track is prepared again even when it's the same one, so the
 /// hand-off into it stays gapless.

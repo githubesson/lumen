@@ -78,6 +78,13 @@ struct Failure {
     token: u64,
 }
 
+struct PreparedTrack {
+    id: String,
+    uri: String,
+    index: usize,
+    queue_rev: u64,
+}
+
 pub struct LocalPlayer {
     adapter: Box<dyn AudioAdapter>,
     clock: Box<dyn Clock>,
@@ -116,7 +123,7 @@ pub struct LocalPlayer {
     listening_tick: Option<f64>,
     loaded_track_id: Option<String>,
     loaded_uri: Option<String>,
-    prepared_next: Option<(String, String)>,
+    prepared_next: Option<PreparedTrack>,
     playback_attempt: u64,
     refused_attempt: Option<u64>,
     handoff: Option<((String, u64), u64)>,
@@ -420,8 +427,8 @@ impl LocalPlayer {
             }
             // A prepared track that's no longer next is dropped.
             if now.next_prepare_id != before.next_prepare_id
-                && let Some((prepared, _)) = &self.prepared_next
-                && Some(prepared) != now.next_prepare_id.as_ref()
+                && let Some(prepared) = &self.prepared_next
+                && Some(&prepared.id) != now.next_prepare_id.as_ref()
             {
                 self.clear_prepared_next();
             }
@@ -575,7 +582,7 @@ impl LocalPlayer {
             return self.stop_at_end(crossfade);
         };
         let next_uri = self.stream_url(&next_track.id);
-        let is_prepared = self.prepared_next.as_ref().is_some_and(|(id, uri)| *id == next_track.id && *uri == next_uri);
+        let is_prepared = self.prepared_next.as_ref().is_some_and(|p| p.id == next_track.id && p.uri == next_uri);
         if crossfade && !(is_prepared && self.adapter.crossfade_to_prepared(&next_uri, fade_seconds)) {
             return false;
         }
@@ -662,8 +669,25 @@ impl LocalPlayer {
         if !can_start_track(&track) {
             return;
         }
-        self.clear_prepared_next();
+        // A click selects an exact entry. In particular, clicking another
+        // occurrence of the loaded song keeps its playhead. Only substitute
+        // the load here, leaving select and commit to start the selection.
+        let loaded = self.prepared_next.take().filter(|p| {
+            self.is_playing && self.failure.is_none()
+                && p.queue_rev == self.queue_rev && p.index == i && p.id == track.id
+                && self.loaded_track_id.as_ref() != Some(&track.id)
+                && self.next_to_prepare() == Some(i)
+                && p.uri == self.stream_url(&track.id)
+                && self.adapter.load_prepared(&p.uri)
+        });
+        if loaded.is_none() {
+            self.adapter.clear_prepared();
+        }
         self.select(i, track, i == self.index);
+        if let Some(p) = loaded {
+            self.loaded_track_id = Some(p.id);
+            self.loaded_uri = Some(p.uri);
+        }
         self.commit();
     }
 

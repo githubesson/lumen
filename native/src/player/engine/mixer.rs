@@ -242,6 +242,8 @@ pub enum MixerCmd {
     /// The current voice (a `load`); None plays nothing.
     SetCurrent(Option<Box<MixVoice>>),
     SetPrepared(Option<Box<MixVoice>>),
+    /// A queue click loads the prepared voice with fresh equalizer history.
+    LoadPrepared { id: u64 },
     /// Make the prepared voice current, fading over `fade_frames` (0: at once).
     Activate { id: u64, fade_frames: u64 },
     Feed { id: u64, feed: Feed },
@@ -321,18 +323,26 @@ impl Mixer {
         [&mut self.current, &mut self.prepared, &mut self.outgoing].into_iter().flatten().find(|v| v.id() == id).map(|v| &mut **v)
     }
 
+    fn load(&mut self, voice: Option<Box<MixVoice>>) {
+        self.equalizer.reset_history();
+        self.finish_fade();
+        let old = std::mem::replace(&mut self.current, voice);
+        self.outbox.retire_voice(old);
+    }
+
     fn apply(&mut self, cmd: MixerCmd) {
         match cmd {
             MixerCmd::Equalizer(tuning) => self.equalizer.configure(tuning),
-            MixerCmd::SetCurrent(voice) => {
-                self.equalizer.reset_history();
-                self.finish_fade();
-                let old = std::mem::replace(&mut self.current, voice);
-                self.outbox.retire_voice(old);
-            }
+            MixerCmd::SetCurrent(voice) => self.load(voice),
             MixerCmd::SetPrepared(voice) => {
                 let old = std::mem::replace(&mut self.prepared, voice);
                 self.outbox.retire_voice(old);
+            }
+            MixerCmd::LoadPrepared { id } => {
+                if self.prepared.as_ref().is_some_and(|p| p.id() == id) {
+                    let voice = self.prepared.take();
+                    self.load(voice);
+                }
             }
             MixerCmd::Activate { id, fade_frames } => {
                 if self.prepared.as_ref().is_none_or(|p| p.id() != id) {
@@ -506,7 +516,7 @@ impl Mixer {
     fn hand_off(&mut self) -> bool {
         let Some(current) = self.current.as_mut() else { return false };
         let id = current.id();
-        if self.prepared.as_ref().is_some_and(|p| p.has_audio()) {
+        if self.prepared.as_ref().is_some_and(|p| p.has_audio() && p.state.claim_start()) {
             self.finish_fade();
             let next = self.prepared.take();
             self.outbox.event(EngineEvent::Ended { id, next: next.as_ref().map(|n| n.id()) });
@@ -630,6 +640,25 @@ mod tests {
         assert_eq!(&out[..30], &[0.25; 30]);
         assert_eq!(&out[30..], &[0.75; 20]);
         assert_eq!(r.events(), vec!["Played { seq: 1 }", "Ended { id: 1, next: Some(2) }"]);
+    }
+
+    #[test]
+    fn queue_click_reserves_frame_zero_until_the_load_command_arrives() {
+        let mut r = rig();
+        let (a, fa) = voice(1, 0.0, 10, true);
+        let (b, fb) = voice(2, 0.0, 100, false);
+        let state = b.state.clone();
+        r.send(MixerCmd::SetCurrent(Some(a)));
+        r.send(MixerCmd::Feed { id: 1, feed: fa });
+        r.send(MixerCmd::SetPrepared(Some(b)));
+        r.send(MixerCmd::Feed { id: 2, feed: fb });
+        r.send(MixerCmd::Play { seq: 1 });
+        assert!(state.claim_start());
+        r.render(20);
+        assert_eq!(state.position(), 0.0);
+        r.send(MixerCmd::LoadPrepared { id: 2 });
+        r.render(10);
+        assert_eq!(state.position(), 0.1);
     }
 
     #[test]
