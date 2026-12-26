@@ -1,6 +1,7 @@
 import { api, ApiError, removePlaylistEntry, watchSession, type PlaylistTracks } from "@music-library/core";
 import { queryOptions, type QueryClient } from "@tanstack/react-query";
 import { qk } from "./query-keys";
+import { isRefusal } from "./query-policy";
 
 export type PlaylistSnapshot = PlaylistTracks & { etag?: string };
 
@@ -36,7 +37,11 @@ export async function fetchPlaylistSnapshot(
 }
 
 /** Overlapping queries share the transfer (including its cancellation). */
-export function playlistTracksOptions(userId: string | undefined, id: string | undefined) {
+export function playlistTracksOptions(
+  userId: string | undefined,
+  id: string | undefined,
+  onColdRecheckFailure?: (snapshot: PlaylistSnapshot) => void,
+) {
   const queryKey = qk.playlistTracks(userId, id);
   return queryOptions({
     queryKey,
@@ -53,7 +58,16 @@ export function playlistTracksOptions(userId: string | undefined, id: string | u
       const latest = client.getQueryState<PlaylistSnapshot>(queryKey);
       if (!initial?.isInvalidated && latest?.isInvalidated && latest.data === initial?.data) {
         if (signal.aborted || sessionEnded()) throw new Error("The playlist request was cancelled");
-        return read();
+        try {
+          return await read();
+        } catch (error) {
+          // A cold CarPlay selection can still display the first answer.
+          // Reject the shared query so downloads never reconcile against it.
+          if (!initial?.data && !signal.aborted && !sessionEnded() && !isRefusal(error)) {
+            onColdRecheckFailure?.(result);
+          }
+          throw error;
+        }
       }
       return result;
     },
