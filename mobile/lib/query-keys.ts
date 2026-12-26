@@ -70,6 +70,8 @@ export const qk = {
   artist: (userId: UserId, id: Id) => ["user", userId, "artist", id] as const,
   artistTracks: (userId: UserId, id: Id) =>
     ["user", userId, "artist-tracks", id] as const,
+  artistReleasePreview: (userId: UserId, id: Id) =>
+    ["user", userId, "artist-release-preview", id] as const,
   track: (userId: UserId, id: Id) => ["user", userId, "track", id] as const,
 
   // ---- library browse lists (search-scoped) ----
@@ -139,7 +141,7 @@ export function invalidateLibrary(queryClient: QueryClient, change?: LibraryChan
           return (state.data as TrackDetail | undefined)?.album_id === change.id;
         }
         if (kind === "carplay-albums" || kind === "artist") return true;
-        return !coverOnly && ["search", "track", "artist-tracks", "recent", "playlist-tracks",
+        return !coverOnly && ["search", "track", "artist-tracks", "artist-release-preview", "recent", "playlist-tracks",
           "favorites", "favorite-summary"].includes(String(kind));
       },
     });

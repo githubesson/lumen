@@ -315,6 +315,30 @@ func (h *Browse) ListArtistTracks(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if r.URL.Query().Get("release_preview") == "1" {
+		items, err := h.Library.ArtistReleasePreview(r.Context(), id, u.ID)
+		if err != nil {
+			writeStoreError(w, err)
+			return
+		}
+		type release struct {
+			ID         uuid.UUID `json:"id"`
+			Title      string    `json:"title"`
+			TrackCount int       `json:"track_count"`
+			CoverURL   string    `json:"cover_url,omitempty"`
+		}
+		out := make([]release, len(items))
+		for i, item := range items {
+			out[i] = release{
+				ID: item.ID, Title: item.Title, TrackCount: item.TrackCount,
+				CoverURL: proxyRemoteCoverURL(item.CoverURL, remoteCoverWarmRow),
+			}
+		}
+		// An object distinguishes even an empty preview from an older
+		// server's track array when it ignores the query parameter.
+		writeJSON(w, http.StatusOK, map[string][]release{"releases": out})
+		return
+	}
 	items, err := h.Library.ListArtistTracks(r.Context(), id, u.ID)
 	if err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
