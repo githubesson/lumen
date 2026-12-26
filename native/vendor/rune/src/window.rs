@@ -126,6 +126,9 @@ pub(crate) trait AnyHost {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: WakeEvent);
     fn owns(&self, id: WindowId) -> bool;
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent);
+    /// Lumen patch: a Mac window may have a pointer frame left after winit's paints.
+    #[cfg(target_os = "macos")]
+    fn paint_pointer(&mut self, _event_loop: &ActiveEventLoop) -> bool { false }
     /// Draws what has no redraw event (a layer surface); true while it needs more frames.
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) -> bool { false }
     /// The turn ends: the next frame it wants is asked for, or a paint put off runs (`redraw`).
@@ -379,6 +382,14 @@ impl ApplicationHandler<WakeEvent> for Windows {
             }
         }
         crate::marks::loop_waits();
+        // Lumen patch: run pointer frames where winit just ran the requested
+        // paints. Their handlers can also open/close windows or change cursors.
+        #[cfg(target_os = "macos")]
+        {
+            let mut painted = false;
+            for host in self.hosts.iter_mut().flatten() { painted |= host.paint_pointer(event_loop); }
+            if painted { self.cleanup(event_loop); }
+        }
         crate::cursor::os::make_pending(event_loop);
         let mut animating = false;
         for host in self.hosts.iter_mut().flatten() {
