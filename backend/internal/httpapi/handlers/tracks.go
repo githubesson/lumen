@@ -243,9 +243,12 @@ func (h *Tracks) List(w http.ResponseWriter, r *http.Request) {
 	count := w.Header().Get("X-Total-Count")
 	tag := `"` + digest([]byte(u.ID.String()+":"+count+":"+bodyTag)) + `"`
 	w.Header().Add("Vary", "Cookie, Authorization")
-	if !notModified(w, r, tag) {
-		writeJSONBytes(w, append(data, '\n')) // match writeJSON's trailing newline
+	if notModified(w, r, tag) {
+		return
 	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(append(data, '\n')) // match writeJSON's trailing newline
 }
 
 // Favorite sets the favorite flag on a track for the current user. It and

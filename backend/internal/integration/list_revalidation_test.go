@@ -104,6 +104,9 @@ func TestTrackPageRevalidation(t *testing.T) {
 		if rec.Code != http.StatusOK || h.Get("X-Total-Count") != total || h.Get("Cache-Control") != "private, no-cache" {
 			t.Fatalf("GET %s: %d %v %s", path, rec.Code, h, rec.Body)
 		}
+		if h.Get("Content-Type") != "application/json" || !strings.HasSuffix(rec.Body.String(), "\n") || !json.Valid(rec.Body.Bytes()) {
+			t.Fatalf("GET %s: expected a newline-terminated JSON page, got %v %q", path, h, rec.Body)
+		}
 		if tag := h.Get("ETag"); tag == "" || tag == held {
 			t.Fatalf("GET %s: held %q, got %q", path, held, tag)
 		}
