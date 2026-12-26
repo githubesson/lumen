@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { Disc3 as DiscIcon, Play as PlayIcon, Sparkles as SparklesIcon } from "lucide-react";
 import {
@@ -107,7 +107,7 @@ export interface PanelContext {
   favorites: FavoritesState;
   playlists: ApiResource<Playlist[]>;
   replay: (period: Period | undefined) => SourceState<ReplayData>;
-  playlistTracks: (id: string | undefined) => SourceState<PlaylistPreview>;
+  playlistTracks: (id: string | undefined) => SourceState<PlaylistPreview> & { targetDeviceId?: string | null };
   /** Jump back in's track, or null while recently played loads. */
   hero: TrackListItem | null;
 }
@@ -459,6 +459,7 @@ function TrackRowsPanel({
   paged,
   rest,
   playAll,
+  onMenuPlay,
 }: PanelProps & {
   sub: string;
   to: string;
@@ -473,18 +474,14 @@ function TrackRowsPanel({
   rest?: () => Promise<TrackListItem[]>;
   /** Visible playlist size, including rows beyond the preview. */
   playAll?: number;
+  onMenuPlay?: (track: TrackListItem) => void;
 }) {
   const fill = useBoardFill(LIST_ROWS);
   useWant(ctx, panel.id, paged ? fill.count : null);
-  const player = usePlayFromList(ctx.play, tracks, rest, playAll);
+  const { playTrack: play } = usePlayFromList(ctx.play, tracks, rest, playAll);
   const first = playAll ? tracks.find((track) => !track.unavailable) : undefined;
   const title = panelTitle(panel, ctx.playlists.data);
   const shown = tracks.slice(0, playAll ? Math.min(fill.count, PLAYLIST_PREVIEW) : fill.count);
-  const play = (track: TrackListItem) => {
-    // A menu can outlive the preview it was opened on when switching devices.
-    if (playAll && !player.getQueue().includes(track)) return;
-    player.playTrack(track);
-  };
   const placeholders = ctx.pending(tracks.length, loading, error);
   return (
     <BoardPanel
@@ -507,7 +504,7 @@ function TrackRowsPanel({
             tracks={shown}
             meta={(t) => fmtDurationMs(t.duration_ms)}
             onPlay={play}
-            onContextMenu={(t) => ctx.bindCtx(t, { queue: tracks, onPlay: () => play(t) })}
+            onContextMenu={(t) => ctx.bindCtx(t, { queue: tracks, onPlay: () => (onMenuPlay ?? play)(t) })}
           />
         )}
       </div>
@@ -571,7 +568,15 @@ function PlaylistPanel({ panel, ctx }: PanelProps) {
   const source = ctx.playlistTracks(id);
   const tracks = source.data?.tracks ?? EMPTY_TRACKS;
   const total = source.data?.total ?? 0;
-  const [failed, setFailed] = useState<TrackListItem[] | null>(null);
+  // Menus keep the queue they opened on, including the exact copy of a
+  // repeated track. Only a playlist or device switch invalidates it.
+  const session = useMemo(() => ({ id, target: source.targetDeviceId }), [id, source.targetDeviceId]);
+  const active = useRef<typeof session | null>(null);
+  useLayoutEffect(() => {
+    active.current = session;
+    return () => { active.current = null; };
+  }, [session]);
+  const [failed, setFailed] = useState<typeof session | null>(null);
   const pending = useRef<{ tracks: TrackListItem[]; queue: Promise<TrackListItem[]> } | null>(null);
   // A second pick while the list loads can share the read. The player owns
   // the queue even after leaving Home, and ignores a superseded pick.
@@ -583,12 +588,18 @@ function PlaylistPanel({ panel, ctx }: PanelProps) {
     try {
       return await queue;
     } catch (error) {
-      if (pending.current?.queue === queue) setFailed(tracks);
+      if (pending.current?.queue === queue) setFailed(session);
       throw error;
     } finally {
       if (pending.current?.queue === queue) pending.current = null;
     }
   } : undefined;
+  const onMenuPlay = (track: TrackListItem) => {
+    if (active.current !== session || track.unavailable) return;
+    const queue = playableTracks(tracks);
+    if (rest) ctx.play(track, queue, { rest, previewTotal: total });
+    else ctx.play(track, queue);
+  };
   return (
     <TrackRowsPanel
       panel={panel}
@@ -600,8 +611,9 @@ function PlaylistPanel({ panel, ctx }: PanelProps) {
       error={source.error}
       reload={source.reload}
       playAll={total}
+      onMenuPlay={onMenuPlay}
       rest={rest}
-      alert={failed === tracks ? "Could not load the rest of the playlist. Play it again to retry." : undefined}
+      alert={failed === session ? "Could not load the rest of the playlist. Play it again to retry." : undefined}
     />
   );
 }

@@ -321,6 +321,37 @@ it("limits remote picks to the first 32 rows even when the last one needs 49 fol
   }
 });
 
+it.each([null, "desktop"])("keeps the menu's repeated pick when a cached playlist refreshes on %s", async (target) => {
+  const tracks = pinRemotePlaylist();
+  mock.targetDeviceId = target;
+  let finish!: () => void;
+  mock.playlistTracks.mockImplementation(async (_id, limit) => {
+    if (mock.playlistTracks.mock.calls.length === 2) await new Promise<void>((resolve) => { finish = resolve; });
+    return { tracks: tracks.slice(0, limit), total: tracks.length };
+  });
+  (await renderHome()).unmount();
+  mock.bind.mockClear();
+  await renderHome();
+  const secondPick = () => mock.bind.mock.calls.findLast(([track]) => track.id === "p0")!;
+  const [cached, menu] = secondPick();
+  expect(menu.queue[2]).toBe(cached);
+  await act(async () => finish());
+  expect(secondPick()[0]).not.toBe(cached);
+  menu.onPlay();
+  expect(mock.play).toHaveBeenCalledOnce();
+  const [selected, queue, options] = mock.play.mock.lastCall!;
+  expect(selected).toBe(queue[2]);
+  expect(queue[3].id).toBe("p3");
+  expect(queue).toHaveLength(target ? 81 : 32);
+  if (target) {
+    expect(options).toBeUndefined();
+  } else {
+    mock.fullPlaylist.mockRejectedValueOnce(new Error("offline"));
+    await act(async () => { await expect(options.rest()).rejects.toThrow("offline"); });
+    expect(screen.getByRole("alert").textContent).toContain("Could not load the rest");
+  }
+});
+
 it("discards local preview actions and pending menus across target changes", async () => {
   const tracks = pinRemotePlaylist();
   mock.targetDeviceId = null;
@@ -343,13 +374,18 @@ it("discards local preview actions and pending menus across target changes", asy
   localMenu.onPlay();
   expect(mock.play).not.toHaveBeenCalled();
   await act(async () => finish());
-  menu().onPlay();
+  const desktopMenu = menu();
+  desktopMenu.onPlay();
   expect(mock.play.mock.lastCall).toHaveLength(2);
   expect(mock.play.mock.lastCall![1]).toHaveLength(81);
   mock.close.mockClear();
   switchTo("phone");
   expect(mock.close).toHaveBeenCalled();
+  desktopMenu.onPlay();
+  expect(mock.play).toHaveBeenCalledOnce();
   switchTo(null);
+  localMenu.onPlay();
+  expect(mock.play).toHaveBeenCalledOnce();
   fireEvent.click(await screen.findByRole("button", { name: "Play all 10000" }));
   expect(mock.play.mock.lastCall![1]).toHaveLength(32);
   expect(mock.play.mock.lastCall![2].rest).toBeTypeOf("function");

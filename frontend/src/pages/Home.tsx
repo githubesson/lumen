@@ -408,7 +408,7 @@ export default function Home() {
   );
 }
 
-type Publish = (name: string, resource: ApiResource<unknown> | null) => void;
+type Publish = (name: string, resource: (ApiResource<unknown> & { targetDeviceId?: string | null }) | null) => void;
 
 /** The sources panels draw on beyond Home's own, by name, as their loaders report them. */
 function useSources() {
@@ -480,6 +480,10 @@ function PlaylistSource({ id, publish, closeMenu }: { id: string; publish: Publi
   // mode change and dismiss any menu still holding the old queue or pick.
   const { targetDeviceId } = useRemotePlayback();
   useLayoutEffect(() => closeMenu, [targetDeviceId, closeMenu]);
+  // Share the preview cache across devices, but bind its actions to this target.
+  const publishPreview = useCallback<Publish>((name, resource) => {
+    publish(name, resource && { ...resource, targetDeviceId });
+  }, [publish, targetDeviceId]);
   const remote = targetDeviceId !== null;
   // Even the last visible row might need the whole window going forwards
   // (an identical ID just before it). A remote click must send immediately:
@@ -490,7 +494,7 @@ function PlaylistSource({ id, publish, closeMenu }: { id: string; publish: Publi
     <Source
       key={key}
       name={playlistSource(id)}
-      publish={publish}
+      publish={publishPreview}
       fallback="Could not load the playlist."
       cacheKey={key}
       load={async (signal) => {
