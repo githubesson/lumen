@@ -246,11 +246,16 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
   const load = useCallback(async (seed?: CachedPlaylist) => {
     if (!id) return;
     const gen = ++loadGenRef.current;
-    // The sidebar outlives this route. Let a save finish updating it after
-    // navigation, unless a newer visit or another account owns the result.
-    const superseded = () => gen !== loadGenRef.current || (routeIdRef.current !== id &&
-      (sessionEnded() || readCache(cacheKey(id)) !== cacheEntry.current));
-    if (superseded()) return;
+    if (sessionEnded()) return;
+    // A revisit may have read the old details before this save completed.
+    // Only yield to a different visit that wrote after this read began.
+    const atStart = readCache(cacheKey(id));
+    const superseded = () => {
+      if (gen !== loadGenRef.current || sessionEnded()) return true;
+      if (routeIdRef.current === id) return false;
+      const current = readCache(cacheKey(id));
+      return current !== atStart && current !== cacheEntry.current;
+    };
     editBase.current = undefined;
     foregroundRead.current = gen;
     try {
@@ -356,27 +361,20 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
         return;
       }
       const gen = loadGenRef.current;
-      const base = editBase.current;
-      editBase.current = undefined;
       const request = new AbortController();
       controller = request;
       void readTracks(id, trackState, request.signal)
         .then((read) => {
           if (!request.signal.aborted && gen === loadGenRef.current) {
-            // A newer foreground read may already have queued its render.
-            if (read.download === trackState.download && read.etag === trackState.etag) {
-              editBase.current = trackState;
-              return;
-            }
+            if (read.download === trackState.download && read.etag === trackState.etag) return;
+            // Keep the displayed ETag during a slow poll. Once a replacement
+            // is queued, edits must wait for its render to use a tag again.
+            editBase.current = undefined;
             setTrackState((previous) => previous === trackState ? applyRead(previous, read) : previous);
           }
         })
         .catch(() => {
-          // A failed poll didn't replace the confirmed rows. Cleanup aborts
-          // the request when its snapshot leaves the screen.
-          if (!request.signal.aborted && gen === loadGenRef.current && base === trackState) {
-            editBase.current = base;
-          }
+          // A failed poll leaves the confirmed snapshot in place.
         })
         .finally(() => {
           if (controller !== request) return;

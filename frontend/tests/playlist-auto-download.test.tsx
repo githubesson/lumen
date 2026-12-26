@@ -14,6 +14,7 @@ const mock = vi.hoisted(() => ({
   listCollaborators: vi.fn(),
   updatePlaylist: vi.fn(),
   removePlaylistCover: vi.fn(),
+  removePlaylistTrack: vi.fn(),
   setPlaylistTidalAutoDownload: vi.fn(),
 }));
 vi.mock("../../core/src/api", async (original) => ({
@@ -33,7 +34,10 @@ vi.mock("../src/lib/keybindings", async (original) => ({
   useKey: () => {},
   useModalKeyScope: () => {},
 }));
-vi.mock("../src/pages/playlist/PlaylistTracksPanel", () => ({ default: () => null }));
+vi.mock("../src/pages/playlist/PlaylistTracksPanel", () => ({
+  default: ({ onRemove }: { onRemove: (position: number) => void }) =>
+    <button onClick={() => onRemove(0)}>Remove first track</button>,
+}));
 
 const NOW = Date.parse("2026-10-02T12:00:00Z");
 const mix = {
@@ -123,6 +127,51 @@ it.each(["cover", "auto-download"])("refreshes the sidebar after leaving mid-%s 
   const row = playlists.update.mock.calls[0][0](playlists.data)[0];
   expect(row.custom_cover).toBe(field === "cover" ? undefined : "old");
   expect(row.tidal_auto_download).toBe(field === "cover");
+});
+
+it.each(["rename", "cover"])("updates the sidebar when a revisit finishes before a pending %s", async (field) => {
+  mock.getPlaylist.mockResolvedValue({ ...mix, custom_cover: "old" });
+  await renderPage();
+  const updated = field === "rename" ? { ...mix, name: "Renamed", custom_cover: "old" } : mix;
+  const change = field === "rename" ? mock.updatePlaylist : mock.removePlaylistCover;
+  let saved!: () => void;
+  change.mockImplementationOnce(() => new Promise((resolve) => { saved = () => resolve(updated); }));
+  if (field === "rename") {
+    await rename();
+  } else {
+    fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
+    fireEvent.click(screen.getByRole("button", { name: "Remove" }));
+  }
+  cleanup();
+  await renderPage();
+  if (field === "cover") cleanup();
+  playlists.update.mockClear();
+  mock.getPlaylist.mockResolvedValue(updated);
+  await act(async () => { saved(); });
+  expect(playlists.update).toHaveBeenCalledTimes(1);
+  const row = playlists.update.mock.calls[0][0](playlists.data)[0];
+  expect(row.name).toBe(updated.name);
+  expect(row.custom_cover).toBe(field === "cover" ? undefined : "old");
+});
+
+it("refreshes the saved name after a failed removal drops this visit's cached rows", async () => {
+  await renderPage();
+  let fail!: () => void;
+  let saved!: () => void;
+  mock.removePlaylistTrack.mockImplementationOnce(() => new Promise((_, reject) => {
+    fail = () => reject(new TypeError("fetch failed"));
+  }));
+  mock.updatePlaylist.mockImplementationOnce(() => new Promise<void>((resolve) => { saved = resolve; }));
+  await act(async () => { fireEvent.click(screen.getByText("Remove first track")); });
+  await rename();
+  cleanup();
+  playlists.update.mockClear();
+  mock.getPlaylist.mockResolvedValue({ ...mix, name: "Renamed" });
+  await act(async () => { fail(); });
+  expect(readCache("playlist:p1")).toBeUndefined();
+  await act(async () => { saved(); });
+  expect(playlists.update).toHaveBeenCalledTimes(1);
+  expect(playlists.update.mock.calls[0][0](playlists.data)).toMatchObject([{ name: "Renamed" }]);
 });
 
 it("ignores an older save's reload once a new visit has refreshed the sidebar", async () => {

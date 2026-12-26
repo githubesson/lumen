@@ -111,6 +111,21 @@ it.each([
   expect(screen.getByText("2 queued for download")).toBeTruthy();
 });
 
+it("keeps the displayed receipt during a slow poll and ignores its late answer after removal", async () => {
+  let finish!: () => void;
+  const original = { etag: "v1", data: { tracks: rows(["A", "B"]), tidal_queued: 1 } };
+  mock.listPlaylistTracksIfChanged.mockResolvedValueOnce(original).mockImplementationOnce(() =>
+    new Promise((resolve) => { finish = () => resolve(original); }));
+  await renderPage();
+  await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+  mock.removePlaylistTrack.mockResolvedValueOnce({ etag: "v2" });
+  await act(async () => { fireEvent.click(screen.getByText("Remove A")); });
+  await act(async () => { finish(); });
+  expect(mock.removePlaylistTrack.mock.calls).toEqual([["p1", 0, { base: "v1", track: "db-A" }]]);
+  expect(mock.listPlaylistTracksIfChanged).toHaveBeenCalledTimes(2);
+  expect(readCache("playlist:p1")).toMatchObject({ etag: "v2", tracks: [{ title: "B" }] });
+});
+
 it("still uses a receipt for the displayed rows after a dropped download poll", async () => {
   mock.listPlaylistTracksIfChanged.mockResolvedValueOnce({
     etag: "v1", data: { tracks: rows(["A", "B"]), tidal_queued: 1 },
@@ -152,7 +167,9 @@ it("doesn't use a refresh's ETag for a click on the previous render", async () =
   mock.removePlaylistTrack.mockResolvedValueOnce(undefined);
   await act(async () => {
     document.dispatchEvent(new Event("visibilitychange"));
-    // Let the response arrive, but keep the render batched with the click.
+    // Let readTracks unwrap the response and its caller queue the new
+    // snapshot, but keep that render batched with the click.
+    await Promise.resolve();
     await Promise.resolve();
     fireEvent.click(screen.getByRole("button", { name: "Remove A" }));
   });
