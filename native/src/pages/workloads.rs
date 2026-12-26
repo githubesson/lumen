@@ -76,20 +76,19 @@ fn perf_playlist_revisit() {
 }
 
 fn favorites_server() -> (MockServer, Arc<AtomicUsize>) {
-    let pages: Vec<_> = (0..20).map(|p| {
-        let rows: Vec<_> = (p * 500..(p + 1) * 500).map(track).collect();
-        serde_json::to_string(&rows).unwrap()
-    }).collect();
+    let all = serde_json::to_string(&(0..10_000).map(track).collect::<Vec<_>>()).unwrap();
     let bytes = Arc::new(AtomicUsize::new(0));
     let sent = bytes.clone();
     let server = MockServer::with_handler(move |r| {
-        if r.method == "DELETE" { return Res::new(204); }
-        if let Some(offset) = r.path.strip_prefix("/api/favorites?limit=500&offset=") {
-            let i = offset.parse::<usize>().unwrap() / 500;
-            let body = pages.get(i).map_or("[]", String::as_str);
-            sent.fetch_add(body.len(), Ordering::Relaxed);
-            return Res::json(body);
+        if r.path == "/api/favorites?limit=all" {
+            let tag = "\"v1\"";
+            if r.header("If-None-Match").as_deref() == Some(tag) {
+                return Res::new(304).header("ETag", tag);
+            }
+            sent.fetch_add(all.len(), Ordering::Relaxed);
+            return Res::json(&all).header("ETag", tag);
         }
+        if r.method == "DELETE" { return Res::new(204); }
         Res::json("[]")
     });
     (server, bytes)
@@ -111,12 +110,14 @@ fn perf_favorites_refresh() {
         assert_eq!(app.pages.favorite_ids.len(), 10_000);
     }
     report(start, bytes.load(Ordering::Relaxed));
+    assert_eq!(server.requests().len(), 4);
+    assert_eq!(bytes.load(Ordering::Relaxed), 0);
 }
 
 #[test]
 #[ignore = "release workload"]
 fn perf_favorites() {
-    // Sign-in opens Home and reads the complete paginated favorites list.
+    // Sign-in opens Home and reads the complete favorites list.
     // Unheart a run of tracks in the middle, waiting for each confirmation.
     let (server, bytes) = favorites_server();
     let mut app = App::for_tests(Some(server.client()));

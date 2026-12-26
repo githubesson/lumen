@@ -173,11 +173,13 @@ pub struct Behavior {
     pub timeout: Option<Duration>,
     /// A 304 is an answer, not an error (conditional requests).
     pub allow_not_modified: bool,
+    /// Maximum decoded bytes to buffer for a route with a smaller fallback.
+    pub body_limit: Option<usize>,
 }
 
 impl Default for Behavior {
     fn default() -> Behavior {
-        Behavior { notify: Notify::Always, timeout: Some(REQUEST_TIMEOUT), allow_not_modified: false }
+        Behavior { notify: Notify::Always, timeout: Some(REQUEST_TIMEOUT), allow_not_modified: false, body_limit: None }
     }
 }
 
@@ -564,8 +566,15 @@ impl Client {
                 }
                 Destination::Memory => {
                     let cap = header("content-length").and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
-                    body.reserve_exact(cap.min(64 << 20));
-                    response.body_mut().with_config().limit(u64::MAX).reader().read_to_end(&mut body).map_err(io_error)?;
+                    let limit = behavior.body_limit.unwrap_or(usize::MAX);
+                    body.reserve_exact(cap.min(64 << 20).min(limit));
+                    // Bound the *decoded* stream, including gzip and chunked
+                    // replies. Never present a prefix as a successful body.
+                    let mut reader = response.body_mut().with_config().limit(u64::MAX).reader();
+                    reader.by_ref().take(limit as u64).read_to_end(&mut body).map_err(io_error)?;
+                    if ok && body.len() == limit && reader.read(&mut [0]).map_err(io_error)? != 0 {
+                        return Err(ApiError::local(413, "The response is too large."));
+                    }
                 }
             }
         }

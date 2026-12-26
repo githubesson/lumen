@@ -3,11 +3,11 @@
 //! list in favourited order, and the heart's optimistic toggle.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use rune::{Cx, El, col};
 
-use crate::api::TrackListItem;
+use crate::api::{Client, TrackListItem};
 use crate::api::favorites::{favorite, list_favorites, unfavorite};
 use crate::app::App;
 use crate::route::Location;
@@ -16,6 +16,14 @@ use crate::ui::blocks::{ListHeader, list_page_header, meta_line};
 use crate::ui::kit::{empty_state, error_banner};
 use crate::ui::track_list::TrackList;
 use crate::ui::icons as i;
+
+/// A validator belongs to exactly one server snapshot. A weak reference
+/// neither keeps the list alive nor follows a replacement or Arc::make_mut.
+struct Validation {
+    rows: Weak<Vec<TrackListItem>>,
+    session: Client,
+    tag: String,
+}
 
 /// A single ordered list serves Home, Favorites and the player. A mutation
 /// only copies it if an older snapshot is still playing or open in a menu.
@@ -30,6 +38,9 @@ pub struct State {
     /// Removed rows and their positions before optimistic changes. Keep
     /// these in order so overlapping failures can roll back in either order.
     removed: Vec<(usize, TrackListItem)>,
+    validation: Option<Validation>,
+    /// Stay with pages after an old server, oversized list or slow link.
+    paged: bool,
     revision: u64,
     serial: u64,
     rows_serial: u64,
@@ -83,7 +94,12 @@ impl State {
 pub fn refresh(app: &mut App) {
     let Some(client) = app.client.as_ref().map(|c| c.for_session()) else { return };
     let s = &mut app.pages.favorites;
-    let old = (s.loaded && s.pending.is_empty() && s.tracks.len() == app.pages.favorite_ids.len()).then(|| s.tracks.clone());
+    let snapshot = Arc::downgrade(&s.tracks);
+    let valid = s.validation.as_ref().is_none_or(|v| v.session.session_active() && v.rows.ptr_eq(&snapshot));
+    let old = (valid && s.loaded && s.pending.is_empty() && s.tracks.len() == app.pages.favorite_ids.len())
+        .then(|| s.tracks.clone());
+    let tag = old.as_ref().and(s.validation.as_ref()).map(|v| v.tag.clone());
+    let paged = s.paged;
     let serial = crate::resource::ticket();
     s.serial = serial;
     s.rows_serial = serial;
@@ -91,38 +107,51 @@ pub fn refresh(app: &mut App) {
     s.error = None;
     app.net.run(
         move || {
-            let rows = crate::api::favorites::list_if_changed(&client, old.as_deref().map(Vec::as_slice))?;
-            Ok::<_, crate::api::ApiError>(rows.map(|mut rows| {
+            let read = crate::api::favorites::refresh(&client, old.as_deref().map(Vec::as_slice), tag.as_deref(), paged)?;
+            let mut tag = read.etag;
+            let rows = read.rows.map(|mut rows| {
                 // Inserting a favorite while paging can repeat a row.
                 // Deduplicate and build the heart index off the UI thread.
                 let mut ids = HashSet::with_capacity(rows.len());
+                let count = rows.len();
                 rows.retain(|t| ids.insert(t.id.clone()));
+                if rows.len() != count { tag = None; }
                 (rows, ids)
-            }))
+            });
+            Ok::<_, crate::api::ApiError>((rows, tag, client))
         },
         move |app, result| {
             let s = &mut app.pages.favorites;
-            if s.serial != serial {
-                return;
-            }
+            if s.serial != serial { return; }
             s.loading = false;
-            match result {
-                Ok(None) => {}
-                Ok(Some((rows, mut ids))) => {
-                    if s.pending.is_empty() {
-                        s.tracks = Arc::new(rows);
-                        s.revision = crate::resource::ticket();
-                        s.removed.clear();
-                    } else {
-                        for (id, &(_, had)) in &s.pending {
-                            if had { ids.remove(id); } else { ids.insert(id.clone()); }
-                        }
-                        s.replace(rows, &ids);
+            let Ok((rows, tag, session)) = result else {
+                s.error = Some("Could not load favorites.".into());
+                return;
+            };
+            // A completed write may already have left pending while
+            // another is still out. The last write will re-read both.
+            if !session.session_active() || s.refresh_after_writes { return; }
+            s.paged = tag.is_none();
+            s.validation = None;
+            let validated = if let Some((rows, mut ids)) = rows {
+                if s.pending.is_empty() {
+                    s.tracks = Arc::new(rows);
+                    s.revision = crate::resource::ticket();
+                    s.removed.clear();
+                } else {
+                    for (id, &(_, had)) in &s.pending {
+                        if had { ids.remove(id); } else { ids.insert(id.clone()); }
                     }
-                    app.pages.favorite_ids = ids;
-                    s.loaded = true;
+                    s.replace(rows, &ids);
                 }
-                Err(_) => s.error = Some("Could not load favorites.".into()),
+                app.pages.favorite_ids = ids;
+                s.loaded = true;
+                Arc::downgrade(&s.tracks)
+            } else {
+                snapshot
+            };
+            if s.pending.is_empty() {
+                s.validation = tag.map(|tag| Validation { rows: validated, session, tag });
             }
         },
     );
@@ -184,6 +213,9 @@ pub fn toggle(app: &mut App, id: &str) {
     let Some(client) = app.client.as_ref().map(|c| c.for_session()) else { return };
     let s = &mut app.pages.favorites;
     if s.pending.contains_key(id) { return; }
+    // This write and any subsequent rows-only repair are local changes,
+    // even if the heart index and list happen to end up the same size.
+    s.validation = None;
     let had = app.pages.favorite_ids.remove(id);
     let token = crate::resource::ticket();
     s.pending.insert(id.to_string(), (token, had));
