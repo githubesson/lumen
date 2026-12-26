@@ -111,6 +111,36 @@ it.each([
   expect(screen.getByText("2 queued for download")).toBeTruthy();
 });
 
+it("still uses a receipt for the displayed rows after a dropped download poll", async () => {
+  mock.listPlaylistTracksIfChanged.mockResolvedValueOnce({
+    etag: "v1", data: { tracks: rows(["A", "B"]), tidal_queued: 1 },
+  }).mockRejectedValueOnce(new TypeError("fetch failed"));
+  await renderPage();
+  await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+  mock.removePlaylistTrack.mockResolvedValueOnce({ etag: "v2" });
+  await act(async () => { fireEvent.click(screen.getByText("Remove A")); });
+  expect(mock.removePlaylistTrack.mock.calls).toEqual([["p1", 0, { base: "v1", track: "db-A" }]]);
+  expect(mock.listPlaylistTracksIfChanged).toHaveBeenCalledTimes(2);
+  expect(readCache("playlist:p1")).toMatchObject({ etag: "v2", tracks: [{ title: "B" }] });
+});
+
+it("doesn't let an older poll failure replace the next load's edit base", async () => {
+  let fail!: () => void;
+  mock.listPlaylistTracksIfChanged.mockResolvedValueOnce({
+    etag: "v1", data: { tracks: rows(["A", "B"]), tidal_queued: 1 },
+  }).mockImplementationOnce(() => new Promise((_, reject) => {
+    fail = () => reject(new TypeError("fetch failed"));
+  })).mockResolvedValueOnce({ etag: "v2", data: { tracks: rows(["C", "A", "B"]) } });
+  await renderPage();
+  await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+  await act(async () => { fireEvent.click(screen.getByText("Finish adding")); });
+  await act(async () => { fail(); });
+  mock.removePlaylistTrack.mockResolvedValueOnce({ etag: "v3" });
+  await act(async () => { fireEvent.click(screen.getByText("Remove A")); });
+  expect(mock.removePlaylistTrack.mock.calls).toEqual([["p1", 1, { base: "v2", track: "db-A" }]]);
+  expect(mock.listPlaylistTracksIfChanged).toHaveBeenCalledTimes(3);
+});
+
 it("doesn't use a refresh's ETag for a click on the previous render", async () => {
   mock.listPlaylistTracksIfChanged.mockResolvedValueOnce({
     etag: "v1", data: { tracks: rows(["A", "B"]), tidal_queued: 1 },

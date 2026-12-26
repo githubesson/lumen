@@ -1,16 +1,20 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import type { PlaylistTrackEntry } from "../src/api";
+import { ApiError, type PlaylistTrackEntry } from "../src/api";
 import PlaylistDetail from "../src/pages/PlaylistDetail";
 import { ConfirmProvider } from "../src/context/Confirm";
-import { clearResourceCache, readCache } from "../src/lib/resourceCache";
+import { claimResourceCache, clearResourceCache, readCache } from "../src/lib/resourceCache";
+import { advanceAuthGeneration } from "../../core/src/api-transport";
 
 const mock = vi.hoisted(() => ({
   getPlaylist: vi.fn(),
   checkPlaylistTidalQuality: vi.fn(),
   listPlaylistTracksIfChanged: vi.fn(),
   listCollaborators: vi.fn(),
+  updatePlaylist: vi.fn(),
+  removePlaylistCover: vi.fn(),
+  setPlaylistTidalAutoDownload: vi.fn(),
 }));
 vi.mock("../../core/src/api", async (original) => ({
   ...(await original<typeof import("../../core/src/api")>()),
@@ -22,7 +26,7 @@ const controls = vi.hoisted(() => ({ play: () => {}, shuffle: false }));
 vi.mock("../src/context/Player", () => ({ usePlayer: () => controls, usePlayerControls: () => controls }));
 const favorites = vi.hoisted(() => ({ isFavorite: () => false, toggle: () => Promise.resolve() }));
 vi.mock("../src/context/Favorites", () => ({ useFavorites: () => favorites }));
-const playlists = vi.hoisted(() => ({ data: [{ id: "p1" }], reload: () => Promise.resolve(), update: vi.fn() }));
+const playlists = vi.hoisted(() => ({ data: [{ id: "p1" }], reload: vi.fn(), update: vi.fn() }));
 vi.mock("../src/context/Playlists", () => ({ usePlaylists: () => playlists }));
 vi.mock("../src/lib/keybindings", async (original) => ({
   ...(await original<typeof import("../src/lib/keybindings")>()),
@@ -32,6 +36,9 @@ vi.mock("../src/lib/keybindings", async (original) => ({
 vi.mock("../src/pages/playlist/PlaylistTracksPanel", () => ({ default: () => null }));
 
 const NOW = Date.parse("2026-10-02T12:00:00Z");
+const mix = {
+  id: "p1", name: "Mix", visibility: "private", effective_role: "owner", owner_id: "u1", tidal_auto_download: true,
+};
 const tidalRows = ["A", "B"].map(
   (title, position) =>
     ({ position, track_id: `t-${title}`, title, duration_ms: 1000, source: "tidal" }) as PlaylistTrackEntry,
@@ -40,21 +47,17 @@ const tidalRows = ["A", "B"].map(
 beforeEach(() => {
   vi.useFakeTimers();
   vi.setSystemTime(NOW);
-  mock.getPlaylist.mockResolvedValue({
-    id: "p1",
-    name: "Mix",
-    visibility: "private",
-    effective_role: "owner",
-    owner_id: "u1",
-    tidal_auto_download: true,
-  });
+  mock.getPlaylist.mockResolvedValue(mix);
+  mock.listPlaylistTracksIfChanged.mockResolvedValue({ etag: "v1", data: { tracks: tidalRows, tidal_queued: 0 } });
   mock.listCollaborators.mockResolvedValue([]);
 });
 afterEach(() => {
   cleanup();
-  vi.clearAllMocks();
+  auth.me.id = "u1";
+  vi.resetAllMocks();
   vi.useRealTimers();
   clearResourceCache();
+  claimResourceCache(null);
 });
 
 async function renderPage() {
@@ -66,6 +69,123 @@ async function renderPage() {
   );
   await act(async () => {});
 }
+
+async function rename() {
+  fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
+  fireEvent.change(screen.getByDisplayValue("Mix"), { target: { value: "Renamed" } });
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Save" })); });
+}
+
+it.each(["before the save answers", "during the reload"])(
+  "updates the sidebar when leaving a cached playlist %s",
+  async (when) => {
+    await renderPage();
+    cleanup();
+    playlists.update.mockClear();
+    // The edit starts from cached data before this visit's older read returns.
+    let finishVisit!: () => void;
+    mock.getPlaylist.mockImplementationOnce(() => new Promise((resolve) => {
+      finishVisit = () => resolve(mix);
+    }));
+    await renderPage();
+    let saved!: () => void;
+    let refreshed!: () => void;
+    mock.updatePlaylist.mockImplementationOnce(() => new Promise<void>((resolve) => { saved = resolve; }));
+    mock.getPlaylist.mockImplementationOnce(() => new Promise((resolve) => {
+      refreshed = () => resolve({ ...mix, name: "Renamed" });
+    }));
+    await rename();
+    if (when === "before the save answers") cleanup();
+    await act(async () => { saved(); });
+    if (when === "during the reload") cleanup();
+    expect(mock.getPlaylist).toHaveBeenCalledTimes(3);
+    await act(async () => { refreshed(); });
+    await act(async () => { finishVisit(); });
+    expect(playlists.update).toHaveBeenCalledTimes(1);
+    expect(playlists.update.mock.calls[0][0](playlists.data)).toMatchObject([{ name: "Renamed" }]);
+  },
+);
+
+it.each(["cover", "auto-download"])("refreshes the sidebar after leaving mid-%s change", async (field) => {
+  mock.getPlaylist.mockResolvedValueOnce({ ...mix, custom_cover: "old" });
+  await renderPage();
+  playlists.update.mockClear();
+  fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
+  const updated = field === "cover" ? mix : { ...mix, custom_cover: "old", tidal_auto_download: false };
+  const change = field === "cover" ? mock.removePlaylistCover : mock.setPlaylistTidalAutoDownload;
+  let saved!: () => void;
+  change.mockImplementationOnce(() => new Promise((resolve) => { saved = () => resolve(updated); }));
+  mock.getPlaylist.mockResolvedValueOnce(updated);
+  fireEvent.click(field === "cover" ? screen.getByRole("button", { name: "Remove" }) : screen.getByRole("switch"));
+  cleanup();
+  await act(async () => { saved(); });
+  expect(playlists.update).toHaveBeenCalledTimes(1);
+  const row = playlists.update.mock.calls[0][0](playlists.data)[0];
+  expect(row.custom_cover).toBe(field === "cover" ? undefined : "old");
+  expect(row.tidal_auto_download).toBe(field === "cover");
+});
+
+it("ignores an older save's reload once a new visit has refreshed the sidebar", async () => {
+  await renderPage();
+  let finish!: () => void;
+  mock.getPlaylist.mockImplementationOnce(() => new Promise((resolve) => {
+    finish = () => resolve({ ...mix, name: "Renamed" });
+  }));
+  await rename();
+  cleanup();
+  mock.getPlaylist.mockResolvedValueOnce({ ...mix, name: "Newest" });
+  await renderPage();
+  playlists.update.mockClear();
+  await act(async () => { finish(); });
+  expect(playlists.update).not.toHaveBeenCalled();
+  expect(readCache("playlist:p1")).toMatchObject({ playlist: { name: "Newest" } });
+});
+
+it("clears lost access after navigation, unless a newer visit has replaced the snapshot", async () => {
+  await renderPage();
+  cleanup();
+  async function leaveDuringRead() {
+    let deny!: () => void;
+    mock.getPlaylist.mockImplementationOnce(() => new Promise((_, reject) => {
+      deny = () => reject(new ApiError(404, "Gone"));
+    }));
+    await renderPage();
+    cleanup();
+    return deny;
+  }
+  const stale = await leaveDuringRead();
+  mock.listPlaylistTracksIfChanged.mockResolvedValueOnce({ etag: "v2", data: { tracks: [] } });
+  await renderPage();
+  cleanup();
+  await act(async () => { stale(); });
+  expect(readCache("playlist:p1")).toMatchObject({ etag: "v2" });
+  expect(playlists.reload).not.toHaveBeenCalled();
+
+  const current = await leaveDuringRead();
+  await act(async () => { current(); });
+  expect(readCache("playlist:p1")).toBeUndefined();
+  expect(playlists.reload).toHaveBeenCalledTimes(1);
+});
+
+it("doesn't follow up a previous account's save in a new session", async () => {
+  claimResourceCache("u1");
+  await renderPage();
+  let saved!: () => void;
+  mock.updatePlaylist.mockImplementationOnce(() => new Promise<void>((resolve) => { saved = resolve; }));
+  await rename();
+  cleanup();
+  advanceAuthGeneration();
+  auth.me.id = "u2";
+  claimResourceCache("u2");
+  mock.getPlaylist.mockResolvedValueOnce({ ...mix, name: "Other", owner_id: "u2" });
+  await renderPage();
+  playlists.update.mockClear();
+  await act(async () => { saved(); });
+  expect(mock.getPlaylist).toHaveBeenCalledTimes(2);
+  expect(mock.listPlaylistTracksIfChanged.mock.calls[1][1]).toBeUndefined();
+  expect(playlists.update).not.toHaveBeenCalled();
+  expect(readCache("playlist:p1")).toMatchObject({ playlist: { name: "Other" } });
+});
 
 it("revalidates tracks separately from the playlist, its cover and collaborators", async () => {
   const tracks = [{ ...tidalRows[0], db_track_id: "db-A", album_id: "album" }];

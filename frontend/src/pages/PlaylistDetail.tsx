@@ -18,6 +18,7 @@ import {
   playlistCoverUrl,
   toQueueItem,
   trackCoverUrl,
+  watchSession,
   type Collaborator,
   type Playlist,
   type PlaylistCover,
@@ -163,6 +164,8 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
   // A revisit starts from what this page showed last time; a first visit
   // starts from the sidebar's row, so the header is up while tracks load.
   const [cached] = useState(() => readCache<CachedPlaylist>(cacheKey(id)));
+  const cacheEntry = useRef(cached);
+  const [sessionEnded] = useState(watchSession);
   const {
     data: playlistRows,
     reload: reloadPlaylists,
@@ -241,8 +244,13 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
     editBase.current = undefined;
   };
   const load = useCallback(async (seed?: CachedPlaylist) => {
-    if (!id || routeIdRef.current !== id) return;
+    if (!id) return;
     const gen = ++loadGenRef.current;
+    // The sidebar outlives this route. Let a save finish updating it after
+    // navigation, unless a newer visit or another account owns the result.
+    const superseded = () => gen !== loadGenRef.current || (routeIdRef.current !== id &&
+      (sessionEnded() || readCache(cacheKey(id)) !== cacheEntry.current));
+    if (superseded()) return;
     editBase.current = undefined;
     foregroundRead.current = gen;
     try {
@@ -256,15 +264,15 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
           ? api.listCollaborators(id).catch(() => undefined)
           : null,
       ]);
-      if (gen !== loadGenRef.current || routeIdRef.current !== id) return;
+      if (superseded()) return;
       // undefined: that request failed, so keep what's shown (a cached
       // list) rather than committing an empty one over it.
-      const c = showsCollaborators(p)
+      const c = routeIdRef.current === id && showsCollaborators(p)
         ? early !== null
           ? early
           : await api.listCollaborators(id).catch(() => undefined)
         : [];
-      if (gen !== loadGenRef.current || routeIdRef.current !== id) return;
+      if (superseded()) return;
       fullLoadDoneRef.current = true;
       setPlaylist(p);
       if (pendingTrackMutationsRef.current === 0) {
@@ -289,7 +297,7 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
         updatePlaylists((rows) => rows?.map((r) => (r.id === p.id ? fresh : r)) ?? rows);
       }
     } catch (err) {
-      if (gen !== loadGenRef.current || routeIdRef.current !== id) return;
+      if (superseded()) return;
       if (err instanceof ApiError && err.status === 404) {
         dropCache(cacheKey(id));
         setGone(true);
@@ -304,7 +312,7 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
     } finally {
       if (foregroundRead.current === gen) foregroundRead.current = undefined;
     }
-  }, [id, reloadPlaylists, updatePlaylists]);
+  }, [id, reloadPlaylists, updatePlaylists, sessionEnded]);
 
   useEffect(() => {
     // The route id selects an external playlist resource to load.
@@ -312,12 +320,11 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
     void load(cached);
   }, [load, cached]);
 
-  const lastWritten = useRef<CachedPlaylist>();
   useEffect(() => {
     // While revalidating, keep the complete seed even if the request fails.
     if (loadedPlaylist && tracks && (download || tracks !== cached?.tracks)) {
-      lastWritten.current = { ...trackState, playlist: loadedPlaylist, tracks, collabs };
-      writeCache(cacheKey(id), lastWritten.current);
+      cacheEntry.current = { ...trackState, playlist: loadedPlaylist, tracks, collabs };
+      writeCache(cacheKey(id), cacheEntry.current);
     }
   }, [id, loadedPlaylist, trackState, tracks, download, collabs, cached]);
 
@@ -349,6 +356,7 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
         return;
       }
       const gen = loadGenRef.current;
+      const base = editBase.current;
       editBase.current = undefined;
       const request = new AbortController();
       controller = request;
@@ -363,7 +371,13 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
             setTrackState((previous) => previous === trackState ? applyRead(previous, read) : previous);
           }
         })
-        .catch(() => {})
+        .catch(() => {
+          // A failed poll didn't replace the confirmed rows. Cleanup aborts
+          // the request when its snapshot leaves the screen.
+          if (!request.signal.aborted && gen === loadGenRef.current && base === trackState) {
+            editBase.current = base;
+          }
+        })
         .finally(() => {
           if (controller !== request) return;
           controller = null;
@@ -482,7 +496,7 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
       if (routeIdRef.current !== id) {
         // Only discard this mount's optimistic write. A revisit may already
         // have verified the same rows (e.g. the response was lost).
-        if (failure !== null && lastWritten.current?.tracks === next && readCache(cacheKey(id)) === lastWritten.current) {
+        if (failure !== null && cacheEntry.current?.tracks === next && readCache(cacheKey(id)) === cacheEntry.current) {
           dropCache(cacheKey(id));
         }
         return;
