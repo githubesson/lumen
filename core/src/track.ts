@@ -80,6 +80,7 @@ export function playlistEntryToTrack(entry: PlaylistTrackEntry): TrackListItem {
     cover_url: entry.cover_url,
     source: entry.source,
     source_id: entry.source_id,
+    tidal_origin: entry.tidal_origin,
     source_album_id: entry.source_album_id,
   };
 }

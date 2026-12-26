@@ -952,6 +952,8 @@ export interface TrackListItem {
   db_track_id?: string;
   source?: TrackSource;
   source_id?: string;
+  /** Original TIDAL ID of a playlist row now backed by a local download. */
+  tidal_origin?: string;
   source_album_id?: string;
   title: string;
   album_id?: string;
@@ -1165,6 +1167,8 @@ export interface PlaylistTrackEntry {
   db_track_id?: string;
   source?: TrackSource;
   source_id?: string;
+  /** Original TIDAL ID of a playlist row now backed by a local download. */
+  tidal_origin?: string;
   source_album_id?: string;
   title: string;
   album_id?: string;

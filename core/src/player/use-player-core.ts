@@ -101,41 +101,63 @@ function trackIndex(queue: TrackListItem[], track: TrackListItem): number {
   return row >= 0 ? row : queue.findIndex((entry) => entry.id === track.id);
 }
 
-// Prefer the entire history in order, even across insertions. Otherwise
-// match surviving rows, skipping deletions in the preview. Both passes
-// advance through each list at most once, even with repeated songs.
-function afterPlayed(list: TrackListItem[], played: TrackListItem[]): number {
-  let matched = 0;
-  for (let i = 0; i < list.length; i++) {
-    if (list[i].id === played[matched].id) matched++;
-    if (matched === played.length) return i + 1;
-  }
-  // The last position tells us whether an ID is still ahead in the
-  // history. A match for b in [a,b,a] leaves only the later a to match.
-  const last = new Map<string, number>();
-  played.forEach((track, i) => last.set(track.id, i));
-  let next = 0;
-  let resume = 0;
-  for (let i = 0; i < list.length && next < played.length; i++) {
-    const id = list[i].id;
-    if ((last.get(id) ?? -1) < next) continue;
-    while (played[next].id !== id) next++;
-    next++;
-    resume = i + 1;
-  }
-  return resume;
+// A TIDAL download can replace a playlist entry between the preview and
+// the full read. Only compare by its origin here. Playback still uses id.
+function playlistKey(track: TrackListItem): string {
+  return track.tidal_origin ? `tidal:${track.tidal_origin}` : track.id;
 }
 
-// Shuffle and Play Next own their order. Each queued occurrence (including
-// a manual pick) accounts for just one occurrence in the full playlist.
-function missingTracks(list: TrackListItem[], queue: TrackListItem[], from: number): TrackListItem[] {
+// Don't mistake an item moved down the list for the end of the preview.
+// Skip new rows at the top only if we can still see the start of the list
+// followed by another preview row. A lone match could be a much later copy.
+function previewOffset(list: TrackListItem[], start: TrackListItem[]): number {
+  if (start.length < 2) return 0;
+  const keys = new Set(start.map(playlistKey));
+  const first = list.findIndex((track) => keys.has(playlistKey(track)));
+  if (first <= 0 || playlistKey(list[first]) !== playlistKey(start[0])) return 0;
+  for (let i = first + 1; i < list.length; i++) {
+    if (keys.has(playlistKey(list[i]))) return first;
+  }
+  return 0;
+}
+
+// If adding or removing one copy before another played row explains the
+// mismatch, count that edit here. For a,b,a -> b,a,c,a the missing first a
+// mustn't consume the later a after c. Never jump ahead to a distant match.
+function matchPlayedRepeat(
+  counts: Map<string, number>, played: TrackListItem[], list: TrackListItem[], from: number,
+) {
+  const at = played.findIndex((track, i) => !list[from + i] || playlistKey(track) !== playlistKey(list[from + i]));
+  if (at < 0 || !list[from + at]) return;
+  const old = playlistKey(played[at]);
+  const now = playlistKey(list[from + at]);
+  const oldCount = counts.get(old) ?? 0;
+  const newCount = counts.get(now) ?? 0;
+  if (oldCount > 1 && played[at + 1] && playlistKey(played[at + 1]) === now) {
+    counts.set(old, oldCount - 1);
+  } else if (newCount > 1 && list[from + at + 1] && playlistKey(list[from + at + 1]) === old) {
+    counts.set(now, newCount + 1);
+  }
+}
+
+// Account for individual occurrences, wherever they moved. Without local
+// edits only the played rows count. With shuffle or Play Next the queue owns
+// its order, including manual picks, and only missing rows should join it.
+function missingTracks(
+  list: TrackListItem[], queue: TrackListItem[], from: number, ordered = false,
+): TrackListItem[] {
   const counts = new Map<string, number>();
-  for (const { id } of queue) counts.set(id, (counts.get(id) ?? 0) + 1);
-  return list.filter(({ id }, index) => {
+  for (const track of queue) {
+    const key = playlistKey(track);
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  if (ordered && counts.size < queue.length) matchPlayedRepeat(counts, queue, list, from);
+  return list.filter((track, index) => {
     if (index < from) return false;
-    const count = counts.get(id) ?? 0;
+    const key = playlistKey(track);
+    const count = counts.get(key) ?? 0;
     if (!count) return true;
-    counts.set(id, count - 1);
+    counts.set(key, count - 1);
     return false;
   });
 }
@@ -558,26 +580,19 @@ export function usePlayerCore({
   const addRest = useCallback((all: TrackListItem[], start: TrackListItem[]) => {
     const state = queueStateRef.current;
     const list = playableTracks(all);
-    const sameStart = start.every((track, i) => track.id === list[i]?.id);
-    // Without local edits, follow the playlist's new order after the last
-    // surviving played row, keeping even a removed current song playing.
-    if (!sameStart && state.queue === start && state.current) {
+    const sameStart = start.every((track, i) => list[i] && playlistKey(track) === playlistKey(list[i]));
+    const from = sameStart || state.shuffle ? 0 : previewOffset(list, start);
+    if (state.queue === start) {
       const played = start.slice(0, state.index + 1);
-      const queue = played.concat(list.slice(afterPlayed(list, played)));
+      // Keep the current stream. A remaining row may now have a local ID.
+      const queue = played.concat(sameStart ? list.slice(played.length) : missingTracks(list, played, from, true));
       notePick();
       setQueue(queue);
       setSourceQueue(queue);
       queueStateRef.current = { ...state, queue, sourceQueue: queue };
       return;
     }
-    let from = 0;
-    if (!sameStart && !state.shuffle) {
-      // New rows above the start shouldn't play out of turn. If nothing
-      // from the preview remains, the whole new list can follow the picks.
-      const started = new Set(start.map((track) => track.id));
-      from = Math.max(0, list.findIndex((track) => started.has(track.id)));
-    }
-    const extra = state.queue === start ? list.slice(start.length) : missingTracks(list, state.queue, from);
+    const extra = missingTracks(list, state.queue, from);
     if (!extra.length) return;
     let nextQueue = state.queue.concat(extra);
     if (state.shuffle) {
