@@ -36,6 +36,7 @@ import {
 import { AlbumCard, ArtistCard } from "./library/EntityCards";
 import SearchResults from "./library/SearchResults";
 import GridView from "./library/GridView";
+import { useTrackGrid } from "./library/useTrackGrid";
 import {
   ArtistDetailView,
   TidalArtistDetailView,
@@ -302,7 +303,7 @@ function TracksView({
           />
         )}
         {items && items.length > 0 && displayMode === "grid" && (
-          <TracksGrid tracks={sorted} />
+          <TracksGrid tracks={sorted} error={error} />
         )}
         <LoadMoreSentinel
           innerRef={sentinelRef}
@@ -352,45 +353,84 @@ function ArtistsView({
 
 const TracksGrid = memo(function TracksGrid({
   tracks,
+  error,
 }: {
   tracks: TrackListItem[];
+  error: string | null;
 }) {
   const { bind, menu } = useTrackContextMenu();
-  const { play } = usePlayerControls();
+  const { ref, cards, hold, measuring, windowed } = useTrackGrid(tracks, error);
   return (
-    <div className="grid-cards">
+    <div
+      ref={ref}
+      className="grid-cards track-grid"
+      role="list"
+      data-windowed={windowed || undefined}
+      style={measuring ? { paddingBottom: `calc(${tracks.length} * (var(--row-h) + 1rem))` } : undefined}
+    >
       {menu}
-      {tracks.map((t) => (
-        <div
-          key={t.id}
-          className="card"
-          onContextMenu={bind(t, { queue: tracks })}
-        >
-          <CoverArt
-            className="card-art"
-            src={trackListArtUrl(t, 384)}
-            label={t.album_title || t.title}
-          >
-            <button
-              type="button"
-              className="card-play"
-              onClick={() => play(t, tracks)}
-              aria-label={`Play ${t.title}`}
-            >
-              <PlayIcon className="size-4" />
-            </button>
-          </CoverArt>
-          <div>
-            <div className="card-title">{displayText(t.title)}</div>
-            <div className="card-sub">{displayText(t.artist, "Unknown artist")}</div>
-            {t.source === "tidal" && (
-              <span className="badge" style={{ marginTop: 6 }}>
-                TIDAL
-              </span>
-            )}
-          </div>
-        </div>
+      {cards.map(({ index, skipped }) => (
+        <TrackCard
+          key={tracks[index].id}
+          tracks={tracks}
+          index={index}
+          skipped={skipped}
+          bind={bind}
+          hold={hold}
+        />
       ))}
+    </div>
+  );
+});
+
+// Scrolling a row only needs new covers and the cards whose margin changes.
+const TrackCard = memo(function TrackCard({ tracks, index, skipped, bind, hold }: {
+  tracks: TrackListItem[];
+  index: number;
+  skipped: number;
+  bind: ReturnType<typeof useTrackContextMenu>["bind"];
+  hold: (id: string) => void;
+}) {
+  const { play } = usePlayerControls();
+  const t = tracks[index];
+  return (
+    <div
+      className="card"
+      role="listitem"
+      aria-posinset={index + 1}
+      aria-setsize={tracks.length}
+      style={skipped ? { marginTop: skipped } : undefined}
+      onFocus={() => hold(t.id)}
+      onContextMenu={(event) => {
+        hold(t.id);
+        bind(t, { queue: tracks })(event);
+      }}
+    >
+      <CoverArt
+        className="card-art"
+        src={trackListArtUrl(t, 384)}
+        label={t.album_title || t.title}
+      >
+        <button
+          type="button"
+          className="card-play"
+          onClick={() => play(t, tracks)}
+          aria-label={`Play ${t.title}`}
+        >
+          <PlayIcon className="size-4" />
+        </button>
+      </CoverArt>
+      <div>
+        <div className="card-title">{displayText(t.title)}</div>
+        <div className="card-sub">{displayText(t.artist, "Unknown artist")}</div>
+        {t.source === "tidal" && (
+          <div>
+            <span className="badge" style={{ marginTop: 6 }}>
+              TIDAL
+            </span>
+          </div>
+        )}
+      </div>
     </div>
   );
 });
