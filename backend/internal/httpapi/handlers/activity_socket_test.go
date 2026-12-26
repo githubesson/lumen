@@ -364,6 +364,7 @@ func TestActivitySocketSendsEachQueueOnce(t *testing.T) {
 	// A new connection starts from nothing, so its first snapshot has the queue.
 	current.CloseNow()
 	current = connect("current&queue_delta=1", "Current")
+	defer current.CloseNow()
 	received = until(current, 8)
 	publish(9, "")
 	received = append(received, until(current, 9)...)
@@ -386,13 +387,21 @@ func TestDeviceListHasOneRowPerBrowser(t *testing.T) {
 	playing := map[string]*playbackActivityResp{}
 	step := func(name, receiver string, want ...string) {
 		t.Helper()
-		var got []string
-		for _, device := range foldBrowserTabs(hub.Devices(user), receiver, playing) {
-			got = append(got, device.DeviceID)
-		}
 		slices.Sort(want)
-		if !slices.Equal(got, want) {
-			t.Fatalf("%s: %s sees %v, want %v", name, receiver, got, want)
+		// Paused tabs must stay visible even when all queues are omitted.
+		full := hub.Devices(user)
+		seen := make(map[string]uint64)
+		for _, device := range full {
+			seen[device.DeviceID] = device.QueueVersion
+		}
+		for _, snapshot := range [][]activity.Device{full, hub.DevicesFor(tabs[receiver], seen)} {
+			var got []string
+			for _, device := range foldBrowserTabs(snapshot, receiver, playing) {
+				got = append(got, device.DeviceID)
+			}
+			if !slices.Equal(got, want) {
+				t.Fatalf("%s: %s sees %v, want %v", name, receiver, got, want)
+			}
 		}
 	}
 

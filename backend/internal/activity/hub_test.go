@@ -286,6 +286,50 @@ func TestQueueSnapshotsBelongToUserAndConnection(t *testing.T) {
 	}
 }
 
+func TestHubDevicesForOmitsOnlyKnownQueues(t *testing.T) {
+	h, user := NewHub(), uuid.New()
+	phone, cancel := h.Register(user, "phone")
+	defer cancel()
+	desktop, disconnect := h.Register(user, "desktop")
+	defer disconnect()
+	queue := json.RawMessage(`{"revision":"one"}`)
+	for _, sub := range []*Subscription{phone, desktop} {
+		h.Announce(sub, sub.DeviceID, []string{"queue"}, true, "")
+		h.UpdateQueue(sub, queue)
+	}
+
+	legacy := h.DevicesFor(phone, nil)
+	if len(legacy) != 2 || !slices.Equal(legacy[0].Queue, queue) || legacy[0].QueueOmitted ||
+		legacy[1].Queue != nil || !legacy[1].HasQueue() {
+		t.Fatalf("legacy snapshot: %+v", legacy)
+	}
+	legacy[0].Queue[0] = 'x'
+	legacy[0].Capabilities[0] = "changed"
+	if d := h.DevicesFor(phone, nil)[0]; !slices.Equal(d.Queue, queue) || d.Capabilities[0] != "queue" {
+		t.Fatalf("snapshot mutated hub state: %+v", d)
+	}
+
+	seen := map[string]uint64{"desktop": legacy[0].QueueVersion}
+	if d := h.DevicesFor(phone, seen)[0]; d.Queue != nil || !d.HasQueue() {
+		t.Fatalf("unchanged queue: %+v", d)
+	}
+	h.UpdateQueue(desktop, nil)
+	if d := h.DevicesFor(phone, seen)[0]; d.HasQueue() {
+		t.Fatalf("cleared queue: %+v", d)
+	}
+	disconnect()
+	if devices := h.DevicesFor(phone, seen); len(devices) != 1 || devices[0].DeviceID != "phone" {
+		t.Fatalf("disconnected desktop: %+v", devices)
+	}
+	replacement, stop := h.Register(user, "desktop")
+	defer stop()
+	h.Announce(replacement, "desktop", nil, true, "")
+	h.UpdateQueue(replacement, queue)
+	if d := h.DevicesFor(phone, seen)[0]; d.QueueOmitted || !slices.Equal(d.Queue, queue) {
+		t.Fatalf("republished queue after reconnect: %+v", d)
+	}
+}
+
 func TestCompletedCommandsExpireInOrder(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := NewHub()
@@ -381,6 +425,8 @@ func TestHubDevicesDuringUpdates(t *testing.T) {
 	user := uuid.New()
 	sub, cancel := h.Register(user, "desktop")
 	defer cancel()
+	observer, disconnect := h.Register(user, "observer")
+	defer disconnect()
 	publish := func(name string) {
 		h.Announce(sub, name, []string{"queue", name}, true, "")
 		h.UpdateQueue(sub, json.RawMessage(`["`+name+`"]`))
@@ -403,6 +449,10 @@ func TestHubDevicesDuringUpdates(t *testing.T) {
 		// Queue updates are independent of announcements.
 		if q := string(d.Queue); q != `["a"]` && q != `["b"]` {
 			t.Fatalf("partial queue: %s", q)
+		}
+		delta := h.DevicesFor(observer, map[string]uint64{d.DeviceID: d.QueueVersion})[0]
+		if !delta.HasQueue() || delta.QueueOmitted != (delta.QueueVersion == d.QueueVersion) {
+			t.Fatalf("queue and version disagree: %+v after %+v", delta, d)
 		}
 	}
 }
