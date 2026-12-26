@@ -118,6 +118,7 @@ type trackListItemResp struct {
 	Favorited     bool   `json:"favorited,omitempty"`
 	Owned         bool   `json:"owned,omitempty"` // true = the viewer's own personal upload (deletable)
 	CoverURL      string `json:"cover_url,omitempty"`
+	HasCover      *bool  `json:"has_cover,omitempty"` // omitted when the row can't rule out art
 	// Unavailable marks a TIDAL release entry TIDAL no longer lists and the
 	// library has no copy of: shown for completeness, not playable.
 	Unavailable bool `json:"unavailable,omitempty"`
@@ -224,14 +225,7 @@ func (h *Tracks) List(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
-	out := make([]trackListItemResp, 0, len(items))
-	for _, it := range items {
-		if _, ok := favs[it.ID]; ok {
-			out = append(out, makeTrackListItemResp(it, true, false))
-		} else {
-			out = append(out, makeTrackListItemResp(it, false, false))
-		}
-	}
+	out := trackListItems(items, favs)
 	w.Header().Set("X-Total-Count", strconv.FormatInt(total, 10))
 	writeJSON(w, http.StatusOK, out)
 }

@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/githubesson/lumen/internal/library"
+	"github.com/githubesson/lumen/internal/trackref"
 )
 
 // Browse serves server-aggregated lists of albums and artists. This replaces
@@ -331,14 +332,20 @@ func (h *Browse) ListArtistTracks(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, trackListItems(items, favs))
 }
 
-// trackListItems is the shared shape-shifter used by every endpoint that
-// returns a row of tracks — mirrors trackListItemResp in tracks.go but lives
-// here so browse handlers don't reach across files.
+// Browse queries select live tracks with both album_id and external_meta.cover_url.
+// TrackCover needs one of these for a local file, even for personal art.
+// Other callers of makeTrackListItemResp can have partial metadata, and a
+// remote ID can resolve to a saved copy with its own artwork.
 func trackListItems(items []library.TrackListItem, favs map[uuid.UUID]struct{}) []trackListItemResp {
 	out := make([]trackListItemResp, 0, len(items))
+	noCover := false
 	for _, it := range items {
 		_, favorited := favs[it.ID]
-		out = append(out, makeTrackListItemResp(it, favorited, false))
+		row := makeTrackListItemResp(it, favorited, false)
+		if it.Source == trackref.SourceLocal && it.AlbumID == nil && it.CoverURL == "" {
+			row.HasCover = &noCover
+		}
+		out = append(out, row)
 	}
 	return out
 }
