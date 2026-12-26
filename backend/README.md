@@ -161,9 +161,48 @@ root.
 
 Migration 0023 repairs listening timestamps from play history and temporarily
 locks play-write tables. Migration 0024 adds the nullable ingestion fingerprint
-columns. Migrations 0025–0029 build catalog and recent-track indexes
+columns. Migrations 0025–0029 and 0041–0048 build indexes
 concurrently in separate statements. Index creation can extend startup for
 large libraries while allowing writes to continue during each build.
+
+### Recover an interrupted favorites index build
+
+Startup stops if migration 0048 is dirty. Pause restarts and other migration
+jobs, take a backup, and connect as the database owner with the app's schema
+search path. A build may outlive its client. Wait for any related backend to
+finish and repeat these checks before changing anything.
+
+```sql
+SELECT pid, phase, relid::regclass, index_relid::regclass
+FROM pg_stat_progress_create_index WHERE datname = current_database();
+SELECT pid, state, query FROM pg_stat_activity
+WHERE datname = current_database() AND pid <> pg_backend_pid()
+  AND state <> 'idle' AND query ILIKE '%user_track_stats_favorite_order_idx%';
+SELECT version, dirty FROM schema_migrations;
+SELECT indisvalid, indisready, pg_get_indexdef(indexrelid)
+FROM pg_index WHERE indexrelid = to_regclass('user_track_stats_favorite_order_idx');
+```
+
+Only proceed for a confirmed failed **up** migration with version 48 and
+`dirty = true`. If the index exists, verify its table, columns, sort order and
+predicate against [the migration](internal/db/migrations/0048_favorite_order_index.up.sql).
+Stop on any mismatch. Fix the original cause, such as a full disk.
+
+* **Valid and ready** — the build finished. Keep the index and run only
+  `UPDATE schema_migrations SET dirty = false WHERE version = 48 AND dirty RETURNING *;`
+* **Invalid** — run `DROP INDEX CONCURRENTLY user_track_stats_favorite_order_idx;`
+  outside a transaction, then follow the absent case.
+* **Absent** — restore the previous version so startup retries the build.
+
+```sql
+UPDATE schema_migrations SET version = 47, dirty = false
+WHERE version = 48 AND dirty
+  AND to_regclass('user_track_stats_favorite_order_idx') IS NULL
+RETURNING *;
+```
+
+Expect exactly one updated row. Start one instance and repeat the checks.
+Resume other instances once migrations are clean and the index is valid and ready.
 
 ## Test / lint
 
