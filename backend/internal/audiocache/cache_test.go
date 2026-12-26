@@ -281,6 +281,12 @@ func TestSizeHoldsUnderConcurrentWrites(t *testing.T) {
 	settle(t, c)
 	close(done)
 	watch.Wait()
+	// On one CPU the watcher can miss the last writes. Include the
+	// settled cache in the peak, keeping every earlier observation.
+	used, files := diskUse(c.dir)
+	if used > most {
+		most = used
+	}
 	// Beyond the files: the cache's folder, and one file on its way in.
 	if most > max+blockSize {
 		t.Errorf("up to %d bytes on disk, allowed %d", most, max)
@@ -288,7 +294,6 @@ func TestSizeHoldsUnderConcurrentWrites(t *testing.T) {
 	if most < max/2 {
 		t.Errorf("the disk never held more than %d bytes of %d", most, max)
 	}
-	_, files := diskUse(c.dir)
 	if files != c.index.files {
 		t.Errorf("%d files on disk, %d in the index", files, c.index.files)
 	}
