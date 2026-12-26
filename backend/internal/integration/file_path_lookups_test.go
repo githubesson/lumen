@@ -19,9 +19,20 @@ import (
 // so a single full scan in there multiplies by the size of the folder.
 func TestFilePathLookupsNeverScanTheLibrary(t *testing.T) {
 	ctx, pool := openRedteamDB(t)
+	// Run setup and lookups on one connection. The first call to scans
+	// flushes setup work (including REINDEX's full scan) before the baseline.
+	// Generic plans can't rely on the particular paths in a lookup.
+	cfg := pool.Config().Copy()
+	cfg.MaxConns = 1
+	cfg.ConnConfig.RuntimeParams["plan_cache_mode"] = "force_generic_plan"
+	own, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(own.Close)
 	exec := func(sql string, args ...any) {
 		t.Helper()
-		if _, err := pool.Exec(ctx, sql, args...); err != nil {
+		if _, err := own.Exec(ctx, sql, args...); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -56,17 +67,6 @@ func TestFilePathLookupsNeverScanTheLibrary(t *testing.T) {
 	exec(`REINDEX INDEX tracks_file_path_idx`)
 	exec(`ANALYZE tracks, track_aliases, ingest_errors, filen_downloads, artistgrid_downloads`)
 
-	// One connection, so its statistics can be flushed. Generic plans, which
-	// Postgres may settle on for a statement it has run a few times: they
-	// can't look at the path, so a lookup they index is indexed always.
-	cfg := pool.Config().Copy()
-	cfg.MaxConns = 1
-	cfg.ConnConfig.RuntimeParams["plan_cache_mode"] = "force_generic_plan"
-	own, err := pgxpool.NewWithConfig(ctx, cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(own.Close)
 	lib := library.NewStore(own)
 	scans := func() map[string]int64 {
 		t.Helper()
