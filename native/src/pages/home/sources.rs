@@ -4,6 +4,7 @@
 //! keeps them, and revalidated on each visit.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::api::{ApiResult, Client, TrackListItem};
 use crate::app::App;
@@ -140,7 +141,8 @@ fn load_keyed<T: Send + 'static>(
 pub fn load_playlist(app: &mut App, id: &str) {
     load_keyed(
         app, |s| &mut s.playlist_tracks, id,
-        |c, id| crate::api::playlists::list_playlist_tracks(c, id).map(|l| l.tracks.into_iter().map(crate::api::PlaylistTrackEntry::into_track).collect()),
+        |c, id| crate::api::playlists::list_playlist_tracks(c, id)
+            .map(|l| Arc::new(l.tracks.into_iter().map(crate::api::PlaylistTrackEntry::into_track).collect())),
         "Could not load the playlist.",
     );
 }

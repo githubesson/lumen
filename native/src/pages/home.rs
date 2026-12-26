@@ -29,6 +29,7 @@ pub mod sources;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 use rune::{Cx, El, KeyEvent, Tx, col, el, text};
 
@@ -88,6 +89,10 @@ impl<'a, T> Source<'a, [T]> {
         Source { data: r.data.as_deref(), loading: r.loading || !r.started(), error: r.error.as_deref() }
     }
 
+    fn shared_list(r: &'a Res<Arc<Vec<T>>>) -> Self {
+        Source { data: r.data.as_deref().map(Vec::as_slice), loading: r.loading || !r.started(), error: r.error.as_deref() }
+    }
+
     /// A deleted playlist's tracks: none, and none coming.
     pub fn gone() -> Self {
         Source { data: Some(&[]), loading: false, error: None }
@@ -122,7 +127,7 @@ pub struct State {
     pub list_failed: bool,
     /// Replay periods by key, playlists' tracks by id.
     pub replay: HashMap<String, Res<ReplayData>>,
-    pub playlist_tracks: HashMap<String, Res<Vec<TrackListItem>>>,
+    pub playlist_tracks: HashMap<String, Res<Arc<Vec<TrackListItem>>>>,
     pub hero_album: HashMap<String, Res<Album>>,
     pub hero_tracks: HashMap<String, Res<Vec<TrackListItem>>>,
     /// Past years with plays, as the periods said (`REPLAY_YEARS_KEY`).
@@ -169,7 +174,7 @@ impl State {
         {
             return None;
         }
-        Some(id.and_then(|id| self.playlist_tracks.get(id)).map_or_else(Source::pending, Source::list))
+        Some(id.and_then(|id| self.playlist_tracks.get(id)).map_or_else(Source::pending, Source::shared_list))
     }
 }
 
@@ -415,7 +420,7 @@ pub fn model(app: &App) -> Model {
         && favorites.answered()
         && lists.answered()
         && periods.iter().all(|p| st.replay.get(&p.key()).is_some_and(|r| Source::of(r).answered()))
-        && pinned.iter().all(|id| st.playlist_tracks.get(id).is_some_and(|r| Source::list(r).answered()));
+        && pinned.iter().all(|id| st.playlist_tracks.get(id).is_some_and(|r| Source::of(r).answered()));
     if all_settled && !st.settled.get() {
         st.settled.set(true);
     }

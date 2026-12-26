@@ -515,13 +515,13 @@ fn track_rows(app: &App, t: &Theme, ctx: &Ctx, p: &HomePanel, w: f32, h: Option<
         PanelKind::Favorites => ("Hearts", "/favorites".into(), ctx.favorites, false, Queue::Favorites),
         PanelKind::Added => ("New in your library", "/library".into(), Source::list(&st.tracks), true, Queue::of(|a| Source::list(&a.pages.home.tracks).rows())),
         _ => {
-            let id = p.playlist.clone().unwrap_or_default();
+            let id = p.playlist.as_deref().unwrap_or_default();
             (
                 "Playlist",
-                format!("/playlists/{}", urlencoding::encode(&id)),
+                format!("/playlists/{}", urlencoding::encode(id)),
                 st.playlist_of(p.playlist.as_deref(), ctx.playlists).unwrap_or_else(Source::gone),
                 false,
-                Queue::of(move |a| a.pages.home.playlist_tracks.get(&id).map_or(&[], |r| Source::list(r).rows())),
+                Queue::Playlist(id.into()),
             )
         }
     };
@@ -656,4 +656,68 @@ fn playlists(app: &App, t: &Theme, ctx: &Ctx, p: &HomePanel, w: f32, h: Option<f
         };
         col().w_full().child(board::board_list(&format!("{id}-list"), rows, content))
     }, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pages::home;
+    use crate::player::core::track;
+
+    fn pinned_panel(app: &App, _: &mut rune::Cx<App>) -> El {
+        let mut p = home::arrangement::new_panel(PanelKind::Playlist, "pin");
+        p.playlist = Some("p".into());
+        let ctx = Ctx {
+            state: &app.pages.home,
+            playlists: None,
+            m: &home::model(app),
+            narrow_window: true,
+            favorites: home::favorites(app),
+            views: true,
+        };
+        panel(app, &app.theme(), &ctx, &p, 480.0, Some(420.0)).view.unwrap()
+    }
+
+    #[test]
+    fn pinned_row_plays_the_latest_snapshot_in_playlist_order() {
+        let mut app = App::for_tests(None);
+        app.pages.home.playlist_tracks.entry("p".into()).or_default().set(vec![track("a")].into());
+        let mut rt = rune::Runtime::new(app, pinned_panel, (480.0, 420.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        let (x, y) = rt.find("pin-row-0").unwrap();
+
+        // The row was drawn before a refresh moved it and changed its title.
+        let mut rows = vec![track("b"), track("a"), track("a")];
+        rows[1].title = "Updated".into();
+        let slot = rt.state.pages.home.playlist_tracks.get_mut("p").unwrap();
+        slot.set(rows.into());
+        slot.begin();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.02);
+
+        let player = &rt.state.player;
+        let current = rt.state.pages.home.playlist_tracks["p"].data.as_ref().unwrap();
+        assert_eq!(player.index, Some(1));
+        assert_eq!(player.current(), Some(&current[1]));
+        assert!(player.queue.iter().eq(current.iter()));
+        assert!(std::ptr::eq(&player.queue[0], &current[0]));
+
+        rt.state.pages.home.playlist_tracks.get_mut("p").unwrap().set(vec![track("c")].into());
+        assert_eq!(player.queue[1].title, "Updated");
+    }
+
+    #[test]
+    fn pinned_queue_filters_without_changing_the_panel_and_clears_on_sign_out() {
+        let mut app = App::for_tests(None);
+        let queue = Queue::Playlist("p".into());
+        let mut rows = vec![track("a"), track("b"), track("c")];
+        rows[1].unavailable = Some(true);
+        app.pages.home.playlist_tracks.entry("p".into()).or_default().set(rows.into());
+        assert_eq!(*queue.playable(&app), [track("a"), track("c")]);
+        assert_eq!(app.pages.home.playlist_of(Some("p"), None).unwrap().rows().len(), 3);
+
+        app.signed_out();
+        assert!(queue.playable(&app).is_empty());
+    }
 }

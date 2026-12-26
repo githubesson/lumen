@@ -203,6 +203,8 @@ pub enum Queue {
     Of(Rc<dyn Fn(&App) -> &[TrackListItem]>),
     /// Resolve the shared collection on press, after any changes.
     Favorites,
+    /// Keep only the id so a refresh can replace the rows before a press.
+    Playlist(Rc<str>),
     /// Rows a panel worked out (On repeat's).
     Rows(Arc<Vec<TrackListItem>>),
 }
@@ -213,11 +215,13 @@ impl Queue {
     }
 
     pub fn playable(&self, app: &App) -> Arc<Vec<TrackListItem>> {
-        match self {
-            Queue::Of(f) => Arc::new(rows::playable(f(app))),
-            Queue::Favorites => crate::pages::favorites::queue(app),
-            Queue::Rows(rows) => crate::player::Queue::new(rows.clone()).into_playable(),
-        }
+        let rows = match self {
+            Queue::Of(f) => return Arc::new(rows::playable(f(app))),
+            Queue::Favorites => return crate::pages::favorites::queue(app),
+            Queue::Playlist(id) => app.pages.home.playlist_tracks.get(id.as_ref()).and_then(|r| r.data.clone()).unwrap_or_default(),
+            Queue::Rows(rows) => rows.clone(),
+        };
+        crate::player::Queue::new(rows).into_playable()
     }
 }
 
