@@ -161,17 +161,29 @@ type TrackCopy struct {
 // own file is one of paths or in one of folders, which end with the path
 // separator.
 func (s *Store) OtherCopies(ctx context.Context, paths, folders []string) ([]TrackCopy, error) {
+	filter, args := trackPathFilter(paths, folders)
 	rows, err := s.db.Query(ctx, `
 		SELECT t.id, a.file_path
 		FROM tracks t JOIN track_aliases a ON a.track_id = t.id
 		WHERE t.deleted_at IS NULL AND t.owner_id IS NULL AND t.source = 'local'
-		  AND (t.file_path = ANY($1)
-		       OR EXISTS (SELECT 1 FROM unnest($2::text[]) f WHERE starts_with(t.file_path, f)))
-		ORDER BY t.id, a.id`, cleanPaths(paths), cleanPaths(folders))
+		  AND `+filter+`
+		ORDER BY t.id, a.id`, args...)
 	if err != nil {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, pgx.RowToStructByPos[TrackCopy])
+}
+
+// ^@ is starts_with as an operator, so Postgres can look up each prefix in
+// tracks_file_path_idx. ANY matches each track once even when folders overlap.
+func trackPathFilter(paths, folders []string) (string, []any) {
+	if len(folders) == 0 {
+		return "t.file_path = ANY($1)", []any{cleanPaths(paths)}
+	}
+	if len(paths) == 0 {
+		return "t.file_path ^@ ANY($1)", []any{cleanPaths(folders)}
+	}
+	return "(t.file_path = ANY($1) OR t.file_path ^@ ANY($2))", []any{cleanPaths(paths), cleanPaths(folders)}
 }
 
 func cleanPaths(in []string) []string {
@@ -191,16 +203,11 @@ type TrackFile struct {
 // TrackFilesAt lists the own files of the live local tracks at paths or in
 // folders, which end with the path separator, by path.
 func (s *Store) TrackFilesAt(ctx context.Context, paths, folders []string) ([]TrackFile, error) {
-	const files = `
+	filter, args := trackPathFilter(paths, folders)
+	rows, err := s.db.Query(ctx, `
 		SELECT file_path, ingested_file_size, ingested_mtime_ns FROM tracks t
-		WHERE deleted_at IS NULL AND source = 'local'
-		  AND (file_path = ANY($1) `
-	sql, args := files+`) ORDER BY file_path`, []any{cleanPaths(paths)}
-	if len(folders) > 0 {
-		sql = files + `OR EXISTS (SELECT 1 FROM unnest($2::text[]) f WHERE starts_with(t.file_path, f))) ORDER BY file_path`
-		args = append(args, cleanPaths(folders))
-	}
-	rows, err := s.db.Query(ctx, sql, args...)
+		WHERE deleted_at IS NULL AND source = 'local' AND `+filter+`
+		ORDER BY file_path`, args...)
 	if err != nil {
 		return nil, err
 	}
