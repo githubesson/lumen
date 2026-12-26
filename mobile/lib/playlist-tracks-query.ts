@@ -1,9 +1,11 @@
 import {
   api, ApiError, removePlaylistEntry, watchSession, type PlaylistTracks, type PlaylistUpdate,
 } from "@music-library/core";
+import { useSyncExternalStore } from "react";
 import { hashKey, queryOptions, replaceEqualDeep, type Query, type QueryClient, type QueryKey } from "@tanstack/react-query";
 import { listTag, tagList } from "./list-tags";
 import { qk } from "./query-keys";
+import { isRefusal } from "./query-policy";
 
 export type PlaylistSnapshot = PlaylistTracks & { etag?: string };
 
@@ -84,18 +86,64 @@ export async function fetchPlaylistSnapshot(
   return full;
 }
 
-/** A display-only answer while a second read checks for an intervening edit.
- * Keep it on the pending query, outside the cache used for downloads. */
-type PlaylistPreview = { ready: Promise<void>; current: () => PlaylistSnapshot | undefined };
-const previews = new WeakMap<Query<PlaylistSnapshot>, PlaylistPreview>();
+/** Keep display-only rows for the lifetime of the exact query and session.
+ * A retry or the last observer leaving can interrupt validation. Downloads
+ * and persistence only see the query's authoritative data. */
+type PlaylistQuery = Query<PlaylistSnapshot>;
+type Listener = (rows: PlaylistSnapshot | undefined) => void;
+const previews = new WeakMap<PlaylistQuery, ReturnType<typeof createPreview>>();
 
-function playlistQuery(client: QueryClient, key: QueryKey) {
-  return client.getQueryCache().get<PlaylistSnapshot>(hashKey(key));
+function createPreview(client: QueryClient, query: PlaylistQuery) {
+  const listeners = new Set<Listener>();
+  let first: PlaylistSnapshot | undefined;
+  let sessionEnded: (() => boolean) | undefined;
+  let stop: (() => void) | undefined;
+  return {
+    current: () => sessionEnded?.() ? undefined : first,
+    subscribe(listener: Listener) {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+    show(data: PlaylistSnapshot, ended: () => boolean, startedAt: number) {
+      first = data;
+      sessionEnded = ended;
+      stop?.();
+      // Only listen while there's a preview. Neither a cancelled refetch
+      // nor a late restore of older disk data supersedes the first answer.
+      const previous = query.state.data;
+      stop = client.getQueryCache().subscribe((event) => {
+        if (event.query !== query) return;
+        const action = event.type === "updated" ? event.action : undefined;
+        const refused = action?.type === "error" && isRefusal(action.error);
+        const replaced = action?.type === "success"
+          ? !action.manual || query.state.dataUpdatedAt >= startedAt
+          : action?.type === "setState" && query.state.data !== previous && query.state.dataUpdatedAt >= startedAt;
+        if (!replaced && !refused && event.type !== "removed" && !ended()) return;
+        stop?.();
+        stop = undefined;
+        first = undefined;
+        for (const listener of listeners) listener(replaced && !ended() ? query.state.data : undefined);
+      });
+      for (const listener of listeners) listener(data);
+    },
+  };
 }
 
-export function pendingPlaylistPreview(client: QueryClient, queryKey: QueryKey) {
-  const query = playlistQuery(client, queryKey);
-  return query && previews.get(query);
+export function playlistPreview(client: QueryClient, key: QueryKey) {
+  const query = client.getQueryCache().get<PlaylistSnapshot>(hashKey(key));
+  if (!query) return;
+  let preview = previews.get(query);
+  if (!preview) {
+    preview = createPreview(client, query);
+    previews.set(query, preview);
+  }
+  return preview;
+}
+
+/** Called after useQuery has created this screen's playlist query. */
+export function usePlaylistPreview(client: QueryClient, key: QueryKey) {
+  const preview = playlistPreview(client, key)!;
+  return useSyncExternalStore(preview.subscribe, preview.current);
 }
 
 /** Overlapping queries share the transfer (including its cancellation). */
@@ -107,42 +155,26 @@ export function playlistTracksOptions(userId: string | undefined, id: string | u
     structuralSharing: sharePlaylist,
     queryFn: async ({ client, signal }) => {
       if (sessionEnded()) throw new Error("Playlist read superseded.");
-      const query = playlistQuery(client, queryKey)!;
       const startedAt = Date.now();
-      const initial = query.state;
-      let first: PlaylistSnapshot | undefined;
-      let notify!: () => void;
-      const preview = {
-        ready: new Promise<void>((resolve) => { notify = resolve; }),
-        current: () => {
-          if (!first || signal.aborted || sessionEnded()) return undefined;
-          // Keep a newer local edit on 304 or failure, but don't let a
-          // late restore from disk displace the rows we just received.
-          const { data, dataUpdatedAt } = query.state;
-          return data !== initial.data && dataUpdatedAt >= startedAt ? data : first;
-        },
-      };
-      previews.set(query, preview);
-      try {
-        let result = await fetchPlaylistSnapshot(userId, id!, () => query.state.data, { signal });
-        // A cold or unobserved query doesn't restart when invalidated. Validate
-        // the first complete result without committing intermediate counts.
-        if (!initial.isInvalidated && query.state.isInvalidated && query.state.data === initial.data) {
-          if (signal.aborted || sessionEnded()) throw new Error("The playlist request was cancelled");
-          first = result;
-          notify();
-          result = await fetchPlaylistSnapshot(userId, id!, preview.current, { signal });
-        }
-        // A local write during either read wins. A disk restore retains the
-        // older snapshot timestamp and must yield to the server's answer.
-        const latest = query.state;
-        if (latest.data !== initial.data && latest.data !== result && latest.dataUpdatedAt >= startedAt) {
-          throw new Error("Playlist read superseded.");
-        }
-        return result;
-      } finally {
-        if (previews.get(query) === preview) previews.delete(query);
+      const initial = client.getQueryState<PlaylistSnapshot>(queryKey);
+      const current = () => client.getQueryData<PlaylistSnapshot>(queryKey);
+      let result = await fetchPlaylistSnapshot(userId, id!, current, { signal });
+      // Validate a cold or unobserved query invalidated during the first read.
+      // Keep that answer display-only until the recheck has confirmed it.
+      const state = client.getQueryState<PlaylistSnapshot>(queryKey);
+      if (!initial?.isInvalidated && state?.isInvalidated && state.data === initial?.data) {
+        if (signal.aborted || sessionEnded()) throw new Error("The playlist request was cancelled");
+        const preview = playlistPreview(client, queryKey)!;
+        preview.show(result, sessionEnded, startedAt);
+        result = await fetchPlaylistSnapshot(userId, id!, () => preview.current() ?? current(), { signal });
       }
+      // A local write during either read wins. A disk restore retains the
+      // older snapshot timestamp and must yield to the server's answer.
+      const latest = client.getQueryState<PlaylistSnapshot>(queryKey);
+      if (latest && latest.data !== initial?.data && latest.data !== result && latest.dataUpdatedAt >= startedAt) {
+        throw new Error("Playlist read superseded.");
+      }
+      return result;
     },
   });
 }

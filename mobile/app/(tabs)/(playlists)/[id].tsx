@@ -69,6 +69,7 @@ import {
   playlistTracksOptions,
   removeFromPlaylist,
   reorderPlaylist,
+  usePlaylistPreview,
   type PlaylistSnapshot,
 } from "../../../lib/playlist-tracks-query";
 import { useScreenPoll } from "../../../lib/use-screen-poll";
@@ -172,21 +173,25 @@ export default function PlaylistDetailScreen() {
   const [override, setOverride] = useState<TracksOverride | null>(null);
   const { sortKey, sortAsc, onSelectSort, onToggleSortDirection, resetSort } =
     useTrackSort();
-  const serverData = tracksQuery.data;
+  // An interrupted read can be played while it is being checked. Keep it
+  // out of position-based edits, download actions and automatic sync.
+  const preview = usePlaylistPreview(queryClient, playlistTracksQueryKey);
+  const serverData = preview ? undefined : tracksQuery.data;
   const activeOverride =
     override && override.base === serverData ? override : null;
   const downloadedTracks = useDownloadedPlaylistTracks(
     id ?? "",
-    offline && !serverData && !activeOverride,
+    offline && !preview && !serverData && !activeOverride,
   );
   const localTracks = useMemo<PlaylistTrackEntry[]>(() => {
     if (activeOverride) return activeOverride.tracks;
+    if (preview) return preview.tracks;
     if (serverData) return serverData.tracks;
     // No cached track list (evicted or never fetched while online): fall
     // back to the downloaded subset so stored tracks stay browsable and
     // playable offline — a partially downloaded playlist shows its parts.
     return offline ? downloadedTracks.map(trackToEntry) : [];
-  }, [activeOverride, serverData, offline, downloadedTracks]);
+  }, [activeOverride, preview, serverData, offline, downloadedTracks]);
 
   const serverTracks = useMemo(() => serverData?.tracks.map(entryToTrack), [serverData]);
   useEffect(() => {
@@ -291,7 +296,7 @@ export default function PlaylistDetailScreen() {
   // Editing and deleting need the server's own data: reorder positions must
   // match the backend's list, and the offline fallback is a downloaded
   // subset in local order.
-  const canEdit = permissions.canEditTracks && !!tracksQuery.data;
+  const canEdit = permissions.canEditTracks && !!serverData;
   const canEditDetails = permissions.canEditDetails && !!playlistQuery.data;
   const canDelete = permissions.canDelete && !!playlistQuery.data;
   const showReorderMode = canEdit && reorderMode;
@@ -635,10 +640,10 @@ export default function PlaylistDetailScreen() {
     [theme, onTrackPress],
   );
 
-  if (playlistQuery.isLoading || tracksQuery.isLoading) {
+  if (playlistQuery.isLoading || (!preview && tracksQuery.isLoading)) {
     return <EmptyState fill loading />;
   }
-  if (playlistQuery.isError || tracksQuery.isError || !playlist) {
+  if (playlistQuery.isError || (!preview && tracksQuery.isError) || !playlist) {
     return <EmptyState fill selectable message="Couldn't load playlist"
       action={{ label: playlistQuery.isFetching || tracksQuery.isFetching ? "Retrying…" : "Try again", disabled: playlistQuery.isFetching || tracksQuery.isFetching,
         onPress: () => { void playlistQuery.refetch(); void tracksQuery.refetch(); } }} />;
@@ -655,7 +660,7 @@ export default function PlaylistDetailScreen() {
               theme={theme}
               playlistId={playlist.id}
               playlistName={playlist.name}
-              tracks={tracks}
+              tracks={preview ? [] : tracks}
               canSeeCollaborators={permissions.canSeeCollaborators}
               canEditDetails={canEditDetails}
               canEdit={canEdit}

@@ -1,11 +1,12 @@
 /** Opening a list in the car: cached rows at once, the server's when they land. */
 import { ApiError, type TrackListItem } from "@music-library/core";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, QueryObserver } from "@tanstack/react-query";
 import { act } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { CarPlayBridge } from "../components/carplay-bridge";
 import { playlistTracksOptions } from "../lib/playlist-tracks-query";
 import { invalidateLibrary, qk } from "../lib/query-keys";
+import { retryQuery } from "../lib/query-policy";
 import type { CarPlayListTemplate, CarPlaySelectEvent } from "../modules/carplay";
 import { mountHeadless } from "./fixtures/headless-root";
 
@@ -426,4 +427,83 @@ it("refreshes a warm list in place as the first and final answers arrive", async
   expect(rows(updated()!)).toEqual(["track:Final"]);
   expect(h.push).toHaveBeenCalledOnce();
   expect(h.finish).toHaveBeenCalledOnce();
+});
+
+const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+const failRead = () => act(async () => answer.reject(new ApiError(503, "unavailable")));
+const observeCold = () => new QueryObserver(client, {
+  ...playlistTracksOptions("u", "q"), retry: retryQuery,
+}).subscribe(() => {});
+
+it("keeps a failed recheck's answer for later online and offline opens", async () => {
+  const cold = await interruptColdRead();
+  await failRead();
+  await tap("playlist:q");
+  await failRead();
+  h.offline = true;
+  await tap("playlist:q");
+  expect(h.push.mock.calls.map(([template]) => rows(template))).toEqual([
+    ["track:First"], ["track:First"], ["track:First"],
+  ]);
+  expect(h.playlistTracksUpdate).toHaveBeenCalledTimes(3);
+  expect(client.getQueryData(cold)).toBeUndefined();
+});
+
+it.each([500, 1_500])("joins the phone's stalled retry %i ms after the recheck fails", async (delay) => {
+  vi.useFakeTimers();
+  const close = observeCold();
+  invalidateLibrary(client);
+  await act(async () => answer.resolve({ data: { tracks: [entry("First")] }, etag: "v1" }));
+  await failRead();
+  await advance(delay);
+  await tap("playlist:q");
+  await advance(1_000);
+  expect(h.playlistTracksUpdate).toHaveBeenCalledTimes(3);
+  expect(rows(opened())).toEqual(["track:First"]);
+  expect(h.finish).toHaveBeenCalledOnce();
+  await act(async () => close());
+});
+
+it.each([300, 1_100])("keeps playable rows when the phone leaves after %i ms", async (delay) => {
+  vi.useFakeTimers();
+  const close = observeCold();
+  const cold = await interruptColdRead();
+  const { signal } = h.playlistTracksUpdate.mock.lastCall![4];
+  await advance(delay);
+  await act(async () => close());
+  expect(signal.aborted).toBe(true);
+  await advance(1_000);
+  expect(rows(opened())).toEqual(["track:First"]);
+  expect(updated()).toBeUndefined();
+  expect(client.getQueryData(cold)).toBeUndefined();
+  await tap("track:First", opened().id);
+  expect(h.play).toHaveBeenCalledOnce();
+});
+
+it.each(["replacement", "eviction", "session"])("retires a retained preview on %s", async (event) => {
+  const cold = await interruptColdRead();
+  await failRead();
+  h.offline = true;
+  await act(async () => {
+    if (event === "replacement") client.setQueryData(cold, { tracks: [entry("Edited")], etag: "v2" });
+    if (event === "eviction") client.removeQueries({ queryKey: cold });
+    if (event === "session") h.session++;
+  });
+  const expected = event === "replacement" ? ["track:Edited"] : [];
+  if (event !== "session") expect(rows(updated()!)).toEqual(expected);
+  await tap("playlist:q");
+  expect(rows(h.push.mock.calls.at(-1)![0])).toEqual(expected);
+});
+
+it("shows a newer local edit while a recheck is still silent", async () => {
+  vi.useFakeTimers();
+  const cold = await interruptColdRead();
+  await advance(1_000);
+  await act(async () => {
+    client.setQueryData(cold, { tracks: [entry("Edited")], etag: "v2" });
+  });
+  expect(rows(updated()!)).toEqual(["track:Edited"]);
+  await failRead();
+  expect(rows(updated()!)).toEqual(["track:Edited"]);
+  expect(h.push).toHaveBeenCalledOnce();
 });
