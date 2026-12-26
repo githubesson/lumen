@@ -6,14 +6,14 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::api::{ApiResult, Client, TrackListItem};
+use crate::api::{ApiError, ApiResult, Client, PlaylistTrackEntry, TrackListItem};
 use crate::app::App;
 use crate::core::dates::now_ms;
 use crate::core::replay::data::fetch_replay;
 use crate::core::replay::figures::replay_queries;
 use crate::resource::Res;
 
-use super::State;
+use super::{PinnedTracks, State};
 use super::logic::Period;
 use super::panels::LIST_ROWS;
 
@@ -139,11 +139,46 @@ fn load_keyed<T: Send + 'static>(
 
 /// `PlaylistSource`.
 pub fn load_playlist(app: &mut App, id: &str) {
-    load_keyed(
-        app, |s| &mut s.playlist_tracks, id,
-        |c, id| crate::api::playlists::list_playlist_tracks(c, id)
-            .map(|l| Arc::new(l.tracks.into_iter().map(crate::api::PlaylistTrackEntry::into_track).collect())),
-        "Could not load the playlist.",
+    let Some(client) = app.client.as_ref().map(Client::for_session) else { return };
+    let key = id.to_string();
+    let res = app.pages.home.playlist_tracks.entry(key.clone()).or_default();
+    let etag = match res.data.as_ref().and_then(|p| p.validation.as_ref()) {
+        Some((session, tag)) if session.session_active() && session.base() == client.base() => Some(tag.clone()),
+        Some(_) => {
+            *res = Res::default();
+            None
+        }
+        None => None,
+    };
+    let ticket = res.begin();
+    let id = key.clone();
+    let session = client.clone();
+    app.net.run(
+        move || {
+            let reply = crate::api::playlists::list_playlist_tracks_if_changed(&client, &id, etag.as_deref())?;
+            let rows = reply.data.map(|l| Arc::new(l.tracks.into_iter().map(PlaylistTrackEntry::into_track).collect()));
+            Ok((rows, reply.etag))
+        },
+        move |app, result| {
+            let Some(res) = app.pages.home.playlist_tracks.get_mut(&key) else { return };
+            if !session.session_active() {
+                // A new sign-in can supersede a request before its callback runs.
+                // Leave any newer load of the same playlist alone.
+                if res.settle(ticket, Err(ApiError::aborted()), "") {
+                    app.pages.home.playlist_tracks.remove(&key);
+                }
+                return;
+            }
+            let result = result.and_then(|(rows, tag)| {
+                // A 304 reuses the panel's rows. Don't hold them in the job:
+                // removing the panel should release them even on a slow link.
+                let rows = rows.or_else(|| res.data.as_ref().map(|p| p.rows.clone())).ok_or_else(ApiError::aborted)?;
+                Ok(PinnedTracks { rows, validation: tag.map(|t| (session, t)) })
+            });
+            if res.settle(ticket, result, "Could not load the playlist.") {
+                super::after_load(app);
+            }
+        },
     );
 }
 
@@ -228,6 +263,113 @@ pub fn fallback_queue(state: &State) -> Vec<TrackListItem> {
 mod tests {
     use super::*;
     use crate::api::testing::{MockServer, Res as Reply};
+
+    fn playlist(title: &str) -> Reply {
+        Reply::json(&format!(r#"{{"tracks":[{{"position":0,"track_id":"t","title":"{title}"}}]}}"#))
+    }
+
+    fn refresh(app: &mut App) {
+        load_playlist(app, "p");
+        app.settle_sync();
+    }
+
+    fn validators(server: &MockServer) -> Vec<Option<String>> {
+        server.requests().iter().map(|r| r.header("If-None-Match")).collect()
+    }
+
+    #[test]
+    fn pinned_refresh_reuses_rows_until_a_change_and_forgets_untagged_replacements() {
+        let server = MockServer::start(vec![
+            playlist("First").header("ETag", "\"a\""),
+            Reply::new(304),
+            playlist("Edited").header("ETag", "\"b\""),
+            playlist("Legacy"),
+            playlist("Legacy again"),
+        ]);
+        let mut app = App::for_tests(Some(server.client()));
+        let queue = super::super::board::Queue::Playlist("p".into());
+        refresh(&mut app);
+        let first = queue.playable(&app);
+        refresh(&mut app);
+        assert!(Arc::ptr_eq(&first, &queue.playable(&app)));
+        refresh(&mut app);
+        assert_eq!(queue.playable(&app)[0].title, "Edited");
+        assert_eq!(first[0].title, "First");
+        refresh(&mut app);
+        assert_eq!(queue.playable(&app)[0].title, "Legacy");
+        refresh(&mut app);
+        assert_eq!(queue.playable(&app)[0].title, "Legacy again");
+        assert_eq!(validators(&server), [None, Some("\"a\"".into()), Some("\"a\"".into()), Some("\"b\"".into()), None]);
+    }
+
+    #[test]
+    fn failed_and_superseded_reads_cannot_replace_the_pinned_validator() {
+        let server = MockServer::start(vec![
+            playlist("First").header("ETag", "\"a\""),
+            playlist("Late").header("ETag", "\"b\""),
+            Reply::new(503),
+            Reply::json("{").header("ETag", "\"bad\""),
+            Reply::new(304),
+            Reply::new(304),
+            playlist("Fresh"),
+        ]);
+        let mut app = App::for_tests(Some(server.client()));
+        refresh(&mut app);
+        load_playlist(&mut app, "p");
+        refresh(&mut app);
+        assert!(app.pages.home.playlist_tracks["p"].error.is_some());
+        refresh(&mut app);
+        assert!(app.pages.home.playlist_tracks["p"].error.is_some());
+        refresh(&mut app);
+        let panel = app.pages.home.playlist_of(Some("p"), None).unwrap();
+        assert!(panel.error.is_none() && !panel.loading);
+        assert_eq!(panel.rows()[0].title, "First");
+
+        load_playlist(&mut app, "p");
+        app.pages.home.playlist_tracks.get_mut("p").unwrap().set(Vec::new().into());
+        app.settle_sync();
+        refresh(&mut app);
+        assert_eq!(app.pages.home.playlist_of(Some("p"), None).unwrap().rows()[0].title, "Fresh");
+        let tags = validators(&server);
+        assert_eq!(tags.len(), 7);
+        assert!(tags[0].is_none() && tags[6].is_none());
+        assert!(tags[1..6].iter().all(|t| t.as_deref() == Some("\"a\"")));
+    }
+
+    #[test]
+    fn pinned_validators_belong_to_one_panel_mount_and_session() {
+        let server = MockServer::start(vec![
+            playlist("First").header("ETag", "\"a\""),
+            playlist("Other").header("ETag", "\"b\""),
+            Reply::new(304),
+            playlist("Remounted").header("ETag", "\"c\""),
+            playlist("Late").header("ETag", "\"d\""),
+            playlist("New session").header("ETag", "\"e\""),
+            Reply::new(304),
+            playlist("Signed in again"),
+        ]);
+        let mut app = App::for_tests(Some(server.client()));
+        app.pages.home.recent_sent = 500;
+        app.pages.home.tracks_sent = 500;
+        refresh(&mut app);
+        load_playlist(&mut app, "q");
+        load_playlist(&mut app, "p");
+        apply(&mut app, &Needs::default());
+        refresh(&mut app);
+        assert_eq!(app.pages.home.playlist_tracks.len(), 1);
+        load_playlist(&mut app, "p");
+        app.client.as_ref().unwrap().advance_auth_generation();
+        app.settle_sync();
+        assert!(app.pages.home.playlist_tracks.is_empty());
+        refresh(&mut app);
+        load_playlist(&mut app, "p");
+        app.signed_out();
+        refresh(&mut app);
+        assert_eq!(app.pages.home.playlist_of(Some("p"), None).unwrap().rows()[0].title, "Signed in again");
+        assert_eq!(validators(&server), [
+            None, None, Some("\"a\"".into()), None, Some("\"c\"".into()), None, Some("\"e\"".into()), None,
+        ]);
+    }
 
     #[test]
     fn removed_panels_drop_their_sources_even_when_replies_are_pending() {

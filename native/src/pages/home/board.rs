@@ -218,7 +218,8 @@ impl Queue {
         let rows = match self {
             Queue::Of(f) => return Arc::new(rows::playable(f(app))),
             Queue::Favorites => return crate::pages::favorites::queue(app),
-            Queue::Playlist(id) => app.pages.home.playlist_tracks.get(id.as_ref()).and_then(|r| r.data.clone()).unwrap_or_default(),
+            Queue::Playlist(id) => app.pages.home.playlist_tracks.get(id.as_ref())
+                .and_then(|r| r.data.as_ref()).map(|p| p.rows.clone()).unwrap_or_default(),
             Queue::Rows(rows) => rows.clone(),
         };
         crate::player::Queue::new(rows).into_playable()
