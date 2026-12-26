@@ -49,11 +49,16 @@ func TestBrowseTrackCoverHint(t *testing.T) {
 	if err := json.Unmarshal(data, &got); err != nil {
 		t.Fatal(err)
 	}
-	if got[0]["has_cover"] != false || got[0]["favorited"] != true {
+	// A queued song can gain art after this response. Its player must
+	// still be able to look up the current cover through the track ID.
+	if _, ok := got[0]["has_cover"]; ok {
+		t.Fatalf("browse hint leaked into playback metadata: %v", got[0])
+	}
+	if got[0]["skip_list_cover"] != true || got[0]["favorited"] != true {
 		t.Fatalf("local single = %v", got[0])
 	}
 	for _, row := range got[1:] {
-		if _, ok := row["has_cover"]; ok {
+		if _, ok := row["skip_list_cover"]; ok {
 			t.Errorf("expected unknown cover status for %v", row)
 		}
 	}

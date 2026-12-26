@@ -957,6 +957,8 @@ export interface TrackListItem {
   aka?: string;
   favorited?: boolean;
   has_cover?: boolean;
+  /** Skip this listing's thumbnail lookup. A queued copy can gain art later. */
+  skip_list_cover?: boolean;
   cover_url?: string;
   /** True when the track is the current user's own personal upload — only
    *  these can be deleted via `deleteTrack`. */

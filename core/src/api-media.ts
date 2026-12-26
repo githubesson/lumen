@@ -140,13 +140,24 @@ export function trackCoverUrl(track: {
   return track.album_id ? albumCoverUrl(track.album_id, size) : coverUrl(track.id, size);
 }
 
-/**
- * A track's artwork, or null for an explicit `has_cover: false` without a
- * remote cover. Older servers and partial track rows can omit the flag,
- * so keep trying the usual URL when it's absent.
- */
+export type TrackArtSource = Pick<TrackListItem, "id" | "has_cover" | "skip_list_cover"> & {
+  album_id?: string | null;
+  cover_url?: string | null;
+};
+
+/** A queued track can outlive its listing. Only list thumbnails use this hint. */
+export function trackListArtUrl(
+  track: TrackArtSource,
+  size?: number,
+  albumVersion?: string | number,
+): string | null {
+  if (track.skip_list_cover && !track.album_id && !track.cover_url && track.has_cover === undefined) return null;
+  return trackArtUrl(track, size, albumVersion);
+}
+
+/** A track's artwork, or null for an explicit `has_cover: false` without a remote cover. */
 export function trackArtUrl(
-  track: { id: string; album_id?: string | null; cover_url?: string | null; has_cover?: boolean },
+  track: TrackArtSource,
   size?: number,
   albumVersion?: string | number,
 ): string | null {

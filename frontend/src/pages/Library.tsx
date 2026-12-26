@@ -6,7 +6,7 @@ import {
   api,
   isSearchType,
   type SearchType,
-  trackArtUrl,
+  trackListArtUrl,
   type Album,
   type Artist,
   type Page,
@@ -405,7 +405,7 @@ const TrackCard = memo(function TrackCard({ tracks, index, skipped, bind, hold }
     >
       <CoverArt
         className="card-art"
-        src={trackArtUrl(t, 384)}
+        src={trackListArtUrl(t, 384)}
         label={t.album_title || t.title}
       >
         <button
