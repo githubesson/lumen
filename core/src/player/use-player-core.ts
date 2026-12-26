@@ -252,6 +252,7 @@ export function usePlayerCore({
   const loadedUriRef = useRef<string | null>(null);
   const preparedNextRef = useRef<{ trackId: string; uri: string } | null>(null);
   const playbackAttemptRef = useRef(0);
+  const bufferingAttemptRef = useRef<number | null>(null);
   const handoffRef = useRef<{ track: TrackListItem; attempt: number } | null>(null);
   // Picks made by play(), jumpTo() and prev(), and changes to shuffle or
   // repeat, and the last one React has committed. Until they match, the
@@ -976,7 +977,10 @@ export function usePlayerCore({
     trackStartedAtRef.current = Math.floor(Date.now() / 1000);
     lastFMScrobbledRef.current = null;
     listenedSecondsRef.current = 0;
-    listeningTickRef.current = performance.now();
+    // next() can start playback and receive waiting before this commit.
+    // Keep that attempt's tick stopped until its first timeupdate.
+    listeningTickRef.current =
+      bufferingAttemptRef.current === playbackAttemptRef.current ? null : performance.now();
   }, [currentId]);
 
   // Keyed on the id, and the id is all the body reads. Previously the body
@@ -1062,6 +1066,7 @@ export function usePlayerCore({
       listeningTickRef.current = playing ? now : null;
     };
     const offTime = adapter.on("timeupdate", () => {
+      bufferingAttemptRef.current = null;
       // Native events refresh the anchor and can deliver late duration
       // metadata. Once the audio is moving, only the visible 250 ms sampler
       // advances currentTime.
@@ -1210,7 +1215,10 @@ export function usePlayerCore({
       listeningTickRef.current = null;
       moveClock(adapter.currentTime(), adapter.duration());
     };
-    const offWaiting = adapter.on("waiting", stopClock);
+    const offWaiting = adapter.on("waiting", () => {
+      bufferingAttemptRef.current = playbackAttemptRef.current;
+      stopClock();
+    });
     const offPause = adapter.on("pause", () => {
       stopClock();
       // System-originated pauses (headphones disconnecting, an audio
