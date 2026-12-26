@@ -634,6 +634,14 @@ describe("requests held for an unconfirmed session", () => {
     expect(send).not.toHaveBeenCalled();
   });
 
+  it("doesn't ask for favorites by pages once their user is gone", async () => {
+    const held = api.listFavoritesIfChanged('"all"');
+    advanceAuthGeneration();
+    release(true);
+    await expect(held).rejects.toMatchObject({ name: "AbortError" });
+    expect(send).not.toHaveBeenCalled();
+  });
+
   it("fails held writes, not reads, when released without the server's answer", async () => {
     setFormFetch(send);
     const read = api.getTrack("a");
