@@ -469,7 +469,24 @@ impl Host {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let input_scale = app.rt().input_scale();
-                app.pointer_move(position.x as f32 / input_scale, position.y as f32 / input_scale);
+                let (x, y) = (position.x as f32 / input_scale, position.y as f32 / input_scale);
+                // Lumen patch: only omit this move's own redraw on a resting X11
+                // window. A pending paint, including an exposure, always runs.
+                #[cfg(target_os = "linux")]
+                let unchanged = !self.wayland && self.idle && self.life.uncovered() && l.window.has_focus()
+                    && l.redraw.get() == crate::window::surface::Redraw::Idle && l.surface_ok
+                    && self.frame_move.is_none() && self.trace.is_none() && self.args.trace.is_none()
+                    && self.files.steps.is_empty() && self.files.pointer.is_none() && !self.ime_allowed
+                    && !app.has_compositor() && app.rt().live_visible() && app.rt().same_pointer_region(x, y)
+                    && l.presented.as_ref().is_some_and(|p| p.unchanged_core(app.rt(), &l.config, false, None));
+                app.pointer_move(x, y);
+                #[cfg(target_os = "linux")]
+                if unchanged && app.rt().rests() && !app.has_updates() && !self.app_woken.load(Ordering::Acquire)
+                    && crate::window::surface::timer_deadline_core(app.rt()).is_none_or(|at| at > crate::time::now())
+                {
+                    l.apply_cursor_core(app.rt(), true);
+                    return;
+                }
                 // AppKit needs the drag session started inside this mouse-dragged event.
                 if let Some(start) = app.rt_mut().take_drag_out() {
                     let rt = app.rt();
