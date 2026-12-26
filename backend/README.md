@@ -161,16 +161,26 @@ root.
 
 Migration 0023 repairs listening timestamps from play history and temporarily
 locks play-write tables. Migration 0024 adds the nullable ingestion fingerprint
-columns. Migrations 0025–0029 and 0041–0048 build indexes
+columns. Migrations 0025–0029 and 0041–0050 build indexes
 concurrently in separate statements. Index creation can extend startup for
 large libraries while allowing writes to continue during each build.
 
-### Recover an interrupted favorites index build
+### Recover an interrupted favorites or playlist import index build
 
-Startup stops if migration 0048 is dirty. Pause restarts and other migration
+Startup stops if a migration is dirty. Pause restarts and other migration
 jobs, take a backup, and connect as the database owner with the app's schema
 search path. A build may outlive its client. Wait for any related backend to
 finish and repeat these checks before changing anything.
+
+The example below uses 0048. For a failed **up** migration of 0049 or 0050,
+substitute the index name, dirty version and previous version from the same
+row throughout. Check the definition against that row's migration.
+
+| Migration | Index | Dirty version | Previous version |
+|---|---|---:|---:|
+| [0048](internal/db/migrations/0048_favorite_order_index.up.sql) | `user_track_stats_favorite_order_idx` | 48 | 47 |
+| [0049](internal/db/migrations/0049_import_title_index.up.sql) | `tracks_import_title_idx` | 49 | 48 |
+| [0050](internal/db/migrations/0050_import_isrc_index.up.sql) | `tracks_import_isrc_idx` | 50 | 49 |
 
 ```sql
 SELECT pid, phase, relid::regclass, index_relid::regclass
@@ -183,9 +193,9 @@ SELECT indisvalid, indisready, pg_get_indexdef(indexrelid)
 FROM pg_index WHERE indexrelid = to_regclass('user_track_stats_favorite_order_idx');
 ```
 
-Only proceed for a confirmed failed **up** migration with version 48 and
+Only proceed for a confirmed failed **up** migration with the expected version and
 `dirty = true`. If the index exists, verify its table, columns, sort order and
-predicate against [the migration](internal/db/migrations/0048_favorite_order_index.up.sql).
+predicate against the migration.
 Stop on any mismatch. Fix the original cause, such as a full disk.
 
 * **Valid and ready** — the build finished. Keep the index and run only
