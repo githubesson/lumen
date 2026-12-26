@@ -72,7 +72,7 @@ import {
   type PlaylistSnapshot,
 } from "../../../lib/playlist-tracks-query";
 import { useScreenPoll } from "../../../lib/use-screen-poll";
-import { sortTrackRows } from "../../../lib/sort-track-rows";
+import { useSortedTrackRows } from "../../../lib/sort-track-rows";
 import {
   numberRepeatedKeys,
   playlistAfterDrop,
@@ -104,6 +104,8 @@ type PlaylistTrackRowModel = {
   entry: PlaylistTrackEntry;
   track: TrackListItem;
 };
+
+const entryOf = (row: PlaylistTrackRowModel) => row.entry;
 
 // ── Local sorting ────────────────────────────────────────────────────────────
 // Display-only: never touches the saved playlist order on the server.
@@ -321,11 +323,7 @@ export default function PlaylistDetailScreen() {
     }));
   }, [localTracks, serverData, serverTracks]);
   // What the list actually shows; the play queue follows this order too.
-  const displayModels = useMemo<PlaylistTrackRowModel[]>(
-    () =>
-      sortTrackRows(rowModels, sortKey, sortAsc, (row) => row.entry),
-    [rowModels, sortKey, sortAsc],
-  );
+  const displayModels = useSortedTrackRows(rowModels, sortKey, sortAsc, entryOf);
   const tracks = useMemo<TrackListItem[]>(
     () => displayModels.map((model) => model.track),
     [displayModels],
