@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -180,8 +181,8 @@ func (m *movedLibrary) breakDrive(dir string) {
 		m.t.Skip(err)
 	}
 	defer dev.Close()
-	if err := syscall.Mount("broken", dir, "fuse", 0, fmt.Sprintf("fd=%d,rootmode=40000,user_id=0,group_id=0", dev.Fd())); errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.ENODEV) {
-		m.t.Skip(err)
+	if err := syscall.Mount("broken", dir, "fuse", 0, fmt.Sprintf("fd=%d,rootmode=40000,user_id=0,group_id=0", dev.Fd())); errors.Is(err, fs.ErrPermission) || errors.Is(err, syscall.ENODEV) {
+		m.t.Skip(err) // EPERM, or EACCES on GitHub's runners
 	} else if err != nil {
 		m.t.Fatal(err)
 	}
