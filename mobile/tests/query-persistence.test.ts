@@ -94,6 +94,71 @@ describe("offline query persistence", () => {
     expect([...disk.files.keys()]).toEqual([manifest]);
   });
 
+  it("skips an unchanged oversized page in UTF-8 and rechecks replacement data", async () => {
+    const { client, cache } = await launch();
+    const key = qk.tracksList("");
+    const title = { toJSON: vi.fn(() => "水".repeat(800_000)) };
+    const pageParams = [0, 1, 2, 3, 4, 5];
+    client.setQueryData(key, { pages: [title, 1, 2, 3, 4, 5], pageParams });
+    await cache.flush();
+    client.setQueryData(recent, ["new"]);
+    await cache.flush();
+    expect(title.toJSON).toHaveBeenCalledOnce();
+    expect((await launch()).client.getQueryData(key)).toBeUndefined();
+
+    client.setQueryData(key, { pages: [0, 1, 2, 3, 4, title], pageParams });
+    await cache.flush();
+    expect((await launch()).client.getQueryData(key)).toEqual({
+      pages: [0, 1, 2, 3, 4], pageParams: [0, 1, 2, 3, 4],
+    });
+    expect(title.toJSON).toHaveBeenCalledOnce();
+  });
+
+  it("retries an unchanged collection when it fits the remaining budget exactly", async () => {
+    const { client, cache } = await launch();
+    const mib = 1024 * 1024;
+    // Two 12 MiB chunks leave 8 MiB, minus whatever Recent occupies.
+    // Each one-string JSON array adds four bytes of punctuation.
+    const filler = "x".repeat(12 * mib - 4);
+    for (const id of ["a", "b"]) client.setQueryData(qk.playlistTracks("u", id), [filler]);
+    const title = { toJSON: vi.fn(() => "y".repeat(8 * mib - 4)) };
+    client.setQueryData(favorites, [title], { updatedAt: 1 });
+    client.setQueryData(recent, ["a"]);
+    await cache.flush();
+    client.setQueryData(recent, ["b"]);
+    await cache.flush();
+    expect(title.toJSON).toHaveBeenCalledOnce();
+    expect(Object.keys(JSON.parse(disk.files.get(manifest)!).chunks)).toHaveLength(2);
+
+    client.removeQueries({ queryKey: recent });
+    await cache.flush();
+    expect(title.toJSON).toHaveBeenCalledTimes(2);
+    const { chunks } = JSON.parse(disk.files.get(manifest)!);
+    expect(chunks[JSON.stringify(favorites)].bytes).toBe(8 * mib);
+  });
+
+  it("keeps the previous chunk until the manifest excluding its replacement is durable", async () => {
+    const { client, cache } = await launch();
+    const initial = ["x".repeat(90_000)];
+    tagList(client.setQueryData(recent, initial), "old");
+    await cache.flush();
+
+    const title = { toJSON: vi.fn(() => "y".repeat(2 * 1024 * 1024)) };
+    tagList(client.setQueryData(recent, [title]), "oversized");
+    disk.write.mockRejectedValueOnce(new Error("interrupted manifest write"));
+    await cache.flush();
+    const previous = (await launch()).client.getQueryData(recent);
+    expect(previous).toEqual(initial);
+    expect(listTag(previous)).toBe("old");
+
+    client.setQueryData(favorites, ["song"]);
+    await cache.flush();
+    expect(title.toJSON).toHaveBeenCalledOnce();
+    expect([...disk.files.keys()]).toEqual([manifest]);
+    expect(JSON.parse(disk.files.get(manifest)!).tags).toEqual({});
+    expect((await launch()).client.getQueryData(recent)).toBeUndefined();
+  });
+
   it("keeps each list's ETag with exactly the copy it came with", async () => {
     const { client, cache } = await launch();
     const long = [{ title: "a".repeat(90_000) }];
