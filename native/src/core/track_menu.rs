@@ -27,8 +27,11 @@ pub fn selection_covers(tracks: &[TrackListItem], max: usize) -> Vec<&TrackListI
     let mut seen = HashSet::new();
     let mut picked = std::collections::BTreeSet::new();
     for (i, t) in tracks.iter().enumerate() {
-        let key = t.album_id.clone().or_else(|| t.cover_url.clone()).or_else(|| t.album_title.clone()).unwrap_or_else(|| t.id.clone());
-        if picked.len() < count && seen.insert(key) {
+        if picked.len() == count {
+            break;
+        }
+        let key = t.album_id.as_ref().or(t.cover_url.as_ref()).or(t.album_title.as_ref()).unwrap_or(&t.id);
+        if seen.insert(key) {
             picked.insert(i);
         }
     }
@@ -42,14 +45,20 @@ pub fn selection_covers(tracks: &[TrackListItem], max: usize) -> Vec<&TrackListI
 
 /// `selectionArtists`: a selection's artists, each once, in list order.
 pub fn selection_artists(tracks: &[TrackListItem]) -> String {
-    let mut names: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
+    let mut names = String::new();
     for t in tracks {
         let name = clean_text(t.artist.as_deref());
-        if !name.is_empty() && !names.contains(&name) {
-            names.push(name);
+        if name.is_empty() || seen.contains(&name) {
+            continue;
         }
+        if !names.is_empty() {
+            names.push_str(", ");
+        }
+        names.push_str(&name);
+        seen.insert(name);
     }
-    names.join(", ")
+    names
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -127,6 +136,42 @@ mod tests {
         let two = [t("1", Some("x"), None), t("2", Some("x"), None), t("3", Some("y"), None)];
         assert_eq!(ids(selection_covers(&two, 3)), ["1", "2", "3"]);
         assert_eq!(ids(selection_covers(&two[..2], 3)), ["1", "2"]);
+    }
+
+    #[test]
+    fn artists_keep_first_cleaned_spelling_and_order() {
+        let tracks = [
+            t("1", None, None),
+            t("2", None, Some("  雪Â·音  ")),
+            t("3", None, Some("Éva")),
+            t("4", None, Some("雪·音")),
+            t("5", None, Some("  Â  ")),
+            t("6", None, Some("éva")),
+            t("7", None, Some(" Éva ")),
+        ];
+        assert_eq!(selection_artists(&tracks), "雪·音, Éva, éva");
+        assert_eq!(selection_artists(&[t("1", None, None), t("2", None, Some("  "))]), "");
+    }
+
+    #[test]
+    fn covers_prefer_album_then_url_then_title_then_track() {
+        let mut tracks = [
+            t("1", Some("a"), None),
+            t("2", Some("a"), None),
+            t("3", None, None),
+            t("4", None, None),
+            t("5", None, None),
+            t("6", None, None),
+        ];
+        tracks[1].cover_url = Some("b".into());
+        tracks[2].cover_url = Some("b".into());
+        tracks[2].album_title = Some("c".into());
+        tracks[3].album_title = Some("c".into());
+        tracks[4].album_title = Some("c".into());
+        assert!(selection_covers(&tracks, 0).is_empty());
+        assert_eq!(ids(selection_covers(&tracks, 3)), ["1", "3", "4"]);
+        assert_eq!(ids(selection_covers(&tracks, 4)), ["1", "3", "4", "6"]);
+        assert_eq!(ids(selection_covers(&tracks, 5)), ["1", "2", "3", "4", "6"]);
     }
 
     #[test]

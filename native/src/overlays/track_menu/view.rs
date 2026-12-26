@@ -41,7 +41,7 @@ pub fn view(app: &App, t: &Theme, cx: &mut Cx<App>) -> Option<El> {
         .on_secondary_press(|_: &mut App, _, _| {});
 
     panel = panel.child(match &m.many {
-        Some(many) => selection_header(app, t, many),
+        Some(many) => selection_header(app, t, many, m.artists.get_or_init(|| selection_artists(many))),
         None => track_header(app, t, &m.track),
     });
 
@@ -295,7 +295,7 @@ fn track_header(app: &App, t: &Theme, tr: &TrackListItem) -> El {
 }
 
 /// `SelectionHeader`: the covers fanned out, the count and the artists.
-fn selection_header(app: &App, t: &Theme, tracks: &[TrackListItem]) -> El {
+fn selection_header(app: &App, t: &Theme, tracks: &[TrackListItem], artists: &str) -> El {
     let covers = selection_covers(tracks, 3);
     let mut stack = el().w(32.0 + 12.0 * (covers.len().saturating_sub(1)) as f32).h(40.0);
     for (n, tr) in covers.iter().enumerate() {
@@ -306,7 +306,6 @@ fn selection_header(app: &App, t: &Theme, tracks: &[TrackListItem]) -> El {
                 .absolute(12.0 * n as f32, 4.0),
         );
     }
-    let artists = selection_artists(tracks);
     let mut text_col = col()
         .grow(1.0)
         .min_w(0.0)
@@ -314,9 +313,9 @@ fn selection_header(app: &App, t: &Theme, tracks: &[TrackListItem]) -> El {
     if !artists.is_empty() {
         text_col = text_col.child(exact_line(
             crate::ui::tooltip::tip_truncated(
-                line(artists.clone(), with_lh(font(12.0, 400.0), 16.8), t.c.muted_foreground),
+                line(artists, with_lh(font(12.0, 400.0), 16.8), t.c.muted_foreground),
                 "ctx-head-sub",
-                &artists,
+                artists,
                 with_lh(font(12.0, 400.0), 16.8),
             ),
             16.8,
