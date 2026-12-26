@@ -8,6 +8,7 @@ import {
   downloadStreamUrl,
   errorMessage,
   getPublicTrackShare,
+  offlineStreamUrl,
   parseTrackShareUrl,
   probeStreamUrl,
   resolveCoverUrl,
@@ -292,6 +293,15 @@ describe("track file URLs", () => {
     expect(downloadStreamUrl("tidal:123")).toBe(
       "https://music.example/api/tracks/tidal%3A123/stream?download=1",
     );
+  });
+
+  it("asks for an untagged download to keep offline", () => {
+    setBaseUrl("https://music.example");
+    // Not a plain stream: a library id can be a TIDAL track, which plays from
+    // an HLS playlist.
+    for (const id of ["0b2f6c3e-0000-4000-8000-000000000000", "tidal:123"]) {
+      expect(offlineStreamUrl(id)).toBe(downloadStreamUrl(id).replace("download=1", "download=raw"));
+    }
   });
 
   it("probes a local track's stored file, not a download", () => {

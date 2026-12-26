@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/githubesson/lumen/internal/downloadfile"
 	"github.com/githubesson/lumen/internal/library"
@@ -26,7 +27,8 @@ import (
 // http.ServeContent. Authentication is enforced by the middleware chain
 // (session cookie), same as every other /api route. With ?download, the
 // file is tagged with the track's metadata first (serveTaggedLocal, and
-// streamTIDALDownload for TIDAL tracks).
+// streamTIDALDownload for TIDAL tracks). ?download=raw leaves the tags out,
+// for clients that never read them.
 func (h *Tracks) Stream(w http.ResponseWriter, r *http.Request) {
 	u, ok := requireUser(w, r)
 	if !ok {
@@ -37,10 +39,17 @@ func (h *Tracks) Stream(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad id", http.StatusBadRequest)
 		return
 	}
-	download := r.URL.Query().Has("download")
+	query := r.URL.Query()
+	download, raw := query.Has("download"), query.Get("download") == "raw"
+	if raw && r.Header.Get("If-Range") == "" {
+		// Android's downloader asks for the rest without saying of which file.
+		// It may have begun with another version, or with the tagged copy a
+		// server from before raw sends. It gets the whole file and starts over.
+		r.Header.Del("Range")
+	}
 	if ref.Source == trackref.SourceTIDAL {
 		if download {
-			h.streamTIDALDownload(w, r, ref.ID)
+			h.streamTIDALDownload(w, r, ref.ID, raw)
 		} else {
 			h.streamTIDAL(w, r, ref.ID)
 		}
@@ -74,7 +83,7 @@ func (h *Tracks) Stream(w http.ResponseWriter, r *http.Request) {
 		h.log().Debug("stream: bare uuid resolved to tidal row; rerouting",
 			"track", id, "user", u.ID, "tidal_track", t.ExternalID, "download", download)
 		if download {
-			h.streamTIDALDownload(w, r, t.ExternalID)
+			h.streamTIDALDownload(w, r, t.ExternalID, raw)
 		} else {
 			h.streamTIDAL(w, r, t.ExternalID)
 		}
@@ -102,13 +111,23 @@ func (h *Tracks) Stream(w http.ResponseWriter, r *http.Request) {
 	}
 	// A download gets the library's metadata written in, as TIDAL downloads
 	// get TIDAL's; playback and HEAD probes get the file as stored.
-	if download && r.Method != http.MethodHead && h.serveTaggedLocal(w, r, id, u.ID, t.FilePath) {
+	if download && !raw && r.Method != http.MethodHead && h.serveTaggedLocal(w, r, id, u.ID, t.FilePath) {
 		return
 	}
 	w.Header().Set("Content-Type", audioContentType(t.Format, t.FilePath))
 	w.Header().Set("Accept-Ranges", "bytes")
 	w.Header().Set("Cache-Control", "private, max-age=0")
-	http.ServeContent(w, r, filepath.Base(t.FilePath), stat.ModTime(), f)
+	modified := stat.ModTime()
+	var content io.ReadSeeker = f
+	if raw {
+		state := stateOf(stat)
+		if etag := state.etag(t.FilePath); etag != "" {
+			w.Header().Set("ETag", etag)
+		}
+		// Only the ETag may resume a download: the date has whole seconds.
+		modified, content = time.Time{}, &unchangedFile{f, state}
+	}
+	http.ServeContent(w, r, filepath.Base(t.FilePath), modified, content)
 }
 
 // openLocalAudio picks the same readable, in-root file for streaming and MCP.
@@ -179,7 +198,10 @@ func (h *Tracks) streamTIDAL(w http.ResponseWriter, r *http.Request, tidalID str
 // support. Tagging is best-effort: without ffmpeg or the track's metadata
 // the assembled stream is served as is, and a failed remux serves the
 // assembled file untagged rather than fetching the track again.
-func (h *Tracks) streamTIDALDownload(w http.ResponseWriter, r *http.Request, tidalID string) {
+//
+// raw skips looking the metadata and cover up, not ffmpeg: a saved file needs
+// the plain container it writes, as TIDAL's segments are fragmented MP4 or TS.
+func (h *Tracks) streamTIDALDownload(w http.ResponseWriter, r *http.Request, tidalID string, raw bool) {
 	if h.TIDAL == nil {
 		h.log().Warn("download: tidal client not configured", "tidal_track", tidalID)
 		http.Error(w, tidalStreamErrorMessage(tidal.ErrNotConfigured), http.StatusServiceUnavailable)
@@ -189,7 +211,7 @@ func (h *Tracks) streamTIDALDownload(w http.ResponseWriter, r *http.Request, tid
 	var meta mediaembed.Metadata
 	var cover []byte
 	tag := mediaembed.Available()
-	if tag {
+	if tag && !raw {
 		meta, cover, tag = h.tidalDownloadTags(ctx, tidalID)
 	}
 	resp, err := h.TIDAL.FileResponse(ctx, tidalID, r)

@@ -371,8 +371,8 @@ you trust with library space.
 
 ### Tagged downloads
 
-Saving a track (web/desktop **Download**, playlist export, mobile offline
-downloads) asks for `GET /api/tracks/{id}/stream?download=1`. For a local file
+Saving a track (web/desktop **Download**, playlist export, **Download file** in
+the app) asks for `GET /api/tracks/{id}/stream?download=1`. For a local file
 the server returns a copy tagged with what the library shows: title, artists,
 album, album artist, year, track and disc number, genre, composer, comment,
 ISRC, and the album cover (the file's own art stays when the album has none).
@@ -386,6 +386,12 @@ streams it as stored.
 - WAV, raw AAC and WebM, a server without ffmpeg, or a failed remux: the file
   is served as stored.
 - At most four downloads are retagged at a time; others wait their turn.
+- Songs the mobile app keeps for offline playback use `?download=raw`, since
+  the app never reads the tags: a local file is served as stored, without
+  ffmpeg. For a TIDAL track the server still builds a single file, untagged.
+- An interrupted download can resume with `Range` and its `ETag` in `If-Range`.
+  If the file changed in the meantime, it starts over. A raw download also
+  starts over without the `ETag`.
 
 ## Putting it on the internet
 
