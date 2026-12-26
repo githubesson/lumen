@@ -386,6 +386,12 @@ func TestCatalogQueriesNeverScanTheLibrary(t *testing.T) {
 	const tracks = 8000
 	bystander(t, ctx, pool)
 	seed := seedCatalog(t, ctx, pool, tracks)
+	// Half the favorites share a timestamp and the rest have none. A page
+	// should stop partway through a tie, without sorting the whole group.
+	mustExec(t, pool, `INSERT INTO user_track_stats(user_id, track_id, favorited, favorited_at)
+		SELECT $1, id, ingested_file_size % 2 = 0, CASE WHEN ingested_file_size % 4 = 0 THEN NOW() END
+		FROM tracks WHERE id = ANY($2)`, viewer, seed.ids)
+	mustExec(t, pool, `ANALYZE user_track_stats`)
 	// change changes rows of the seed, which $1 lists, and no others. Then it
 	// vacuums, as autovacuum would, so totals can be read off the index.
 	change := func(statements ...string) {
@@ -425,7 +431,7 @@ func TestCatalogQueriesNeverScanTheLibrary(t *testing.T) {
 			SELECT SUM(seq_tup_read + COALESCE(idx_tup_fetch, 0)),
 			       SUM(heap_blks_read + heap_blks_hit + COALESCE(idx_blks_read + idx_blks_hit, 0))
 			FROM pg_stat_user_tables JOIN pg_statio_user_tables io USING (relid)
-			WHERE io.relname IN ('tracks', 'track_artists', 'track_aliases')`).Scan(&rows, &blocks); err != nil {
+			WHERE io.relname IN ('tracks', 'track_artists', 'track_aliases', 'user_track_stats')`).Scan(&rows, &blocks); err != nil {
 			t.Fatal(err)
 		}
 		return rows, blocks
@@ -488,6 +494,13 @@ func TestCatalogQueriesNeverScanTheLibrary(t *testing.T) {
 		}
 	}
 	check([]op{
+		{"favorites: first page", 500, 2000, func() error {
+			page, err := lib.ListFavorites(ctx, viewer, 25, 0)
+			if err == nil && len(page) != 25 {
+				err = fmt.Errorf("%d favorites, want 25", len(page))
+			}
+			return err
+		}},
 		{"search: no match", 50, 2000, search("nosuchword", 0)},
 		{"search: a word in every title", 1500, 2000, search("commonword", 25)},
 		{"search: old tracks only", 1500, 2000, search("clumpedword", 25)},
