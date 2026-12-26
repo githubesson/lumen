@@ -21,6 +21,7 @@ import {
   startShuffledListPlayback,
   toQueueItem,
   useAuth,
+  watchSession,
   type Album,
   type Playlist,
   type TrackListItem,
@@ -54,7 +55,7 @@ import {
   offlineStore,
   useIsOffline,
 } from "../lib/offline-mode";
-import { playlistTracksOptions } from "../lib/playlist-tracks-query";
+import { playlistTracksOptions, type PlaylistSnapshot } from "../lib/playlist-tracks-query";
 import { useOfflineFavorites } from "../lib/use-offline-favorites";
 import { startableListTracks } from "../lib/use-play-queue";
 import { qk } from "../lib/query-keys";
@@ -480,15 +481,19 @@ function ConnectedCarPlayBridge({ protectedDataReady }: { protectedDataReady: bo
     ): Promise<CarPlayListTemplate | null> => {
       const id = pushedTemplateId(destination);
       switch (destination.kind) {
-        case "playlist":
-          return openList(
-            id,
-            playlistTracksOptions(userId, destination.id),
-            (data) => ({
-              title: playlistName(queryClient, userId, destination.id),
-              tracks: data?.tracks.map(toQueueItem),
-            }),
-          );
+        case "playlist": {
+          // Keep the first answer local to this selection. The query options
+          // can outlive it and be reused for a later refetch.
+          const sessionEnded = watchSession();
+          let pending: { fallback?: PlaylistSnapshot } | undefined = {};
+          const options = playlistTracksOptions(userId, destination.id, (snapshot) => {
+            if (pending) pending.fallback = snapshot;
+          });
+          return openList(id, options, (data) => ({
+            title: playlistName(queryClient, userId, destination.id),
+            tracks: (data ?? (sessionEnded() ? undefined : pending?.fallback))?.tracks.map(toQueueItem),
+          })).finally(() => { pending = undefined; });
+        }
         case "album":
           return openList(
             id,

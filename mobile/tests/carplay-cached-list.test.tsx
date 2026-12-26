@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { CarPlayBridge } from "../components/carplay-bridge";
+import { playlistTracksOptions } from "../lib/playlist-tracks-query";
 import { invalidateLibrary, qk } from "../lib/query-keys";
 import type { CarPlayListTemplate, CarPlaySelectEvent } from "../modules/carplay";
 import { mountHeadless } from "./fixtures/headless-root";
@@ -16,6 +17,7 @@ const h = vi.hoisted(() => ({
   play: vi.fn((..._: unknown[]) => true),
   playlistTracksUpdate: vi.fn(),
   offline: false,
+  session: 0,
 }));
 vi.mock("../modules/carplay", () => {
   const listen = () => ({ remove() {} });
@@ -57,6 +59,10 @@ vi.mock("@music-library/core", async (importOriginal) => {
       playlistTracksUpdate: h.playlistTracksUpdate,
     },
     useAuth: () => auth,
+    watchSession: () => {
+      const session = h.session;
+      return () => h.session !== session;
+    },
   };
 });
 vi.mock("../context/favorites", () => ({
@@ -240,4 +246,63 @@ it("reads only the cache offline", async () => {
   await tap("playlist:p");
   expect(rows(opened())).toEqual(["track:Old A", "track:Old B"]);
   expect(h.playlistTracksUpdate).not.toHaveBeenCalled();
+});
+
+async function interruptColdRead() {
+  const cold = qk.playlistTracks("u", "q");
+  await tap("playlist:q");
+  await act(async () => invalidateLibrary(client));
+  await act(async () => answer.resolve({ data: { tracks: [entry("First")] }, etag: "v1" }));
+  expect(client.getQueryData(cold)).toBeUndefined();
+  expect(h.push).not.toHaveBeenCalled();
+  return cold;
+}
+
+it.each([new TypeError("disconnected"), new ApiError(503, "unavailable")])(
+  "shows the first cold answer only in the car if the recheck fails with %s",
+  async (error) => {
+    const cold = await interruptColdRead();
+    const shared = client.fetchQuery({ ...playlistTracksOptions("u", "q"), retry: false });
+    const rejected = expect(shared).rejects.toBe(error);
+    await act(async () => answer.reject(error));
+    await rejected;
+    expect(rows(opened())).toEqual(["track:First"]);
+    expect(client.getQueryData(cold)).toBeUndefined();
+    expect(client.getQueryState(cold)?.status).toBe("error");
+    expect(h.push).toHaveBeenCalledOnce();
+    expect(h.finish).toHaveBeenCalledOnce();
+    await tap("track:First", opened().id);
+    expect(h.play).toHaveBeenCalledOnce();
+  },
+);
+
+it.each([401, 403, 404, 410])("does not use a cold answer when the recheck refuses with %i", async (status) => {
+  const cold = await interruptColdRead();
+  await act(async () => answer.reject(new ApiError(status, "refused")));
+  expect(rows(opened())).toEqual([]);
+  expect(client.getQueryState(cold)).toBeUndefined();
+});
+
+it("discards the first cold answer when the recheck is cancelled", async () => {
+  const cold = await interruptColdRead();
+  await act(async () => client.removeQueries({ queryKey: cold }));
+  await act(async () => answer.reject(new TypeError("disconnected")));
+  expect(rows(opened())).toEqual([]);
+  expect(client.getQueryData(cold)).toBeUndefined();
+});
+
+it("prefers a newer local copy over a cold answer after a failed recheck", async () => {
+  const cold = await interruptColdRead();
+  const newer = client.setQueryData(cold, { tracks: [entry("Later")], etag: "v2" });
+  await act(async () => answer.reject(new TypeError("disconnected")));
+  expect(rows(opened())).toEqual(["track:Later"]);
+  expect(client.getQueryData(cold)).toBe(newer);
+});
+
+it("discards the first cold answer when the session changes before a failed recheck", async () => {
+  const cold = await interruptColdRead();
+  h.session++;
+  await act(async () => answer.reject(new TypeError("disconnected")));
+  expect(rows(opened())).toEqual([]);
+  expect(client.getQueryData(cold)).toBeUndefined();
 });
