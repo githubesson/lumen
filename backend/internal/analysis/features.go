@@ -3,6 +3,7 @@
 package analysis
 
 import (
+	"bufio"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -26,6 +27,8 @@ const (
 // A disabled root or a temporarily missing mount says nothing about the
 // recording. Do not cache this as a decoding failure for its audio hash.
 var errFileUnavailable = errors.New("file unavailable")
+
+var errDecode = errors.New("could not decode excerpt")
 
 type features struct {
 	bpm                *float64
@@ -86,48 +89,64 @@ func excerpt(ctx context.Context, abs string, durationMS int) (features, error) 
 	if err := cmd.Start(); err != nil {
 		return features{}, err
 	}
-	const maxBytes = sampleRate * seconds * 2
-	pcm, readErr := io.ReadAll(io.LimitReader(out, maxBytes+1))
-	if readErr != nil || len(pcm) > maxBytes {
+	f, readErr := measure(out)
+	if readErr != nil {
+		// Stop a decoder that could still be writing to the pipe before Wait.
 		cancel()
 	}
-	if err := cmd.Wait(); err != nil || readErr != nil || len(pcm) > maxBytes || len(pcm) < frameSize*2 {
-		return features{}, errors.New("could not decode excerpt")
+	if err := cmd.Wait(); err != nil || readErr != nil {
+		return features{}, errDecode
 	}
-	return measure(pcm), nil
+	return f, nil
 }
 
-func measure(pcm []byte) features {
+func measure(r io.Reader) (features, error) {
+	const frameBytes = 2 * frameSize
+	const maxFrames = sampleRate * seconds / frameSize
+	// Read one extra byte to distinguish an exact excerpt from overflow.
+	limited := &io.LimitedReader{R: r, N: maxFrames*frameBytes + 1}
+	pcm := bufio.NewReader(limited)
+	onsets := make([]float64, 0, maxFrames)
+
 	// At fixed sample rate the first difference weights high frequencies
 	// more heavily. Normalize by signal power so the same recording at two
 	// gains has the same brightness. Energy uses the excerpt's RMS in dBFS.
-	frames := len(pcm) / (2 * frameSize)
-	onsets := make([]float64, frames)
 	var power, diff, prevSample, prevLevel float64
-	for i := range frames {
+	for {
+		frame, err := pcm.Peek(frameBytes)
+		if err == io.EOF {
+			break // Ignore an incomplete final frame.
+		}
+		if err != nil {
+			return features{}, err
+		}
 		var sum float64
 		for range frameSize {
-			x := float64(int16(binary.LittleEndian.Uint16(pcm))) / 32768
-			pcm = pcm[2:]
+			x := float64(int16(binary.LittleEndian.Uint16(frame))) / 32768
+			frame = frame[2:]
 			sum += x * x
 			d := x - prevSample
 			diff += d * d
 			prevSample = x
 		}
+		pcm.Discard(frameBytes)
 		power += sum
 		level := math.Log1p(100 * math.Sqrt(sum/frameSize))
-		onsets[i] = max(0, level-prevLevel)
+		onsets = append(onsets, max(0, level-prevLevel))
 		prevLevel = level
 	}
-	if power == 0 {
-		return features{}
+	if len(onsets) == 0 || limited.N == 0 {
+		return features{}, errDecode
 	}
-	db := 10 * math.Log10(power/float64(frames*frameSize))
+	if power == 0 {
+		return features{}, nil
+	}
+	db := 10 * math.Log10(power/float64(len(onsets)*frameSize))
 	return features{
 		energy:     min(1, max(0, (db+45)/40)),
 		brightness: min(1, math.Sqrt(diff/power)/2),
 		bpm:        tempo(onsets),
-	}
+	}, nil
 }
 
 // Correlate changes in amplitude, rather than raw PCM (which mostly tracks
