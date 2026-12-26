@@ -21,6 +21,28 @@ const ROW_HEIGHT = 32;
 const OVERSCAN = 8;
 const WHOLE_LIST_MAX = 50;
 
+interface ScrollAnchor {
+  playlists: Playlist[];
+  first: number;
+  scrollTop: number;
+}
+
+// Use the median movement of three neighboring rows. If one moves to the
+// front or disappears, the other two still tell us where the list belongs.
+function restorePosition(list: HTMLElement, before: ScrollAnchor, playlists: Playlist[]) {
+  const shifts: number[] = [];
+  for (let i = before.first; i < before.first + 3 && i < before.playlists.length; i++) {
+    const id = before.playlists[i].id;
+    const index = playlists[i]?.id === id ? i : playlists.findIndex((p) => p.id === id);
+    if (index >= 0) shifts.push(index - i);
+  }
+  // Even writing the same scrollTop cancels a smooth arrow scroll.
+  if (shifts.every((shift) => shift === 0)) return;
+  shifts.sort((a, b) => a - b);
+  const target = before.scrollTop + shifts[Math.floor(shifts.length / 2)] * ROW_HEIGHT;
+  if (list.scrollTop !== target) list.scrollTop = target;
+}
+
 /**
  * The sidebar's playlists, scrolling without a scrollbar: one would take its
  * width from the collapsed rail and push the covers off centre. Like
@@ -40,16 +62,16 @@ export default function SidebarPlaylists({
   // Keep small collections fully available to browser find.
   const windowed = count > WHOLE_LIST_MAX;
   const [range, setRange] = useState({ start: 0, end: 20 });
-  const anchor = useRef<{ id: string; offset: number }>();
+  const anchor = useRef<ScrollAnchor>();
   const updateRange = useCallback(() => {
     const list = ref.current;
     if (!list || !rows.current) return;
     // Both the section title and "All playlists" scroll with the rows.
-    const top = list.scrollTop - rows.current.offsetTop;
+    const scrollTop = list.scrollTop;
+    const top = scrollTop - rows.current.offsetTop;
     const first = Math.floor(top / ROW_HEIGHT);
-    const visible = playlists?.[first];
     // While the heading is in view, leave the list at the top on refresh.
-    anchor.current = visible ? { id: visible.id, offset: top - first * ROW_HEIGHT } : undefined;
+    anchor.current = playlists && first >= 0 ? { playlists, first, scrollTop } : undefined;
     if (!windowed) return;
     const start = Math.max(0, first - OVERSCAN);
     const end = Math.min(count, Math.ceil((top + list.clientHeight) / ROW_HEIGHT) + OVERSCAN);
@@ -60,13 +82,7 @@ export default function SidebarPlaylists({
     const list = ref.current;
     const before = anchor.current;
     anchor.current = undefined;
-    // A refresh can move a playlist to the front without changing the count.
-    // Restore the first visible row before measuring the new window. Use an
-    // absolute offset in case the browser also anchored a short list.
-    if (list && rows.current && playlists && before) {
-      const index = playlists.findIndex((p) => p.id === before.id);
-      if (index >= 0) list.scrollTop = rows.current.offsetTop + index * ROW_HEIGHT + before.offset;
-    }
+    if (list && playlists && before) restorePosition(list, before, playlists);
 
     // The list is a single child of the scroller. A count change can move
     // either edge (or clamp scrollTop) without replacing that child.

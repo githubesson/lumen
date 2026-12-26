@@ -1,4 +1,4 @@
-import { expect, test } from "playwright/test";
+import { expect, test, type Page } from "playwright/test";
 import { playlists } from "./fixtures";
 import { go } from "./helpers";
 import { mockApi } from "./mock-api";
@@ -97,27 +97,32 @@ test("the compact rail exposes the current playlist, then refreshes to a short l
   await expect(sidebar.getByRole("link", { name: "List 2", exact: true })).toBeInViewport();
 });
 
+async function openScrolledSidebar(page: Page, count: number, top: number) {
+  const rows = Array.from({ length: count }, (_, i) => ({
+    ...playlists[0], id: `list-${i}`, name: `Playlist ${i}`,
+  }));
+  await mockApi(page, { signedIn: true });
+  await page.route("**/api/playlists", (route) => route.fulfill({ json: rows }));
+  await page.goto("/library");
+  const scroller = page.locator(".sidebar-playlists");
+  await expect(scroller.locator("ul")).toHaveAttribute("role", "list");
+  await expect(scroller.locator("li").first()).toHaveAttribute("aria-setsize", String(count));
+  await scroller.evaluate((el, y) => { el.scrollTop = y; }, top);
+  await expect(page.locator(".sidebar-scroll-arrow-up")).toBeEnabled();
+
+  // The top edge cuts through one row. Check the same link below the fade
+  // stays at the same offset, including that partial row.
+  const link = scroller.locator('a[href="/playlists/list-18"]');
+  const position = () => link.evaluate((el) => {
+    const list = el.closest(".sidebar-playlists")!;
+    return { top: list.scrollTop, offset: el.getBoundingClientRect().top - list.getBoundingClientRect().top };
+  });
+  return { rows, scroller, link, position };
+}
+
 for (const count of [40, 200]) {
   test(`the sidebar keeps its place when ${count} playlists refresh`, async ({ page }) => {
-    const rows = Array.from({ length: count }, (_, i) => ({
-      ...playlists[0], id: `list-${i}`, name: `Playlist ${i}`,
-    }));
-    await mockApi(page, { signedIn: true });
-    await page.route("**/api/playlists", (route) => route.fulfill({ json: rows }));
-    await page.goto("/library");
-    const scroller = page.locator(".sidebar-playlists");
-    await expect(scroller.locator("ul")).toHaveAttribute("role", "list");
-    await expect(scroller.locator("li").first()).toHaveAttribute("aria-setsize", String(count));
-    await scroller.evaluate((el) => { el.scrollTop = 600; });
-    await expect(page.locator(".sidebar-scroll-arrow-up")).toBeEnabled();
-
-    // The top edge cuts through one row. Check the same link below the fade
-    // stays at the same offset, including that partial row.
-    const link = scroller.locator('a[href="/playlists/list-18"]');
-    const position = () => link.evaluate((el) => {
-      const list = el.closest(".sidebar-playlists")!;
-      return { top: list.scrollTop, offset: el.getBoundingClientRect().top - list.getBoundingClientRect().top };
-    });
+    const { rows, scroller, link, position } = await openScrolledSidebar(page, count, 600);
     const { offset } = await position();
     expect(offset).toBeGreaterThan(0);
 
@@ -140,5 +145,35 @@ for (const count of [40, 200]) {
       await page.keyboard.press("Tab");
       await expect(scroller.locator('a[href="/playlists/list-19"]')).toBeFocused();
     }
+  });
+
+  test(`moving or deleting the top row leaves its neighbors in place in ${count} playlists`, async ({ page }) => {
+    const { rows, scroller, position } = await openScrolledSidebar(page, count, 600);
+    const { offset } = await position();
+    // List 16 is half visible. Updating it moves just that row to the front.
+    rows.unshift(rows.splice(16, 1)[0]);
+    await go(page, "/");
+    await expect(scroller.locator("li").first()).toContainText("Playlist 16");
+    await expect.poll(position).toEqual({ top: 600, offset });
+
+    // Remove the row that took its place at the top of the viewport.
+    await go(page, "/library");
+    await expect(page.locator('.nav-item[href="/library"]')).toHaveAttribute("aria-current", "page");
+    rows.splice(16, 1);
+    await go(page, "/");
+    await expect(scroller.locator("li").first()).toHaveAttribute("aria-setsize", String(count - 1));
+    await expect.poll(position).toEqual({ top: 568, offset });
+  });
+
+  test(`refreshing ${count} playlists lets a smooth sidebar scroll finish`, async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+    const { rows, scroller } = await openScrolledSidebar(page, count, 300);
+    rows[0].name = "Updated";
+    const target = await scroller.evaluate((el) => Math.round(el.scrollTop + el.clientHeight * 0.8));
+    await page.locator(".sidebar-scroll-arrow-down").dispatchEvent("click");
+    await page.waitForFunction(() => document.querySelector(".sidebar-playlists")!.scrollTop > 300);
+    await go(page, "/");
+    await expect(scroller.locator("li").first()).toContainText("Updated");
+    await expect.poll(() => scroller.evaluate((el) => el.scrollTop)).toBe(target);
   });
 }
