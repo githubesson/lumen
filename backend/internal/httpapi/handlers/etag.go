@@ -33,7 +33,7 @@ func strongTag(tag string) string {
 // a list to read tag by tag, since what's between a tag's quotes may have
 // commas.
 func clientHas(r *http.Request, tag string) bool {
-	sent := strings.TrimSpace(r.Header.Get("If-None-Match"))
+	sent := strings.TrimSpace(strings.Join(r.Header.Values("If-None-Match"), ","))
 	if sent == "*" {
 		return true
 	}

@@ -52,3 +52,12 @@ func TestClientHas(t *testing.T) {
 		}
 	}
 }
+
+func TestClientHasMultipleFields(t *testing.T) {
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	r.Header.Add("If-None-Match", `"old,tag"`)
+	r.Header.Add("If-None-Match", `W/"current"`)
+	if !clientHas(r, `"current"`) || clientHas(r, `"tag"`) {
+		t.Fatal("expected a match in the second header field while preserving a quoted comma in the first")
+	}
+}
