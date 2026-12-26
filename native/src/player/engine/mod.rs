@@ -50,13 +50,17 @@ pub struct VoiceState {
     pub url: String,
     position: AtomicU64,
     duration: AtomicU64,
+    /// End of the current decoded feed in seconds. Only a hint for reconnects.
+    buffered_until: AtomicU64,
+    /// Shared by every read, HLS worker and seek for this voice.
+    retried_early: AtomicBool,
     /// Decoded audio is buffered (or the source is done): `HAVE_CURRENT_DATA`.
     pub ready: AtomicBool,
     pub failed: AtomicBool,
     /// Only one of a queue click and a gapless hand-off can take frame zero.
     claimed: AtomicBool,
     /// Dropped: the decoder stops.
-    pub cancelled: Arc<AtomicBool>,
+    pub cancelled: AtomicBool,
     /// True while the decoder is parked waiting for ring-buffer room.
     pub decoder_waiting: AtomicBool,
     decoder_thread: std::sync::OnceLock<std::thread::Thread>,
