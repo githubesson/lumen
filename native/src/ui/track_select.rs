@@ -41,6 +41,8 @@ pub struct Selection {
     validated: Option<u64>,
     /// Exact toolbar counts for partial selections, including duplicate rows.
     visible: Cell<Option<(u64, usize, bool)>>,
+    /// Saved positions in display order for repeated playlist menus.
+    menu_rows: RefCell<(Option<u64>, Vec<usize>)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -51,8 +53,13 @@ struct Totals {
 
 impl Selection {
     /// The selected rows of `items`, in list order (`selectedItems`).
-    pub fn selected<'a>(&self, items: TrackRows<'a>) -> Vec<&'a TrackListItem> {
-        items.iter().filter(|t| self.ids.contains(&t.id)).collect()
+    pub fn selected(&self, items: TrackRows<'_>) -> Vec<TrackListItem> {
+        items.selected(self)
+    }
+
+    fn invalidate_rows(&mut self) {
+        self.visible.take();
+        self.menu_rows.take();
     }
 
     /// Count rows as well as local (exportable) tracks. Duplicate IDs
@@ -136,7 +143,7 @@ pub fn clear(app: &mut App, key: &str) {
     s.ids.clear();
     s.totals = None;
     s.validated = None;
-    s.visible.take();
+    s.invalidate_rows();
     s.last_index = None;
     s.notice = None;
 }
@@ -164,7 +171,7 @@ fn select_every_row(app: &mut App, key: &str, source: Source, toggle: bool) {
     s.ids = ids;
     s.totals = totals;
     s.validated = revision;
-    s.visible.take();
+    s.invalidate_rows();
     if s.ids.is_empty() { s.last_index = None; }
     s.mode = true;
     s.notice = None;
@@ -182,7 +189,7 @@ pub fn toggle_row(app: &mut App, key: &str, source: Source, id: &str, index: usi
     // Drop stale IDs after filtering or removing tracks. A handful of
     // short-circuiting scans is cheaper than indexing the entire list.
     let revision = items.revision.filter(|_| items.row(index).is_some_and(|row| row.id == id));
-    s.visible.take();
+    s.invalidate_rows();
     s.totals = s.totals.filter(|t| Some(t.revision) == revision);
     if revision.is_none() || revision != s.validated {
         if s.ids.len() <= 4 {
