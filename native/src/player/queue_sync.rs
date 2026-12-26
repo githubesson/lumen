@@ -105,7 +105,8 @@ pub fn queue_window(index: usize, len: usize) -> std::ops::Range<usize> {
 
 /// `buildPlaybackQueueSnapshot`: a contiguous window of at most 50 tracks
 /// holding the current one, trimmed from its farther edge to fit
-/// `max_bytes`. None when even the current track alone can't fit.
+/// `max_bytes`. The returned range covers all byte budgets that select
+/// this exact snapshot. None when even the current track alone can't fit.
 pub fn build_snapshot(
     queue: &Queue,
     index: usize,
@@ -113,7 +114,7 @@ pub fn build_snapshot(
     repeat: Repeat,
     revision: &str,
     max_bytes: usize,
-) -> Option<Value> {
+) -> Option<(Value, std::ops::Range<usize>)> {
     let len = queue.len();
     if index >= len && len != 0 { return None; }
     let window = queue_window(index, len);
@@ -131,17 +132,22 @@ pub fn build_snapshot(
     let sizes: Vec<_> = tracks.iter().map(|t| t.to_string().len()).collect();
     let mut bytes = sizes.iter().sum::<usize>();
     let (mut begin, mut end) = (0, tracks.len());
-    loop {
+    // The last rejected window is the next one we could send if the
+    // activity envelope shrinks. This includes restoring optional fields.
+    let mut next_size = usize::MAX;
+    let size = loop {
         let n = end - begin;
         let envelope = fixed + digits(offset) + digits(rel) + n.saturating_sub(1);
-        if envelope + bytes <= max_bytes { break; }
+        if envelope + bytes <= max_bytes { break envelope + bytes; }
+        next_size = envelope + bytes;
         if n == 0 { return None; }
         if n == 1 {
             // Strip optional fields only as a last resort.
             let t = &mut tracks[begin];
             t.as_object_mut()?.retain(|k, _| matches!(k.as_str(), "id" | "title" | "duration_ms"));
-            if envelope + t.to_string().len() > max_bytes { return None; }
-            break;
+            let size = envelope + t.to_string().len();
+            if size > max_bytes { return None; }
+            break size;
         }
         if rel > n - rel - 1 {
             bytes -= sizes[begin];
@@ -152,13 +158,13 @@ pub fn build_snapshot(
             end -= 1;
             bytes -= sizes[end];
         }
-    }
+    };
     tracks.truncate(end);
     tracks.drain(..begin);
     snapshot["index"] = json!(rel);
     snapshot["offset"] = json!(offset);
     snapshot["tracks"] = Value::Array(tracks);
-    Some(snapshot)
+    Some((snapshot, size..next_size))
 }
 
 #[cfg(test)]
@@ -173,25 +179,26 @@ mod tests {
     #[test]
     fn windows_fifty_tracks_around_the_current_one() {
         let q = queue(200);
-        let s = build_snapshot(&q, 100, true, Repeat::All, "r1", 60 * 1024).unwrap();
+        let (s, budgets) = build_snapshot(&q, 100, true, Repeat::All, "r1", 60 * 1024).unwrap();
+        assert_eq!(budgets, s.to_string().len()..usize::MAX);
         assert_eq!(s["offset"], 76);
         assert_eq!(s["index"], 24);
         assert_eq!(s["total"], 200);
         assert_eq!(s["tracks"].as_array().unwrap().len(), 50);
         assert_eq!(s["tracks"][24]["id"], "t100");
         assert_eq!(s["repeat"], "all");
-        let s = build_snapshot(&q, 3, false, Repeat::Off, "r1", 60 * 1024).unwrap();
+        let (s, _) = build_snapshot(&q, 3, false, Repeat::Off, "r1", 60 * 1024).unwrap();
         assert_eq!((s["offset"].as_u64(), s["index"].as_u64()), (Some(0), Some(3)));
-        let s = build_snapshot(&q, 199, false, Repeat::Off, "r1", 60 * 1024).unwrap();
+        let (s, _) = build_snapshot(&q, 199, false, Repeat::Off, "r1", 60 * 1024).unwrap();
         assert_eq!((s["offset"].as_u64(), s["index"].as_u64()), (Some(150), Some(49)));
-        let empty = build_snapshot(&queue(0), 0, false, Repeat::Off, "r", 1024).unwrap();
+        let (empty, _) = build_snapshot(&queue(0), 0, false, Repeat::Off, "r", 1024).unwrap();
         assert_eq!(empty["tracks"].as_array().unwrap().len(), 0);
     }
 
     #[test]
     fn a_shuffled_snapshot_uses_the_play_order_at_the_absolute_offset() {
         let q = queue(200).shuffled(Some("t123"));
-        let s = build_snapshot(&q, 129, true, Repeat::All, "r", 60 * 1024).unwrap();
+        let (s, _) = build_snapshot(&q, 129, true, Repeat::All, "r", 60 * 1024).unwrap();
         let offset = s["offset"].as_u64().unwrap() as usize;
         assert_eq!(offset + s["index"].as_u64().unwrap() as usize, 129);
         for (i, row) in s["tracks"].as_array().unwrap().iter().enumerate() {
@@ -202,7 +209,13 @@ mod tests {
     #[test]
     fn trims_to_the_budget_keeping_the_current_track() {
         let q = queue(50);
-        let s = build_snapshot(&q, 40, false, Repeat::Off, "r", 2000).unwrap();
+        let (s, budgets) = build_snapshot(&q, 40, false, Repeat::Off, "r", 2000).unwrap();
+        assert_eq!(budgets.start, s.to_string().len());
+        assert!(budgets.contains(&2000));
+        for size in [budgets.start - 1, budgets.start, budgets.end - 1, budgets.end] {
+            let (other, _) = build_snapshot(&q, 40, false, Repeat::Off, "r", size).unwrap();
+            assert_eq!(other == s, budgets.contains(&size));
+        }
         let tracks = s["tracks"].as_array().unwrap();
         assert!(s.to_string().len() <= 2000);
         let at = s["index"].as_u64().unwrap() as usize;
@@ -211,8 +224,12 @@ mod tests {
         // A lone track with heavy metadata is cut down to its essentials.
         let mut big = track("big");
         big.album_title = Some("x".repeat(5000));
-        let s = build_snapshot(&Queue::from(vec![big]), 0, false, Repeat::Off, "r", 600).unwrap();
+        let q = Queue::from(vec![big]);
+        let (s, budgets) = build_snapshot(&q, 0, false, Repeat::Off, "r", 600).unwrap();
         assert_eq!(s["tracks"][0].as_object().unwrap().len(), 3);
+        let (full, _) = build_snapshot(&q, 0, false, Repeat::Off, "r", budgets.end).unwrap();
+        assert_eq!(budgets, s.to_string().len()..full.to_string().len());
+        assert!(full["tracks"][0]["album_title"].is_string());
         assert!(build_snapshot(&queue(1), 0, false, Repeat::Off, "r", 10).is_none());
     }
 

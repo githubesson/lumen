@@ -35,10 +35,12 @@ fn perf_activity_updates() {
         s.publish(&p);
         let Out::Send(text) = rx.try_recv().unwrap() else { panic!("no socket update") };
         bytes += text.len();
-        if i == 249 {
+        if i == 0 || i == 249 {
             let v: Value = serde_json::from_str(&text).unwrap();
-            assert_eq!(v["queue"]["tracks"][24]["id"], "t500");
-            assert_eq!(v["activity"]["position_sec"], 49);
+            if i == 0 {
+                assert_eq!(v["queue"]["tracks"][24]["id"], "t500");
+            }
+            assert_eq!(v["activity"]["position_sec"], i % 200);
         }
     }
     eprintln!("connected_ns={} socket_bytes={bytes}", start.elapsed().as_nanos());
