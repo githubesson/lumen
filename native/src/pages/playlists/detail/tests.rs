@@ -288,7 +288,7 @@ fn right_click(rt: &mut rune::Runtime<App>, key: &str) {
 
 fn menu_keys(app: &mut App, keys: [Key; 2]) {
     for key in keys {
-        assert!(crate::overlays::track_menu::on_key(app, &key.into()));
+        assert!(crate::keys::on_key(app, &key.into(), &mut rune::Tx::default()));
     }
     assert!(!app.overlays.track_menu.is_open());
 }
