@@ -165,15 +165,31 @@ for (const count of [40, 200]) {
     await expect.poll(position).toEqual({ top: 568, offset });
   });
 
-  test(`refreshing ${count} playlists lets a smooth sidebar scroll finish`, async ({ page }) => {
-    await page.emulateMedia({ reducedMotion: "no-preference" });
-    const { rows, scroller } = await openScrolledSidebar(page, count, 300);
-    rows[0].name = "Updated";
-    const target = await scroller.evaluate((el) => Math.round(el.scrollTop + el.clientHeight * 0.8));
-    await page.locator(".sidebar-scroll-arrow-down").dispatchEvent("click");
-    await page.waitForFunction(() => document.querySelector(".sidebar-playlists")!.scrollTop > 300);
+  test(`moving two neighbors keeps the sidebar in place in ${count} playlists`, async ({ page }) => {
+    const { rows, scroller, position } = await openScrolledSidebar(page, count, 600);
+    const before = await position();
+    // Closing the track menu can promote several recently changed playlists at once.
+    rows.unshift(...rows.splice(16, 2).reverse());
     await go(page, "/");
-    await expect(scroller.locator("li").first()).toContainText("Updated");
-    await expect.poll(() => scroller.evaluate((el) => el.scrollTop)).toBe(target);
+    await expect(scroller.locator("li").first()).toContainText("Playlist 17");
+    await expect.poll(position).toEqual(before);
   });
+
+  for (const change of ["rename", "insert"]) {
+    test(`a playlist ${change} lets the arrow finish scrolling ${count} playlists`, async ({ page }) => {
+      await page.emulateMedia({ reducedMotion: "no-preference" });
+      const { rows, scroller } = await openScrolledSidebar(page, count, 300);
+      if (change === "insert") rows.unshift({ ...rows[0], id: "new-list", name: "Updated" });
+      else rows[0].name = "Updated";
+      const target = await scroller.evaluate((el) => Math.round(el.scrollTop + el.clientHeight * 0.8));
+      await page.locator(".sidebar-scroll-arrow-down").dispatchEvent("click");
+      await page.waitForFunction(() => document.querySelector(".sidebar-playlists")!.scrollTop > 300);
+      await go(page, "/");
+      await expect(scroller.locator("li").first()).toContainText("Updated");
+      // A late insert after the animation can shift the finished page one row.
+      const top = () => scroller.evaluate((el) => el.scrollTop);
+      await expect.poll(top).toBeGreaterThanOrEqual(target);
+      expect(await top()).toBeLessThanOrEqual(target + (change === "insert" ? 32 : 0));
+    });
+  }
 }

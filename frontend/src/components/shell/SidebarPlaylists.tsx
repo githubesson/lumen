@@ -24,17 +24,27 @@ const WHOLE_LIST_MAX = 50;
 interface ScrollAnchor {
   playlists: Playlist[];
   first: number;
+  end: number;
   scrollTop: number;
 }
 
-// Use the median movement of three neighboring rows. If one moves to the
-// front or disappears, the other two still tell us where the list belongs.
+// The track menu can move several playlists to the front in one refresh.
+// Follow the median movement of the visible rows, ignoring deleted ones.
 function restorePosition(list: HTMLElement, before: ScrollAnchor, playlists: Playlist[]) {
   const shifts: number[] = [];
-  for (let i = before.first; i < before.first + 3 && i < before.playlists.length; i++) {
+  const moved = new Map<string, number>();
+  for (let i = before.first; i < before.end; i++) {
     const id = before.playlists[i].id;
-    const index = playlists[i]?.id === id ? i : playlists.findIndex((p) => p.id === id);
-    if (index >= 0) shifts.push(index - i);
+    if (playlists[i]?.id === id) shifts.push(0);
+    else moved.set(id, i);
+  }
+  // At most one walk through the new list, only if visible rows changed.
+  for (let i = 0; moved.size && i < playlists.length; i++) {
+    const id = playlists[i].id;
+    const previous = moved.get(id);
+    if (previous === undefined) continue;
+    shifts.push(i - previous);
+    moved.delete(id);
   }
   // Even writing the same scrollTop cancels a smooth arrow scroll.
   if (shifts.every((shift) => shift === 0)) return;
@@ -63,6 +73,18 @@ export default function SidebarPlaylists({
   const windowed = count > WHOLE_LIST_MAX;
   const [range, setRange] = useState({ start: 0, end: 20 });
   const anchor = useRef<ScrollAnchor>();
+  // During an arrow scroll, let the browser finish moving to its target.
+  // Expire the guard on older browsers that don't dispatch scrollend.
+  const pagingUntil = useRef(0);
+  const finishPaging = useCallback(() => { pagingUntil.current = 0; }, []);
+  const scrollPage = (direction: 1 | -1) => {
+    if (!window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      pagingUntil.current = performance.now() + 1000;
+      ref.current?.addEventListener("scrollend", finishPaging, { once: true });
+    }
+    page(direction);
+  };
+
   const updateRange = useCallback(() => {
     const list = ref.current;
     if (!list || !rows.current) return;
@@ -70,11 +92,12 @@ export default function SidebarPlaylists({
     const scrollTop = list.scrollTop;
     const top = scrollTop - rows.current.offsetTop;
     const first = Math.floor(top / ROW_HEIGHT);
+    const visibleEnd = Math.min(count, Math.ceil((top + list.clientHeight) / ROW_HEIGHT));
     // While the heading is in view, leave the list at the top on refresh.
-    anchor.current = playlists && first >= 0 ? { playlists, first, scrollTop } : undefined;
+    anchor.current = playlists && first >= 0 ? { playlists, first, end: visibleEnd, scrollTop } : undefined;
     if (!windowed) return;
     const start = Math.max(0, first - OVERSCAN);
-    const end = Math.min(count, Math.ceil((top + list.clientHeight) / ROW_HEIGHT) + OVERSCAN);
+    const end = Math.min(count, visibleEnd + OVERSCAN);
     setRange((prev) => (prev.start === start && prev.end === end ? prev : { start, end }));
   }, [count, playlists, ref, windowed]);
 
@@ -82,7 +105,9 @@ export default function SidebarPlaylists({
     const list = ref.current;
     const before = anchor.current;
     anchor.current = undefined;
-    if (list && playlists && before) restorePosition(list, before, playlists);
+    if (list && playlists && before && performance.now() >= pagingUntil.current) {
+      restorePosition(list, before, playlists);
+    }
 
     // The list is a single child of the scroller. A count change can move
     // either edge (or clamp scrollTop) without replacing that child.
@@ -181,7 +206,7 @@ export default function SidebarPlaylists({
         tabIndex={-1}
         aria-hidden="true"
         disabled={!edges.back}
-        onClick={() => page(-1)}
+        onClick={() => scrollPage(-1)}
       >
         <ChevronUpIcon className="size-3.5" />
       </button>
@@ -191,7 +216,7 @@ export default function SidebarPlaylists({
         tabIndex={-1}
         aria-hidden="true"
         disabled={!edges.forward}
-        onClick={() => page(1)}
+        onClick={() => scrollPage(1)}
       >
         <ChevronDownIcon className="size-3.5" />
       </button>
