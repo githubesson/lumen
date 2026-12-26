@@ -181,15 +181,26 @@ for (const count of [40, 200]) {
       const { rows, scroller } = await openScrolledSidebar(page, count, 300);
       if (change === "insert") rows.unshift({ ...rows[0], id: "new-list", name: "Updated" });
       else rows[0].name = "Updated";
-      const target = await scroller.evaluate((el) => Math.round(el.scrollTop + el.clientHeight * 0.8));
-      await page.locator(".sidebar-scroll-arrow-down").dispatchEvent("click");
-      await page.waitForFunction(() => document.querySelector(".sidebar-playlists")!.scrollTop > 300);
+      const target = await scroller.evaluate((el) => {
+        // Native anchoring can hide an interrupted scroll in short lists.
+        el.style.overflowAnchor = "none";
+        return Math.round(el.scrollTop + el.clientHeight * 0.8);
+      });
+      // Hold the response until the arrow starts moving. Check that the
+      // refresh took effect before the browser finished scrolling.
+      await page.route("**/api/playlists", async (route) => {
+        await scroller.evaluate((el) => new Promise<void>((resolve) => {
+          el.addEventListener("scroll", () => resolve(), { once: true });
+          el.addEventListener("scrollend", () => {
+            el.dataset.firstRowAtScrollEnd = el.querySelector("li")?.textContent ?? "";
+          }, { once: true });
+          el.parentElement!.querySelector<HTMLButtonElement>(".sidebar-scroll-arrow-down")!.click();
+        }));
+        await route.fulfill({ json: rows });
+      }, { times: 1 });
       await go(page, "/");
-      await expect(scroller.locator("li").first()).toContainText("Updated");
-      // A late insert after the animation can shift the finished page one row.
-      const top = () => scroller.evaluate((el) => el.scrollTop);
-      await expect.poll(top).toBeGreaterThanOrEqual(target);
-      expect(await top()).toBeLessThanOrEqual(target + (change === "insert" ? 32 : 0));
+      await expect(scroller).toHaveAttribute("data-first-row-at-scroll-end", /Updated/);
+      expect(await scroller.evaluate((el) => el.scrollTop)).toBe(target);
     });
   }
 }
