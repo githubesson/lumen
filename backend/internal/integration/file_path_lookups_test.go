@@ -50,6 +50,10 @@ func TestFilePathLookupsNeverScanTheLibrary(t *testing.T) {
 	exec(`INSERT INTO artistgrid_tracker_pins(id, root_path, tracker_id) VALUES ($1, $2, 'lookups')`, gridPin, root)
 	exec(`INSERT INTO artistgrid_downloads(pin_id, source_url, status, track_id)
 		SELECT $1, file_path, 'downloaded', id FROM tracks WHERE starts_with(file_path, $2)`, gridPin, root)
+	// Repeated runs delete the fixtures. Vacuum can then shrink the heap
+	// but leave the path index large enough to favor a scan even for a
+	// selective folder lookup. Cost this fixture with a fresh index.
+	exec(`REINDEX INDEX tracks_file_path_idx`)
 	exec(`ANALYZE tracks, track_aliases, ingest_errors, filen_downloads, artistgrid_downloads`)
 
 	// One connection, so its statistics can be flushed. Generic plans, which
