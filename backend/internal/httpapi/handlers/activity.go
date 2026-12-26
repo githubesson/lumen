@@ -10,7 +10,6 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -581,18 +580,11 @@ func (h *Activity) writeDeviceSnapshot(
 		}
 	}
 
-	devices := foldBrowserTabs(h.Hub.Devices(subscription.UserID), subscription.DeviceID, activityByDevice)
+	devices := h.Hub.DevicesFor(subscription, sentQueues)
+	devices = foldBrowserTabs(devices, subscription.DeviceID, activityByDevice)
 	response := make([]playbackDeviceResp, 0, len(devices))
 	for _, device := range devices {
-		queueUnchanged := false
-		if device.DeviceID == subscription.DeviceID {
-			// No client reads its own queue back.
-			device.Queue = nil
-		} else if sentQueues != nil && len(device.Queue) > 0 {
-			queueUnchanged = sentQueues[device.DeviceID] == device.QueueVersion
-			if queueUnchanged {
-				device.Queue = nil
-			}
+		if sentQueues != nil && len(device.Queue) > 0 {
 			sentQueues[device.DeviceID] = device.QueueVersion
 		}
 		response = append(response, playbackDeviceResp{
@@ -604,7 +596,7 @@ func (h *Activity) writeDeviceSnapshot(
 			ConnectedAt:    device.ConnectedAt.Format(time.RFC3339Nano),
 			Activity:       activityByDevice[device.DeviceID],
 			Queue:          device.Queue,
-			QueueUnchanged: queueUnchanged,
+			QueueUnchanged: device.QueueOmitted && device.DeviceID != subscription.DeviceID,
 		})
 	}
 
@@ -629,7 +621,7 @@ func foldBrowserTabs(
 	// The queue also covers a paused background tab: browsers slow its heartbeat
 	// down to about as long as its activity lasts.
 	hasTrack := func(device activity.Device) bool {
-		return len(device.Queue) > 0 || activityByDevice[device.DeviceID] != nil
+		return device.HasQueue() || activityByDevice[device.DeviceID] != nil
 	}
 	rank := func(device activity.Device) int {
 		switch {
@@ -649,15 +641,20 @@ func foldBrowserTabs(
 			b.ConnectedAt.Compare(a.ConnectedAt),
 		)
 	}
-	rows := make(map[string]activity.Device)
-	for _, device := range devices {
-		if row, ok := rows[device.BrowserID]; !ok || compare(device, row) > 0 {
-			rows[device.BrowserID] = device
+	rows := make(map[string]int)
+	for i, device := range devices {
+		if row, ok := rows[device.BrowserID]; !ok || compare(device, devices[row]) > 0 {
+			rows[device.BrowserID] = i
 		}
 	}
-	return slices.DeleteFunc(devices, func(device activity.Device) bool {
-		return rows[device.BrowserID].DeviceID != device.DeviceID && !hasTrack(device)
-	})
+	kept := devices[:0]
+	for i, device := range devices {
+		if rows[device.BrowserID] == i || hasTrack(device) {
+			kept = append(kept, device)
+		}
+	}
+	clear(devices[len(kept):])
+	return kept
 }
 
 func (h *Activity) recentPlayback(ctx context.Context, userID uuid.UUID) ([]activity.Activity, error) {
