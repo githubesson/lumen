@@ -171,8 +171,9 @@ func followLinks(path string) string {
 func (c *Cache) Run(ctx context.Context) {
 	c.writing.Lock()
 	x := c.load()
+	files, bytes := x.files, x.bytes
 	c.writing.Unlock()
-	c.log.Info("tidal audio cache ready", "dir", c.dir, "files", x.files, "mb", x.bytes>>20, "max_mb", c.maxBytes>>20)
+	c.log.Info("tidal audio cache ready", "dir", c.dir, "files", files, "mb", bytes>>20, "max_mb", c.maxBytes>>20)
 	ticker := time.NewTicker(sweepInterval)
 	defer ticker.Stop()
 	for {
