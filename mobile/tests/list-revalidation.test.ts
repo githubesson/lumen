@@ -7,6 +7,7 @@ import {
   playlistTracksOptions, removeFromPlaylist, reorderPlaylist, type PlaylistSnapshot,
 } from "../lib/playlist-tracks-query";
 import { qk } from "../lib/query-keys";
+import { cachedSiriCatalog, loadSiriMediaQueue } from "../lib/siri-media";
 
 // How often the app downloads its long lists: against a server that sends
 // ETags, changes behind the app's back and loses answers.
@@ -323,6 +324,25 @@ describe("playlist tracks", () => {
     server.log = [];
   });
   afterEach(() => close());
+
+  it("keeps the playlist validator across Siri playback, changes and the next screen read", async () => {
+    const catalog = cachedSiriCatalog(state.client, "user", () => false);
+    const play = () => loadSiriMediaQueue(
+      { type: "playlist", identifier: "p", lumenId: "p", title: "Playlist" }, undefined, catalog,
+    );
+    const cached = shown();
+    expect((await play()).map((track) => track.id)).toEqual(["a", "b", "c"]);
+    expect(shown()).toBe(cached);
+    await state.client.refetchQueries({ queryKey: key });
+    server.playlist = without(server.playlist, 1);
+    expect((await play()).map((track) => track.id)).toEqual(["a", "c"]);
+    expect(shown().etag).toBe(listTag(server.playlist));
+    await state.client.refetchQueries({ queryKey: key });
+    expect(server.log).toEqual([
+      "GET playlists/p/tracks 304", "GET playlists/p/tracks 304",
+      "GET playlists/p/tracks 200", "GET playlists/p/tracks 304",
+    ]);
+  });
 
   it("reads nothing after a removal the server confirms", async () => {
     await remove(1);

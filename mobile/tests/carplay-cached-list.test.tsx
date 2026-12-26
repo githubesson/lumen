@@ -14,7 +14,7 @@ const h = vi.hoisted(() => ({
   update: vi.fn(async (_: CarPlayListTemplate) => {}),
   finish: vi.fn(async (_: string) => {}),
   play: vi.fn((..._: unknown[]) => true),
-  listPlaylistTracks: vi.fn(),
+  listPlaylistTracksIfChanged: vi.fn(),
   offline: false,
 }));
 vi.mock("../modules/carplay", () => {
@@ -52,7 +52,10 @@ vi.mock("@music-library/core", async (importOriginal) => {
   const auth = { status: "authed", me: { id: "u", must_reset_password: false }, refresh: pending };
   return {
     ...(await importOriginal<typeof import("@music-library/core")>()),
-    api: { listRecent: pending, listPlaylists: pending, listAlbumsPage: pending, listPlaylistTracks: h.listPlaylistTracks },
+    api: {
+      listRecent: pending, listPlaylists: pending, listAlbumsPage: pending,
+      listPlaylistTracksIfChanged: h.listPlaylistTracksIfChanged,
+    },
     useAuth: () => auth,
   };
 });
@@ -96,16 +99,20 @@ const opened = () => h.push.mock.calls[0][0];
 
 let client: QueryClient;
 let unmount: () => Promise<void>;
-let answer: { resolve: (tracks: { tracks: unknown[] }) => void; reject: (error: Error) => void };
+const key = qk.playlistTracks("u", "p");
+let answer: {
+  resolve: (result: { data: { tracks: unknown[] } | null; etag?: string }) => void;
+  reject: (error: Error) => void;
+};
 
 beforeEach(async () => {
   for (const mock of [h.push, h.update, h.finish, h.play]) mock.mockClear();
   h.offline = false;
-  h.listPlaylistTracks.mockReset().mockImplementation(
+  h.listPlaylistTracksIfChanged.mockReset().mockImplementation(
     () => new Promise((resolve, reject) => { answer = { resolve, reject }; }),
   );
   client = new QueryClient();
-  client.setQueryData(qk.playlistTracks("u", "p"), { tracks: [entry("Old A"), entry("Old B")] }, { updatedAt: 1 });
+  client.setQueryData(key, { tracks: [entry("Old A"), entry("Old B")], etag: "v1" }, { updatedAt: 1 });
   unmount = await mountHeadless(
     <QueryClientProvider client={client}><CarPlayBridge /></QueryClientProvider>,
   );
@@ -123,13 +130,33 @@ it("opens a cached playlist while the server is silent, and frees the row", asyn
   await tap("playlist:p");
   expect(rows(opened())).toEqual(["track:Old A", "track:Old B"]);
   expect(h.finish).toHaveBeenCalledWith("tap");
-  expect(h.listPlaylistTracks).toHaveBeenCalledOnce();
+  expect(h.listPlaylistTracksIfChanged).toHaveBeenCalledOnce();
   expect(updated()).toBeUndefined();
+});
+
+it("validates a stale copy once without rebuilding the list, then opens it fresh", async () => {
+  const cached = client.getQueryData(key);
+  await tap("playlist:p");
+  expect(h.listPlaylistTracksIfChanged).toHaveBeenCalledWith("p", "v1", { signal: expect.any(AbortSignal) });
+  await act(async () => answer.resolve({ data: null }));
+  expect(client.getQueryData(key)).toBe(cached);
+  expect(updated()).toBeUndefined();
+  await tap("playlist:p");
+  expect(h.listPlaylistTracksIfChanged).toHaveBeenCalledOnce();
+});
+
+it("keeps a newer playlist if it arrives during validation", async () => {
+  await tap("playlist:p");
+  const latest = client.setQueryData(key, { tracks: [entry("New")], etag: "v2" });
+  await act(async () => answer.resolve({ data: null }));
+  expect(client.getQueryData(key)).toBe(latest);
+  expect(rows(updated()!)).toEqual(["track:New"]);
 });
 
 it("replaces the open list's rows, and what they play, when the refresh lands", async () => {
   await tap("playlist:p");
-  await act(async () => answer.resolve({ tracks: [entry("New"), entry("Old A")] }));
+  await act(async () => answer.resolve({ data: { tracks: [entry("New"), entry("Old A")] }, etag: "v2" }));
+  expect(client.getQueryData(key)).toMatchObject({ etag: "v2" });
   expect(rows(updated()!)).toEqual(["track:New", "track:Old A"]);
   expect(h.push).toHaveBeenCalledOnce();
 
@@ -149,13 +176,30 @@ it("empties the open list when the server refuses it, and forgets the copy", asy
   await tap("playlist:p");
   await act(async () => answer.reject(new ApiError(404, "not found")));
   expect(rows(updated()!)).toEqual([]);
-  expect(client.getQueryData(qk.playlistTracks("u", "p"))).toBeUndefined();
+  expect(client.getQueryData(key)).toBeUndefined();
+});
+
+it("doesn't delete a newer copy when an earlier read is refused", async () => {
+  await tap("playlist:p");
+  const latest = client.setQueryData(key, { tracks: [entry("New")], etag: "v2" });
+  await act(async () => answer.reject(new ApiError(404, "not found")));
+  expect(rows(updated()!)).toEqual([]);
+  expect(client.getQueryData(key)).toBe(latest);
+});
+
+it("stops showing a list that was evicted during validation", async () => {
+  await tap("playlist:p");
+  const { signal } = h.listPlaylistTracksIfChanged.mock.calls[0][2];
+  await act(async () => client.removeQueries({ queryKey: key }));
+  expect(signal.aborted).toBe(true);
+  expect(rows(updated()!)).toEqual([]);
+  expect(client.getQueryData(key)).toBeUndefined();
 });
 
 it("still waits for a list with nothing cached", async () => {
   await tap("playlist:q");
   expect(h.push).not.toHaveBeenCalled();
-  await act(async () => answer.resolve({ tracks: [entry("Only"), entry("Two")] }));
+  await act(async () => answer.resolve({ data: { tracks: [entry("Only"), entry("Two")] } }));
   expect(rows(opened())).toEqual(["track:Only", "track:Two"]);
   expect(updated()).toBeUndefined();
 });
@@ -164,5 +208,5 @@ it("reads only the cache offline", async () => {
   h.offline = true;
   await tap("playlist:p");
   expect(rows(opened())).toEqual(["track:Old A", "track:Old B"]);
-  expect(h.listPlaylistTracks).not.toHaveBeenCalled();
+  expect(h.listPlaylistTracksIfChanged).not.toHaveBeenCalled();
 });

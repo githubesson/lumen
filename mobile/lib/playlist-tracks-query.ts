@@ -1,26 +1,44 @@
-import { api, ApiError, removePlaylistEntry, type PlaylistTracks } from "@music-library/core";
+import { api, ApiError, removePlaylistEntry, watchSession, type PlaylistTracks } from "@music-library/core";
 import { queryOptions, type QueryClient } from "@tanstack/react-query";
 import { qk } from "./query-keys";
 
 export type PlaylistSnapshot = PlaylistTracks & { etag?: string };
 
-/** A validator is only useful beside the complete answer it describes. Use
- * the same query for foreground reads and download reconciliation so an
- * overlapping request shares the transfer (including its cancellation). */
+/** Siri owns its request deadline, but validates the same snapshot as the
+ * playlist screen, CarPlay and download reconciliation. */
+export async function fetchPlaylistSnapshot(
+  id: string,
+  current: () => PlaylistSnapshot | undefined,
+  options?: Pick<RequestInit, "signal">,
+  client: Pick<typeof api, "listPlaylistTracksIfChanged" | "listPlaylistTracks"> = api,
+): Promise<PlaylistSnapshot> {
+  const sessionEnded = watchSession();
+  const previous = current();
+  const etag = Array.isArray(previous?.tracks) ? previous.etag : undefined;
+  const result = await client.listPlaylistTracksIfChanged(id, etag, options);
+  if (sessionEnded()) throw new Error("The session has ended");
+
+  // Another reader may have replaced this snapshot or lost access to it
+  // while the request was out. Never put the old rows back on a late 304.
+  const latest = current();
+  if (latest !== previous) {
+    if (!latest) throw new Error("The playlist is no longer cached");
+    return latest;
+  }
+  if (result.data === null) {
+    if (previous && etag) return previous;
+    return client.listPlaylistTracks(id, options);
+  }
+  return result.etag ? { ...result.data, etag: result.etag } : result.data;
+}
+
+/** Overlapping queries share the transfer (including its cancellation). */
 export function playlistTracksOptions(userId: string | undefined, id: string | undefined) {
   const queryKey = qk.playlistTracks(userId, id);
   return queryOptions({
     queryKey,
-    queryFn: async ({ client, signal }): Promise<PlaylistSnapshot> => {
-      const previous = client.getQueryData<PlaylistSnapshot>(queryKey);
-      const etag = Array.isArray(previous?.tracks) ? previous.etag : undefined;
-      const result = await api.listPlaylistTracksIfChanged(id!, etag, { signal });
-      if (result.data === null) {
-        if (previous && etag) return previous;
-        return api.listPlaylistTracks(id!, { signal });
-      }
-      return result.etag ? { ...result.data, etag: result.etag } : result.data;
-    },
+    queryFn: ({ client, signal }) =>
+      fetchPlaylistSnapshot(id!, () => client.getQueryData<PlaylistSnapshot>(queryKey), { signal }),
   });
 }
 

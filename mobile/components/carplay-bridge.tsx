@@ -10,6 +10,7 @@ import {
 import {
   useQuery,
   useQueryClient,
+  type FetchQueryOptions,
   type QueryClient,
   type QueryKey,
 } from "@tanstack/react-query";
@@ -22,7 +23,6 @@ import {
   useAuth,
   type Album,
   type Playlist,
-  type PlaylistTracks,
   type TrackListItem,
 } from "@music-library/core";
 
@@ -54,6 +54,7 @@ import {
   offlineStore,
   useIsOffline,
 } from "../lib/offline-mode";
+import { playlistTracksOptions } from "../lib/playlist-tracks-query";
 import { useOfflineFavorites } from "../lib/use-offline-favorites";
 import { startableListTracks } from "../lib/use-play-queue";
 import { qk } from "../lib/query-keys";
@@ -351,6 +352,13 @@ function ConnectedCarPlayBridge({ protectedDataReady }: { protectedDataReady: bo
   const installKey = `${userId ?? ""}:${signedIn}:${sessionLocked}`;
   const installedKeyRef = useRef<string | null>(null);
 
+  // A refresh can settle after the car disconnects. Retire the pushed
+  // lists so its completion can't update a bridge that has unmounted.
+  useEffect(() => {
+    const pushed = pushedRef.current;
+    return () => pushed.clear();
+  }, []);
+
   useEffect(() => {
     if (installedKeyRef.current !== installKey) {
       installedKeyRef.current = installKey;
@@ -443,14 +451,13 @@ function ConnectedCarPlayBridge({ protectedDataReady }: { protectedDataReady: bo
   /** A cached list opens at once, since a slow server can outlast the row's
    *  spinner; what the server answers then replaces it in place. */
   const openList = useCallback(
-    async <T,>(
+    async <T, K extends QueryKey>(
       id: string,
-      queryKey: QueryKey,
-      queryFn: (context: { signal: AbortSignal }) => Promise<T>,
+      options: FetchQueryOptions<T, Error, T, K>,
       read: (data: T | undefined) => TrackedList,
     ): Promise<CarPlayListTemplate> => {
-      const cached = queryClient.getQueryData<T>(queryKey);
-      const loading = load(queryClient, queryKey, queryFn);
+      const cached = queryClient.getQueryData<T>(options.queryKey);
+      const loading = load(queryClient, options);
       const { title, tracks } = read(cached ?? await loading);
       const template = trackList(id, title, tracks);
       if (cached !== undefined) {
@@ -474,20 +481,21 @@ function ConnectedCarPlayBridge({ protectedDataReady }: { protectedDataReady: bo
       const id = pushedTemplateId(destination);
       switch (destination.kind) {
         case "playlist":
-          return openList<PlaylistTracks>(
+          return openList(
             id,
-            qk.playlistTracks(userId, destination.id),
-            ({ signal }) => api.listPlaylistTracks(destination.id, { signal }),
+            playlistTracksOptions(userId, destination.id),
             (data) => ({
               title: playlistName(queryClient, userId, destination.id),
               tracks: data?.tracks.map(toQueueItem),
             }),
           );
         case "album":
-          return openList<TrackListItem[]>(
+          return openList(
             id,
-            qk.albumTracks(userId, destination.id),
-            ({ signal }) => api.listAlbumTracks(destination.id, { signal }),
+            {
+              queryKey: qk.albumTracks(userId, destination.id),
+              queryFn: ({ signal }) => api.listAlbumTracks(destination.id, { signal }),
+            },
             (tracks) => ({
               title: albumTitle(queryClient, userId, destination.id, tracks),
               tracks,
@@ -684,11 +692,11 @@ function isLoading(query: { isFetching: boolean; data: unknown }): boolean {
  * `fetchQuery` is deliberate: these are the same keys the phone screens read,
  * so browsing in the car warms the app's own caches and vice versa.
  */
-async function load<T>(
+async function load<T, K extends QueryKey>(
   queryClient: QueryClient,
-  queryKey: QueryKey,
-  queryFn: (context: { signal: AbortSignal }) => Promise<T>,
+  options: FetchQueryOptions<T, Error, T, K>,
 ): Promise<T | undefined> {
+  const { queryKey } = options;
   const cached = queryClient.getQueryData<T>(queryKey);
   // React Query pauses fetches while offline, which would hang rather than
   // fail; the persisted cache is what the car runs on in that case.
@@ -696,15 +704,16 @@ async function load<T>(
 
   try {
     return await queryClient.fetchQuery({
-      queryKey,
-      queryFn,
+      ...options,
       staleTime: QUERY_STALE_TIME.default,
       // One attempt: a retry can outlast the selection timeout.
       retry: false,
     });
   } catch (error) {
-    if (!isRefusal(error)) return cached;
-    queryClient.removeQueries({ queryKey, exact: true });
+    // Siri can replace or remove the same entry while this read is out.
+    const latest = queryClient.getQueryData<T>(queryKey);
+    if (!isRefusal(error)) return latest;
+    if (latest === cached) queryClient.removeQueries({ queryKey, exact: true });
     return undefined;
   }
 }
