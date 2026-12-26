@@ -420,6 +420,23 @@ describe("Siri playback after an interrupted playlist read", () => {
     return state.client.getQueryState<PlaylistSnapshot>(key);
   }
 
+  it.each(["disconnect", "deadline"])("can use a preview created after Siri started on %s", async (event) => {
+    let fail!: (error: Error) => void;
+    vi.mocked(fetch).mockImplementationOnce(() => new Promise((_, reject) => { fail = reject; }));
+    const settled = vi.fn();
+    const playing = play().then((rows) => settled(rows.map((row) => row.id)), () => settled([]));
+    await vi.advanceTimersByTimeAsync(1);
+    expect(state.client.getQueryState(key)).toBeUndefined();
+    const failed = await interrupt();
+    if (event === "deadline") await vi.advanceTimersByTimeAsync(1_000);
+    else fail(new TypeError("disconnected"));
+    await vi.advanceTimersByTimeAsync(1);
+    expect(settled).toHaveBeenCalledWith(["a", "b", "c"]);
+    if (event === "deadline") fail(new TypeError("disconnected"));
+    await playing;
+    expect(state.client.getQueryState(key)).toBe(failed);
+  });
+
   describe.each(["cold", "warm"])("%s cache", (start) => {
     it("plays the preview offline and after a dropped request without publishing it", async () => {
       const failed = await interrupt(start === "warm");
