@@ -256,8 +256,7 @@ export default function TrackContextMenu({
   );
 
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
-    // A keyboard add advances focus. Holding Enter must not activate
-    // the next playlist (or a footer action) too.
+    // Holding Enter while moving focus must not activate another item.
     if (e.key === "Enter" && e.repeat) {
       e.preventDefault();
       return;
@@ -316,7 +315,7 @@ export default function TrackContextMenu({
   };
 
   const runAddToPlaylist = async (p: Playlist, event: MouseEvent<HTMLButtonElement>) => {
-    if (addingId) return;
+    if (addingId || addedIds.has(p.id)) return;
     const button = event.currentTarget;
     const keyboard = event.detail === 0 && document.activeElement === button;
     // Keep pointer adds in the menu without scrolling under the cursor.
@@ -339,15 +338,12 @@ export default function TrackContextMenu({
           ? `${message} ${done} of ${trackIds.length} were added; click again to add the rest.`
           : message,
       );
+      // Reveal the retry target only if the user left focus there.
+      if (keyboard && document.activeElement === button && ref.current?.contains(button)) {
+        button.scrollIntoView?.({ block: "nearest" });
+      }
     } finally {
       setAddingId(null);
-    }
-    // Only advance after success so Enter retries the intended playlist.
-    // If the user navigated away or the playlist disappeared, leave focus alone.
-    const menu = ref.current;
-    if (keyboard && document.activeElement === button && menu?.contains(button)) {
-      if (done === trackIds.length) menuKeyTarget(menu, button, "ArrowDown")?.focus();
-      else button.scrollIntoView?.({ block: "nearest" });
     }
     if (done === start) return;
     // An add can finish after Escape, an outside click, or navigation.
@@ -781,9 +777,10 @@ function PlaylistGroup({
         const gap = i === 0 ? 0 : index - indices[i - 1] - 1;
         const added = addedIds.has(p.id);
         const busy = addingId === p.id;
-        // A native disabled button loses focus. Keep the active row mounted
-        // and focused during the request. runAddToPlaylist rejects repeat adds.
-        const pendingFocus = busy && focusedId === p.id;
+        // Native disabled drops focus. Keep Enter on the same row until
+        // the user moves away. runAddToPlaylist rejects repeat adds.
+        const unavailable = busy || added;
+        const hasFocus = focusedId === p.id;
         // Your own playlists go unlabelled; a shared one names its owner.
         const owner = p.effective_role !== "owner" ? p.owner_name : undefined;
         return (
@@ -802,8 +799,8 @@ function PlaylistGroup({
               if (document.activeElement !== event.currentTarget) setFocusedId(undefined);
             }}
             onClick={(event) => onAdd(p, event)}
-            aria-disabled={pendingFocus || undefined}
-            disabled={(busy && !pendingFocus) || added || !canAdd}
+            aria-disabled={(unavailable && hasFocus) || undefined}
+            disabled={!canAdd || (unavailable && !hasFocus)}
           >
             <CoverArt
               className="ctx-pl-art"

@@ -257,7 +257,14 @@ it("keeps keyboard focus to retry just the failed batch on the same playlist", a
   await act(async () => { fireEvent.click(document.activeElement!); });
   expect(mock.add.mock.calls.slice(2).map(([id, ids]) => [id, ids[0], ids.length])).toEqual([["mine", "t1000", 500]]);
   expect(screen.queryByRole("alert")).toBeNull();
-  expect((item("Mine") as HTMLButtonElement).disabled).toBe(true);
+  const completed = item("Mine") as HTMLButtonElement;
+  expect(document.activeElement).toBe(completed);
+  expect(completed.getAttribute("aria-disabled")).toBe("true");
+  await act(async () => { fireEvent.click(completed); });
+  expect(mock.add).toHaveBeenCalledTimes(3);
+  fireEvent.keyDown(completed, { key: "ArrowDown" });
+  expect(document.activeElement).toBe(item("Shared jonas"));
+  expect(completed.disabled).toBe(true);
 });
 
 it.each(["success", "failure"])("leaves focus alone after %s if the user moved away and back", async (result) => {

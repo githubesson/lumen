@@ -75,9 +75,11 @@ test("multiple adds keep their destinations and skip completed rows after scroll
   await expect(item(127)).toBeFocused();
   await page.keyboard.down("Enter");
   await expect(item(127).locator(".lucide-check")).toBeVisible();
-  // Holding Enter after the last row wraps focus must not start playback.
+  // Only an explicit ArrowDown should wrap to Play.
   await page.keyboard.down("Enter");
   await page.keyboard.up("Enter");
+  await expect(item(127)).toBeFocused();
+  await page.keyboard.press("ArrowDown");
   await expect(page.getByRole("menuitem", { name: "Play", exact: true })).toBeFocused();
   await page.keyboard.press("Home");
   await page.keyboard.press("ArrowDown");
@@ -95,20 +97,58 @@ test("multiple adds keep their destinations and skip completed rows after scroll
   await expect(list).toHaveCount(0);
 });
 
+async function holdFirstAdd(page: Page, result: "success" | "failure") {
+  const adds: string[] = [];
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  await page.route("**/api/playlists/*/tracks", async (route) => {
+    adds.push(new URL(route.request().url()).pathname);
+    if (adds.length === 1) {
+      await pending;
+      if (result === "failure") return route.abort("connectionreset");
+    }
+    return route.fulfill({ status: 204 });
+  });
+  return { adds, release };
+}
+
+for (const { count, index } of [{ count: 5, index: 4 }, { count: 128, index: 1 }]) {
+  test(`a second Enter after adding to Mix ${index} of ${count} leaves the menu on that playlist`, async ({ page }) => {
+    await openLibrary(page, count);
+    const { adds, release } = await holdFirstAdd(page, "success");
+    const track = page.locator(".table-tracks tbody tr").first();
+    await track.locator(".track-title").click({ button: "right" });
+    const menu = page.getByRole("menu");
+    const list = menu.getByRole("group", { name: "Add to playlist" });
+    const target = list.getByRole("menuitem").filter({ has: page.getByText(`Mix ${index}`, { exact: true }) });
+    await expect(target).toBeEnabled();
+    await target.focus();
+    await page.keyboard.press("Enter");
+    await expect(target).toBeDisabled();
+    if (count === 128) {
+      await list.hover();
+      await page.mouse.wheel(0, 800);
+      await expect(list.getByText("Mix 30", { exact: true })).toBeInViewport();
+    }
+    const top = await list.evaluate((el) => el.scrollTop);
+    release();
+    await expect(target.locator(".lucide-check")).toBeAttached();
+    expect(await list.evaluate((el) => el.scrollTop)).toBe(top);
+    // A separate press after success must not add to the next playlist or open Edit.
+    await page.keyboard.press("Enter");
+    await expect(target).toBeFocused();
+    await expect(target).toBeDisabled();
+    await page.keyboard.press("Tab");
+    await expect(menu).toHaveCount(0);
+    await expect(track.locator(".idx-play")).toBeFocused();
+    expect(adds).toEqual([`/api/playlists/mix-${index}/tracks`]);
+  });
+}
+
 for (const interruption of ["scroll", "window blur"]) {
   test(`Enter retries the same playlist after a ${interruption} during a failed add`, async ({ page }) => {
     await openLibrary(page, interruption === "scroll" ? 128 : 5);
-    const adds: string[] = [];
-    let release!: () => void;
-    const pending = new Promise<void>((resolve) => { release = resolve; });
-    await page.route("**/api/playlists/*/tracks", async (route) => {
-      adds.push(new URL(route.request().url()).pathname);
-      if (adds.length === 1) {
-        await pending;
-        return route.abort("connectionreset");
-      }
-      return route.fulfill({ status: 204 });
-    });
+    const { adds, release } = await holdFirstAdd(page, "failure");
     await page.locator(".table-tracks tbody .track-title").first().click({ button: "right" });
     const menu = page.getByRole("menu");
     const list = menu.getByRole("group", { name: "Add to playlist" });
@@ -143,7 +183,11 @@ for (const interruption of ["scroll", "window blur"]) {
     await expect(target).toBeInViewport();
     await page.keyboard.press("Enter");
     await expect(target.locator(".lucide-check")).toBeVisible();
+    await expect(target).toBeFocused();
+    await page.keyboard.press("ArrowDown");
     await expect(item(2)).toBeFocused();
+    await page.keyboard.press("ArrowUp");
+    await expect(item(0)).toBeFocused();
     expect(adds).toEqual(["/api/playlists/mix-1/tracks", "/api/playlists/mix-1/tracks"]);
   });
 }
