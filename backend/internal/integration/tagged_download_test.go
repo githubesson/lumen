@@ -120,8 +120,9 @@ func TestLocalDownloadCarriesLibraryMetadata(t *testing.T) {
 	h := &handlers.Tracks{Library: lib, Storage: svc.Storage, Ingest: svc}
 	router.Get("/tracks/{id}/stream", h.Stream)
 	router.Head("/tracks/{id}/stream", h.Stream)
+	id := out.TrackID
 	fetch := func(method, query string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(method, "/tracks/"+out.TrackID.String()+"/stream"+query, nil)
+		req := httptest.NewRequest(method, "/tracks/"+id.String()+"/stream"+query, nil)
 		req.AddCookie(&http.Cookie{Name: "session", Value: token})
 		rec := httptest.NewRecorder()
 		router.ServeHTTP(rec, req)
@@ -187,6 +188,19 @@ func TestLocalDownloadCarriesLibraryMetadata(t *testing.T) {
 	if gotSHA, err := ingest.AudioSHA256(ctx, got); err != nil || gotSHA != wantSHA {
 		t.Fatalf("download audio hash %s (%v), want the original's %s", gotSHA, err, wantSHA)
 	}
+
+	// By the id of a track whose place it took, it is the same download.
+	id = uuid.New()
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO tracks(id, title, file_path, file_size, format, duration_ms, audio_sha256, deleted_at, external_meta)
+		VALUES ($1, 'Old', $2, 1, 'flac', 1000, $3, NOW(), jsonb_build_object('replaced_by', $4::text))`,
+		id, filepath.Join(root, "old.flac"), id[:], out.TrackID.String()); err != nil {
+		t.Fatal(err)
+	}
+	if again := fetch(http.MethodGet, "?download=1").Body.Bytes(); !bytes.Equal(again, rec.Body.Bytes()) {
+		t.Error("by its old id, the download is another")
+	}
+	id = out.TrackID
 
 	// Playback, raw downloads and HEAD probes: the file as stored.
 	for _, query := range []string{"", "?download=raw"} {

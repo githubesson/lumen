@@ -22,9 +22,9 @@ import (
 	"github.com/bogdanfinn/tls-client/profiles"
 	"golang.org/x/net/html"
 	"golang.org/x/sync/singleflight"
-	"golang.org/x/text/unicode/norm"
 
 	"github.com/githubesson/lumen/internal/safego"
+	"github.com/githubesson/lumen/internal/songmatch"
 )
 
 const (
@@ -633,29 +633,7 @@ func comparableLyricsTitle(value string) string {
 }
 
 func comparableLyricsMetadata(value string) string {
-	return comparableText(cleanLyricsSearchTerm(value))
-}
-
-// comparableText reduces a value to its lowercase letters and digits, without
-// accents, so that spellings and punctuation don't matter.
-func comparableText(value string) string {
-	var comparable strings.Builder
-	space := false
-	for _, r := range norm.NFKD.String(strings.ToLower(value)) {
-		switch {
-		case unicode.Is(unicode.Mn, r):
-			continue
-		case unicode.IsLetter(r) || unicode.IsDigit(r):
-			if space && comparable.Len() > 0 {
-				comparable.WriteByte(' ')
-			}
-			comparable.WriteRune(r)
-			space = false
-		default:
-			space = true
-		}
-	}
-	return comparable.String()
+	return songmatch.Comparable(cleanLyricsSearchTerm(value))
 }
 
 func (h *Lyrics) newGeniusSession() (*geniusSession, error) {

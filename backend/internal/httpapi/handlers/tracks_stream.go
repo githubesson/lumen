@@ -80,6 +80,11 @@ func (h *Tracks) Stream(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
+	if t.ID != id {
+		// Another recording took its place. What the browser has kept of the
+		// old one is out of date even if the new file has an older date.
+		r.Header.Del("If-Modified-Since")
+	}
 	if strings.EqualFold(t.Source, trackref.SourceTIDAL) && t.ExternalID != "" {
 		h.log().Debug("stream: bare uuid resolved to tidal row; rerouting",
 			"track", id, "user", u.ID, "tidal_track", t.ExternalID, "download", download)
@@ -112,7 +117,7 @@ func (h *Tracks) Stream(w http.ResponseWriter, r *http.Request) {
 	}
 	// A download gets the library's metadata written in, as TIDAL downloads
 	// get TIDAL's; playback and HEAD probes get the file as stored.
-	if download && !raw && r.Method != http.MethodHead && h.serveTaggedLocal(w, r, id, u.ID, t.FilePath) {
+	if download && !raw && r.Method != http.MethodHead && h.serveTaggedLocal(w, r, t.ID, u.ID, t.FilePath) {
 		return
 	}
 	w.Header().Set("Content-Type", audioContentType(t.Format, t.FilePath))

@@ -63,6 +63,7 @@ type TrackArtist struct {
 // TrackPlayback contains only the fields needed to open a local file or route
 // a materialized remote track to its source.
 type TrackPlayback struct {
+	ID         uuid.UUID // not the one asked for if another track took its place
 	FilePath   string
 	Format     string
 	Source     string
@@ -83,19 +84,26 @@ type PlaybackFile struct {
 // tracks hidden behind a linked track. A linked track plays its group's best
 // file.
 func (s *Store) GetTrackPlayback(ctx context.Context, id, viewerID uuid.UUID) (*TrackPlayback, error) {
-	t := &TrackPlayback{}
-	var linked bool
+	t := &TrackPlayback{ID: id}
+	var linked, replaced bool
 	err := s.db.QueryRow(ctx, `
-		SELECT t.file_path, t.format, t.source, t.external_id, `+hasLinkedSQL+`
+		SELECT t.file_path, t.format, t.source, t.external_id, `+hasLinkedSQL+`, t.deleted_at IS NOT NULL
 		FROM tracks t
-		WHERE t.id = $1 AND t.deleted_at IS NULL
+		WHERE t.id = $1 AND `+liveOrReplaced+`
 		  AND `+trackVisibleP2, id, viewerID).
-		Scan(&t.FilePath, &t.Format, &t.Source, &t.ExternalID, &linked)
+		Scan(&t.FilePath, &t.Format, &t.Source, &t.ExternalID, &linked, &replaced)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
 		return nil, err
+	}
+	if replaced {
+		now, err := s.successor(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		return s.GetTrackPlayback(ctx, now, viewerID)
 	}
 	if linked && t.Source == "local" {
 		files, err := s.linkedFiles(ctx, id)
@@ -200,10 +208,10 @@ func trackDetailSelect(coverUser string) string {
 		t.file_path, t.file_size,
 		t.source, t.external_id, COALESCE(t.external_meta->>'album_id', ''),
 		COALESCE(t.external_meta->>'cover_url', ''),
-		t.created_at, t.owner_id, t.linked_to, ` + hasLinkedSQL + `
+		t.created_at, t.owner_id, t.linked_to, ` + hasLinkedSQL + `, t.deleted_at IS NOT NULL
 	FROM tracks t
 	LEFT JOIN albums a ON a.id = t.album_id
-	WHERE t.id = $1 AND t.deleted_at IS NULL`
+	WHERE t.id = $1 AND ` + liveOrReplaced
 }
 
 // GetTrack returns the full metadata for a single track by id, including
@@ -227,22 +235,29 @@ func (s *Store) GetTrackPublic(ctx context.Context, id uuid.UUID) (*TrackDetail,
 // a cached render doesn't outlive its track's deletion, and clips of personal
 // uploads rendered while those were still shareable stop being served.
 func (s *Store) TrackIsPublic(ctx context.Context, id uuid.UUID) (bool, error) {
-	var ok bool
+	var replaced bool
 	err := s.db.QueryRow(ctx, `
-		SELECT EXISTS (
-			SELECT 1 FROM tracks
-			WHERE id = $1 AND deleted_at IS NULL AND owner_id IS NULL)`, id).Scan(&ok)
-	return ok, err
+		SELECT t.deleted_at IS NOT NULL FROM tracks t
+		WHERE t.id = $1 AND t.owner_id IS NULL AND `+liveOrReplaced, id).Scan(&replaced)
+	if err == nil && replaced {
+		_, err = s.successor(ctx, id)
+	}
+	if errors.Is(err, pgx.ErrNoRows) || errors.Is(err, ErrNotFound) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // getTrackDetail runs a trackDetailSelect-shaped query (args[0] must be the
-// track id) and hydrates the joined artist rows.
+// track id) and hydrates the joined artist rows. For a track that was replaced
+// it returns the one that took its place.
 func (s *Store) getTrackDetail(ctx context.Context, query string, args ...any) (*TrackDetail, error) {
 	t := &TrackDetail{}
 	var (
 		albumID  *uuid.UUID
 		albTitle *string
 		coverPth *string
+		replaced bool
 	)
 	err := s.db.QueryRow(ctx, query, args...).Scan(
 		&t.ID, &t.Title, &albumID,
@@ -255,13 +270,20 @@ func (s *Store) getTrackDetail(ctx context.Context, query string, args ...any) (
 		&t.Bitrate, &t.BitDepth, &t.SampleRate, &t.Channels,
 		&t.FilePath, &t.FileSize,
 		&t.Source, &t.ExternalID, &t.ExternalAlbumID, &t.CoverURL,
-		&t.CreatedAt, &t.OwnerID, &t.LinkedTo, &t.Linked,
+		&t.CreatedAt, &t.OwnerID, &t.LinkedTo, &t.Linked, &replaced,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrNotFound
 		}
 		return nil, err
+	}
+	if replaced {
+		now, err := s.successor(ctx, t.ID)
+		if err != nil {
+			return nil, err
+		}
+		return s.getTrackDetail(ctx, query, append([]any{now}, args[1:]...)...)
 	}
 	t.RowFilePath = t.FilePath
 	if t.Linked && t.Source == "local" {

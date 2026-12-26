@@ -112,6 +112,12 @@ func (l *watchedLibrary) settle() {
 // write puts a song at root/rel. Songs with the same name share audio.
 func (l *watchedLibrary) write(root, rel, name string) string {
 	l.t.Helper()
+	return l.record(root, rel, name, name)
+}
+
+// record puts a recording of the song name at root/rel.
+func (l *watchedLibrary) record(root, rel, name, audio string) string {
+	l.t.Helper()
 	data, err := os.ReadFile(writeVorbisFLAC(l.t, "TITLE="+name, "ARTIST=Watched", "ALBUM=Watched"))
 	if err != nil {
 		l.t.Fatal(err)
@@ -120,7 +126,7 @@ func (l *watchedLibrary) write(root, rel, name string) string {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		l.t.Fatal(err)
 	}
-	if err := os.WriteFile(path, append(data, name+l.user.String()...), 0o600); err != nil {
+	if err := os.WriteFile(path, append(data, audio+l.user.String()...), 0o600); err != nil {
 		l.t.Fatal(err)
 	}
 	return path

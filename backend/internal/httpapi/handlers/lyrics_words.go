@@ -10,7 +10,6 @@ import (
 	"math"
 	"net/http"
 	"net/url"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -18,7 +17,7 @@ import (
 	"time"
 	"unicode"
 
-	"golang.org/x/text/unicode/norm"
+	"github.com/githubesson/lumen/internal/songmatch"
 )
 
 const (
@@ -281,66 +280,10 @@ func matchRecording(source lyricsPlusResponse, query url.Values) (float64, bool)
 		(wantedKnown && actualKnown && math.Abs(actual-wanted) > lyricsPlusDurationTolerance) {
 		return 0, false
 	}
-	return length, sameRecording(
+	return length, songmatch.Same(
 		source.Metadata.Title, source.Metadata.Artist,
 		query.Get("track_name"), query.Get("artist_name"),
 	)
-}
-
-var (
-	titlePartPattern = regexp.MustCompile(`[\[\]()]|\s[-\x{2013}\x{2014}]\s`)
-	// Parts of a title that don't tell recordings apart. Any other, such as
-	// "Live", "Instrumental" or "Remix", has to be in both titles.
-	sameRecordingPattern = regexp.MustCompile(`(?i)^\s*(?:explicit|album version|bonus track|` +
-		`(?:(?:\d{4}|digital(?:ly)?)\s+)*remaster(?:ed)?(?:\s+(?:\d{4}|version|edition))*)\s*$`)
-	producerPattern    = regexp.MustCompile(`(?i)^\s*prod\b.*$`)
-	titleCreditPattern = regexp.MustCompile(`(?i)^\s*(?:feat|ft|featuring|with)\b.*$|\s(?:feat\.?|ft\.|featuring)\s.*$`)
-	// A credit that runs on into one of these isn't only a credit.
-	recordingWordPattern = regexp.MustCompile(`(?i)\b(?:live|instrumental|karaoke|acoustic|demo|cover|(?:re)?mix(?:ed)?|edit|version|slowed|sped)\b`)
-	performerPattern     = regexp.MustCompile(`(?i)[,&+;]|\s(?:/|and|(?-i:x))\s|(?:^|\s)(?:feat|ft|featuring|with)\b\.?`)
-)
-
-// sameRecording reports whether two songs have the same title and performers.
-// It is stricter than the Genius matching, where any version of a song will do:
-// "Levitating" by Dua Lipa and by Dua Lipa & DaBaby have the same length and
-// different lyrics.
-func sameRecording(titleA, artistA, titleB, artistB string) bool {
-	nameA, performersA := recordingIdentity(titleA, artistA)
-	nameB, performersB := recordingIdentity(titleB, artistB)
-	return nameA != "" && nameA == nameB && len(performersA) > 0 && slices.Equal(performersA, performersB)
-}
-
-// recordingIdentity gives a song's name and its performers in a comparable
-// form. Sources credit guests in either the title or the artist, so those named
-// in the title are moved to the performers.
-func recordingIdentity(title, artist string) (string, []string) {
-	if comparableText(artist) == "" {
-		return "", nil
-	}
-	credits := []string{norm.NFKC.String(artist)}
-	var name []string
-	for _, part := range titlePartPattern.Split(norm.NFKC.String(title), -1) {
-		if sameRecordingPattern.MatchString(part) || producerPattern.MatchString(part) {
-			continue
-		}
-		name = append(name, titleCreditPattern.ReplaceAllStringFunc(part, func(credit string) string {
-			if recordingWordPattern.MatchString(credit) {
-				return credit
-			}
-			credits = append(credits, credit)
-			return ""
-		}))
-	}
-	var performers []string
-	for _, credit := range credits {
-		for _, performer := range performerPattern.Split(credit, -1) {
-			if performer = strings.TrimPrefix(comparableText(performer), "the "); performer != "" {
-				performers = append(performers, performer)
-			}
-		}
-	}
-	slices.Sort(performers)
-	return comparableText(strings.Join(name, " ")), slices.Compact(performers)
 }
 
 // maxSongLength is far past any song, and keeps every time in range.

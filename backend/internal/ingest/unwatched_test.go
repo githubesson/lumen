@@ -138,6 +138,9 @@ func (l *catchUpLibrary) dropGone(w *Watcher) {
 	w.removals.mu.Unlock()
 	var paths []string
 	for _, r := range held {
+		if r.read {
+			continue // it didn't go
+		}
 		w.svc.gone.remove(r.path)
 		paths = append(paths, r.path)
 	}

@@ -133,6 +133,7 @@ func (s *Service) RescanWithOptions(ctx context.Context, p *RescanProgress, opti
 		} else if n > 0 {
 			s.log().Info("adopted fuller alias metadata", "tracks", n)
 		}
+		s.settleContested(ctx)
 	}
 	if s.Library != nil {
 		if err := s.pruneMissing(ctx, roots, drives, options.Gone, started, p); err != nil {

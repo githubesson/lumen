@@ -2,7 +2,6 @@ package ingest
 
 import (
 	"context"
-	"encoding/hex"
 	"errors"
 	"io/fs"
 	"os"
@@ -191,35 +190,11 @@ func (s *Service) dropMissing(ctx context.Context, paths []string) {
 			}
 		}
 	}
-	for _, p := range back {
-		s.dropReplaced(ctx, p)
-	}
-}
-
-// dropReplaced soft-deletes the tracks at or in path, which went and came
-// back, whose file did not come back with it: it is missing, or other audio
-// is there now.
-func (s *Service) dropReplaced(ctx context.Context, path string) {
-	files, err := s.Library.TrackFilesAt(ctx, path, deletedTreePrefix(path))
-	if err != nil {
-		s.log().Warn("checking a replaced file failed", "path", path, "err", err)
-		return
-	}
-	for _, f := range files {
-		if ctx.Err() != nil {
-			return
+	if len(back) > 0 {
+		in := make([]string, len(back))
+		for i, p := range back {
+			in[i] = deletedTreePrefix(p)
 		}
-		var audio []byte
-		if info, err := os.Stat(f.Path); err == nil {
-			if f.Fingerprint != nil && info.Size() == f.Fingerprint.Size && info.ModTime().UnixNano() == f.Fingerprint.MTimeNS {
-				continue
-			}
-			if sum, err := AudioSHA256(ctx, f.Path); err == nil {
-				audio, _ = hex.DecodeString(sum)
-			}
-		}
-		if err := s.Library.SoftDeleteReplaced(ctx, f.Path, audio); err != nil {
-			s.log().Warn("soft delete of a replaced file failed", "path", f.Path, "err", err)
-		}
+		s.settleReplaced(ctx, s.replacedFiles(ctx, back, in), true)
 	}
 }

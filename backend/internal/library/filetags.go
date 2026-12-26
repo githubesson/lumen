@@ -103,18 +103,19 @@ type shownTrack struct {
 	id          uuid.UUID
 	path        string // its own file's
 	createdAt   time.Time
+	edited      bool   // in the app
 	saved       bool   // from TIDAL, and filed under its release
 	own         string // FileTags of its own file
 	copyPath    string // the duplicate whose tags it shows, if any
 	copy        string // FileTags of that one
-	TrackInsert        // the tags, as if a file had them
+	TrackInsert        // the tags, as if a file had them, and its own file
 }
 
 // loadShown reads a local track's shownTrack and locks the track.
 func loadShown(ctx context.Context, q pgx.Tx, trackID uuid.UUID) (*shownTrack, error) {
 	st := &shownTrack{id: trackID}
 	err := q.QueryRow(ctx, `
-		SELECT t.file_path, t.created_at,
+		SELECT t.file_path, t.file_size, t.format, t.created_at, t.metadata_edited_at IS NOT NULL,
 		       EXISTS (SELECT 1 FROM tidal_downloads d WHERE d.local_track_id = t.id AND d.status = 'downloaded'),
 		       COALESCE(t.external_meta->>'`+ownTagsKey+`', ''), COALESCE(t.external_meta->>'`+copyTagsKey+`', ''),
 		       COALESCE((SELECT al.file_path FROM track_aliases al WHERE al.track_id = t.id AND al.tags_swapped), ''),
@@ -123,13 +124,14 @@ func loadShown(ctx context.Context, q pgx.Tx, trackID uuid.UUID) (*shownTrack, e
 		       COALESCE(t.composer, ''), COALESCE(t.comments, ''), COALESCE(t.isrc, '')
 		FROM tracks t LEFT JOIN albums a ON a.id = t.album_id LEFT JOIN artists aa ON aa.id = a.album_artist_id
 		WHERE t.id = $1 AND t.source = 'local'
-		FOR UPDATE OF t`, trackID).
-		Scan(&st.path, &st.createdAt, &st.saved, &st.own, &st.copy, &st.copyPath,
+		FOR NO KEY UPDATE OF t`, trackID).
+		Scan(&st.path, &st.FileSize, &st.Format, &st.createdAt, &st.edited, &st.saved, &st.own, &st.copy, &st.copyPath,
 			&st.Title, &st.AlbumID, &st.AlbumTitle, &st.AlbumArtist,
 			&st.TrackNo, &st.DiscNo, &st.Year, &st.Genre, &st.Composer, &st.Comments, &st.ISRC)
 	if err != nil {
 		return nil, err
 	}
+	st.FilePath = st.path
 	rows, err := q.Query(ctx, `
 		SELECT ta.artist_id, ar.name, ta.role
 		FROM track_artists ta JOIN artists ar ON ar.id = ta.artist_id
