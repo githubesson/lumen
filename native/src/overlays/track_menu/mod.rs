@@ -156,10 +156,10 @@ fn reload_playlists(app: &mut App, serial: u64) {
         move || client.get::<Option<Vec<Playlist>>>("/api/playlists"),
         move |app, result| match result {
             Ok(list) => {
-                app.playlists.set(list.unwrap_or_default());
                 if let Some(m) = menu_for(app, serial) {
                     m.fresh = true;
                     m.playlists_error = None;
+                    app.playlists.set(list.unwrap_or_default());
                 }
             }
             Err(e) => {
@@ -255,19 +255,29 @@ impl Item {
     }
 }
 
+fn playlists(app: &App) -> &[Playlist] {
+    app.playlists.data.as_deref().unwrap_or_default()
+}
+
+impl Menu {
+    fn playlist_enabled(&self, id: &str) -> bool {
+        self.fresh && self.playlists_error.is_none() && self.adding.as_deref() != Some(id) && !self.added.contains(id)
+    }
+}
+
 /// What the open menu shows, each item with whether it can run now; decided
 /// once per view and per key, so the keys and the clicks agree.
-struct Plan<'a> {
+struct Plan {
     acts: Actions,
     can_play: bool,
     tiles: Vec<(Item, bool)>,
     rows: Vec<(Item, bool)>,
-    /// The playlists you can edit, each with whether it takes an add now.
-    playlists: Vec<(&'a Playlist, bool)>,
+    /// Indices into this revision of the playlist list, in server order.
+    playlists: Vec<usize>,
     foot: Vec<(Item, bool)>,
 }
 
-fn plan<'a>(app: &'a App, m: &Menu) -> Plan<'a> {
+fn plan(app: &App, m: &Menu) -> Plan {
     let is_admin = app.me().is_some_and(|me| me.is_admin());
     let acts = track_row::actions(&m.track, is_admin);
     let can_play = match &m.many {
@@ -295,16 +305,7 @@ fn plan<'a>(app: &'a App, m: &Menu) -> Plan<'a> {
             rows.push((Item::Info, true));
         }
     }
-    let can_add = m.fresh && m.playlists_error.is_none();
-    let playlists = app
-        .playlists
-        .data
-        .as_deref()
-        .unwrap_or_default()
-        .iter()
-        .filter(|p| can_add_to_playlist(p))
-        .map(|p| (p, can_add && m.adding.as_deref() != Some(&p.id) && !m.added.contains(&p.id)))
-        .collect();
+    let playlists = playlists(app).iter().enumerate().filter_map(|(i, p)| can_add_to_playlist(p).then_some(i)).collect();
     let mut foot = Vec::new();
     if m.many.is_none() {
         if acts.edit_metadata && m.ctx.edit {
@@ -332,7 +333,8 @@ fn items(app: &App, m: &Menu) -> Vec<Item> {
     if m.playlists_error.is_some() {
         out.push(Item::Retry);
     }
-    out.extend(p.playlists.iter().filter(|(_, on)| *on).map(|(pl, _)| Item::Playlist(pl.id.clone())));
+    let all = playlists(app);
+    out.extend(p.playlists.into_iter().map(|i| &all[i]).filter(|pl| m.playlist_enabled(&pl.id)).map(|pl| Item::Playlist(pl.id.clone())));
     out.extend(on(&p.foot));
     out
 }
@@ -369,7 +371,7 @@ fn key_target(items: &[Item], active: Option<&Item>, key: &Key) -> Option<Item> 
 }
 
 /// Keys while the menu is open (it takes them all, as `useModalKeyScope`).
-pub fn on_key(app: &mut App, ev: &KeyEvent) -> bool {
+pub fn on_key(app: &mut App, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
     let Some(m) = app.overlays.track_menu.menu.as_ref() else { return false };
     match &ev.key {
         Key::Escape | Key::Tab => close(app),
@@ -389,6 +391,9 @@ pub fn on_key(app: &mut App, ev: &KeyEvent) -> bool {
             if let Some(next) = key_target(&list, active, k)
                 && let Some(m) = app.overlays.track_menu.menu.as_mut()
             {
+                if let Item::Playlist(id) = &next {
+                    tx.scroll_into_view(view::playlist_key(id));
+                }
                 m.highlight = Some(next);
             }
         }
@@ -436,3 +441,6 @@ mod tests {
         assert_eq!(key_target(&items, Some(&Item::Move), &Key::Down), Some(Item::Fav));
     }
 }
+
+#[cfg(test)]
+mod playlist_tests;

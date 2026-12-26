@@ -120,10 +120,8 @@ pub fn view(app: &App, t: &Theme, cx: &mut Cx<App>) -> Option<El> {
         panel = panel.child(hint("No playlists you can edit.", t.c.muted_foreground));
     }
     if !p.playlists.is_empty() {
-        let mut list = col().w_full();
-        for (pl, enabled) in &p.playlists {
-            list = list.child(playlist_item(app, t, m, pl, *enabled));
-        }
+        // A disabled destination must not pass a click through to the backdrop.
+        let list = crate::ui::kit::takes_clicks(playlist_rows(app, t, m, p.playlists));
         panel = panel.child(crate::ui::kit::scroll_area_with(t, "ctx-scroll", list, false).max_h(220.0).shrink());
     }
     if let Some(err) = &m.error {
@@ -149,7 +147,9 @@ pub fn view(app: &App, t: &Theme, cx: &mut Cx<App>) -> Option<El> {
         panel = panel.child(crate::ui::kit::menu_sep(t)).child(foot);
     }
 
-    Some(crate::ui::kit::context_menu_layer("track-menu-layer", panel, close))
+    // Route keys before Rune's modal Tab traversal. The menu owns the
+    // highlight, including when its target is outside the mounted rows.
+    Some(crate::ui::kit::context_menu_layer("track-menu-layer", panel, close).focusable(true).no_focus_ring().on_key(super::on_key))
 }
 
 /// `.ctx-item`'s box: hover and keyboard highlight in the accent, the
@@ -212,9 +212,53 @@ fn hint(s: &str, ink: Color) -> El {
     el().w_full().px(6.0).py(4.0).child(text(s).font(font(12.0, 400.0)).color(ink).wrap())
 }
 
+pub(super) fn playlist_key(id: &str) -> String {
+    format!("ctx-pl-{id}")
+}
+
+fn playlist_rows(app: &App, t: &Theme, m: &Menu, indices: Vec<usize>) -> El {
+    let list = col().w_full();
+    // For short lists a scroll jump costs less with the rows already built.
+    if indices.len() <= 192 {
+        let all = super::playlists(app);
+        return list.children(indices.into_iter().map(|i| playlist_item(app, t, m, &all[i])));
+    }
+
+    // The 220 px viewport shows about eight rows. Let Rune measure them
+    // as they mount, starting with the 20.3 px line and its 8 px padding.
+    let revision = app.playlists.revision();
+    let indices = std::rc::Rc::new(indices);
+    let keys = indices.clone();
+    list.key("ctx-playlists")
+        .growth(rune::GrowthSpec { edge: rune::edge::NO_MASK, ..Default::default() })
+        .virtual_rows(
+            indices.len(),
+            28.3,
+            move |app: &App, i| match playlist_at(app, revision, keys[i]) {
+                Some(pl) => playlist_key(&pl.id).into(),
+                None => format!("ctx-missing-{i}").into(),
+            },
+            move |app: &App, i| {
+                let Some(m) = &app.overlays.track_menu.menu else { return el() };
+                let Some(pl) = playlist_at(app, revision, indices[i]) else { return el() };
+                playlist_item(app, &app.theme(), m, pl)
+            },
+        )
+        .virtual_rows_version(revision)
+}
+
+/// A retained row builder must never index a replacement list.
+fn playlist_at(app: &App, revision: u64, index: usize) -> Option<&Playlist> {
+    if app.playlists.revision() != revision {
+        return None;
+    }
+    super::playlists(app).get(index)
+}
+
 /// `.ctx-pl`: a playlist's cover, name, and the owner of a shared one; the
 /// row under the pointer shows a plus instead of the owner.
-fn playlist_item(app: &App, t: &Theme, m: &Menu, pl: &Playlist, enabled: bool) -> El {
+fn playlist_item(app: &App, t: &Theme, m: &Menu, pl: &Playlist) -> El {
+    let enabled = m.playlist_enabled(&pl.id);
     let item = Item::Playlist(pl.id.clone());
     let added = m.added.contains(&pl.id);
     let busy = m.adding.as_deref() == Some(&pl.id);
@@ -253,7 +297,7 @@ fn playlist_item(app: &App, t: &Theme, m: &Menu, pl: &Playlist, enabled: bool) -
                 .child(ico(&i::PLUS, 14.0, muted)),
         );
     }
-    press(item_base(t, &format!("ctx-pl-{}", pl.id), lit, enabled).w_full().label(pl.name.clone()).child(r), item, enabled)
+    press(item_base(t, &playlist_key(&pl.id), lit, enabled).w_full().label(pl.name.clone()).child(r), item, enabled)
 }
 
 /// `TrackHeader`: the cover, title, and artist · album.
