@@ -11,6 +11,7 @@ package audiocache
 
 import (
 	"cmp"
+	"container/heap"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -105,10 +106,11 @@ type Cache struct {
 	mu sync.Mutex
 	// index is nil until the disk has been read. It lists a file for as long
 	// as that may be on disk, so what can't be deleted keeps counting.
-	index   *index
-	retryAt time.Time // no writes before this
-	day     int64
-	written map[string]int64 // by user, on day
+	index    *index
+	evicting evictionHeap // only while a sweep is making space
+	retryAt  time.Time    // no writes before this
+	day      int64
+	written  map[string]int64 // by user, on day
 
 	fetches    map[string]*fetch // by segment
 	memory     int64
@@ -235,6 +237,9 @@ func (c *Cache) open(n names) *Audio {
 		return nil
 	}
 	e.played = now
+	if len(c.evicting) > 0 && e.heapIndex >= 0 {
+		heap.Fix(&c.evicting, e.heapIndex)
+	}
 	save := now.Sub(e.saved) >= playedPrecision
 	if save {
 		e.saved = now
@@ -476,12 +481,33 @@ func (c *Cache) sweep() {
 	if !ok || int64(free) >= c.minFree {
 		return
 	}
+	// Reuse the slice for the tracks still here. While we hold writing,
+	// only plays can change their order, and open fixes it under mu.
+	c.mu.Lock()
+	c.evicting = all[:0]
+	for _, u := range c.index.users {
+		for e := range u.entries {
+			c.evicting.Push(e)
+		}
+	}
+	heap.Init(&c.evicting)
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		c.evicting = nil
+		c.mu.Unlock()
+	}()
+
 	// A bit more than needed, or one download later it would be low again.
 	for need := c.minFree - int64(free) + c.maxBytes/10; need > 0; {
 		c.mu.Lock()
-		e := c.index.oldest()
+		if len(c.evicting) == 0 {
+			c.mu.Unlock()
+			return
+		}
+		e := heap.Pop(&c.evicting).(*entry)
 		c.mu.Unlock()
-		if e == nil || c.remove(e) != nil {
+		if c.remove(e) != nil {
 			return
 		}
 		need -= e.bytes

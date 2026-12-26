@@ -2,6 +2,7 @@ package audiocache
 
 import (
 	"bytes"
+	"container/heap"
 	"context"
 	"errors"
 	"fmt"
@@ -570,6 +571,110 @@ func TestLowFreeSpace(t *testing.T) {
 	playTrack(t, c, "bob", "9", 3)
 	if !c.has("bob", "9") {
 		t.Error("keeps nothing with space to spare again")
+	}
+}
+
+func TestLowSpaceAfterExpiry(t *testing.T) {
+	c, now := newCache(t, 40*segmentSpace)
+	playTrack(t, c, "ann", "expired", 2)
+	now.advance(maxIdle + time.Minute)
+	playTrack(t, c, "ann", "replayed", 2)
+	now.advance(time.Minute)
+	playTrack(t, c, "bob", "first", 3)
+	now.advance(time.Minute)
+	playTrack(t, c, "ann", "second", 2)
+	now.advance(time.Minute)
+	playTrack(t, c, "bob", "new", 3)
+	now.advance(time.Minute)
+
+	// A play after the age check changes which tracks should go. With
+	// four segments and one byte needed, the first two whole tracks go.
+	c.minFree = 1
+	c.free = func(string) (uint64, bool) {
+		a := c.Get(Key{"bob", "replayed", "0"})
+		if a == nil {
+			t.Fatal("missed the replay")
+		}
+		a.Close()
+		return 0, true
+	}
+	c.sweep()
+	if !c.has("ann", "replayed") || !c.has("bob", "new") {
+		t.Fatal("the two most recently played tracks should be left")
+	}
+	if _, files := diskUse(c.dir); files != 5 || c.index.files != 5 || c.index.bytes != 5*segmentSpace {
+		t.Fatalf("%d files left, counted %d files and %d bytes", files, c.index.files, c.index.bytes)
+	}
+	for name, want := range map[string]int{"ann": 2, "bob": 3} {
+		u := c.index.users[c.names(Key{User: name}).user]
+		if u == nil || u.files != want || u.bytes != int64(want)*segmentSpace {
+			t.Errorf("%s's counts: %+v, want %d segments", name, u, want)
+		}
+	}
+}
+
+func TestPlaysBetweenEvictions(t *testing.T) {
+	c, now := newCache(t, 40*segmentSpace)
+	for _, track := range []string{"first", "second", "third", "fourth", "fifth"} {
+		playTrack(t, c, "ann", track, 1)
+		now.advance(time.Minute)
+	}
+	// Between picking a track and deleting its files, a play can still
+	// open it. Only plays of other tracks can change the next choice.
+	c.writing.Lock()
+	defer c.writing.Unlock()
+	for e := range c.index.users[c.names(Key{User: "ann"}).user].entries {
+		heap.Push(&c.evicting, e)
+	}
+	pick := func(want string) {
+		t.Helper()
+		if e := heap.Pop(&c.evicting).(*entry); e.track != c.names(Key{Track: want}).track {
+			t.Fatalf("expected %s to be the least recently played", want)
+		}
+	}
+	touch := func(track string) {
+		t.Helper()
+		a := c.Get(Key{"ann", track, "0"})
+		if a == nil {
+			t.Fatal("missed a play during eviction")
+		}
+		a.Close()
+	}
+	pick("first")
+	touch("first")
+	touch("second")
+	pick("third")
+	now.advance(-time.Hour) // a play can also move a timestamp back
+	touch("fifth")
+	pick("fifth")
+	pick("fourth")
+	pick("second")
+}
+
+func TestLowSpaceStopsOnFailedRemoval(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can delete anything")
+	}
+	c, now := newCache(t, 40*segmentSpace)
+	for _, track := range []string{"first", "locked", "last"} {
+		playTrack(t, c, "ann", track, 2)
+		now.advance(time.Minute)
+	}
+	locked := c.index.entry(c.names(Key{"ann", "locked", "0"}))
+	readOnly(t, c.path(locked), 0o500)
+	c.minFree = 1
+	c.free = func(string) (uint64, bool) { return 0, true }
+	c.sweep()
+	if c.has("ann", "first") || !c.has("ann", "locked") || !c.has("ann", "last") {
+		t.Fatal("should have stopped at the first track that could not be deleted")
+	}
+	if _, files := diskUse(c.dir); files != 4 || c.index.files != 4 || c.index.bytes != 4*segmentSpace {
+		t.Fatalf("%d files left, counted %d files and %d bytes", files, c.index.files, c.index.bytes)
+	}
+	readOnly(t, c.path(locked), 0o700)
+	c.sweep()
+	if c.index.files != 0 || c.index.bytes != 0 || len(c.index.users) != 0 {
+		t.Error("did not reclaim all the remaining space once deletion succeeded")
 	}
 }
 

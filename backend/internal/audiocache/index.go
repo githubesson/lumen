@@ -30,6 +30,7 @@ type entry struct {
 	saved       time.Time // the played time that is on disk
 	segments    map[string]segment
 	broken      bool // a file isn't what it should be
+	heapIndex   int  // during low-space eviction, -1 once picked for removal
 }
 
 type segment struct {
@@ -160,4 +161,28 @@ func (x *index) oldest() (out *entry) {
 		}
 	}
 	return out
+}
+
+// evictionHeap keeps the least recently played track first during a sweep.
+type evictionHeap []*entry
+
+func (h evictionHeap) Len() int           { return len(h) }
+func (h evictionHeap) Less(i, j int) bool { return h[i].played.Before(h[j].played) }
+func (h evictionHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].heapIndex, h[j].heapIndex = i, j
+}
+
+func (h *evictionHeap) Push(x any) {
+	e := x.(*entry)
+	e.heapIndex = len(*h)
+	*h = append(*h, e)
+}
+
+func (h *evictionHeap) Pop() any {
+	last := len(*h) - 1
+	e := (*h)[last]
+	e.heapIndex = -1
+	*h = (*h)[:last]
+	return e
 }
