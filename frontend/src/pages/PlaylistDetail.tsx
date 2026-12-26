@@ -81,6 +81,7 @@ interface TrackState {
   tracks: PlaylistTrackEntry[] | null;
   download?: DownloadState;
   etag?: string;
+  optimistic?: boolean;
 }
 interface TrackRead extends TrackState {
   tracks: PlaylistTrackEntry[];
@@ -88,7 +89,6 @@ interface TrackRead extends TrackState {
 }
 interface CachedPlaylist extends TrackState {
   playlist: Playlist;
-  tracks: PlaylistTrackEntry[];
   collabs: Collaborator[];
   detailsRead?: number;
 }
@@ -253,12 +253,16 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
     const gen = ++loadGenRef.current;
     // A previous mount must never start a request as the next account.
     // The current account can still be mounted after a failed sign-out.
-    if (routeIdRef.current !== id && sessionEnded()) return;
-    const readSessionEnded = watchSession();
+    if (routeIdRef.current !== id && sessionEnded()) {
+      // Only a still-mounted provider for this account can refresh its list.
+      void reloadPlaylists();
+      return;
+    }
     const order = ++nextDetailsRead;
     const superseded = () => {
-      if (gen !== loadGenRef.current || readSessionEnded()) return true;
+      if (gen !== loadGenRef.current) return true;
       if (routeIdRef.current === id) return false;
+      if (sessionEnded()) return true;
       // A revisit can finish later yet have read the name before a save.
       return (readCache<CachedPlaylist>(cacheKey(id))?.detailsRead ?? 0) > order;
     };
@@ -333,11 +337,14 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
   }, [load, cached]);
 
   useEffect(() => {
-    // While revalidating, keep the complete seed even if the request fails.
-    if (loadedPlaylist && tracks && (download || tracks !== cached?.tracks)) {
-      cacheEntry.current = { ...trackState, playlist: loadedPlaylist, tracks, collabs, detailsRead: detailsRead.current };
-      writeCache(cacheKey(id), cacheEntry.current);
-    }
+    if (!loadedPlaylist) return;
+    // A settings save can finish before the first track read. Update only
+    // the details, preserving the cached rows and their exact validator.
+    const seed = !download && tracks === cached?.tracks;
+    if (seed && loadedPlaylist === cached.playlist && collabs === cached.collabs) return;
+    const rows = seed ? readCache<CachedPlaylist>(cacheKey(id)) ?? { tracks: null } : trackState;
+    cacheEntry.current = { ...rows, playlist: loadedPlaylist, collabs, detailsRead: detailsRead.current };
+    writeCache(cacheKey(id), cacheEntry.current);
   }, [id, loadedPlaylist, trackState, tracks, download, collabs, cached]);
 
   const autoDownload = Boolean(playlist?.tidal_auto_download);
@@ -373,7 +380,11 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
       void readTracks(id, trackState, request.signal)
         .then((read) => {
           if (!request.signal.aborted && gen === loadGenRef.current) {
-            if (read.download === trackState.download && read.etag === trackState.etag) return;
+            if (read.download === trackState.download && read.etag === trackState.etag) {
+              // A 304 also confirms the rows after a failed details reload.
+              editBase.current = trackState;
+              return;
+            }
             // Keep the displayed ETag during a slow poll. Once a replacement
             // is queued, edits must wait for its render to use a tag again.
             editBase.current = undefined;
@@ -480,7 +491,7 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
     pendingTrackMutationsRef.current += 1;
     invalidateLoads();
     trackMutationGenRef.current = loadGenRef.current;
-    setTrackState((previous) => ({ tracks: next, download: previous.download }));
+    setTrackState((previous) => ({ tracks: next, download: previous.download, optimistic: true }));
     const run = async () => {
       let confirmedEtag: string | void = undefined;
       // Still sent after navigating away: the edit was the user's intent.
@@ -501,8 +512,15 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
       if (routeIdRef.current !== id) {
         // Only discard this mount's optimistic write. A revisit may already
         // have verified the same rows (e.g. the response was lost).
-        if (failure !== null && cacheEntry.current?.tracks === next && readCache(cacheKey(id)) === cacheEntry.current) {
+        if (failure === null) return;
+        const current = readCache<CachedPlaylist>(cacheKey(id));
+        if (current?.tracks !== next || !current.optimistic) return;
+        if (current === cacheEntry.current) {
           dropCache(cacheKey(id));
+        } else {
+          // A second visit saved details without verifying the failed rows.
+          const { playlist, collabs, detailsRead } = current;
+          writeCache(cacheKey(id), { playlist, collabs, detailsRead, tracks: null });
         }
         return;
       }
@@ -523,7 +541,7 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
       let rows = next;
       if (confirmedEtag) {
         const etag = confirmedEtag;
-        setTrackState((previous) => previous.tracks === next ? { ...previous, etag } : previous);
+        setTrackState((previous) => previous.tracks === next ? { ...previous, etag, optimistic: false } : previous);
       } else {
         const gen = loadGenRef.current;
         foregroundRead.current = gen;

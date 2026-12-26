@@ -216,6 +216,72 @@ it("can still load after an unsuccessful sign-out leaves the same page mounted",
   expect(playlists.update.mock.calls[0][0](playlists.data)).toMatchObject([{ name: "Renamed" }]);
 });
 
+it.each(["pending", "failed"])("keeps a saved name and its seed rows across a %s refresh", async (mode) => {
+  await renderPage();
+  cleanup();
+  if (mode === "pending") mock.listPlaylistTracksIfChanged.mockImplementation(() => new Promise(() => {}));
+  else mock.listPlaylistTracksIfChanged.mockRejectedValue(new TypeError("fetch failed"));
+  await renderPage();
+  await rename();
+  cleanup();
+  await renderPage();
+  expect(readCache("playlist:p1")).toMatchObject({
+    playlist: { name: "Renamed" }, tracks: tidalRows, download: { tidal_queued: 0 }, etag: "v1",
+  });
+  fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
+  fireEvent.change(screen.getByPlaceholderText("Optional"), { target: { value: "New description" } });
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Save" })); });
+  expect(mock.updatePlaylist.mock.lastCall?.[1]).toMatchObject({ name: "Renamed", description: "New description" });
+});
+
+it("keeps a later rename without retaining rows from a failed removal", async () => {
+  let fail!: () => void;
+  await renderPage();
+  mock.removePlaylistTrack.mockImplementationOnce(() => new Promise((_, reject) => {
+    fail = () => reject(new TypeError("fetch failed"));
+  }));
+  await act(async () => { fireEvent.click(screen.getByText("Remove first track")); });
+  cleanup();
+  mock.listPlaylistTracksIfChanged.mockRejectedValue(new TypeError("fetch failed"));
+  await renderPage();
+  await rename();
+  cleanup();
+  await act(async () => { fail(); });
+  expect(readCache("playlist:p1")).toMatchObject({ playlist: { name: "Renamed" }, tracks: null });
+  await renderPage();
+  expect(mock.listPlaylistTracksIfChanged.mock.lastCall?.[1]).toBeUndefined();
+});
+
+it.each(["first visit", "revisit"])("finishes a %s when sign-out fails during the read", async (visit) => {
+  if (visit === "revisit") {
+    await renderPage();
+    cleanup();
+  }
+  let finish!: () => void;
+  mock.getPlaylist.mockImplementationOnce(() => new Promise((resolve) => {
+    finish = () => resolve({ ...mix, name: "Fresh" });
+  }));
+  await renderPage();
+  advanceAuthGeneration();
+  await act(async () => { finish(); });
+  expect(screen.getAllByText("Fresh").length).toBeGreaterThan(0);
+});
+
+it("offers the edit receipt again after a failed reload and a confirming poll", async () => {
+  const tracks = tidalRows.map((row) => ({ ...row, db_track_id: row.track_id }));
+  mock.listPlaylistTracksIfChanged.mockResolvedValue({ etag: "v1", data: { tracks, tidal_queued: 1 } });
+  await renderPage();
+  mock.getPlaylist.mockRejectedValueOnce(new TypeError("fetch failed"));
+  await rename();
+  mock.listPlaylistTracksIfChanged.mockResolvedValueOnce({ etag: "v1", data: null });
+  await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+  fireEvent.click(screen.getByRole("tab", { name: "Tracks" }));
+  mock.removePlaylistTrack.mockResolvedValueOnce({ etag: "v2" });
+  await act(async () => { fireEvent.click(screen.getByText("Remove first track")); });
+  expect(mock.removePlaylistTrack.mock.calls[0][2]).toMatchObject({ base: "v1" });
+  expect(mock.listPlaylistTracksIfChanged).toHaveBeenCalledTimes(3);
+});
+
 it("ignores an older save's reload once a new visit has refreshed the sidebar", async () => {
   await renderPage();
   let finish!: () => void;
