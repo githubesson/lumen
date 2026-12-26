@@ -77,19 +77,29 @@ export function useHtmlAudioAdapter(): {
       const dispatchError = dispatchIfActive("error");
       const dispatchSeeked = dispatchIfActive("seeked");
       const emitTime = dispatchIfActive("timeupdate");
+      const emitWaiting = dispatchIfActive("waiting");
+      let waiting = false;
       const dispatchTime = () => {
-        if (!a.seeking) emitTime();
+        if (!waiting && !a.seeking) emitTime();
+      };
+      const dispatchPlaying = () => {
+        waiting = false;
+        dispatchTime();
       };
       const handlers = {
         timeupdate: dispatchTime,
         // `play` fires when playback is asked for, this once it is heard.
-        playing: dispatchTime,
+        playing: dispatchPlaying,
+        waiting: () => {
+          waiting = true;
+          emitWaiting();
+        },
         loadedmetadata: dispatchIfActive("loadedmetadata"),
         ended: dispatchIfActive("ended"),
         seeked: () => {
           dispatchSeeked();
           // Going on right away; otherwise `playing` follows once it does.
-          if (!a.paused && a.readyState >= a.HAVE_FUTURE_DATA) dispatchTime();
+          if (!a.paused && a.readyState >= a.HAVE_FUTURE_DATA) dispatchPlaying();
         },
         play: dispatchIfActive("play"),
         pause: dispatchIfActive("pause"),

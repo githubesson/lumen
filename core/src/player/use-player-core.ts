@@ -1203,10 +1203,16 @@ export function usePlayerCore({
       // out and commit nothing, so the effect wouldn't set it back.
       eventStateRef.current.isPlaying = true;
     });
-    const offPause = adapter.on("pause", () => {
+    // Buffering stops the clock and listening credit, but playback is
+    // still requested. The first timeupdate on recovery restarts both.
+    const stopClock = () => {
       syncListenedTime();
       listeningTickRef.current = null;
       moveClock(adapter.currentTime(), adapter.duration());
+    };
+    const offWaiting = adapter.on("waiting", stopClock);
+    const offPause = adapter.on("pause", () => {
+      stopClock();
       // System-originated pauses (headphones disconnecting, an audio
       // interruption, lock-screen pause) surface only as this event; without
       // mirroring it the UI keeps showing a playing state over silence.
@@ -1270,6 +1276,7 @@ export function usePlayerCore({
       offEnd();
       offSeeked();
       offPlay();
+      offWaiting();
       offPause();
       offError();
     };

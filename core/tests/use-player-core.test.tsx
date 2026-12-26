@@ -230,6 +230,39 @@ describe("usePlayerCore", () => {
     }
   });
 
+  it("freezes progress and excludes buffering from listening time until audio resumes", async () => {
+    vi.useFakeTimers();
+    try {
+      const { result, state, emit, unmount } = await setup({ interpolateProgress: true });
+      act(() => result.current.controls.play(t("a")));
+      state.dur = 180;
+      act(() => emit("play"));
+      act(() => emit("timeupdate"));
+      act(() => vi.advanceTimersByTime(36_000));
+      state.time = 36;
+      act(() => emit("timeupdate"));
+      act(() => emit("waiting"));
+      act(() => vi.advanceTimersByTime(23_000));
+      expect(result.current.state.isPlaying).toBe(true);
+      expect.soft(result.current.time.position()).toBe(36);
+      expect.soft(result.current.time.currentTime).toBe(36);
+
+      act(() => emit("timeupdate"));
+      act(() => vi.advanceTimersByTime(31_000));
+      state.time = 67;
+      act(() => emit("timeupdate"));
+      expect.soft(api.scrobbleTrack).not.toHaveBeenCalled();
+      expect(result.current.time.position()).toBe(67);
+      act(() => vi.advanceTimersByTime(23_000));
+      state.time = 90;
+      act(() => emit("timeupdate"));
+      expect(api.scrobbleTrack).toHaveBeenCalledExactlyOnceWith("a", expect.any(Number), 90);
+      unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("reads the exact position between clock updates, and from a seek's target at once", async () => {
     vi.useFakeTimers();
     try {
