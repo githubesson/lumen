@@ -41,6 +41,11 @@ fn position(key: &str) -> Option<ScrollPos> {
     POSITIONS.with(|m| m.borrow().get(key).copied())
 }
 
+/// Whether the viewport is at its start, including before its first layout.
+pub(crate) fn scroll_at_top(key: &str) -> bool {
+    position(key).is_none_or(|at| at.offset[1] <= 0.0)
+}
+
 /// The thumb's top and length along a track as long as the viewport.
 fn thumb_geometry(at: &ScrollPos) -> Option<(f32, f32)> {
     let [_, vh] = at.viewport;

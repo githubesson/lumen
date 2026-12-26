@@ -107,8 +107,13 @@ fn favorite(app: &mut App, m: Menu) {
 /// a failed attempt already landed.
 fn add_to_playlist(app: &mut App, playlist: &str) {
     let Some(client) = app.client.clone() else { return };
+    // A refresh can remove a highlighted destination or revoke editing
+    // between drawing a row and handling its click or Enter.
+    if !super::playlists(app).iter().any(|p| p.id == playlist && super::can_add_to_playlist(p)) {
+        return;
+    }
     let Some(m) = app.overlays.track_menu.menu.as_mut() else { return };
-    if m.adding.is_some() {
+    if m.adding.is_some() || !m.playlist_enabled(playlist) {
         return;
     }
     let ids: Vec<String> = m.many.as_ref().map_or_else(|| vec![m.track.id.clone()], |t| t.iter().map(|t| t.id.clone()).collect());
