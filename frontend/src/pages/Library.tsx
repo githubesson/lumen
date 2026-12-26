@@ -357,12 +357,13 @@ const TracksGrid = memo(function TracksGrid({
   tracks: TrackListItem[];
 }) {
   const { bind, menu } = useTrackContextMenu();
-  const { ref, cards, hold, measuring } = useTrackGrid(tracks);
+  const { ref, cards, hold, measuring, windowed } = useTrackGrid(tracks);
   return (
     <div
       ref={ref}
       className="grid-cards track-grid"
       role="list"
+      data-windowed={windowed || undefined}
       style={measuring ? { paddingBottom: `calc(${tracks.length} * (var(--row-h) + 1rem))` } : undefined}
     >
       {menu}

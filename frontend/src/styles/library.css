@@ -13,6 +13,10 @@
 [data-density="dense"] .card-title { font-size: 12px; }
 [data-density="dense"] .card-sub { font-size: 12px; }
 
+/* The windowed grid holds its own scroll position. Exclude its loading
+   hint and sentinel too, or appending a page can jump straight to its end. */
+.refreshable:has(> .track-grid[data-windowed]) { overflow-anchor: none; }
+
 /* Play is a track card's only tab stop. Let focus reveal it just like
    hover, without an invisible button taking pointer clicks. */
 .track-grid .card-play { visibility: visible; }

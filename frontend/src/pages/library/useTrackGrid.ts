@@ -10,6 +10,7 @@ const OVERSCAN = 2;
 interface GridSize {
   strides: number[];
   badge: number;
+  gap: number;
 }
 
 // Let CSS Grid size the columns. Their fractional widths (and hence their
@@ -27,7 +28,7 @@ function measure(grid: HTMLElement): GridSize {
     return text.getBoundingClientRect().bottom - card.getBoundingClientRect().top + bottom + gap;
   });
   const badge = grid.querySelector(".badge")?.parentElement?.getBoundingClientRect().height ?? 0;
-  return { strides, badge };
+  return { strides, badge, gap };
 }
 
 // Only recomputed for new data or sizing. Each row is as tall as its tallest
@@ -58,8 +59,11 @@ export function useTrackGrid(tracks: TrackListItem[]) {
   const ref = useRef<HTMLDivElement>(null);
   const whole = tracks.length <= WHOLE_GRID_MAX || typeof ResizeObserver === "undefined";
   const [size, setSize] = useState<GridSize | null>(null);
+  const [viewportHeight, setViewportHeight] = useState(0);
+  const anchor = useRef<{ id: string; rowY: number; viewportTop: number } | null>(null);
   const [range, setRange] = useState({ start: 0, end: 0 });
   const [held, hold] = useState<string>();
+  const firstId = tracks[0]?.id;
   const firstBadge = useMemo(() => tracks.findIndex(t => t.source === "tidal"), [tracks]);
   const focused = useMemo(() => held ? tracks.findIndex(t => t.id === held) : -1, [tracks, held]);
   const offsets = useMemo(() => size && !whole ? rowOffsets(tracks, size) : null, [tracks, size, whole]);
@@ -67,28 +71,69 @@ export function useTrackGrid(tracks: TrackListItem[]) {
   useLayoutEffect(() => {
     const grid = ref.current;
     if (whole || !grid) return;
+    const scroller = findScrollParent(grid);
     const update = () => {
+      setViewportHeight(scroller?.clientHeight ?? window.innerHeight);
       const next = measure(grid);
       if (!next.strides[0]) return;
       setSize(prev => {
-        if (!prev || prev.badge !== next.badge || prev.strides.length !== next.strides.length) return next;
+        if (!prev || prev.badge !== next.badge || prev.gap !== next.gap || prev.strides.length !== next.strides.length) return next;
         return next.strides.every((step, i) => step === prev.strides[i]) ? prev : next;
       });
     };
     update();
-    const observer = new ResizeObserver(update);
-    observer.observe(grid);
-    observer.observe(grid.querySelector(".card")!);
-    return () => observer.disconnect();
-  }, [whole, firstBadge]);
+    // Commit the new window before the old margins paint in new columns.
+    // The scroller and cover size are independent of our row margins.
+    // Observing the grid's own height here would cause a resize loop.
+    const measureBeforePaint = () => flushSync(update);
+    const observer = new ResizeObserver(measureBeforePaint);
+    observer.observe(scroller ?? document.documentElement);
+    observer.observe(grid.querySelector(".card-art")!);
+    // On a phone, density can change just the row gap, leaving both
+    // observed boxes the same size.
+    const density = new MutationObserver(measureBeforePaint);
+    density.observe(document.documentElement, { attributeFilter: ["data-density"] });
+    return () => {
+      observer.disconnect();
+      density.disconnect();
+    };
+  }, [whole, firstBadge, firstId]);
 
   useLayoutEffect(() => {
     const grid = ref.current;
-    if (!grid || !offsets) return;
+    // A new sort starts over with one unwindowed page. Never carry the
+    // previous order's position into that page or a later page of it.
+    if (!grid || !offsets || !size) {
+      anchor.current = null;
+      return;
+    }
     const scroller = findScrollParent(grid);
+    const columns = size.strides.length;
+    const viewportTop = () => (scroller?.getBoundingClientRect().top ?? 0) - grid.getBoundingClientRect().top;
+    const saved = anchor.current;
+    if (scroller && saved) {
+      const index = tracks.findIndex(t => t.id === saved.id);
+      if (index >= 0) {
+        const rowY = offsets[Math.floor(index / columns)] - viewportTop();
+        if (rowY !== saved.rowY) scroller.scrollTop += rowY - saved.rowY;
+        saved.viewportTop = viewportTop();
+      } else {
+        anchor.current = null;
+      }
+    }
+
     const update = () => {
-      const top = (scroller?.getBoundingClientRect().top ?? 0) - grid.getBoundingClientRect().top;
-      const bottom = top + (scroller?.clientHeight ?? window.innerHeight);
+      const top = viewportTop();
+      // Keep the same song through a resize drag, even if it is no longer
+      // first in its row. Track the viewport relative to the grid because
+      // the toolbar wrapping can change scrollTop without moving the grid.
+      if (scroller && top !== anchor.current?.viewportTop) {
+        const row = rowAt(offsets, top + size.gap);
+        anchor.current = top > 0
+          ? { id: tracks[row * columns].id, rowY: offsets[row] - top, viewportTop: top }
+          : null;
+      }
+      const bottom = top + viewportHeight;
       const start = Math.max(0, rowAt(offsets, top) - OVERSCAN);
       const end = Math.min(offsets.length - 1, rowAt(offsets, bottom) + 1 + OVERSCAN);
       setRange(prev => prev.start === start && prev.end === end ? prev : { start, end });
@@ -98,13 +143,8 @@ export function useTrackGrid(tracks: TrackListItem[]) {
     const scroll = () => flushSync(update);
     const target = scroller ?? window;
     target.addEventListener("scroll", scroll, { passive: true });
-    const observer = new ResizeObserver(update);
-    observer.observe(scroller ?? document.documentElement);
-    return () => {
-      target.removeEventListener("scroll", scroll);
-      observer.disconnect();
-    };
-  }, [offsets]);
+    return () => target.removeEventListener("scroll", scroll);
+  }, [offsets, size, tracks, viewportHeight]);
 
   // When paging through Grid, leave the first page in place for measurement.
   // Switching from List only needs a sample and enough space to keep its
@@ -112,7 +152,7 @@ export function useTrackGrid(tracks: TrackListItem[]) {
   const [sample] = useState(whole ? WHOLE_GRID_MAX : 20);
   const measuring = !whole && !size;
   if (whole) {
-    return { ref, hold, measuring, cards: tracks.map((_, index) => ({ index, skipped: 0 })) };
+    return { ref, hold, measuring, windowed: false, cards: tracks.map((_, index) => ({ index, skipped: 0 })) };
   }
 
   // Keep the ends for Tab entry, the first badge to measure, and the focus
@@ -136,5 +176,5 @@ export function useTrackGrid(tracks: TrackListItem[]) {
     }
     previous = row;
   }
-  return { ref, cards, hold, measuring };
+  return { ref, cards, hold, measuring, windowed: true };
 }
