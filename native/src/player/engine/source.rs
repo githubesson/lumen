@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use symphonia::core::io::MediaSource;
 
@@ -61,14 +61,22 @@ impl Http {
     /// GET `url`, from byte `from` when given. Non-2xx answers are errors
     /// carrying the server's text.
     pub fn get(&self, url: &str, from: Option<u64>) -> Result<Response, HttpError> {
-        let mut req = self.agent.get(url).header("Accept", "*/*").header("Accept-Encoding", "identity");
-        if let Some(cookie) = &self.cookie {
-            req = req.header("Cookie", cookie);
-        }
-        if let Some(from) = from {
-            req = req.header("Range", format!("bytes={from}-"));
-        }
-        let mut response = req.call().map_err(|e| HttpError { status: 0, message: transport_message(&e) })?;
+        let send = |new_connection: bool| {
+            let mut req = self.agent.get(url).header("Accept", "*/*").header("Accept-Encoding", "identity");
+            if let Some(cookie) = &self.cookie {
+                req = req.header("Cookie", cookie);
+            }
+            if let Some(from) = from {
+                req = req.header("Range", format!("bytes={from}-"));
+            }
+            if new_connection {
+                req = req.config().max_idle_age(Duration::ZERO).build();
+            }
+            req.call()
+        };
+        let mut response = send(false)
+            .or_else(|e| if crate::net::hung_up(&e) { send(true) } else { Err(e) })
+            .map_err(|e| HttpError { status: 0, message: transport_message(&e) })?;
         let status = response.status().as_u16();
         if (200..300).contains(&status) {
             return Ok(response);
@@ -80,8 +88,9 @@ impl Http {
         Err(HttpError { status, message: if readable { text } else { String::new() } })
     }
 
-    /// GET a whole body and its content type.
-    pub fn get_bytes(&self, url: &str, limit: u64) -> Result<(Vec<u8>, String), HttpError> {
+    /// GET a whole body and its content type. Setting `cancel` ends it with
+    /// an error, and the rest isn't loaded.
+    pub fn get_bytes(&self, url: &str, limit: u64, cancel: &AtomicBool) -> Result<(Vec<u8>, String), HttpError> {
         let mut response = self.get(url, None)?;
         let ty = content_type(&response);
         let cap = header(&response, "content-length")
@@ -89,14 +98,30 @@ impl Http {
             .map(|n| n.min(limit).min(64 << 20) as usize)
             .unwrap_or(0);
         let mut body = Vec::with_capacity(cap);
-        response
-            .body_mut()
-            .as_reader()
+        Cancellable { inner: response.body_mut().as_reader(), cancel }
             .take(limit)
             .read_to_end(&mut body)
             .map_err(|e| HttpError { status: 0, message: e.to_string() })?;
         Ok((body, ty))
     }
+}
+
+struct Cancellable<'a, R> {
+    inner: R,
+    cancel: &'a AtomicBool,
+}
+
+impl<R: Read> Read for Cancellable<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        check(self.cancel)?;
+        self.inner.read(buf)
+    }
+}
+
+/// An error once `cancel` is set. Not `Interrupted`: read_exact and copy
+/// retry that indefinitely.
+fn check(cancel: &AtomicBool) -> io::Result<()> {
+    if cancel.load(Ordering::Relaxed) { Err(io::Error::other("cancelled")) } else { Ok(()) }
 }
 
 pub fn content_type(response: &Response) -> String {
@@ -131,7 +156,42 @@ const SKIP_READ_LIMIT: u64 = 256 * 1024;
 /// Keep the same distance behind the response cursor for container probes
 /// and short backwards scrubs. The window belongs to just this voice.
 const HISTORY: usize = SKIP_READ_LIMIT as usize;
-const RETRIES: u32 = 3;
+/// How long a song waits for a server that can't be reached before it fails,
+/// as an `<audio>` element does.
+const OUTAGE: Duration = Duration::from_secs(30);
+/// How often it asks again when the server does answer, with an error.
+const REFUSALS: u32 = 3;
+
+/// Decides whether one read tries again, and waits before it does.
+#[derive(Default)]
+pub struct Retry {
+    since: Option<Instant>,
+    tries: u32,
+    refusals: u32,
+}
+
+impl Retry {
+    /// After a failure with `status` (0 without an answer): whether to try
+    /// again now. `cancel` ends the wait, so a skipped song doesn't linger.
+    pub fn again(&mut self, status: u16, cancel: &AtomicBool) -> bool {
+        let since = *self.since.get_or_insert_with(Instant::now);
+        self.tries += 1;
+        self.refusals += u32::from(status != 0);
+        let pause = Duration::from_millis(300 * u64::from(self.tries.min(5)));
+        if self.refusals > REFUSALS || since.elapsed() + pause > OUTAGE {
+            return false;
+        }
+        let until = Instant::now() + pause;
+        while !cancel.load(Ordering::Relaxed) {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return true;
+            }
+            std::thread::sleep(left.min(Duration::from_millis(50)));
+        }
+        false
+    }
+}
 
 /// A seekable stream over HTTP. Reads continue one response; a seek far
 /// from the read position starts a range request there (or, when the server
@@ -180,7 +240,7 @@ impl HttpSource {
     }
 
     /// Open the body at `self.pos`.
-    fn open(&mut self) -> io::Result<()> {
+    fn open(&mut self) -> Result<(), HttpError> {
         let from = (self.ranges && self.pos > 0).then_some(self.pos);
         let response = match self.http.get(&self.url, from) {
             Ok(r) => r,
@@ -189,7 +249,7 @@ impl HttpSource {
                 self.body = None;
                 return Ok(());
             }
-            Err(e) => return Err(io::Error::other(e.to_string())),
+            Err(e) => return Err(e),
         };
         let partial = response.status().as_u16() == 206;
         if self.len.is_none() {
@@ -199,7 +259,8 @@ impl HttpSource {
         if !partial && self.pos > 0 {
             // The server sent the whole file: read up to where we are.
             self.ranges = false;
-            io::copy(&mut (&mut reader).take(self.pos), &mut io::sink())?;
+            io::copy(&mut (&mut reader).take(self.pos), &mut io::sink())
+                .map_err(|e| HttpError { status: 0, message: e.to_string() })?;
         }
         self.body = Some(std::sync::Mutex::new(reader));
         Ok(())
@@ -211,12 +272,9 @@ impl Read for HttpSource {
         if buf.is_empty() || self.len.is_some_and(|len| self.pos >= len) {
             return Ok(0);
         }
-        let mut attempt = 0;
+        let mut retry = Retry::default();
         loop {
-            if self.cancel.load(Ordering::Relaxed) {
-                // read_exact and copy retry Interrupted indefinitely.
-                return Err(io::Error::other("cancelled"));
-            }
+            check(&self.cancel)?;
             if self.replay > 0 {
                 let offset = self.history.len() - self.replay;
                 let (a, b) = self.history.as_slices();
@@ -230,31 +288,24 @@ impl Read for HttpSource {
                 match self.open() {
                     Ok(()) if self.body.is_none() => return Ok(0),
                     Ok(()) => {}
-                    Err(e) if attempt < RETRIES => {
-                        attempt += 1;
-                        std::thread::sleep(Duration::from_millis(300 * attempt as u64));
-                        let _ = e;
-                        continue;
-                    }
-                    Err(e) => return Err(e),
+                    Err(e) if retry.again(e.status, &self.cancel) => continue,
+                    Err(e) => return Err(io::Error::other(e.to_string())),
                 }
             }
             let result = self.body.as_mut().map(|b| b.get_mut().unwrap_or_else(|e| e.into_inner()).read(buf));
             match result {
-                Some(Ok(0)) if self.len.is_some_and(|len| self.pos < len) && attempt < RETRIES => {
-                    // Cut short: pick up where it stopped.
-                    attempt += 1;
+                // Cut short: pick up where it stopped.
+                Some(Ok(0)) if self.len.is_some_and(|len| self.pos < len) && retry.again(0, &self.cancel) => {
                     self.body = None;
                 }
                 Some(Ok(n)) => {
+                    check(&self.cancel)?;
                     self.remember(&buf[..n]);
                     self.pos += n as u64;
                     return Ok(n);
                 }
-                Some(Err(_)) if attempt < RETRIES && self.ranges => {
-                    attempt += 1;
+                Some(Err(_)) if self.ranges && retry.again(0, &self.cancel) => {
                     self.body = None;
-                    std::thread::sleep(Duration::from_millis(300 * attempt as u64));
                 }
                 Some(Err(e)) => return Err(e),
                 None => return Ok(0),
@@ -295,7 +346,7 @@ impl Seek for HttpSource {
         self.history.clear();
         self.pos = if self.ranges { target } else { 0 };
         if !self.ranges && target > 0 {
-            self.open()?;
+            self.open().map_err(|e| io::Error::other(e.to_string()))?;
             let skip = target;
             let mut limited = (&mut *self).take(skip);
             if io::copy(&mut limited, &mut io::sink())? < skip {
@@ -373,6 +424,48 @@ mod tests {
         source.read_exact(&mut buf).unwrap();
         assert_eq!(buf, data[data.len() - 100..data.len() - 3]);
         assert_eq!(server.log.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_song_waits_for_a_server_that_is_away() {
+        let (server, data, _) = stream(true);
+        server.log.lock().unwrap().clear();
+        // Longer than a restart of the server's container.
+        server.cut(HISTORY + 1000, Duration::from_secs(4));
+        let (http, url) = (Http::new(None), server.url("/test"));
+        let response = http.get(&url, None).unwrap();
+        let mut source = HttpSource::from_response(http, &url, response, Arc::default());
+        let mut heard = Vec::new();
+        source.read_to_end(&mut heard).unwrap();
+        assert!(heard == data, "{} of {} bytes, or not the same", heard.len(), data.len());
+        assert_eq!(server.log.lock().unwrap().len(), 2, "the rest comes in one piece");
+    }
+
+    #[test]
+    fn a_skipped_song_stops_waiting_for_the_server() {
+        let (server, _, _) = stream(true);
+        server.cut(1000, Duration::from_secs(20));
+        let (http, url, cancel) = (Http::new(None), server.url("/test"), Arc::<AtomicBool>::default());
+        let response = http.get(&url, None).unwrap();
+        let mut source = HttpSource::from_response(http, &url, response, cancel.clone());
+        let reading = std::thread::spawn(move || source.read_to_end(&mut Vec::new()));
+        std::thread::sleep(Duration::from_millis(1000));
+        assert!(!reading.is_finished());
+        let skipped = Instant::now();
+        cancel.store(true, Ordering::Relaxed);
+        assert!(reading.join().unwrap().is_err());
+        assert!(skipped.elapsed() < Duration::from_millis(500), "{:?}", skipped.elapsed());
+    }
+
+    #[test]
+    fn an_error_answer_is_not_waited_out() {
+        let (server, _, mut source) = stream(true);
+        server.routes.lock().unwrap().get_mut("/test").unwrap().status = 502;
+        source.seek(SeekFrom::End(-10)).unwrap();
+        let asked = Instant::now();
+        assert!(source.read(&mut [0; 10]).unwrap_err().to_string().contains("502"));
+        assert!(asked.elapsed() < Duration::from_secs(5), "{:?}", asked.elapsed());
+        assert_eq!(server.log.lock().unwrap().len(), 2 + REFUSALS as usize);
     }
 
     #[test]

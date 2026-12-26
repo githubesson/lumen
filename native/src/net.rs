@@ -22,11 +22,25 @@ type Apply = Box<dyn FnOnce(&mut App) + Send>;
 /// What every request says it is: `Lumen-Desktop/<release version>`.
 pub const USER_AGENT: &str = concat!("Lumen-Desktop/", env!("LUMEN_VERSION"));
 
+/// How long an idle connection is kept for the next request. ureq's 15 s is
+/// often over before the next click, and connecting again costs several round
+/// trips. Below the idle limits of the servers it talks to (load balancers
+/// 60 s, nginx 65-75 s, the backend 2 min), so this side normally closes first.
+const MAX_IDLE_AGE: Duration = Duration::from_secs(55);
+
 /// An HTTP agent's settings as every one of the app's starts: a non-2xx
-/// status is an answer to read, not an error, and the app's user agent.
-/// Callers add their timeouts and redirect rules.
+/// status is an answer to read, not an error, the app's user agent, and how
+/// long idle connections last. Callers add their timeouts and redirect rules.
 pub fn agent_config() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
-    ureq::Agent::config_builder().http_status_as_error(false).user_agent(USER_AGENT)
+    ureq::Agent::config_builder().http_status_as_error(false).user_agent(USER_AGENT).max_idle_age(MAX_IDLE_AGE)
+}
+
+/// Whether the server closed the connection instead of answering. It may do
+/// that to a kept connection just as it's used again, so a read that hits this
+/// is worth repeating once, on a new one (`max_idle_age` zero).
+pub fn hung_up(e: &ureq::Error) -> bool {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, UnexpectedEof};
+    matches!(e, ureq::Error::Io(io) if matches!(io.kind(), BrokenPipe | ConnectionAborted | ConnectionReset | UnexpectedEof))
 }
 
 /// A waker that can be installed after the fact: the app is built before

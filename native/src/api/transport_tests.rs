@@ -1,7 +1,7 @@
 //! `core/tests/api.test.ts`: when a 401 signs the user out, stale
 //! sessions, and request deadlines, against the scripted server.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -122,4 +122,77 @@ fn json_bodies_carry_their_headers() {
     assert_eq!(req.header("content-type").as_deref(), Some("application/json"));
     assert_eq!(req.header("accept").as_deref(), Some("application/json"));
     assert_eq!(req.json(), serde_json::json!({ "track_ids": ["a", "b"] }));
+}
+
+/// Answers one request per connection, keeps the connection, and closes it
+/// when the next request comes in on it. Returns what was asked, by connection.
+fn closes_kept_connections() -> (String, Arc<Mutex<Vec<(usize, String)>>>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let log = asked.clone();
+    std::thread::spawn(move || {
+        for (n, mut socket) in listener.incoming().flatten().enumerate() {
+            let log = log.clone();
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(socket.try_clone().unwrap());
+                for first in [true, false] {
+                    let mut request = String::new();
+                    if reader.read_line(&mut request).unwrap_or(0) == 0 { return; }
+                    let request = request.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
+                    let (mut line, mut len) = (String::new(), 0);
+                    while reader.read_line(&mut line).unwrap_or(0) > 2 {
+                        if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                            len = n.trim().parse().unwrap();
+                        }
+                        line.clear();
+                    }
+                    reader.read_exact(&mut vec![0; len]).unwrap();
+                    log.lock().unwrap().push((n, request));
+                    if first {
+                        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n[]").unwrap();
+                    }
+                }
+            });
+        }
+    });
+    (base, asked)
+}
+
+#[test]
+fn a_read_on_a_connection_the_server_closes_is_sent_once_more() {
+    let (base, asked) = closes_kept_connections();
+    let c = Client::new(&base, None);
+    // Three kept connections, all of which the server closes when used again.
+    std::thread::scope(|s| {
+        for _ in 0..3 { s.spawn(|| c.get::<Vec<u32>>("/api/first").unwrap()); }
+    });
+    asked.lock().unwrap().clear();
+    assert!(c.get::<Vec<u32>>("/api/again").unwrap().is_empty());
+    let sent = asked.lock().unwrap().clone();
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert_ne!(sent[0].0, sent[1].0, "the second try needs a new connection");
+}
+
+#[test]
+fn a_request_that_changes_something_is_never_sent_twice() {
+    for (method, path) in [
+        ("POST", "/api/playlists"),
+        ("DELETE", "/api/playlists/p"),
+        ("GET", "/api/discovery/radio?seed=a&page=0"),
+        ("GET", "/api/admin/tidal/auth/flow"),
+    ] {
+        let (base, asked) = closes_kept_connections();
+        let c = Client::new(&base, None);
+        c.get::<Vec<u32>>("/api/first").unwrap();
+        assert_eq!(c.send(method, path, Body::None).map(drop).unwrap_err().kind, ErrorKind::Network, "{method} {path}");
+        assert_eq!(asked.lock().unwrap().len(), 2, "{method} {path}");
+    }
+}
+
+#[test]
+fn connections_outlast_a_pause_between_clicks() {
+    let agent: ureq::Agent = crate::net::agent_config().build().into();
+    assert_eq!(agent.config().max_idle_age(), Duration::from_secs(55));
 }

@@ -58,12 +58,12 @@ fn perf_hls_seeks() {
         server.route(&path, vec![i; SIZE], "video/mp4", false);
         list.push_str(&format!("#EXTINF:4,\n{path}\n"));
     }
-    let stream = HlsStream::open(Http::new(None), &server.url("/playlist"), &list).unwrap();
+    let stream = HlsStream::open(Http::new(None), &server.url("/playlist"), &list, Arc::default()).unwrap();
     let mut buf = vec![0; SIZE];
     let start = Instant::now();
     for seconds in [0., 18., 13., 20., 15., 19.] {
         let first = stream.playlist.segment_at(seconds).0;
-        let mut reader = stream.reader(first, Arc::default());
+        let mut reader = stream.reader(first);
         reader.read_exact(&mut buf[..4]).unwrap();
         assert_eq!(&buf[..4], b"init");
         for i in first..6 {

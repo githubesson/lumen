@@ -10,11 +10,10 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, sync_channel};
-use std::time::Duration;
 
 use symphonia::core::io::MediaSource;
 
-use super::source::{Http, HttpError};
+use super::source::{Http, HttpError, Retry};
 
 mod cache;
 use cache::{Cache, Chunk};
@@ -218,6 +217,8 @@ pub struct HlsStream {
     pub url: String,
     pub playlist: Arc<MediaPlaylist>,
     http: Http,
+    /// The voice was dropped: nobody needs the rest.
+    cancel: Arc<AtomicBool>,
     keys: Arc<Mutex<HashMap<String, KeySlot>>>,
     chunks: Arc<Cache>,
 }
@@ -225,13 +226,13 @@ pub struct HlsStream {
 impl HlsStream {
     /// From the playlist at `url` (already fetched as `body`): descend into
     /// the best variant of a master playlist.
-    pub fn open(http: Http, url: &str, body: &str) -> Result<HlsStream, String> {
+    pub fn open(http: Http, url: &str, body: &str, cancel: Arc<AtomicBool>) -> Result<HlsStream, String> {
         let mut url = url.to_string();
         let mut parsed = parse(body)?;
         if let Playlist::Master(variants) = &parsed {
             let best = variants.iter().max_by_key(|v| v.1).ok_or("HLS master playlist has no variants")?;
             url = resolve(&url, &best.0);
-            let (body, _) = http.get_bytes(&url, 4 << 20).map_err(|e| format!("HLS playlist: {e}"))?;
+            let (body, _) = http.get_bytes(&url, 4 << 20, &cancel).map_err(|e| format!("HLS playlist: {e}"))?;
             parsed = parse(&String::from_utf8_lossy(&body))?;
         }
         let Playlist::Media(playlist) = parsed else { return Err("HLS variant is itself a master playlist".into()) };
@@ -243,7 +244,7 @@ impl HlsStream {
                 return Err(format!("HLS key method {} isn't supported", key.method));
             }
         }
-        Ok(HlsStream { url, playlist: Arc::new(playlist), http, keys: Default::default(), chunks: Default::default() })
+        Ok(HlsStream { url, playlist: Arc::new(playlist), http, cancel, keys: Default::default(), chunks: Default::default() })
     }
 
     fn key(&self, index: usize) -> Result<[u8; 16], HttpError> {
@@ -257,10 +258,23 @@ impl HlsStream {
         if let Some(k) = *cached {
             return Ok(k);
         }
-        let (bytes, _) = self.http.get_bytes(&uri, 64)?;
+        let bytes = self.get(&uri, 64)?;
         let k: [u8; 16] = bytes.as_slice().try_into().map_err(|_| HttpError { status: 0, message: format!("HLS key has {} bytes", bytes.len()) })?;
         *cached = Some(k);
         Ok(k)
+    }
+
+    /// GET a part of the stream, through an outage if there is one.
+    fn get(&self, url: &str, limit: u64) -> Result<Vec<u8>, HttpError> {
+        let mut retry = Retry::default();
+        loop {
+            match self.http.get_bytes(url, limit, &self.cancel) {
+                Ok((body, _)) => return Ok(body),
+                // A refused part (an expired address, say) won't load again.
+                Err(e) if (400..500).contains(&e.status) || !retry.again(e.status, &self.cancel) => return Err(e),
+                Err(_) => {}
+            }
+        }
     }
 
     /// One segment (or the init section, `None`), fetched and decrypted.
@@ -281,18 +295,7 @@ impl HlsStream {
         };
         let url = resolve(&self.url, &uri);
         let what = if index.is_none() { "HLS init section".to_string() } else { format!("HLS segment {}", index.unwrap_or(0) + 1) };
-        let mut attempt = 0;
-        let body = loop {
-            match self.http.get_bytes(&url, 64 << 20) {
-                Ok((body, _)) => break body,
-                // A refused segment (an expired address, say) won't load again.
-                Err(e) if (400..500).contains(&e.status) || attempt == 2 => return Err(format!("{what}: {e}")),
-                Err(_) => {
-                    attempt += 1;
-                    std::thread::sleep(Duration::from_millis(500 * attempt));
-                }
-            }
-        };
+        let body = self.get(&url, 64 << 20).map_err(|e| format!("{what}: {e}"))?;
         match key {
             None => Ok(body),
             Some(k) => {
@@ -305,12 +308,12 @@ impl HlsStream {
 
     /// A reader over the init section and the segments from `first` on,
     /// fetched ahead on a thread.
-    pub fn reader(&self, first: usize, cancel: Arc<AtomicBool>) -> HlsReader {
+    pub fn reader(&self, first: usize) -> HlsReader {
         // About 20 s ahead (TIDAL cuts segments of ~4 s), as hls.js buffers.
         const AHEAD: usize = 4;
         let (tx, rx) = sync_channel(AHEAD);
         let reader = HlsReader { rx: std::sync::Mutex::new(rx), chunk: Arc::default(), at: 0, pos: 0, done: false, dropped: Arc::default() };
-        if cancel.load(Ordering::Relaxed) { return reader; }
+        if self.cancel.load(Ordering::Relaxed) { return reader; }
 
         // Send the already buffered prefix directly. A seek near the end
         // often needs neither a fetch nor a worker.
@@ -327,7 +330,7 @@ impl HlsStream {
         let stream = self.clone();
         let dropped = reader.dropped.clone();
         let _ = std::thread::Builder::new().name("lumen-hls".into()).spawn(move || {
-            let stopped = || cancel.load(Ordering::Relaxed) || dropped.load(Ordering::Relaxed);
+            let stopped = || stream.cancel.load(Ordering::Relaxed) || dropped.load(Ordering::Relaxed);
             let send = |chunk: Result<Chunk, String>| {
                 let success = chunk.is_ok();
                 !stopped() && tx.send(chunk).is_ok() && success
@@ -510,6 +513,8 @@ mod startup_tests {
     use super::*;
     use std::io::{BufRead, BufReader, Write};
     use std::sync::atomic::AtomicUsize;
+    use std::time::{Duration, Instant};
+    use super::super::test_server::Server;
 
     #[test]
     fn a_slow_key_does_not_block_an_unrelated_seek_and_failures_can_retry() {
@@ -531,7 +536,7 @@ mod startup_tests {
         });
         let list = "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"old\"\n#EXTINF:4,\na\n\
                     #EXT-X-KEY:METHOD=AES-128,URI=\"new\"\n#EXTINF:4,\nb\n#EXT-X-ENDLIST\n";
-        let stream = HlsStream::open(Http::new(None), &format!("{}/index.m3u8", server.base()), list).unwrap();
+        let stream = HlsStream::open(Http::new(None), &format!("{}/index.m3u8", server.base()), list, Arc::default()).unwrap();
         std::thread::scope(|s| {
             let old = s.spawn(|| stream.key(0));
             seen_rx.recv_timeout(Duration::from_secs(3)).unwrap();
@@ -584,13 +589,69 @@ mod startup_tests {
             for worker in workers { worker.join().unwrap(); }
         });
         let stream = HlsStream::open(Http::new(None), &base,
-            "#EXTM3U\n#EXT-X-MAP:URI=\"init\"\n#EXTINF:4,\naudio\n#EXT-X-ENDLIST\n").unwrap();
+            "#EXTM3U\n#EXT-X-MAP:URI=\"init\"\n#EXTINF:4,\naudio\n#EXT-X-ENDLIST\n", Arc::default()).unwrap();
         for _ in 0..2 {
             let mut bytes = Vec::new();
-            stream.reader(0, Arc::new(AtomicBool::new(false))).read_to_end(&mut bytes).unwrap();
+            stream.reader(0).read_to_end(&mut bytes).unwrap();
             assert_eq!(bytes, b"INITAUDIO", "init must precede audio even when audio arrives first");
         }
         server.join().unwrap();
         assert_eq!(inits.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn segments_and_their_keys_wait_for_a_server_that_is_away() {
+        let list = "#EXTM3U\n#EXTINF:4,\na\n#EXT-X-KEY:METHOD=AES-128,URI=\"key\",IV=0x00000000000000000000000000000000\n\
+                    #EXTINF:4,\nb\n#EXT-X-ENDLIST\n";
+        // The second segment, under a key and IV of zeros.
+        let sealed = {
+            use aes::cipher::{BlockEncryptMut, KeyIvInit, block_padding::NoPadding};
+            let mut data = vec![200u8; 32];
+            cbc::Encryptor::<aes::Aes128>::new(&[0; 16].into(), &[0; 16].into())
+                .encrypt_padded_mut::<NoPadding>(&mut data, 32)
+                .unwrap()
+                .to_vec()
+        };
+        // The outage starts within a segment, then within a key.
+        for (broken, cut) in [("/a", 5), ("/key", 3)] {
+            let server = Server::start();
+            server.route("/a", vec![1; 10], "video/mp4", false);
+            server.route("/key", vec![0; 16], "application/octet-stream", false);
+            server.route("/b", sealed.clone(), "video/mp4", false);
+            let stream = HlsStream::open(Http::new(None), &server.url("/list.m3u8"), list, Arc::default()).unwrap();
+            server.cut(cut, Duration::from_secs(4));
+            if broken == "/a" { stream.fetch(Some(0)).unwrap(); } else { stream.key(0).unwrap(); }
+            let mut bytes = Vec::new();
+            stream.reader(0).read_to_end(&mut bytes).unwrap();
+            assert_eq!(bytes, [vec![1; 10], vec![200; 32]].concat(), "broken off in {broken}");
+        }
+    }
+
+    #[test]
+    fn a_skipped_song_drops_the_segment_it_is_loading() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/list.m3u8", listener.local_addr().unwrap());
+        // Sends a segment slowly, and tells how much of it the app took.
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(socket.try_clone().unwrap());
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap() > 2 { line.clear(); }
+            write!(socket, "HTTP/1.1 200 X\r\nContent-Length: 10000000\r\n\r\n").unwrap();
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(5) {
+                if socket.write_all(&[0; 1000]).is_err() { return start.elapsed(); }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            start.elapsed()
+        });
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stream = HlsStream::open(Http::new(None), &base, "#EXTM3U\n#EXTINF:4,\na\n#EXT-X-ENDLIST\n", cancel.clone()).unwrap();
+        let reader = stream.reader(0);
+        std::thread::sleep(Duration::from_millis(500));
+        cancel.store(true, Ordering::Relaxed);
+        drop(reader);
+        let sent_for = server.join().unwrap();
+        assert!(sent_for < Duration::from_secs(2), "{sent_for:?}");
     }
 }

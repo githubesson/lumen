@@ -329,9 +329,9 @@ impl Media {
                 .take(4 << 20)
                 .read_to_end(&mut body)
                 .map_err(|e| format!("HLS playlist: {e}"))?;
-            let stream = HlsStream::open(ctx.http.clone(), url, &String::from_utf8_lossy(&body))?;
+            let stream = HlsStream::open(ctx.http.clone(), url, &String::from_utf8_lossy(&body), cancel)?;
             let duration = stream.playlist.duration();
-            let source = stream.reader(0, cancel);
+            let source = stream.reader(0);
             let mut media = Media::probe(Kind::Hls(stream), Box::new(source), None, Hint::new())?;
             media.duration = duration;
             return Ok(media);
@@ -468,7 +468,7 @@ impl Media {
             Kind::Hls(stream) => {
                 let stream = stream.clone();
                 let (index, start) = stream.playlist.segment_at(target);
-                let source = stream.reader(index, ctx.voice.cancelled.clone());
+                let source = stream.reader(index);
                 let duration = self.duration;
                 let mut media = Media::probe(Kind::Hls(stream), Box::new(source), None, Hint::new())?;
                 media.duration = duration;
