@@ -56,6 +56,18 @@ beforeEach(() => {
 afterEach(() => vi.useRealTimers());
 
 describe("offline query persistence", () => {
+  it("restores a More by preview without creating an artist track list", async () => {
+    const { client, cache } = await launch();
+    const preview = qk.artistReleasePreview("u", "artist");
+    const releases = [{ id: "album", title: "Record", track_count: 7 }];
+    client.setQueryData(preview, releases);
+    await cache.flush();
+    const next = await launch();
+    expect(next.client.getQueryData(preview)).toEqual(releases);
+    expect(next.client.getQueryData(qk.artistTracks("u", "artist"))).toBeUndefined();
+    expect(next.client.getQueryData(qk.artistReleasePreview("other", "artist"))).toBeUndefined();
+  });
+
   it("coalesces a bulk invalidation once and ignores all transient searches", async () => {
     const { client, cache } = await launch();
     for (let i = 0; i < 200; i++) client.setQueryData(qk.playlist("u", String(i)), { id: i });

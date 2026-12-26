@@ -1,7 +1,7 @@
 import { beforeEach, expect, it, vi } from "vitest";
-import type { SearchAlbum, TrackListItem } from "@music-library/core";
+import type { SearchAlbum } from "@music-library/core";
 import { useReleaseVersions } from "../lib/release-versions";
-import { useLibraryMoreBy, useTidalMoreBy } from "../lib/album-more-by";
+import { useTidalMoreBy } from "../lib/album-more-by";
 
 const q = vi.hoisted(() => ({
   options: undefined as { queryKey: unknown[]; enabled?: boolean; staleTime?: number } | undefined,
@@ -29,31 +29,6 @@ beforeEach(() => {
   q.options = undefined;
   q.data = undefined;
   q.cachedArtist = undefined;
-});
-
-const track = (album: number): TrackListItem => ({
-  id: `t${album}`,
-  title: "x",
-  duration_ms: 1000,
-  album_id: `a${album}`,
-  album_title: `Album ${album}`,
-});
-
-it("waits for the page's end before asking for the artist's tracks, then lists the other albums", () => {
-  q.data = Array.from({ length: 20 }, (_, i) => track(i));
-  expect(useLibraryMoreBy("artist", "a3", false)).toEqual([]);
-  expect(q.options?.enabled).toBe(false);
-  const releases = useLibraryMoreBy("artist", "a3", true);
-  expect(q.options?.enabled).toBe(true);
-  expect(q.options?.queryKey).toEqual(["user", "me", "artist-tracks", "artist"]);
-  expect(q.options?.staleTime).toBe(5 * 60 * 1000);
-  expect(releases).toHaveLength(12);
-  expect(releases.map((release) => release.id)).not.toContain("a3");
-});
-
-it("asks nothing without an artist page", () => {
-  useLibraryMoreBy(undefined, "a1", true);
-  expect(q.options?.enabled).toBe(false);
 });
 
 const tidal = (id: string, title: string): SearchAlbum => ({
