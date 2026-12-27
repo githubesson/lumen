@@ -339,6 +339,12 @@ describe("remote playback helpers", () => {
 });
 
 describe("displayText", () => {
+  it("repairs misencoded spaces and symbols without stripping real letters", () => {
+    expect(displayText("SongÂ\u00a0(Live)")).toBe("Song\u00a0(Live)");
+    expect(displayText("Â©2020 Â® Â£9.99")).toBe("©2020 ® £9.99");
+    expect(displayText("SÃO PAULO, Ângela, Â¹")).toBe("SÃO PAULO, Ângela, Â¹");
+  });
+
   it("repairs double-encoded separators and dashes", () => {
     expect(displayText("A \u00c2\u00b7 B")).toBe("A \u00b7 B");
     expect(displayText("Live \u00c3\u00a2\u00e2\u0082\u00ac\u00e2\u20ac\u0153 2019")).toBe("Live \u2014 2019");

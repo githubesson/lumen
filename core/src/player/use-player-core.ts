@@ -324,6 +324,7 @@ export function usePlayerCore({
   // The server being asked why the current failure happened.
   const probeRef = useRef<AbortController | null>(null);
   const playbackReportedRef = useRef<string | null>(null);
+  const endedTrackRef = useRef<string | null>(null);
   const lastFMScrobbledRef = useRef<string | null>(null);
   // Lazily seeded (see the track-change effect below) rather than
   // `useRef(Date.now())`: the initializer expression is evaluated on every
@@ -479,6 +480,7 @@ export function usePlayerCore({
   }, []);
 
   const resetListen = useCallback((buffering = false) => {
+    endedTrackRef.current = null;
     lastFMScrobbledRef.current = null;
     trackStartedAtRef.current = Math.floor(Date.now() / 1000);
     listenedSecondsRef.current = 0;
@@ -1142,6 +1144,13 @@ export function usePlayerCore({
       const { current: currentTrack, nextTrackToPrepare: toPrepare } =
         eventStateRef.current;
       const trackId = currentTrack?.id;
+      const reportable = shouldReportPlay(now, d);
+      // Replaying the last song can reuse the loaded source. Wait for the
+      // playhead to restart so a late update at the end can't count twice.
+      if (moving && trackId && endedTrackRef.current === trackId && !reportable) {
+        playbackReportedRef.current = null;
+        resetListen();
+      }
       // Some streams only report duration after loadedmetadata.
       if (d > 0) setDuration(d);
       const live = eventStateRef.current;
@@ -1172,7 +1181,7 @@ export function usePlayerCore({
         !disconnected &&
         trackId &&
         playbackReportedRef.current !== trackId &&
-        shouldReportPlay(now, d)
+        reportable
       ) {
         playbackReportedRef.current = trackId;
         const completion = d > 0 ? now / d : 0;
@@ -1234,6 +1243,7 @@ export function usePlayerCore({
       // playing track's end still advances past a fresh pick.
       const selected = queueStateRef.current.current;
       if (selected && loadedTrackIdRef.current !== selected.id) return;
+      endedTrackRef.current = loadedTrackIdRef.current;
       if (followingRoom.current) {
         setIsPlaying(false);
         return;

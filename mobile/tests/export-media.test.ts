@@ -58,7 +58,7 @@ it("keeps the original and previously numbered recordings when names collide", a
   const previous = join(directory, "Same - Night_Day (1).mp3");
   writeFileSync(previous, "another recording");
 
-  const saved = await downloadStreamToFile("url", target);
+  const saved = await downloadStreamToFile("url", target, "mp3");
 
   expect(saved.name).toBe("Same - Night_Day (2).mp3");
   expect(readFileSync(saved.uri, "utf8")).toBe("download");
@@ -66,13 +66,15 @@ it("keeps the original and previously numbered recordings when names collide", a
   expect(readFileSync(previous, "utf8")).toBe("another recording");
 });
 
-it("keeps the entire title when the stream has no known extension", async () => {
-  const original = new File(directory, "Untitled");
-  writeFileSync(original.uri, "recording");
-  const saved = await downloadStreamToFile("url", original);
-  expect(saved.name).toBe("Untitled (1)");
-  expect(readFileSync(original.uri, "utf8")).toBe("recording");
-});
+it.each(["Untitled", "The Killers - Mr. Brightside", "Artist - Song.abc"])(
+  "keeps the entire title %s when the stream has no known extension", async (name) => {
+    const original = new File(directory, name);
+    writeFileSync(original.uri, "recording");
+    const saved = await downloadStreamToFile("url", original);
+    expect(saved.name).toBe(`${name} (1)`);
+    expect(readFileSync(original.uri, "utf8")).toBe("recording");
+  },
+);
 
 it("never replaces a file created between choosing a name and copying", async () => {
   const copy = mock.copy.getMockImplementation()!;

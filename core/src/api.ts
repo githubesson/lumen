@@ -296,6 +296,8 @@ export const api = {
     return request<{ deleted_tracks: number }>(
       `/api/admin/library/roots/${pathID(id)}${qs}`,
       { method: "DELETE" },
+      // The server can spend two hours verifying copies on other drives.
+      opts.purge === false ? {} : { timeoutMs: 2 * 60 * 60_000 + 15_000 },
     );
   },
 
