@@ -78,7 +78,9 @@ function TrackEditor({
       // Cover art hangs on an album: a loose track becomes its own single.
       if (cover && !draft.albumTitle.trim()) {
         patch.album_title = draft.title.trim() || track.title;
-        patch.album_artist = draft.artists.split(",")[0]?.trim() || undefined;
+        patch.album_artist = patch.artists
+          ? patch.artists[0]
+          : base.artists.find((artist) => artist.role !== "composer")?.name;
       }
       let updated = await api.updateTrack(trackId, patch);
       if (cover) {

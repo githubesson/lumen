@@ -5,15 +5,7 @@ import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import { pipeline } from "node:stream/promises";
 import type { LocalProxy } from "./local-proxy";
-
-async function exists(p: string): Promise<boolean> {
-  try {
-    await fsp.access(p);
-    return true;
-  } catch {
-    return false;
-  }
-}
+import { withTemporaryFile } from "./temporary-file";
 
 // Only relative /api/ paths are accepted. The absolute-URL passthrough that
 // used to live here handed the renderer a way to make the main process attach
@@ -52,7 +44,19 @@ function sanitizeExportFilename(name: string): string {
   return sanitized || "track";
 }
 
-export async function uniqueExportPath(folder: string, filename: string): Promise<string> {
+// A link claims the name without replacing an existing entry. Removable drives
+// may not support links, so use an exclusive copy there.
+async function publishFile(temp: string, target: string): Promise<void> {
+  try {
+    await fsp.link(temp, target);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "EPERM" && code !== "ENOTSUP" && code !== "ENOSYS" && code !== "EOPNOTSUPP") throw error;
+    await fsp.copyFile(temp, target, fs.constants.COPYFILE_EXCL);
+  }
+}
+
+async function publishExport(temp: string, folder: string, filename: string): Promise<void> {
   const safe = sanitizeExportFilename(filename);
   const parsed = path.parse(safe);
   const stem = parsed.name || "track";
@@ -62,12 +66,30 @@ export async function uniqueExportPath(folder: string, filename: string): Promis
       folder,
       i === 0 ? `${stem}${ext}` : `${stem} (${i})${ext}`,
     );
-    if (!(await exists(candidate))) return candidate;
+    try {
+      await publishFile(temp, candidate);
+      return;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
   }
   throw new Error("Could not choose a unique filename");
 }
 
 export function downloadToFile(
+  localProxy: LocalProxy,
+  urlString: string,
+  folder: string,
+  filename: string,
+  cookieHeader: string,
+): Promise<void> {
+  return withTemporaryFile(folder, async (temp) => {
+    await downloadToTemp(localProxy, urlString, temp, cookieHeader);
+    await publishExport(temp, folder, filename);
+  });
+}
+
+function downloadToTemp(
   localProxy: LocalProxy,
   urlString: string,
   dest: string,
@@ -109,17 +131,8 @@ export function downloadToFile(
             return;
           }
 
-          const out = fs.createWriteStream(dest, { flags: "wx" });
-          pipeline(res, out)
-            .then(() => resolve())
-            .catch(async (e) => {
-              try {
-                await fsp.rm(dest, { force: true });
-              } catch {
-                // Best-effort cleanup; the original stream error is clearer.
-              }
-              reject(e);
-            });
+          // Wait for the stream to close even if the request errors mid-body.
+          resolve(pipeline(res, fs.createWriteStream(dest, { flags: "wx" })));
         },
       );
       req.on("error", reject);

@@ -23,7 +23,7 @@ import { normalizeDiscordCard } from "./discord-card";
 import type { LocalProxy } from "./local-proxy";
 import { newNowPlayingToken, nowPlayingToken, type NowPlayingServer } from "./now-playing";
 import type { WindowManager } from "./windows";
-import { downloadToFile, exportDownloadUrl, uniqueExportPath } from "./track-export";
+import { downloadToFile, exportDownloadUrl } from "./track-export";
 
 import type { DesktopConfig, ExportTrackFileItem } from "../src/contracts/desktop";
 
@@ -232,8 +232,7 @@ export function registerIpcHandlers(deps: {
       }
       setTimeout(() => windows.mainWindow?.webContents.reload(), 0);
     }
-    // Answer with the config this write produced. Reading the file again
-    // could catch the next queued write mid-way and parse as empty.
+    // Answer with the config this write produced, even if another save is queued.
     return { ok: true, changed: result.changed, config: desktopConfigOf(result.written, nowPlaying) };
   });
 
@@ -383,8 +382,7 @@ export function registerIpcHandlers(deps: {
       for (const item of items) {
         try {
           const urlString = exportDownloadUrl(localProxy, item.url);
-          const dest = await uniqueExportPath(folder, item.filename);
-          await downloadToFile(localProxy, urlString, dest, cookieHeader);
+          await downloadToFile(localProxy, urlString, folder, item.filename, cookieHeader);
           saved += 1;
         } catch (e) {
           failed += 1;
