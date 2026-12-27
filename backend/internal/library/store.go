@@ -940,6 +940,10 @@ func (s *Store) UpdateTrack(ctx context.Context, id uuid.UUID, p TrackPatch) err
 		if err := replaceTrackArtists(ctx, tx, id, *p.Artists, p.Composer != nil); err != nil {
 			return fmt.Errorf("replace artists: %w", err)
 		}
+	} else if p.Composer != nil {
+		if _, err := tx.Exec(ctx, `DELETE FROM track_artists WHERE track_id = $1 AND role = 'composer'`, id); err != nil {
+			return fmt.Errorf("remove old composer credits: %w", err)
+		}
 	}
 
 	return tx.Commit(ctx)
