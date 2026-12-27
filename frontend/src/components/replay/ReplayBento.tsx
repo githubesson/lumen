@@ -30,7 +30,6 @@ import { startListPlayback } from "@music-library/core/player/play-list";
 import {
   replayAlbumTarget,
   trackAlbumTarget,
-  type EntityTarget,
 } from "@music-library/core/entity-target";
 import ActivityChart from "../ActivityChart";
 import AnimatedNumber from "../AnimatedNumber";
@@ -44,6 +43,7 @@ import { FavoriteButton } from "../TrackRowCells";
 import { useFavorites } from "../../context/Favorites";
 import { usePlayerControls } from "../../context/Player";
 import { useContextMenuClickGuard, useTrackContextMenu } from "../../lib/useTrackContextMenu";
+import { albumHref } from "../../lib/libraryDrill";
 import { displayText, fmtDurationMs, pluralize } from "../../lib/format";
 import { bentoAreas, type BentoTiles } from "./bentoLayout";
 
@@ -78,7 +78,7 @@ const CHART_TITLE: Record<ReplayBucket, string> = {
 /** The day strip has a cell per day up to a month's worth; longer periods get a bar. */
 const MAX_STRIP_CELLS = 31;
 
-/** Tracks the panel lists before "Show all": the most played and six more. */
+/** Tracks shown before "Show all", including the featured track. */
 const SHOWN_TRACKS = 8;
 
 /** Tiles reveal one after another, 40ms apart, all within 160ms. */
@@ -106,8 +106,11 @@ function peakLabel(start: string, bucket: ReplayBucket, spansYears: boolean) {
   }
 }
 
-const albumHref = (target: EntityTarget) =>
-  `/library?view=albums&${target.kind === "tidal" ? "tidalAlbum" : "album"}=${encodeURIComponent(target.id)}`;
+const playsColumn = {
+  header: "Plays",
+  className: "col-plays",
+  render: (t: TrackListItem) => ((t as ReplayTrack).plays ?? 0).toLocaleString(),
+};
 
 export default function ReplayBento({
   data,
@@ -154,15 +157,6 @@ export default function ReplayBento({
     [data.top_artists, data.top_tracks],
   );
   const perUnit = playsPerUnit(summary.total_plays, calendar);
-  const playsColumn = useMemo(
-    () => ({
-      header: "Plays",
-      className: "col-plays",
-      render: (t: TrackListItem) => ((t as ReplayTrack).plays ?? 0).toLocaleString(),
-    }),
-    [],
-  );
-
   const tiles: BentoTiles = {
     feat: !!top,
     list: others.length > 0,
@@ -229,7 +223,7 @@ export default function ReplayBento({
             {!allTracks && <span className="bento-note" aria-hidden="true">Plays</span>}
           </div>
           {allTracks ? (
-            <TrackList tracks={queue} queueSource={queue} extraColumn={playsColumn} />
+            <TrackList tracks={queue} extraColumn={playsColumn} />
           ) : (
             <ol className="bento-rows" {...clickGuard}>
               {others.map((t, i) => (

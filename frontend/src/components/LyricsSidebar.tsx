@@ -1,13 +1,12 @@
 import { MicVocal as BookOpenIcon, X as XMarkIcon } from "lucide-react";
 import { useEffect } from "react";
-import { trackCoverUrl, type TrackListItem } from "../api";
+import { trackCoverUrl } from "../api";
 import { useLyricsPanel } from "../context/LyricsPanel";
-import { usePlayer, usePlayerTime } from "../context/Player";
+import { usePlayer } from "../context/Player";
 import { displayText } from "../lib/format";
-import { lyricsDurationSeconds, useTrackLyrics } from "../lib/useTrackLyrics";
 import { useTransitionMount } from "../lib/useTransitionMount";
 import CoverArt from "./CoverArt";
-import PlayerLyricsLine from "./PlayerLyricsLine";
+import LyricsContent from "./LyricsContent";
 
 /** Matches the breakpoint where the panel becomes a drawer (lyrics-sidebar.css). */
 const PHONE = "(max-width: 760px)";
@@ -96,19 +95,5 @@ export default function LyricsSidebar() {
         </div>
       </aside>
     </>
-  );
-}
-
-function LyricsContent({ track }: { track: TrackListItem }) {
-  const clock = usePlayerTime();
-  const { lyrics, loading, error } = useTrackLyrics(track, true);
-  return (
-    <PlayerLyricsLine
-      lyrics={lyrics}
-      loading={loading}
-      error={error}
-      clock={clock}
-      durationSeconds={lyricsDurationSeconds(track, clock.duration)}
-    />
   );
 }

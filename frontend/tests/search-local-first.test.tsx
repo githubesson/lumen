@@ -101,7 +101,19 @@ function LibraryPage() {
   const [query, setQuery] = useState("");
   return (
     <>
-      <BrowseToolbar {...({ view: "tracks", searchType: "all", query, onQueryChange: setQuery } as React.ComponentProps<typeof BrowseToolbar>)} />
+      <BrowseToolbar
+        view="tracks"
+        searchType="all"
+        query={query}
+        onQueryChange={setQuery}
+        onSearchTypeChange={vi.fn()}
+        onViewChange={vi.fn()}
+        displayMode="list"
+        onDisplayModeChange={vi.fn()}
+        sort="recent"
+        onSortChange={vi.fn()}
+        selectionControlsHostId="selection-controls"
+      />
       {query && libraryPage(query)}
     </>
   );
@@ -111,7 +123,12 @@ function LibraryPage() {
 it("library page: asks TIDAL once typing has paused", async () => {
   render(<LibraryPage />);
   const box = () => screen.getByRole("searchbox");
-  for (const value of ["go", "gol", "gold"]) {
+  fireEvent.change(box(), { target: { value: "go" } });
+  await pause(249);
+  expect(asked("local")).toEqual([]);
+  await pause(1);
+  expect(asked("local")).toEqual(["go"]);
+  for (const value of ["gol", "gold"]) {
     fireEvent.change(box(), { target: { value } });
     await pause(300);
   }

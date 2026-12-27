@@ -1,8 +1,6 @@
 /* ============================================================
-   Electron — native title bar hidden, topbar used as drag region.
-   Native window controls (min/maximize/close) are rendered by
-   Windows Controls Overlay in the top-right ~138px; reserve space
-   and mark interactive elements as no-drag so clicks still land.
+   Electron uses the topbar as a drag region. Mark buttons and other
+   interactive elements as no-drag so clicks still land.
    ============================================================ */
 html[data-electron="true"] body {
   background: transparent;

@@ -178,6 +178,10 @@ it("previews five popular tracks and files releases newest first by kind", async
   ]);
   fireEvent.click(screen.getByRole("button", { name: "Singles & EPs" }));
   expect(cards()).toEqual(["New single | 2024 · Single", "Short EP | 2022 · EP"]);
+  fireEvent.click(screen.getByRole("button", { name: "Albums" }));
+  expect(cards()).toEqual(["Long EP-sized | 2022 · Album", "Old album | 2020 · Album"]);
+  fireEvent.click(screen.getByRole("button", { name: "All" }));
+  expect(cards()).toHaveLength(4);
 });
 
 it("drops a release filter that a retry makes unavailable", async () => {

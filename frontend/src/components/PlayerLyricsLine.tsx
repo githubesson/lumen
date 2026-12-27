@@ -188,7 +188,7 @@ export default function PlayerLyricsLine({
 
   if (error) {
     return (
-      <p className="player-lyric-status player-lyric-status-error player-lyric-sidebar">
+      <p className="player-lyric-status player-lyric-sidebar">
         {error}
       </p>
     );

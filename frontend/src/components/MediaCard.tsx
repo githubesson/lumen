@@ -1,33 +1,23 @@
 import { Link } from "react-router-dom";
 import { Play as PlayIcon } from "lucide-react";
-import type { MouseEventHandler, ReactNode } from "react";
+import type { ReactNode } from "react";
 import CoverArt from "./CoverArt";
 
-/**
- * Generic cover-art tile (the `.card` pattern): cover or lettered placeholder, title,
- * subtitle, optional play-on-hover button and rank badge. Replaces the
- * copy-pasted track/album tile markup across Home and Replay.
- */
 export default function MediaCard({
   to,
   coverUrl,
-  artLabel,
   title,
   subtitle,
   rankBadge,
   onPlay,
-  onContextMenu,
   playLabel,
 }: {
-  to?: string;
+  to: string;
   coverUrl?: string | null;
-  /** Initial for the placeholder when there's no cover; defaults to a string title. */
-  artLabel?: string;
-  title: ReactNode;
+  title: string;
   subtitle?: ReactNode;
   rankBadge?: ReactNode;
   onPlay?: () => void;
-  onContextMenu?: MouseEventHandler<HTMLElement>;
   playLabel?: string;
 }) {
   const playButton = onPlay && (
@@ -44,24 +34,22 @@ export default function MediaCard({
       <PlayIcon className="size-4" />
     </button>
   );
-  const linked = !!(to && onPlay);
   const art = (
     <CoverArt
       className="card-art"
       src={coverUrl}
-      label={artLabel ?? (typeof title === "string" ? title : "")}
+      label={title}
     >
       {rankBadge}
-      {!linked && playButton}
     </CoverArt>
   );
   const sub = subtitle != null && <div className="card-sub">{subtitle}</div>;
-  if (to && linked) {
+  if (playButton) {
     // Opens and plays. The play button can't sit inside the link, so the
     // title is the link and stretches over the whole card (`.card-link`),
     // with the play button after it (for Tab order) and above it.
     return (
-      <div className="card card-linked" onContextMenu={onContextMenu}>
+      <div className="card card-linked">
         {art}
         <div>
           <Link className="card-title card-link" to={to}>
@@ -73,25 +61,14 @@ export default function MediaCard({
       </div>
     );
   }
-  const body = (
-    <div>
-      <div className="card-title">{title}</div>
-      {sub}
-    </div>
-  );
-  if (to) {
-    return (
-      <Link className="card" to={to} onContextMenu={onContextMenu}>
-        {art}
-        {body}
-      </Link>
-    );
-  }
   return (
-    <div className="card" onContextMenu={onContextMenu}>
+    <Link className="card" to={to}>
       {art}
-      {body}
-    </div>
+      <div>
+        <div className="card-title">{title}</div>
+        {sub}
+      </div>
+    </Link>
   );
 }
 

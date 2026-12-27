@@ -98,7 +98,7 @@ interface CachedPlaylist extends TrackState {
 // Order details requests across route remounts. Track-only writes and
 // download polls carry the existing details version forward.
 let nextDetailsRead = 0;
-const cacheKey = (id: string | undefined) => (id ? `playlist:${id}` : undefined);
+const cacheKey = (id: string) => `playlist:${id}`;
 
 async function readTracks(id: string, seed?: TrackState, signal?: AbortSignal): Promise<TrackRead> {
   const etag = seed?.download && seed.tracks && seed.etag !== "*" ? seed.etag : undefined;
@@ -155,13 +155,14 @@ function sameListing(row: Playlist, p: Playlist, cover: PlaylistCover | undefine
 
 export default function PlaylistDetail() {
   const { id } = useParams<{ id: string }>();
+  if (!id) return null;
   // Keyed on the route id so switching playlists remounts with fresh state
   // (tracks, collaborators, search, sort, tab) and drops in-flight responses
   // for the previous playlist instead of letting them overwrite the new one.
   return <PlaylistDetailView key={id} id={id} />;
 }
 
-function PlaylistDetailView({ id }: { id: string | undefined }) {
+function PlaylistDetailView({ id }: { id: string }) {
   const navigate = useNavigate();
   const { play } = usePlayerControls();
   const { isFavorite, toggle: toggleFav } = useFavorites();
@@ -245,7 +246,7 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
   // only offers the ETag of a confirmed snapshot still on screen.
   const editBase = useRef<TrackState>();
   useEffect(() => { editBase.current = trackState; }, [trackState]);
-  const routeIdRef = useRef(id);
+  const routeIdRef = useRef<string | undefined>(id);
   useEffect(() => {
     routeIdRef.current = id;
     return () => { routeIdRef.current = undefined; };
@@ -255,7 +256,6 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
     editBase.current = undefined;
   };
   const load = useCallback(async (seed?: CachedPlaylist) => {
-    if (!id) return;
     const gen = ++loadGenRef.current;
     // A previous mount must never start a request as the next account.
     // The current account can still be mounted after a failed sign-out.
@@ -363,7 +363,7 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
   );
   const queuedTidal = playlistTidalQueued(snapshot);
   useEffect(() => {
-    if (!id || !autoDownload || playlistAutoDownloadRefetchMs(snapshot) === false) return;
+    if (!autoDownload || playlistAutoDownloadRefetchMs(snapshot) === false) return;
     let controller: AbortController | null = null;
     let timer: number | undefined;
     // Set on cleanup: an aborted read still settles, and must not re-arm a
@@ -404,7 +404,6 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
           // A failed poll leaves the confirmed snapshot in place.
         })
         .finally(() => {
-          if (controller !== request) return;
           controller = null;
           schedule();
         });
@@ -419,8 +418,6 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
     };
   }, [id, autoDownload, snapshot, trackState]);
 
-  // All hooks must run unconditionally — keep them above every early return so
-  // an error/loading state never changes the hook count between renders.
   // What the table shows; the play queue follows this order too.
   const q = searchQuery.trim().toLowerCase();
   const { titleKeys, searchKeys } = usePlaylistTrackKeys(tracks, sortKey, q);
@@ -495,7 +492,6 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
   // from rows that no longer match the server, so they're discarded and the
   // page reloads once the queue drains.
   const commitTracks = (next: PlaylistTrackEntry[], mutate: () => Promise<string | void>, fallback: string) => {
-    if (!id) return Promise.resolve();
     const epoch = trackMutationEpochRef.current;
     pendingTrackMutationsRef.current += 1;
     invalidateLoads();
@@ -576,7 +572,7 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
     return job;
   };
   const onRemove = async (position: number) => {
-    if (!id || !tracks) return;
+    if (!tracks) return;
     const next = removePlaylistEntry(tracks, position);
     // Someone else's edit may have moved the entries since: say which is meant.
     const track = tracks.find((entry) => entry.position === position)?.db_track_id;
@@ -589,7 +585,7 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
     }, "Failed to remove track.");
   };
   const onReorder = async (from: number, to: number) => {
-    if (!id || !tracks || from === to) return;
+    if (!tracks || from === to) return;
     const next = movePlaylistEntry(tracks, from, to);
     await commitTracks(next, () => api.reorderPlaylist(id, next.map((track) => track.track_id)), "Failed to reorder tracks.");
   };
@@ -599,7 +595,7 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
   const canReorder = canEdit && sortKey === "custom" && q.length === 0;
 
   const onToggleAutoDownload = async () => {
-    if (!id || savingAutoDownload) return;
+    if (savingAutoDownload) return;
     const next = !autoDownload;
     invalidateLoads();
     setSavingAutoDownload(true);
@@ -616,7 +612,6 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
   };
 
   const onSaveDetails = async (details: PlaylistDetailsPayload) => {
-    if (!id) return;
     invalidateLoads();
     try {
       await api.updatePlaylist(id, details);
@@ -636,7 +631,7 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
   // Cover changes apply at once (like the TIDAL switch), from Settings or by
   // clicking the header art.
   const changeCover = async (change: () => Promise<Playlist>, fallback: string) => {
-    if (!id || savingCover) return;
+    if (savingCover) return;
     invalidateLoads();
     setSavingCover(true);
     try {
@@ -652,7 +647,6 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
   };
 
   const onCoverFile = (file: File) => {
-    if (!id) return;
     const tooLarge = playlistCoverSizeError(file.size);
     if (tooLarge) {
       setError(tooLarge);
@@ -662,7 +656,6 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
   };
 
   const onRemoveCover = () => {
-    if (!id) return;
     void changeCover(() => api.removePlaylistCover(id), "Failed to remove the cover.");
   };
 
@@ -700,7 +693,6 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
 
   const onDelete = async () => {
     if (
-      !id ||
       !(await confirm({
         title: "Delete this playlist?",
         message:
@@ -938,7 +930,7 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
             const item = queueById.get(entry.track_id);
             if (item) play(item, queue);
           }}
-          onToggleFav={(id) => void toggleFav(id)}
+          onToggleFav={toggleFav}
           isFav={isFavorite}
           selectionControlsHostId={PLAYLIST_SELECTION_CONTROLS_ID}
         />
@@ -946,7 +938,7 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
 
       {tab === "collaborators" && tracks !== null && (
         <CollaboratorsPanel
-          playlistId={id!}
+          playlistId={id}
           collaborators={collabs}
           permissions={permissions}
           me={me}
@@ -985,19 +977,16 @@ function PlaylistDetailView({ id }: { id: string | undefined }) {
         />
       )}
 
-      {id && (
-        <AddTracksDialog
-          open={showAddDialog}
-          playlistId={id}
-          existingIds={new Set((tracks ?? []).map((t) => t.track_id))}
-          onClose={() => setShowAddDialog(false)}
-          onAdded={async () => {
-            setShowAddDialog(false);
-            await load();
-          }}
-        />
-      )}
-
+      <AddTracksDialog
+        open={showAddDialog}
+        playlistId={id}
+        existingIds={queueById}
+        onClose={() => setShowAddDialog(false)}
+        onAdded={async () => {
+          setShowAddDialog(false);
+          await load();
+        }}
+      />
     </div>
   );
 }

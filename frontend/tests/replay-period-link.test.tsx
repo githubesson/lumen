@@ -3,7 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import Replay from "../src/pages/Replay";
 import { clearResourceCache, writeCache } from "../src/lib/resourceCache";
-import { emptyReplay } from "./replay-fixtures";
+import { emptyReplay, january } from "./replay-fixtures";
 
 const mock = vi.hoisted(() => ({ replay: vi.fn() }));
 vi.mock("../../core/src/api", async (original) => ({
@@ -23,11 +23,12 @@ async function renderAt(url: string) {
 }
 
 beforeEach(() => {
+  vi.useFakeTimers({ toFake: ["Date"], now: january });
   vi.clearAllMocks();
   clearResourceCache();
   mock.replay.mockResolvedValue(emptyReplay);
 });
-afterEach(cleanup);
+afterEach(() => { cleanup(); vi.useRealTimers(); });
 
 const days = (range: { from?: string; to?: string }) =>
   (Date.parse(range.to!) - Date.parse(range.from!)) / 86_400_000;
@@ -48,19 +49,23 @@ it("opens on this year without one, and keeps the picked period in the URL", asy
   expect(screen.getByTestId("location").textContent).toBe("");
 });
 
-const thisYear = new Date().getFullYear();
-const startsThisYear = (range: { from?: string }) => range.from!.startsWith(`${thisYear}-01-01`);
-
-it("rewrites a value that isn't a period, or names this year, to the default", async () => {
-  for (const value of ["bogus", "this-year", `year:${thisYear}`]) {
-    mock.replay.mockClear();
-    await renderAt(`/replay?period=${value}`);
-    expect(screen.getByTestId("location").textContent, value).toBe("");
-    expect(screen.getByRole("tab", { name: "This year" }).getAttribute("aria-selected")).toBe("true");
-    expect(mock.replay.mock.calls.every(([range]) => startsThisYear(range)), value).toBe(true);
-    cleanup();
-  }
+const thisYear = january.getFullYear();
+const yearRange = (year: number) => ({
+  from: `${year}-01-01T00:00:00.000Z`,
+  to: `${year + 1}-01-01T00:00:00.000Z`,
+  bucket: "day",
 });
+const requests = () => mock.replay.mock.calls.map(([range]) => range);
+
+it.each(["bogus", "this-year", `year:${thisYear}`])(
+  "rewrites %s to the default and requests the whole year",
+  async (value) => {
+    await renderAt(`/replay?period=${value}`);
+    expect(screen.getByTestId("location").textContent).toBe("");
+    expect(screen.getByRole("tab", { name: "This year" }).getAttribute("aria-selected")).toBe("true");
+    expect(requests()).toEqual([yearRange(thisYear)]);
+  },
+);
 
 it("keeps a year with plays and selects its pill", async () => {
   writeCache("replay:years", [2025]);
@@ -74,7 +79,7 @@ it("opens this year for a year without plays, without asking for it once the yea
   writeCache("replay:years", [2025]);
   await renderAt("/replay?period=year:1999");
   expect(screen.getByTestId("location").textContent).toBe("");
-  expect(mock.replay.mock.calls.every(([range]) => startsThisYear(range))).toBe(true);
+  expect(requests()).toEqual([yearRange(thisYear)]);
 });
 
 it("drops a year without plays when the first answer says which years exist", async () => {
@@ -83,5 +88,5 @@ it("drops a year without plays when the first answer says which years exist", as
   await act(async () => {});
   expect(screen.getByTestId("location").textContent).toBe("");
   expect(screen.getByRole("tab", { name: "This year" }).getAttribute("aria-selected")).toBe("true");
-  expect(startsThisYear(mock.replay.mock.lastCall![0])).toBe(true);
+  expect(requests()).toEqual([yearRange(1999), yearRange(thisYear)]);
 });

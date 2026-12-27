@@ -1,6 +1,6 @@
-import { expect, test, type Page } from "playwright/test";
+import { expect, type Page } from "playwright/test";
 import { playlists, tracks } from "./fixtures";
-import { mockApi } from "./mock-api";
+import { mockApi, test } from "./mock-api";
 
 const rows = Array.from({ length: 128 }, (_, i) => ({
   ...playlists[2], id: `mix-${i}`, name: `Mix ${i}`, cover: { track_id: `art-${i}` },

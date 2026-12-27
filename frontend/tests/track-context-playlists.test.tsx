@@ -88,7 +88,10 @@ it("does not refresh on close if no add succeeded", async () => {
   mock.add.mockRejectedValueOnce(new Error("Failed"));
   await openMenu();
   await act(async () => { fireEvent.click(screen.getByRole("menuitem", { name: "Editable" })); });
+  expect(mock.add).toHaveBeenCalledExactlyOnceWith("playlist", ["track"]);
+  expect(screen.getByRole("alert").textContent).toBe("Add failed.");
   fireEvent.keyDown(window, { key: "Escape" });
+  expect(screen.queryByRole("menu")).toBeNull();
   expect(mock.list).toHaveBeenCalledTimes(2);
 });
 

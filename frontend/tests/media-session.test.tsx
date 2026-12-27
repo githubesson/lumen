@@ -47,17 +47,23 @@ afterEach(() => {
 describe("useMediaSession", () => {
   it("publishes the local track with its artwork and routes OS buttons to it", () => {
     const local = controls();
-    renderHook(() =>
-      useMediaSession({ track, playing: false, controls: local, casting: false }),
+    const { rerender } = renderHook(
+      (playing) => useMediaSession({ track, playing, controls: local, casting: false }),
+      { initialProps: false },
     );
     expect(session.metadata).toMatchObject({ title: "Song", artist: "Artist", album: "Album" });
     const artwork = (session.metadata as { artwork: { src: string }[] }).artwork;
     expect(artwork[0]?.src).toContain("al1");
-    handlers.get("play")?.({});
+    handlers.get("play")!({});
     expect(local.toggle).toHaveBeenCalledOnce();
-    handlers.get("pause")?.({});
+    handlers.get("pause")!({});
     expect(local.toggle).toHaveBeenCalledOnce();
-    handlers.get("seekto")?.({ seekTime: 12 });
+    rerender(true);
+    handlers.get("play")!({});
+    expect(local.toggle).toHaveBeenCalledOnce();
+    handlers.get("pause")!({});
+    expect(local.toggle).toHaveBeenCalledTimes(2);
+    handlers.get("seekto")!({ seekTime: 12 });
     expect(local.seek).toHaveBeenCalledWith(12);
   });
 
@@ -70,8 +76,9 @@ describe("useMediaSession", () => {
         casting: false,
       }),
     );
-    expect(session.metadata).not.toHaveProperty("artist", "");
-    expect((session.metadata as { artist?: string }).artist).toBeUndefined();
+    const metadata = session.metadata as { artist?: string; album?: string };
+    expect(metadata.artist).toBeUndefined();
+    expect(metadata.album).toBeUndefined();
   });
 
   it("withdraws the session while casting, and keeps OS play from starting local audio", () => {

@@ -1,14 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Trash2 as TrashIcon } from "lucide-react";
-import { ApiError, errorMessage, isValidPinID } from "../../api";
+import { errorMessage, isValidPinID } from "../../api";
 import { useConfirm, type ConfirmSubject } from "../../context/Confirm";
 import { libraryChanged } from "../../lib/events";
 
-/** Minimal shape every pin (ArtistGrid tracker / Filen share) shares. */
 export interface PinLike {
   id: string;
   enabled: boolean;
   root_exists: boolean;
+  destination_path: string;
   scan_interval_seconds: number;
   last_scan_at?: string | null;
   last_error?: string;
@@ -21,13 +21,9 @@ export interface DownloadLike {
 }
 
 export interface PinManagerConfig<Pin extends PinLike, Download extends DownloadLike> {
-  /** Fetch all pins. */
   list: () => Promise<Pin[]>;
-  /** Patch a pin by id. */
   update: (id: string, patch: { enabled: boolean }) => Promise<unknown>;
-  /** Delete a pin by id. */
   remove: (id: string) => Promise<unknown>;
-  /** Trigger a scan for a pin by id. */
   scan: (id: string) => Promise<unknown>;
   /** Fetch recent downloads for a pin. */
   listDownloads: (id: string, limit: number) => Promise<Download[]>;
@@ -55,13 +51,7 @@ export interface PinManager<Pin extends PinLike, Download extends DownloadLike> 
 const missingIDMessage = (kind: string) =>
   `This ${kind} is missing its pin id. Refresh sources or restart the backend.`;
 
-/**
- * Generic controller for a pin source (ArtistGrid trackers or Filen shares).
- * Owns the pin list, per-pin busy set, expandable download history, and the
- * scan/toggle/remove lifecycle. The two former hand-rolled blocks differed only
- * by which API functions and download field they used — captured here via the
- * `config` parameter so the presentational components stay shared.
- */
+/** Manage scans, per-pin actions, and recent downloads for one import source. */
 export function usePinManager<Pin extends PinLike, Download extends DownloadLike>(
   config: PinManagerConfig<Pin, Download>,
 ): PinManager<Pin, Download> {
@@ -81,9 +71,7 @@ export function usePinManager<Pin extends PinLike, Download extends DownloadLike
     cfg.current = config;
   }, [config]);
 
-  // Track follow-up re-fetch timers so they can be cleared on unmount or before
-  // re-scheduling. Previously these were untracked setTimeout calls that orphaned
-  // (and fired setState on an unmounted component) when the section was closed.
+  // Cancel follow-up requests on unmount or before rescheduling a scan.
   const scanTimersRef = useRef<Map<string, number[]>>(new Map());
 
   const clearScanTimers = useCallback((id?: string) => {
@@ -116,9 +104,6 @@ export function usePinManager<Pin extends PinLike, Download extends DownloadLike
   }, [reload]);
 
   const loadDownloadsRaw = useCallback(async (id: string) => {
-    if (!isValidPinID(id)) {
-      throw new ApiError(0, missingIDMessage(cfg.current.kind));
-    }
     const rows = await cfg.current.listDownloads(id, 80);
     setDownloadsByPin((current) => ({ ...current, [id]: rows }));
   }, []);
@@ -237,12 +222,8 @@ export function usePinManager<Pin extends PinLike, Download extends DownloadLike
   // When a history pin is opened and its downloads aren't cached yet, fetch them.
   useEffect(() => {
     if (!historyPinID || downloadsByPin[historyPinID]) return;
-    void loadDownloadsRaw(historyPinID).catch((err) => {
-      cfg.current.onError(
-        errorMessage(err, `Failed to load ${cfg.current.kind} downloads.`),
-      );
-    });
-  }, [historyPinID, downloadsByPin, loadDownloadsRaw]);
+    loadDownloads(historyPinID);
+  }, [historyPinID, downloadsByPin, loadDownloads]);
 
   return {
     pins,

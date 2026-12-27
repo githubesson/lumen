@@ -92,6 +92,11 @@ export default function Home() {
   const wanted = (kind: PanelKind, usual: number) =>
     Math.max(usual, ...enabled.filter((panel) => panel.kind === kind).map((panel) => wants[panel.id] ?? usual));
 
+  // Jump back in uses both lists, falling back to the library for a new listener.
+  // Wait for the desktop board before deciding which lists it needs.
+  const resume = enabled.some(({ kind }) => kind === "resume");
+  const needsRecent = tweaksLoaded && (resume || enabled.some(({ kind }) => kind === "recent"));
+  const needsTracks = tweaksLoaded && (resume || enabled.some(({ kind }) => kind === "albums" || kind === "added"));
   const recentLimit = Math.ceil(wanted("recent", LIST_ROWS) / RECENT_STEP) * RECENT_STEP;
   const recentSent = useRef(0);
   const recentResource = useApiResource(
@@ -100,9 +105,9 @@ export default function Home() {
       return api.listRecent(recentLimit, { signal });
     },
     "Could not load recently played tracks.",
-    { cacheKey: "home:recent" },
+    { cacheKey: "home:recent", enabled: needsRecent },
   );
-  useReloadWhenLarger(recentResource.reload, recentLimit, recentSent);
+  useReloadWhenLarger(recentResource.reload, needsRecent ? recentLimit : 0, recentSent);
   // The newest tracks: for the hero before anything is played, Albums and
   // Recently added.
   const trackLimit = Math.min(
@@ -119,9 +124,9 @@ export default function Home() {
       return api.listTracks({ limit: trackLimit, signal });
     },
     "Could not load your library.",
-    { cacheKey: "home:tracks" },
+    { cacheKey: "home:tracks", enabled: needsTracks },
   );
-  useReloadWhenLarger(tracksResource.reload, trackLimit, trackSent);
+  useReloadWhenLarger(tracksResource.reload, needsTracks ? trackLimit : 0, trackSent);
   const favorites = useFavorites();
   const playlistResource = usePlaylists();
   const { bind: bindCtx, menu: ctxMenu, close: closeMenu } = useTrackContextMenu();
@@ -140,31 +145,30 @@ export default function Home() {
   // panel has nothing to show, not an error or its old tracks. If the list
   // can't be had, each is asked for anyway, to show its own state.
   // Latched, so retrying the list doesn't empty the panels meanwhile.
-  const playlistData = playlistResource.data;
+  const playlists = playlistResource.data;
   const [listFailed, setListFailed] = useState(false);
-  if (playlistData === null && !playlistResource.loading && !listFailed) setListFailed(true);
-  const pinAll = playlistData === null && listFailed;
+  if (playlists === null && !playlistResource.loading && !listFailed) setListFailed(true);
+  const pinAll = playlists === null && listFailed;
   const pinned = useMemo(
     () => [
       ...new Set(
         enabled.flatMap((panel) =>
-          panel.kind === "playlist" && panel.playlist && (pinAll || playlistData?.some((p) => p.id === panel.playlist))
+          panel.kind === "playlist" && panel.playlist && (pinAll || playlists?.some((p) => p.id === panel.playlist))
             ? [panel.playlist]
             : [],
         ),
       ),
     ],
-    [enabled, playlistData, pinAll],
+    [enabled, playlists, pinAll],
   );
   const replayOf = (period: Period | undefined) =>
     (sources[replaySource(period)] as ApiResource<ReplayData> | undefined) ?? UNKNOWN;
-  const gone = (id: string | undefined) => !!playlistData && !playlistData.some((p) => p.id === id);
+  const gone = (id: string | undefined) => !!playlists && !playlists.some((p) => p.id === id);
   const playlistOf = (id: string | undefined) =>
     gone(id) ? GONE : ((id ? (sources[playlistSource(id)] as ApiResource<PlaylistPreview> | undefined) : undefined) ?? UNKNOWN);
 
   const recent = recentResource.data ?? EMPTY_TRACKS;
   const tracks = tracksResource.data ?? EMPTY_TRACKS;
-  const playlists = playlistData;
   const albums = useMemo(() => homeAlbums(tracks), [tracks]);
 
   // Wait for recently played before picking the hero, so a library track
@@ -306,7 +310,7 @@ export default function Home() {
   /** Why a panel is off the board outside customizing, for its tile. */
   const noteFor = (panel: HomePanel) =>
     panel.kind === "playlist" && gone(panel.playlist)
-      ? playlistData!.length > 0
+      ? playlists!.length > 0
         ? "Its playlist was deleted. Pick another in Edit."
         : "Its playlist was deleted, and there's no other to pick."
       : !hasContent(panel) && settled
@@ -562,5 +566,5 @@ function useFetchAndPlay() {
     },
     [play],
   );
-  return { playFetched: (panel: HomePanelId, label: string, load: (signal: AbortSignal) => Promise<TrackListItem[]>) => void playFetched(panel, label, load), failure };
+  return { playFetched, failure };
 }

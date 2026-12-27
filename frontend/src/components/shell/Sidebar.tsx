@@ -22,6 +22,7 @@ import { useAuth } from "../../context/Auth";
 import { useTheme } from "../../context/Theme";
 import { startDesktopDownload } from "../../lib/downloads";
 import { isElectron } from "../../lib/platform";
+import { libraryTab, VIEW_LABELS, type View as LibraryView } from "../library/view";
 import BrandMark from "../BrandMark";
 import NavItem from "./NavItem";
 import SidebarPlaylists from "./SidebarPlaylists";
@@ -32,20 +33,12 @@ type NavItemCfg = {
   icon: typeof HeartIcon;
 };
 
-type LibraryView = "tracks" | "albums" | "artists";
-
 // Tracks, Albums and Artists are tabs of one /library page.
 const BROWSE: (NavItemCfg & { view: LibraryView })[] = [
-  { label: "Tracks", to: "/library", icon: MusicalNoteIcon, view: "tracks" },
-  { label: "Albums", to: "/library?view=albums", icon: DiscIcon, view: "albums" },
-  { label: "Artists", to: "/library?view=artists", icon: UserIcon, view: "artists" },
+  { label: VIEW_LABELS.tracks, to: "/library", icon: MusicalNoteIcon, view: "tracks" },
+  { label: VIEW_LABELS.albums, to: "/library?view=albums", icon: DiscIcon, view: "albums" },
+  { label: VIEW_LABELS.artists, to: "/library?view=artists", icon: UserIcon, view: "artists" },
 ];
-
-const VIEW_FOR_TYPE: Record<string, LibraryView> = {
-  track: "tracks",
-  album: "albums",
-  artist: "artists",
-};
 
 /** Which Browse entry a /library URL belongs to; mirrors Library's own tab
  *  choice, with an open album or artist counting as its tab. Albums first,
@@ -55,9 +48,7 @@ function libraryViewOf(search: string): LibraryView {
   const params = new URLSearchParams(search);
   if (params.has("album") || params.has("tidalAlbum")) return "albums";
   if (params.has("artist") || params.has("tidalArtist")) return "artists";
-  const view = params.get("view");
-  if (view === "tracks" || view === "albums" || view === "artists") return view;
-  return VIEW_FOR_TYPE[params.get("type") ?? ""] ?? "tracks";
+  return libraryTab(params);
 }
 
 const LIBRARY: NavItemCfg[] = [

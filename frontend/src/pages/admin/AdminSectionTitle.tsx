@@ -1,30 +1,19 @@
 import { Plus } from "lucide-react";
 import { Button } from "../../components/Button";
 import type { usePinForm } from "./PinCreateForm";
-import type { CSSProperties, ReactNode } from "react";
+import type { ReactNode } from "react";
 
 export function AdminSectionTitle({
   as: Tag = "h2",
   id,
-  className,
-  style,
   children,
 }: {
   as?: "h2" | "div";
   id?: string;
-  className?: string;
-  style?: CSSProperties;
   children: ReactNode;
 }) {
   return (
-    <Tag
-      id={id}
-      className={`admin-title ${className ?? ""}`.trim()}
-      style={{
-        margin: 0,
-        ...style,
-      }}
-    >
+    <Tag id={id} className="admin-title" style={{ margin: 0 }}>
       {children}
     </Tag>
   );

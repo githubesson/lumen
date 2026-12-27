@@ -3,6 +3,7 @@ import { useNavigate } from "react-router-dom";
 import { api, errorMessage, type Visibility } from "../api";
 import { Button } from "../components/Button";
 import { Field, TextInput } from "../components/Field";
+import Fieldset from "../components/Fieldset";
 import ErrorBanner from "../components/ErrorBanner";
 import PageHeader from "../components/PageHeader";
 import RadioCardOption from "../components/RadioCardOption";
@@ -70,16 +71,7 @@ export default function PlaylistNew() {
             onChange={(e) => setDescription(e.target.value)}
           />
         </Field>
-        <fieldset style={{ border: 0, padding: 0, margin: 0, display: "grid", gap: 8 }}>
-          <legend
-            className="eyebrow"
-            style={{
-              padding: 0,
-              marginBottom: 4,
-            }}
-          >
-            Visibility
-          </legend>
+        <Fieldset legend="Visibility">
           <RadioCardOption
             name="visibility"
             value="private"
@@ -96,7 +88,7 @@ export default function PlaylistNew() {
             label="Collaborative"
             description="Invited users can view or edit, per-role."
           />
-        </fieldset>
+        </Fieldset>
 
         {error && <ErrorBanner message={error} />}
 

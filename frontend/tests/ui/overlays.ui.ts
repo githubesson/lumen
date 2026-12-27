@@ -1,6 +1,7 @@
-import { expect, test, type Page } from "playwright/test";
+import { expect, type Page } from "playwright/test";
 import { linkedTrackId, tracks } from "./fixtures";
 import { checkUI, clickSettings, loadedTrack, ready, settle, signedIn } from "./helpers";
+import { test } from "./mock-api";
 
 // Overlays open over the library's track list (where `signedIn` leaves the
 // app), so their reports also include that page's findings.
@@ -35,6 +36,18 @@ test("track selection menu", async ({ page }, testInfo) => {
   await menu.waitFor();
   await expect(menu.getByRole("menuitem", { name: "Export" })).toBeVisible();
   await checkUI(page, testInfo);
+});
+
+test("share controls fit inside the dialog after adjusting the clip", async ({ page }) => {
+  const menu = await openContextMenu(page);
+  await menu.getByRole("menuitem", { name: "Share", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Share track" });
+  await dialog.getByRole("slider", { name: "Move clip window" }).press("ArrowRight");
+  await expect(dialog.getByRole("button", { name: "Copy share link" })).toBeEnabled();
+  await expect(dialog.getByRole("group", { name: "Clip window" })).toBeInViewport({ ratio: 1 });
+  for (const button of await dialog.getByRole("button").all()) {
+    await expect(button).toBeInViewport({ ratio: 1 });
+  }
 });
 
 test("track info dialog", async ({ page }, testInfo) => {

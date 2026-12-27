@@ -10,7 +10,7 @@ interface Props {
 export default function CenteredCard({ title, intro, children }: Props) {
   return (
     <div className="auth-wrap">
-      <div className="auth-card">
+      <div className="auth-card" data-ui-container="" data-ui-stack="">
         <div
           style={{
             display: "flex",

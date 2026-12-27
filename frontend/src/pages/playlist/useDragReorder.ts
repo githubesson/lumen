@@ -116,27 +116,24 @@ export function useDragReorder(
     },
     [],
   );
-  const onDropRow = useCallback(
-    (index: number, e: React.DragEvent<HTMLTableRowElement>) => {
-      e.preventDefault();
-      const from = dragIndexRef.current;
-      const slot = slotFromEvent(index, e);
-      dragIndexRef.current = null;
-      setDragIndex(null);
-      setDropSlot(null);
-      stopAutoScroll();
-      if (from === null) return;
-      const to = slot > from ? slot - 1 : slot;
-      if (to !== from) onReorderProp.current?.(from, to);
-    },
-    [stopAutoScroll],
-  );
   const onDragEndRow = useCallback(() => {
     dragIndexRef.current = null;
     setDragIndex(null);
     setDropSlot(null);
     stopAutoScroll();
   }, [stopAutoScroll]);
+  const onDropRow = useCallback(
+    (index: number, e: React.DragEvent<HTMLTableRowElement>) => {
+      e.preventDefault();
+      const from = dragIndexRef.current;
+      const slot = slotFromEvent(index, e);
+      onDragEndRow();
+      if (from === null) return;
+      const to = slot > from ? slot - 1 : slot;
+      if (to !== from) onReorderProp.current?.(from, to);
+    },
+    [onDragEndRow],
+  );
 
   const dropEdgeFor = (index: number): "above" | "below" | null => {
     if (dragIndex === null || dropSlot === null) return null;

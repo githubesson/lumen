@@ -157,14 +157,15 @@ function Details({
       {view.note && <p className="track-info-note">{view.note}</p>}
 
       {view.sections.map((section) => (
-        <Section key={section.key} label={section.label}>
-          <Fields>
+        <section key={section.key} className="track-info-section">
+          <h3 className="eyebrow">{section.label}</h3>
+          <dl className="track-info-fields">
             {section.rows.map((row) => (
               <Field key={row.label} row={row} />
             ))}
-          </Fields>
+          </dl>
           {section.note && <p className="track-info-note">{section.note}</p>}
-        </Section>
+        </section>
       ))}
 
       {(hasVersions || canLink) && (
@@ -584,25 +585,6 @@ function VersionMark({ n }: { n: number }) {
       <span className="sr-only">Version {n}: </span>
     </>
   );
-}
-
-function Section({
-  label,
-  children,
-}: {
-  label: string;
-  children: React.ReactNode;
-}) {
-  return (
-    <section className="track-info-section">
-      <h3 className="eyebrow">{label}</h3>
-      {children}
-    </section>
-  );
-}
-
-function Fields({ children }: { children: React.ReactNode }) {
-  return <dl className="track-info-fields">{children}</dl>;
 }
 
 /** One labelled value. A row kept while empty shows a faded dash. */

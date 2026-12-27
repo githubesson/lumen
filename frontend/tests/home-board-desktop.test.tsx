@@ -50,10 +50,14 @@ it("asks for the periods of the board it read, not the default board's first", a
   await renderHome();
   // The default board would show the last 30 days; nothing asks yet.
   expect(mock.replay).not.toHaveBeenCalled();
+  expect(mock.recent).not.toHaveBeenCalled();
+  expect(mock.tracks).not.toHaveBeenCalled();
 
   await act(async () =>
     settings.resolve({ tweaks: { homeBoard: { panels: [{ id: "stats", kind: "stats", w: 6, h: 1, period: "this-month" }] } } }),
   );
+  expect(mock.recent).not.toHaveBeenCalled();
+  expect(mock.tracks).not.toHaveBeenCalled();
   expect(mock.replay).toHaveBeenCalledTimes(1);
   expect(mock.replay.mock.calls[0][0]).toEqual({
     from: "2027-01-01T00:00:00.000Z", to: "2027-02-01T00:00:00.000Z", bucket: "day",

@@ -1,10 +1,6 @@
 import type { ReactNode } from "react";
 
-/**
- * Centered empty/placeholder panel. Replaces the per-page reimplementations
- * (two divergent local EmptyState components plus inline copies). `hint`
- * accepts a node so callers can pass a link (e.g. /replay's "import" prompt).
- */
+/** The hint can include an action link. */
 export default function EmptyState({
   icon,
   title,

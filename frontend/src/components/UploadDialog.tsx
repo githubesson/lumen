@@ -36,7 +36,6 @@ interface Props {
   open: boolean;
   isAdmin: boolean;
   onClose: () => void;
-  onComplete?: () => void;
 }
 
 /**
@@ -49,7 +48,7 @@ const CANCEL_SETTLE_MS = 2000;
 /** And once more for a shared upload, which first finishes the file in progress. */
 const CANCEL_SETTLE_SHARED_MS = 30_000;
 
-export default function UploadDialog({ open, isAdmin, onClose, onComplete }: Props) {
+export default function UploadDialog({ open, isAdmin, onClose }: Props) {
   const { mounted } = useTransitionMount(open, 200);
   const [scope, setScope] = useState<UploadScope>(() => defaultUploadScope(isAdmin));
   const [files, setFiles] = useState<File[]>([]);
@@ -80,7 +79,6 @@ export default function UploadDialog({ open, isAdmin, onClose, onComplete }: Pro
   const dismiss = () => {
     if (!busy) onClose();
   };
-  const inputRef = useRef<HTMLInputElement>(null);
   const folderRef = useRef<HTMLInputElement>(null);
   const coverRef = useRef<HTMLInputElement>(null);
   // Details typed in before uploading, applied to the tracks as they're added.
@@ -183,7 +181,6 @@ export default function UploadDialog({ open, isAdmin, onClose, onComplete }: Pro
       }
       if (ctrl.signal.aborted) throw new DOMException("cancelled", "AbortError");
       setResults([...uploaded, ...tooLarge.map((f) => tooLargeUploadResult(f.name))]);
-      onComplete?.();
     } catch (err) {
       if (ctrl.signal.aborted) {
         // Take back what finished before the cancel; nothing half-done stays.
@@ -356,7 +353,6 @@ export default function UploadDialog({ open, isAdmin, onClose, onComplete }: Pro
             </p>
           </label>
           <input
-            ref={inputRef}
             id="upload-files"
             name="files"
             type="file"
@@ -560,24 +556,6 @@ export default function UploadDialog({ open, isAdmin, onClose, onComplete }: Pro
 
 function StatusDot({ result }: { result: UploadResult }) {
   const status = uploadResultStatus(result);
-  if (status === "failed") {
-    return (
-      <span
-        style={{
-          display: "grid",
-          placeItems: "center",
-          width: 16,
-          height: 16,
-          color: "var(--destructive)",
-          marginTop: 1,
-        }}
-      >
-        <span
-          style={{ width: 6, height: 6, borderRadius: 999, background: "currentColor" }}
-        />
-      </span>
-    );
-  }
   if (status === "added" || status === "duplicate") {
     return (
       <CheckIcon
@@ -594,7 +572,7 @@ function StatusDot({ result }: { result: UploadResult }) {
         placeItems: "center",
         width: 16,
         height: 16,
-        color: "var(--muted-foreground)",
+        color: status === "failed" ? "var(--destructive)" : "var(--muted-foreground)",
         marginTop: 1,
       }}
     >

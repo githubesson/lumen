@@ -1,5 +1,6 @@
 import { memo } from "react";
 import type { IngestErrors } from "../../api";
+import { adminDateFormatter, formatDate } from "./format";
 import Disclosure from "../../components/admin/Disclosure";
 
 export const INGEST_ERRORS_ID = "ingest-errors";
@@ -10,23 +11,11 @@ function splitPath(path: string): { dir: string; name: string } {
   return cut < 0 ? { dir: "", name: path } : { dir: path.slice(0, cut), name: path.slice(cut + 1) };
 }
 
-// One formatter for every row, where `toLocaleString` would set one up per
-// call. Same fields and bad-date fallback as `formatDate` in ./format.
-const lastTriedFormat = new Intl.DateTimeFormat(undefined, {
-  month: "short",
-  day: "numeric",
-  hour: "2-digit",
-  minute: "2-digit",
-});
-
-function formatLastTried(value: string): string {
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? "-" : lastTriedFormat.format(date);
-}
+const lastTriedFormat = adminDateFormatter();
 
 /**
  * Files that failed to import, behind a collapsed toggle: the latest error per
- * file and how many times it has failed. Renders nothing while there are none.
+ * file and how many times it has failed.
  * Memoized because its section re-renders every second while a rescan runs;
  * keep its props stable (the fetched list, a boolean and a state setter).
  */
@@ -35,11 +24,10 @@ export const IngestErrorsList = memo(function IngestErrorsList({
   open,
   onOpenChange,
 }: {
-  data: IngestErrors | null;
+  data: IngestErrors;
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) {
-  if (!data || data.total === 0) return null;
   const { errors, total } = data;
   return (
     <Disclosure
@@ -81,7 +69,7 @@ export const IngestErrorsList = memo(function IngestErrorsList({
                   </div>
                 </td>
                 <td data-label="Last tried" className="mono" style={{ whiteSpace: "nowrap" }}>
-                  {formatLastTried(e.created_at)}
+                  {formatDate(e.created_at, lastTriedFormat)}
                 </td>
               </tr>
             );

@@ -84,7 +84,6 @@ export function useApiResource<T>(
       return;
     }
     const controller = new AbortController();
-    let active = true;
     const updatesAtStart = updatesRef.current;
     // Mount and explicit reload begin a new request lifecycle.
     // eslint-disable-next-line react-hooks/set-state-in-effect
@@ -93,7 +92,7 @@ export function useApiResource<T>(
     fetcherRef
       .current(controller.signal)
       .then((result) => {
-        if (!active) return;
+        if (controller.signal.aborted) return;
         if (updatesRef.current === updatesAtStart) {
           writeCache(cacheKeyRef.current, result);
           setData(result);
@@ -102,17 +101,14 @@ export function useApiResource<T>(
         settle(nonce);
       })
       .catch((err) => {
-        if (!active || controller.signal.aborted) return;
+        if (controller.signal.aborted) return;
         if (updatesRef.current === updatesAtStart) {
           setError(errorMessage(err, fallbackRef.current));
         }
         setLoading(false);
         settle(nonce);
       });
-    return () => {
-      active = false;
-      controller.abort();
-    };
+    return () => controller.abort();
   }, [enabled, nonce, settle]);
 
   const update = useCallback((fn: (data: T | null) => T | null) => {

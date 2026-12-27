@@ -25,7 +25,6 @@ export function useTidalTrackInfo(
 
   useEffect(() => {
     if (!open || !tidalId) return;
-    let cancelled = false;
     const controller = new AbortController();
     // A changed id or nonce invalidates the previous answer.
     // eslint-disable-next-line react-hooks/set-state-in-effect
@@ -33,15 +32,12 @@ export function useTidalTrackInfo(
     api
       .getTidalTrack(tidalId, { signal: controller.signal })
       .then((data) => {
-        if (!cancelled) setResult({ tidalId, data });
+        if (!controller.signal.aborted) setResult({ tidalId, data });
       })
       .catch((error: unknown) => {
-        if (!cancelled) setResult({ tidalId, data: null, error });
+        if (!controller.signal.aborted) setResult({ tidalId, data: null, error });
       });
-    return () => {
-      cancelled = true;
-      controller.abort();
-    };
+    return () => controller.abort();
   }, [open, tidalId, requestNonce]);
 
   if (!open || !tidalId) return { ...tidalTrackInfoResult(null, null), loading: false };

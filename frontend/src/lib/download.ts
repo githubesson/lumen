@@ -1,34 +1,12 @@
-// Browser-side download plumbing. The filename and audio-format helpers this
-// used to define now live in `core/src/audio-format.ts` — they were identical
-// to `mobile/lib/track-download.ts` character-for-character — and are
-// re-exported here because ~20 call sites import them from this module.
-import { downloadStreamUrl, type TrackDetail, type TrackListItem } from "../api";
-import {
-  downloadFilename,
-  prepareTrackDownload,
-  type PreparedTrackDownload,
-} from "@music-library/core/audio-format";
-import {
-  exportTrackFiles,
-  canExportTrackFiles,
-} from "./platform";
+import { downloadStreamUrl, type TrackListItem } from "../api";
+import { prepareTrackDownload } from "@music-library/core/audio-format";
+import { exportTrackFiles, canExportTrackFiles } from "./platform";
+import { runLimited } from "./trackMenu";
 
-export {
-  downloadFilename,
-  extensionForContentType,
-  extensionForFormat,
-  extensionFromStream,
-  sanitizeFilename,
-} from "@music-library/core/audio-format";
-
-export function triggerDownload(
-  track: TrackListItem,
-  detail: TrackDetail | null,
-  ext?: string,
-) {
+export function triggerDownload(track: TrackListItem, filename: string) {
   const a = document.createElement("a");
   a.href = downloadStreamUrl(track.id);
-  a.download = downloadFilename(track, detail, ext);
+  a.download = filename;
   a.rel = "noopener";
   document.body.appendChild(a);
   a.click();
@@ -57,26 +35,21 @@ export async function exportTracksAsFiles(
     };
   }
 
-  const prepared: Array<PreparedTrackDownload & { track: TrackListItem }> = [];
   let failed = 0;
   const errors: string[] = [];
-  const results: typeof prepared = new Array(tracks.length);
-  let cursor = 0;
-  await Promise.all(Array.from({ length: Math.min(4, tracks.length) }, async () => {
-    while (cursor < tracks.length) {
-      const index = cursor++;
-      const track = tracks[index];
-      try {
-        results[index] = { track, ...(await prepareTrackDownload(track)) };
-      } catch (e) {
-        failed += 1;
-        if (errors.length < 5) {
-          errors.push(`${track.title}: ${(e as Error).message}`);
-        }
+  const results: Array<{ track: TrackListItem; filename: string }> = new Array(tracks.length);
+  await runLimited(tracks, 4, async (track, index) => {
+    try {
+      const { filename } = await prepareTrackDownload(track);
+      results[index] = { track, filename };
+    } catch (e) {
+      failed += 1;
+      if (errors.length < 5) {
+        errors.push(`${track.title}: ${(e as Error).message}`);
       }
     }
-  }));
-  prepared.push(...results.filter(Boolean));
+  });
+  const prepared = results.filter(Boolean);
 
   if (canExportTrackFiles()) {
     const res = await exportTrackFiles(
@@ -114,8 +87,8 @@ export async function exportTracksAsFiles(
     };
   }
 
-  for (const { track, detail, ext } of prepared) {
-    triggerDownload(track, detail, ext);
+  for (const { track, filename } of prepared) {
+    triggerDownload(track, filename);
     await sleep(150);
   }
   return {

@@ -1,7 +1,7 @@
-import { test, type Page } from "playwright/test";
+import { type Page } from "playwright/test";
 import type { HomeBoardTweak } from "../../src/contracts/desktop";
 import { playlists } from "./fixtures";
-import { fixReplayDate } from "./mock-api";
+import { fixReplayDate, test } from "./mock-api";
 import { checkUI, go, ready, signedIn } from "./helpers";
 
 // A customized Home with every kind of panel, in sizes the default board

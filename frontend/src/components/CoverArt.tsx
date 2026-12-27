@@ -15,8 +15,6 @@ interface Props {
   /** Square size preset. The CSS .card-art is 1:1 by default. */
   size?: number;
   className?: string;
-  /** If true, the placeholder is rendered without ever trying the URL. */
-  forcePlaceholder?: boolean;
   children?: React.ReactNode;
 }
 
@@ -26,14 +24,11 @@ export default function CoverArt({
   radius,
   size,
   className,
-  forcePlaceholder,
   children,
 }: Props) {
-  const shouldTry = !forcePlaceholder && !!src;
   // Remember which source failed rather than resetting state from an effect.
   // A different source naturally gets a fresh attempt.
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
-  const failed = failedSrc === src;
 
   // Cached images are already complete before React attaches onLoad, so seed
   // the flag from the element itself — otherwise every cached cover would
@@ -49,8 +44,6 @@ export default function CoverArt({
     if (img?.complete && img.naturalWidth > 0) setLoadedSrc(src ?? null);
   }, [src]);
 
-  const placeholder = !shouldTry || failed;
-
   // Only set inline styles the CSS class can't already provide. For the common
   // `.card-art` / `.mini-art` case we leave layout entirely to the class
   // (which uses `aspect-ratio` / fixed sizes) so aspect-ratio actually
@@ -63,36 +56,27 @@ export default function CoverArt({
     extra.flex = `0 0 ${size}px`;
   }
 
-  if (placeholder) {
-    return (
-      <div
-        className={"cover-art cover-art-placeholder " + (className ?? "")}
-        style={extra}
-      >
-        {/* Only the letter is hidden: children may be controls (a card's
-            play button) that must stay reachable. */}
+  return (
+    <div className={"cover-art " + (className ?? "")} style={extra}>
+      {src && failedSrc !== src ? (
+        <img
+          key={src}
+          ref={imgRef}
+          className="cover-art-img"
+          src={src}
+          alt=""
+          loading="lazy"
+          decoding="async"
+          data-loaded={loaded || undefined}
+          onLoad={() => setLoadedSrc(src)}
+          onError={() => setFailedSrc(src)}
+        />
+      ) : (
+        // Hide only the letter so controls in children stay reachable.
         <span className="cover-art-letter" aria-hidden="true">
           {firstLetter(label)}
         </span>
-        {children}
-      </div>
-    );
-  }
-
-  return (
-    <div className={"cover-art " + (className ?? "")} style={extra}>
-      <img
-        key={src}
-        ref={imgRef}
-        className="cover-art-img"
-        src={src!}
-        alt=""
-        loading="lazy"
-        decoding="async"
-        data-loaded={loaded || undefined}
-        onLoad={() => setLoadedSrc(src ?? null)}
-        onError={() => setFailedSrc(src ?? null)}
-      />
+      )}
       {children}
     </div>
   );

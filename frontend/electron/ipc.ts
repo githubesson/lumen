@@ -10,7 +10,6 @@ import {
   loadConfig,
   saveConfigPatch,
   type Config,
-  type SavePatch,
   type Tweaks,
 } from "./config";
 import {
@@ -25,7 +24,7 @@ import { newNowPlayingToken, nowPlayingToken, type NowPlayingServer } from "./no
 import type { WindowManager } from "./windows";
 import { downloadToFile, exportDownloadUrl } from "./track-export";
 
-import type { DesktopConfig, ExportTrackFileItem } from "../src/contracts/desktop";
+import type { DesktopConfig, DesktopConfigPatch, ExportTrackFileItem } from "../src/contracts/desktop";
 
 function desktopConfigOf(cfg: Config, nowPlaying: NowPlayingServer): DesktopConfig {
   return {
@@ -43,10 +42,9 @@ function desktopConfigOf(cfg: Config, nowPlaying: NowPlayingServer): DesktopConf
 }
 
 /** Accept a server origin only, e.g. https://music.example.com. */
-function normalizeBackendUrl(
-  raw: unknown,
+export function normalizeBackendUrl(
+  text: string,
 ): { ok: true; url: string } | { ok: false; error: string } {
-  const text = typeof raw === "string" ? raw.trim() : "";
   if (!text) return { ok: false, error: "Server URL is required" };
   let parsed: URL;
   try {
@@ -117,8 +115,8 @@ export function registerIpcHandlers(deps: {
   ipcMain.handle("updates:download", async () => updateManager.download());
   ipcMain.handle("updates:install", () => updateManager.install());
 
-  // Renderer origins use an ephemeral proxy port, so logout intent must live
-  // in userData rather than port-scoped localStorage across desktop restarts.
+  // If the saved proxy port is busy, localStorage changes origins. Keep
+  // logout intent in userData so it survives a switch to another port.
   const authIntentPath = () => path.join(app.getPath("userData"), "signed-out");
   ipcMain.handle("auth:intent:get", async () => {
     try { return await fsp.readFile(authIntentPath(), "utf8") === "1"; }
@@ -153,12 +151,12 @@ export function registerIpcHandlers(deps: {
   // Validate a patch, persist it and apply its live side effects. Every field
   // is optional, so Settings can flip one toggle at a time.
   async function applyConfigPatch(
-    patch: SavePatch | undefined,
+    patch: DesktopConfigPatch | undefined,
   ): Promise<{ ok: false; error: string } | { ok: true; changed: boolean; written: Config }> {
-    const writePatch: SavePatch = {};
+    const writePatch: DesktopConfigPatch = {};
     let normalized: string | null = null;
     if (patch?.backendUrl !== undefined) {
-      const result = normalizeBackendUrl(patch.backendUrl);
+      const result = normalizeBackendUrl(typeof patch.backendUrl === "string" ? patch.backendUrl.trim() : "");
       if (!result.ok) return result;
       normalized = result.url;
       writePatch.backendUrl = normalized;
@@ -219,7 +217,7 @@ export function registerIpcHandlers(deps: {
     return { ok: true, changed: prev !== normalized, written };
   }
 
-  ipcMain.handle("config:update", async (_e, patch: SavePatch) => {
+  ipcMain.handle("config:update", async (_e, patch: DesktopConfigPatch) => {
     const result = await applyConfigPatch(patch);
     if (!result.ok) return result;
     if (result.changed) {
@@ -411,16 +409,6 @@ export function registerIpcHandlers(deps: {
     return cookies.map((c) => `${c.name}=${c.value}`).join("; ");
   }
 
-  // ──────────────────────────────────────────────────────────────────────
-  // Discord Rich Presence
-  //
-  // Loaded lazily so a missing `discord-rpc` dependency doesn't prevent the
-  // app from booting. The package is optional — if `discordClientId` is
-  // blank or the local Discord client isn't running, presence silently stays
-  // off. Activity type 2 ("Listening") is what makes Discord render
-  // "Listening to Lumen" above the card (instead of "Playing").
-  // ──────────────────────────────────────────────────────────────────────
-
   // The same feed is what the now-playing API reports, so it's kept whether
   // or not Discord status is on.
   ipcMain.handle("discord:activity", async (_e, payload: DiscordActivityPayload) => {
@@ -437,22 +425,15 @@ export function registerIpcHandlers(deps: {
     return { ok: true };
   });
 
-  ipcMain.handle(
-    "titlebar:theme",
-    (_e, opts: { color?: string; symbolColor?: string } | undefined) => {
-      // The renderer's accent colours are applied by CSS; the main process only
-      // needs to re-assert a transparent backdrop so the frame repaints.
-      if (!opts) return { ok: false };
-      if (!windows.mainWindow) return { ok: true };
-      if (process.platform !== "win32" && process.platform !== "linux") {
-        return { ok: true };
-      }
+  ipcMain.handle("titlebar:theme", () => {
+    // CSS sets the colors. Reapply the transparent backdrop to repaint the frame.
+    if (windows.mainWindow && (process.platform === "win32" || process.platform === "linux")) {
       try {
         windows.mainWindow.setBackgroundColor("#00000000");
       } catch {
-        // Platform may not support overlay updates.
+        // The platform may not support backdrop updates.
       }
-      return { ok: true };
-    },
-  );
+    }
+    return { ok: true };
+  });
 }

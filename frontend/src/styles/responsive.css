@@ -81,16 +81,6 @@
     gap: 10px;
   }
 
-  html:not([data-mini-player]) .player-bar .np-art {
-    width: 48px;
-    height: 48px;
-    flex-basis: 48px;
-  }
-
-  html:not([data-mini-player]) .player-bar .np-text {
-    height: 48px;
-  }
-
   html:not([data-mini-player]) .player-bar .progress {
     gap: 6px;
   }
@@ -192,16 +182,7 @@
   [data-layout="compact"] .sidebar .sidebar-playlist {
     justify-content: flex-start;
     gap: 8px;
-  }
-
-  [data-layout="compact"] .sidebar .brand,
-  [data-layout="compact"] .sidebar .nav-item,
-  [data-layout="compact"] .sidebar .sidebar-playlist {
     padding: 0 8px;
-  }
-
-  [data-layout="compact"] .sidebar .nav {
-    padding: 8px;
   }
 
   [data-layout="compact"] .sidebar .sidebar-footer {
@@ -234,9 +215,7 @@
   }
 
   .topbar {
-    height: 48px;
     padding: 0 8px;
-    gap: 8px;
   }
 
   .crumbs {
@@ -353,10 +332,6 @@
     max-width: none;
   }
 
-  .table thead th {
-    white-space: nowrap;
-  }
-
   .player-bar {
     height: 64px;
     padding: 0 10px;
@@ -376,11 +351,6 @@
 
   .player-bar .progress {
     display: none;
-  }
-
-  html:not([data-mini-player]) .player-bar .utility {
-    display: flex;
-    gap: 8px;
   }
 
   html:not([data-mini-player]) .player-bar .utility > .volume,
@@ -451,10 +421,6 @@
 
   html[data-mini-player] .np-artist {
     font-size: 12px;
-  }
-
-  html[data-mini-player] .transport-row {
-    justify-self: start;
   }
 
   html[data-mini-player] .progress,

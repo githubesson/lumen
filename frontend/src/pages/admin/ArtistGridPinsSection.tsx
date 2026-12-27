@@ -3,11 +3,7 @@ import { Radar as TrackerIcon } from "lucide-react";
 import { api, type ArtistGridDownload, type ArtistGridPin } from "../../api";
 import { Field, TextInput } from "../../components/Field";
 import { AdminSectionIntro } from "./AdminSectionTitle";
-import {
-  DownloadHistoryTable,
-  PinTable,
-  PinDestinationCell,
-} from "./PinComponents";
+import { DownloadHistoryTable, PinTable } from "./PinComponents";
 import { usePinManager } from "./usePinManager";
 import {
   PinCreateForm,
@@ -68,13 +64,6 @@ export function ArtistGridPinsSection({
     failureMessage: "Failed to pin ArtistGrid tracker.",
   });
 
-  const historyPin = manager.historyPinID
-    ? manager.pins?.find((pin) => pin.id === manager.historyPinID)
-    : undefined;
-  const historyRows = manager.historyPinID
-    ? manager.downloadsByPin[manager.historyPinID]
-    : undefined;
-
   return (
     <section
       aria-labelledby="artistgrid-pins"
@@ -121,33 +110,22 @@ export function ArtistGridPinsSection({
           (pin.id?.trim() ?? "") || `${pin.tracker_id}:${pin.destination_path}`
         }
         rowName={pinName}
-        renderLead={(pin) => (
+        renderName={(pin) => (
           <>
-            <td>
-              <div className="track-title">{pinName(pin)}</div>
-              <div className="track-sub mono">
-                {pin.tracker_id}
-                {pin.tab ? ` / ${pin.tab}` : ""}
-              </div>
-            </td>
-            <PinDestinationCell
-              path={pin.destination_path}
-              rootExists={pin.root_exists}
-            />
+            <div className="track-title">{pinName(pin)}</div>
+            <div className="track-sub mono">
+              {pin.tracker_id}
+              {pin.tab ? ` / ${pin.tab}` : ""}
+            </div>
           </>
         )}
       />
 
-      {manager.historyPinID && (
-        <DownloadHistoryTable
-          title={historyPin?.label || historyPin?.tracker_id || "Tracker"}
-          rows={historyRows}
-          sourceField="source_url"
-          onRefresh={() =>
-            manager.historyPinID && manager.loadDownloads(manager.historyPinID)
-          }
-        />
-      )}
+      <DownloadHistoryTable
+        manager={manager}
+        title={(pin) => (pin && pinName(pin)) || "Tracker"}
+        sourceField="source_url"
+      />
     </section>
   );
 }

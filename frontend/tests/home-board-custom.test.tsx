@@ -39,8 +39,9 @@ vi.mock("../src/context/Playlists", () => ({
 }));
 vi.mock("../src/lib/useTrackContextMenu", () => ({ useTrackContextMenu: () => ({ bind: mock.bind, menu: null, close: mock.close }) }));
 
-const playlist = (id: string, name: string): Playlist =>
-  ({ id, name, track_count: 2, owner_id: "user", visibility: "private" }) as unknown as Playlist;
+const playlist = (id: string, name: string): Playlist => ({
+  id, name, owner_id: "user", visibility: "private", is_smart: false, created_at: "", updated_at: "",
+});
 
 /** A period's numbers: the tracks and their plays, and whatever else a test needs. */
 function replay(top: { id: string; plays: number }[], extra: Partial<ReplayData> = {}): ReplayData {
@@ -451,9 +452,13 @@ it("adds a panel for a period picked in Add a panel, at the end of the board", a
 it("shows a hidden panel from Add a panel rather than adding a second one", async () => {
   arrange({ panels: [{ id: "recent", kind: "recent", w: 2, h: 1, hidden: true }, { id: "albums", kind: "albums", w: 4, h: 1 }] });
   await renderHome("/?customize");
+  expect(mock.recent).not.toHaveBeenCalled();
+  expect(mock.tracks).toHaveBeenCalledOnce();
   await act(async () => fireEvent.click(screen.getByRole("button", { name: "Add panel" })));
   const row = within(within(await screen.findByRole("dialog", { name: "Add a panel" })).getByText("Recently played").closest("li")!);
   await act(async () => fireEvent.click(row.getByRole("button", { name: "Show Recently played" })));
+  expect(mock.recent).toHaveBeenCalledOnce();
+  expect(within(panel("recent")!).getByRole("button", { name: "Play Track r1" })).toBeTruthy();
   expect(order()).toEqual(["recent", "albums"]);
   expect(savedBoard()!.panels!.map((p) => p.id)).toEqual(["recent", "albums"]);
 });

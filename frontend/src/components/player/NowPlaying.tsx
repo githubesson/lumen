@@ -59,7 +59,6 @@ export default function NowPlaying({
           className="np-art"
           src={coverSrc}
           label={displayText(track?.album_title || track?.title, "·")}
-          forcePlaceholder={!track}
         />
         <div className="np-text">
           <div className="np-title" title={title}>

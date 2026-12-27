@@ -53,9 +53,7 @@ html[data-mini-player] .player-bar[data-mini-panel] .np-artist {
 html[data-mini-player] .player-bar[data-mini-panel] .transport {
   grid-area: transport;
   display: flex;
-  flex-direction: column;
   align-items: stretch;
-  gap: 6px;
 }
 
 /* Too narrow for the times beside the bar: they sit under its ends. */
@@ -82,11 +80,6 @@ html[data-mini-player] .player-bar[data-mini-panel] .progress-time:first-child {
 html[data-mini-player] .player-bar[data-mini-panel] .progress-time:last-child {
   grid-area: remaining;
   justify-self: end;
-}
-
-/* Content-sized, as in the bar, so the row keeps its size when it moves. */
-html[data-mini-player] .player-bar[data-mini-panel] .transport-row {
-  align-self: center;
 }
 
 .mini-panel-head {

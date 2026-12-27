@@ -1,7 +1,7 @@
-import { expect, test, type Page } from "playwright/test";
+import { expect, type Page } from "playwright/test";
 import { playlists } from "./fixtures";
 import { go } from "./helpers";
-import { mockApi } from "./mock-api";
+import { mockApi, test } from "./mock-api";
 
 test("a long playlist sidebar scrolls, resizes and tabs through the whole list", async ({ page }) => {
   const { width, height } = page.viewportSize()!;

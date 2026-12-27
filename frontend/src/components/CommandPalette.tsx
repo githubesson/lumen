@@ -106,24 +106,9 @@ export default function CommandPalette({
   // Library results are up and usable, TIDAL's are still out.
   const [tidalPending, setTidalPending] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
-  const reqId = useRef(0);
   const listRef = useRef<HTMLDivElement>(null);
   // Whether the highlight is where the pointer or the arrow keys put it.
   const aimed = useRef(false);
-
-  // Reset query whenever the dialog opens so the user starts fresh.
-  useEffect(() => {
-    if (open) {
-      // Opening the external dialog state starts a fresh search session.
-      // eslint-disable-next-line react-hooks/set-state-in-effect
-      setQuery("");
-      setSearchType("all");
-      setTracks([]);
-      setAlbums([]);
-      setArtists([]);
-      setSearchError(null);
-    }
-  }, [open]);
 
   // Fetch only the selected entity type; the library page continues this
   // preview with full source/type pagination.
@@ -144,10 +129,9 @@ export default function CommandPalette({
     setSearchError(null);
     setLoading(true);
     setTidalPending(false);
-    const id = ++reqId.current;
     const controller = new AbortController();
     const show = (result: SearchResponse, partial: boolean) => {
-      if (controller.signal.aborted || id !== reqId.current) return;
+      if (controller.signal.aborted) return;
       setAlbums(result.albums ?? []);
       setArtists(result.artists ?? []);
       setTracks(result.tracks ?? []);
@@ -169,14 +153,12 @@ export default function CommandPalette({
         show(result, false);
       } catch (err) {
         if (controller.signal.aborted) return;
-        if (id === reqId.current) {
-          // A failed query must not reactivate the previous query's results.
-          setTracks([]);
-          setAlbums([]);
-          setArtists([]);
-          setSearchError(errorMessage(err, "Search failed."));
-          setLoading(false);
-        }
+        // A failed query must not reactivate the previous query's results.
+        setTracks([]);
+        setAlbums([]);
+        setArtists([]);
+        setSearchError(errorMessage(err, "Search failed."));
+        setLoading(false);
       }
     }, 160);
     return () => {
@@ -269,7 +251,7 @@ export default function CommandPalette({
             navigate("/login", { replace: true });
           },
         },
-      ].filter(Boolean),
+      ],
     [theme, toggleTheme, onOpenTweaks, onOpenUpload, navigate, logout],
   );
 
@@ -355,17 +337,9 @@ export default function CommandPalette({
             if (listRef.current) listRef.current.scrollTop = 0;
             setQuery(value);
           }}
-          onKeyDown={(e) => {
-            // While a library search is in flight, swallow Enter so the user
-            // doesn't accidentally activate a stale highlight from the previous
-            // query. cmdk processes Enter on capture, so stop it there too.
-            if (e.key === "Enter" && loading) {
-              e.preventDefault();
-              e.stopPropagation();
-            }
-          }}
           onKeyDownCapture={(e) => {
             if (/^(ArrowUp|ArrowDown|Home|End)$/.test(e.key) || e.ctrlKey) aimed.current = true;
+            // Enter must not select a stale highlight while a search is pending.
             if (e.key === "Enter" && loading) {
               e.preventDefault();
               e.stopPropagation();
@@ -418,7 +392,6 @@ export default function CommandPalette({
                       className="cmdk-art"
                       src={art}
                       label={a.title}
-                      forcePlaceholder={!art}
                     />
                     <span className="cmdk-item-main">
                       <span className="cmdk-item-title">{displayText(a.title)}</span>
@@ -454,7 +427,6 @@ export default function CommandPalette({
                       label={a.name}
                       src={art}
                       radius={999}
-                      forcePlaceholder={!art}
                     />
                     <span className="cmdk-item-main">
                       <span className="cmdk-item-title">{displayText(a.name)}</span>

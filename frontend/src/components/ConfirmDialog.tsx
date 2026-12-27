@@ -115,7 +115,7 @@ export function ConfirmDialog({
       onClose={cancel}
       maxWidth={400}
       footer={
-        <div className="confirm-actions">
+        <div className="confirm-actions" data-ui-container="">
           <Button ref={cancelRef} onClick={cancel} disabled={busy}>
             Cancel
           </Button>
@@ -130,7 +130,7 @@ export function ConfirmDialog({
         </div>
       }
     >
-      <div className="confirm-body">
+      <div className="confirm-body" data-ui-stack="">
         {subject && <SubjectCard id={subjectId} subject={subject} />}
         <div className="confirm-text">
           <h2 id={titleId} className="confirm-title">{title}</h2>

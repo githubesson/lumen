@@ -250,6 +250,7 @@ it("leaves focus alone when the details close from outside", async () => {
   search.focus();
 
   fireEvent.keyDown(search, { key: "Escape" });
+  expect(line.getAttribute("aria-expanded")).toBe("false");
   expect(document.activeElement).toBe(search);
 });
 

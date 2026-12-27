@@ -1,5 +1,6 @@
-import { expect, test, type Page } from "playwright/test";
+import { expect, type Page } from "playwright/test";
 import { settle, signedIn } from "./helpers";
+import { test } from "./mock-api";
 
 // ui-policy.json excuses `[title]` and aria-labelled icon buttons from
 // lintapple's icon-button-tooltip rule, because TitleTooltips mounts their

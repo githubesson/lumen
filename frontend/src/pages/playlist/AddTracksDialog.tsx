@@ -21,7 +21,7 @@ export default function AddTracksDialog({
 }: {
   open: boolean;
   playlistId: string;
-  existingIds: Set<string>;
+  existingIds: Pick<ReadonlySet<string>, "has">;
   onClose: () => void;
   onAdded: () => void;
 }) {

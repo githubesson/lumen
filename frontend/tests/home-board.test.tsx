@@ -371,6 +371,9 @@ it("keeps both of two changes made before the first one's transition runs", asyn
     await renderHome("/?customize");
     fireEvent.click(tile("Albums").getByRole("button", { name: /^Hide\s*Albums$/ }));
     fireEvent.click(tile("Playlists").getByRole("button", { name: /^Hide\s*Playlists$/ }));
+    expect(updates).toHaveLength(2);
+    expect(panel("albums")).not.toBeNull();
+    expect(panel("playlists")).not.toBeNull();
     act(() => updates.splice(0).forEach((update) => update()));
     expect(panel("albums")).toBeNull();
     expect(panel("playlists")).toBeNull();

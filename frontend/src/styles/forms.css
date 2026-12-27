@@ -23,7 +23,6 @@
 }
 
 /* Dark-mode native select dropdown */
-[data-theme="dark"] select.input option,
 [data-theme="dark"] select option {
   color: var(--popover-foreground);
   background: var(--popover);

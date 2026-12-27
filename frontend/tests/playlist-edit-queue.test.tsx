@@ -1,9 +1,7 @@
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { act, cleanup, fireEvent, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ApiError, type PlaylistTrackEntry } from "../src/api";
-import PlaylistDetail from "../src/pages/PlaylistDetail";
-import { ConfirmProvider } from "../src/context/Confirm";
+import { renderPage } from "./playlist-page";
 import { deferred } from "./deferred";
 import { claimResourceCache, clearResourceCache, readCache, writeCache } from "../src/lib/resourceCache";
 
@@ -19,17 +17,8 @@ vi.mock("../../core/src/api", async (original) => ({
 }));
 const auth = vi.hoisted(() => ({ me: { id: "u1", role: "user" } }));
 vi.mock("../src/context/Auth", () => ({ useAuth: () => auth }));
-const controls = vi.hoisted(() => ({ play: () => {}, shuffle: false }));
-vi.mock("../src/context/Player", () => ({ usePlayer: () => controls, usePlayerControls: () => controls }));
-const favorites = vi.hoisted(() => ({ isFavorite: () => false, toggle: () => Promise.resolve() }));
-vi.mock("../src/context/Favorites", () => ({ useFavorites: () => favorites }));
 const playlists = vi.hoisted(() => ({ data: null, reload: () => Promise.resolve(), update: vi.fn() }));
 vi.mock("../src/context/Playlists", () => ({ usePlaylists: () => playlists }));
-vi.mock("../src/lib/keybindings", async (original) => ({
-  ...(await original<typeof import("../src/lib/keybindings")>()),
-  useKey: () => {},
-  useModalKeyScope: () => {},
-}));
 vi.mock("../src/pages/playlist/PlaylistTracksPanel", () => ({
   default: ({ tracks, onRemove }: { tracks: PlaylistTrackEntry[]; onRemove: (position: number) => void }) => (
     <ul>
@@ -56,16 +45,6 @@ beforeEach(() => {
   mock.listCollaborators.mockResolvedValue([]);
 });
 afterEach(() => { cleanup(); vi.clearAllMocks(); clearResourceCache(); });
-
-async function renderPage() {
-  render(
-    <MemoryRouter initialEntries={["/playlists/p1"]}>
-      <Routes><Route path="/playlists/:id" element={<PlaylistDetail />} /></Routes>
-    </MemoryRouter>,
-    { wrapper: ConfirmProvider },
-  );
-  await act(async () => {});
-}
 
 it("uses receipts to keep the surviving duplicate, its position and download state without rereading", async () => {
   const [a, b, duplicate] = rows(["A", "B", "A"]);
@@ -274,13 +253,7 @@ it("shows the playlist as it is now when the song has moved since", async () => 
 it("drops the cached rows when an edit fails after leaving the page", async () => {
   let failRemove!: (error: Error) => void;
   mock.removePlaylistTrack.mockImplementationOnce(() => new Promise<void>((_, reject) => { failRemove = reject; }));
-  const { unmount } = render(
-    <MemoryRouter initialEntries={["/playlists/p1"]}>
-      <Routes><Route path="/playlists/:id" element={<PlaylistDetail />} /></Routes>
-    </MemoryRouter>,
-    { wrapper: ConfirmProvider },
-  );
-  await act(async () => {});
+  const { unmount } = await renderPage();
   fireEvent.click(screen.getByRole("button", { name: "Remove A" }));
   await act(async () => {});
   expect(readCache<{ tracks: unknown[] }>("playlist:p1")?.tracks).toHaveLength(2);
@@ -424,6 +397,8 @@ it("reloads details and collaborators when an edit supersedes the mount load", a
     finishMountLoad = () => resolve({ id: "p1", name: "Old name", visibility: "private", effective_role: "owner", owner_id: "u1" });
   }));
   mock.getPlaylist.mockResolvedValue({ id: "p1", name: "Renamed elsewhere", visibility: "private", effective_role: "owner", owner_id: "u1" });
+  const collaborator = { user_id: "u2", username: "Sam", role: "editor", status: "accepted", invited_at: "" };
+  mock.listCollaborators.mockResolvedValueOnce([collaborator]);
   mock.removePlaylistTrack.mockResolvedValueOnce({ etag: "v2" });
   await renderPage();
   fireEvent.click(screen.getByRole("button", { name: "Remove A" }));
@@ -432,6 +407,8 @@ it("reloads details and collaborators when an edit supersedes the mount load", a
   expect(mock.removePlaylistTrack.mock.calls).toEqual([["p1", 0, { track: "db-A" }]]);
   expect(mock.getPlaylist).toHaveBeenCalledTimes(2);
   expect(screen.getAllByText("Renamed elsewhere").length).toBeGreaterThan(0);
+  expect(screen.getByRole("tab", { name: /Collaborators\s*1/ })).toBeTruthy();
+  expect(readCache("playlist:p1")).toMatchObject({ collabs: [collaborator] });
 });
 
 it("revalidates a removal receipt on revisit and uses that snapshot for the next removal", async () => {

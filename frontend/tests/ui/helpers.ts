@@ -2,7 +2,7 @@ import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, type Locator, type Page, type TestInfo } from "playwright/test";
 import { expectUI } from "lintapple/playwright";
-import { expectAllMocked, mockApi } from "./mock-api";
+import { mockApi } from "./mock-api";
 import { tracks } from "./fixtures";
 
 /** The track the signed-in screens show in the player bar. */
@@ -97,22 +97,46 @@ const policy = JSON.parse(readFileSync(new URL("../../ui-policy.json", import.me
   exceptions: PolicyException[];
 };
 
-/**
- * On phones the track tables scroll sideways, and axe errors on the sticky
- * headers of columns scrolled out of view. Applied only at phone widths, so
- * the headers it can see stay checked.
- */
-const offscreenTableHeaders: PolicyException = {
-  selector: ".table-scroll thead th",
+const verifiedTableHeaders: PolicyException = {
+  selector: ".table-scroll thead th[data-verified-contrast]",
   rules: ["text-contrast"],
-  reason: "Sticky headers of columns scrolled out of view, which axe errors on. They share the style of the headers it measures in view.",
+  reason: "Axe errors on sticky headers in scrolling tables. Only labels with verified AA contrast are exempt.",
 };
+
+// Axe also errors on fully visible Title cells in a horizontally scrolling table.
+// Check their flat colors directly and leave unsupported styles to the audit.
+async function checkTableHeaderContrast(page: Page) {
+  await page.locator(".table-scroll thead th").evaluateAll((headers) => {
+    const canvas = document.createElement("canvas").getContext("2d")!;
+    const luminance = (color: string) => {
+      // Let the browser convert the theme's OKLCH colors to sRGB.
+      canvas.clearRect(0, 0, 1, 1);
+      canvas.fillStyle = color;
+      canvas.fillRect(0, 0, 1, 1);
+      const [r, g, b, alpha] = canvas.getImageData(0, 0, 1, 1).data;
+      if (alpha !== 255) return NaN;
+      const linear = (v: number) => v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+      return 0.2126 * linear(r / 255) + 0.7152 * linear(g / 255) + 0.0722 * linear(b / 255);
+    };
+    for (const header of headers) {
+      const scroller = header.closest(".table-scroll")!;
+      header.removeAttribute("data-verified-contrast");
+      if (scroller.scrollWidth <= scroller.clientWidth || !header.textContent?.trim()) continue;
+      const style = getComputedStyle(header);
+      const fg = luminance(style.color);
+      const bg = luminance(style.backgroundColor);
+      const ratio = (Math.max(fg, bg) + 0.05) / (Math.min(fg, bg) + 0.05);
+      if (ratio >= 4.5 && style.opacity === "1" && style.backgroundImage === "none") {
+        header.setAttribute("data-verified-contrast", "");
+      }
+    }
+  });
+}
 
 /**
  * Settles the page, saves a screenshot when LINT_UI_SHOTS names a directory
  * (1440px projects only), then runs lintapple against ui-policy.json plus
- * any `exceptions` this one check needs. API calls without a fixture fail
- * the test too.
+ * any `exceptions` this one check needs.
  */
 export async function checkUI(
   page: Page,
@@ -120,7 +144,6 @@ export async function checkUI(
   { exceptions = [], state }: { exceptions?: PolicyException[]; state?: string } = {},
 ): Promise<void> {
   await settle(page);
-  expectAllMocked(page, testInfo);
   const shots = process.env.LINT_UI_SHOTS;
   if (shots && page.viewportSize()?.width === 1440) {
     mkdirSync(shots, { recursive: true });
@@ -130,9 +153,10 @@ export async function checkUI(
     await page.screenshot({ path: join(shots, name) });
   }
   const phone = (page.viewportSize()?.width ?? Infinity) <= 760;
+  if (phone) await checkTableHeaderContrast(page);
   await expectUI(page, testInfo, {
     ...policy,
-    exceptions: [...policy.exceptions, ...exceptions, ...(phone ? [offscreenTableHeaders] : [])],
+    exceptions: [...policy.exceptions, ...exceptions, ...(phone ? [verifiedTableHeaders] : [])],
   });
 }
 

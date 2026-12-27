@@ -1,4 +1,3 @@
-import { useMemo } from "react";
 import { Clock as ClockIcon, Play as PlayIcon } from "lucide-react";
 import { api, type TrackListItem } from "../api";
 import { Button } from "../components/Button";
@@ -19,7 +18,7 @@ export default function Recent() {
     { cacheKey: "recent:100" },
   );
 
-  const hero = useMemo(() => tracks?.[0] ?? null, [tracks]);
+  const hero = tracks?.[0] ?? null;
 
   return (
     <div className="view" style={{ display: "grid", gap: 18 }}>

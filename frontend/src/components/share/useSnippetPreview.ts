@@ -98,8 +98,6 @@ export function useSnippetPreview({
     return () => clearTimeout(timer);
   }, [startSec, endSec, isPlaying]);
 
-  // Auto-stop when the preview window ends. timeupdate fires ~4×/sec which
-  // is plenty precise for ending the clip exactly at endSec.
   const onTimeUpdate = useCallback(() => {
     const a = audioRef.current;
     if (!a) return;

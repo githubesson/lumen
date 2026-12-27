@@ -10,13 +10,15 @@ const MAX_ENTRIES = 64;
 const cache = new Map<string, LyricsCacheEntry>();
 const inflight = new Map<string, Promise<LyricsCacheEntry>>();
 
-export function lyricsCacheKey(track: {
+interface LyricsTrack {
   id: string;
   title: string;
   artist?: string;
   album_title?: string;
   duration_ms?: number;
-}): string {
+}
+
+export function lyricsCacheKey(track: LyricsTrack): string {
   return [
     track.id,
     track.title,
@@ -46,13 +48,7 @@ function toEntry(lyrics: LyricsResult): LyricsCacheEntry {
   return lyricsContent(lyrics).kind === "none" ? { status: "miss" } : { status: "hit", lyrics };
 }
 
-export async function fetchLyricsCached(track: {
-  id: string;
-  title: string;
-  artist?: string;
-  album_title?: string;
-  duration_ms?: number;
-}): Promise<LyricsCacheEntry> {
+export async function fetchLyricsCached(track: LyricsTrack): Promise<LyricsCacheEntry> {
   const key = lyricsCacheKey(track);
   const hit = cache.get(key);
   if (hit) return hit;

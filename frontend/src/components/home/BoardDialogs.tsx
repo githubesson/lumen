@@ -211,7 +211,7 @@ function CatalogRow({
         <div className="board-catalog-desc">{info.description}</div>
       </div>
       <div className="board-catalog-actions">
-        {info.period && !existing && (
+        {info.period && (
           <Select
             variant="minimal"
             aria-label={`Period for ${info.title}`}

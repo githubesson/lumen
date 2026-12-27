@@ -4,7 +4,6 @@ import {
   albumArtUrl,
   errorMessage,
   type Album,
-  type TrackDetail,
   type TrackListItem,
 } from "../../api";
 import { Button } from "../Button";
@@ -20,7 +19,6 @@ interface MoveToAlbumProps {
   /** The track being moved. Carries album_id so the current album is marked. */
   track: TrackListItem | null;
   onClose: () => void;
-  onMoved?: (updated: TrackDetail) => void;
 }
 
 /**
@@ -33,7 +31,6 @@ export function MoveToAlbumDialog({
   open,
   track,
   onClose,
-  onMoved,
 }: MoveToAlbumProps) {
   const [query, setQuery] = useState("");
   const [albums, setAlbums] = useState<Album[] | null>(null);
@@ -87,9 +84,8 @@ export function MoveToAlbumDialog({
     setMovingId(album.id);
     setError(null);
     try {
-      const updated = await api.updateTrack(track.id, { album_id: album.id });
+      await api.updateTrack(track.id, { album_id: album.id });
       libraryChanged.emit();
-      onMoved?.(updated);
       onClose();
     } catch (err) {
       setError(errorMessage(err, "Move failed."));
@@ -168,11 +164,10 @@ export function MoveToAlbumDialog({
                 }}
               >
                 <CoverArt
-                  src={albumArtUrl(a, 80)}
+                  src={a.has_cover ? albumArtUrl(a, 80) : null}
                   label={a.title}
                   size={40}
                   radius={6}
-                  forcePlaceholder={!a.has_cover}
                 />
                 <div style={{ flex: 1, overflow: "hidden" }}>
                   <div

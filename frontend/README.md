@@ -140,7 +140,8 @@ Packaging config is [electron-builder.cjs](./electron-builder.cjs).
 Icon files (`icon.ico`/`icon.icns`/`icon.png`/`Assets.car`) and the DMG
 background are committed, so packaging never regenerates them. After changing
 the app icon run `npm run icons` (needs Xcode 26 on macOS for the appearance
-variants); after changing the DMG layout run `npm run dmg:background`.
+variants). After changing the DMG layout run `npm run dmg:background` with
+Node.js 22.2 or newer.
 
 On macOS, if `CSC_NAME` and `APPLE_KEYCHAIN_PROFILE` are set the build also
 signs, notarizes, and staples the DMG container automatically (see

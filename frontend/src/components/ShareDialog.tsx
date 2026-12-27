@@ -3,7 +3,7 @@ import {
   shareClipName,
   snippetWindow,
 } from "@music-library/core/share-snippet";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import {
   Download as DownloadIcon,
   Pause as PauseIcon,
@@ -81,10 +81,7 @@ export function ShareDialog({ open, trackId, onClose }: Props) {
   const [downloading, setDownloading] = useState(false);
   const [downloadError, setDownloadError] = useState<string | null>(null);
 
-  const durationSec = useMemo(
-    () => (track ? Math.max(0, track.duration_ms / 1000) : 0),
-    [track],
-  );
+  const durationSec = track ? Math.max(0, track.duration_ms / 1000) : 0;
   const {
     maxDurationSec: maxPreviewDurationSec,
     minDurationSec: minPreviewDurationSec,
@@ -176,7 +173,7 @@ export function ShareDialog({ open, trackId, onClose }: Props) {
       Loading…
     </div>
   ) : (
-    <div style={{ padding: 16, display: "grid", gap: 14, fontSize: 14 }}>
+    <div style={{ padding: 16, display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 14, fontSize: 14 }}>
       <HeaderBlock track={track} />
 
       <div style={{ display: "grid", gap: 7 }}>
@@ -293,7 +290,7 @@ export function ShareDialog({ open, trackId, onClose }: Props) {
   );
 
   const footer = (
-    <DialogFooter>
+    <DialogFooter className="min-w-0 [&>div]:flex-wrap [&>div]:justify-end">
       <Button variant="ghost" onClick={onClose} disabled={busy}>
         Close
       </Button>
@@ -314,18 +311,8 @@ export function ShareDialog({ open, trackId, onClose }: Props) {
   );
 
   return (
-    <DialogShell open={open} title="Share track" onClose={onClose}>
-      <div
-        style={{
-          display: "grid",
-          gridTemplateRows: "1fr auto",
-          minHeight: 0,
-          overflow: "hidden",
-        }}
-      >
-        <div style={{ overflowY: "auto" }}>{body}</div>
-        {footer}
-      </div>
+    <DialogShell open={open} title="Share track" onClose={onClose} footer={footer}>
+      <div className="min-h-0 min-w-0 overflow-y-auto">{body}</div>
     </DialogShell>
   );
 }

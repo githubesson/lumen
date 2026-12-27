@@ -124,18 +124,13 @@ function PinActions<Pin extends PinLike, Download extends DownloadLike>({
   );
 }
 
-/**
- * The shared pins table. Caller supplies the bespoke leading cells (name +
- * destination) for each row via `renderLead`; everything else (schedule, last
- * scan, status, actions) is identical between sources.
- */
 export function PinTable<Pin extends PinLike, Download extends DownloadLike>({
   manager,
   emptyLabel,
   nameHeader,
   rowKey,
   rowName,
-  renderLead,
+  renderName,
 }: {
   manager: PinManager<Pin, Download>;
   emptyLabel: string;
@@ -143,7 +138,7 @@ export function PinTable<Pin extends PinLike, Download extends DownloadLike>({
   rowKey: (pin: Pin) => string;
   /** The row's display name, reused in its buttons' accessible names. */
   rowName: (pin: Pin) => string;
-  renderLead: (pin: Pin) => ReactNode;
+  renderName: (pin: Pin) => ReactNode;
 }) {
   const { pins, busyPins, downloadsByPin } = manager;
   return (
@@ -182,7 +177,8 @@ export function PinTable<Pin extends PinLike, Download extends DownloadLike>({
             : null;
           return (
             <tr key={rowKey(pin)}>
-              {renderLead(pin)}
+              <td>{renderName(pin)}</td>
+              <PinDestinationCell path={pin.destination_path} rootExists={pin.root_exists} />
               <td data-label="Schedule" className="mono">{formatInterval(pin.scan_interval_seconds)}</td>
               <td data-label="Last scan" className="mono">{formatDate(pin.last_scan_at)}</td>
               <td data-label="Status">
@@ -206,28 +202,25 @@ export function PinTable<Pin extends PinLike, Download extends DownloadLike>({
   );
 }
 
-/**
- * Expandable download-history table shared by both sources. The only structural
- * difference is which field holds the upstream reference (`source_url` for
- * ArtistGrid, `source_path` for Filen), selected via `sourceField`.
- */
-export function DownloadHistoryTable<Download extends DownloadLike & {
+export function DownloadHistoryTable<Pin extends PinLike, Download extends DownloadLike & {
   error?: string;
   file_path?: string;
   updated_at: string;
   source_url?: string;
   source_path?: string;
 }>({
+  manager,
   title,
-  rows,
   sourceField,
-  onRefresh,
 }: {
-  title: ReactNode;
-  rows: Download[] | undefined;
+  manager: PinManager<Pin, Download>;
+  title: (pin: Pin | undefined) => string;
   sourceField: "source_url" | "source_path";
-  onRefresh: () => void;
 }) {
+  const { historyPinID, pins, downloadsByPin, loadDownloads } = manager;
+  if (!historyPinID) return null;
+  const pin = pins?.find((pin) => pin.id === historyPinID);
+  const rows = downloadsByPin[historyPinID];
   return (
     <section className="surface" style={{ padding: 16 }}>
       <div
@@ -241,11 +234,11 @@ export function DownloadHistoryTable<Download extends DownloadLike & {
       >
         <div>
           <AdminSectionTitle as="div">Recent downloads</AdminSectionTitle>
-          <div style={{ fontSize: 14, color: "var(--muted-foreground)" }}>{title}</div>
+          <div style={{ fontSize: 14, color: "var(--muted-foreground)" }}>{title(pin)}</div>
         </div>
         <Button
           size="sm"
-          onClick={onRefresh}
+          onClick={() => loadDownloads(historyPinID)}
           leadingIcon={<ArrowPathIcon className="size-3.5" />}
         >
           Refresh
@@ -315,7 +308,7 @@ export function DownloadHistoryTable<Download extends DownloadLike & {
   );
 }
 
-export function PinDestinationCell({ path, rootExists }: { path: string; rootExists: boolean }) {
+function PinDestinationCell({ path, rootExists }: { path: string; rootExists: boolean }) {
   return (
     <td data-label="Destination" className="font-mono" style={{ wordBreak: "break-all" }}>
       <div>

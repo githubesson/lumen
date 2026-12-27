@@ -24,7 +24,6 @@ interface TrackSelectionToolbarProps {
   onClear: () => void;
   /** When provided, the toolbar is rendered into the host element via portal. */
   hostId?: string;
-  className?: string;
 }
 
 /**
@@ -47,18 +46,13 @@ export default function TrackSelectionToolbar({
   onExport,
   onClear,
   hostId,
-  className,
 }: TrackSelectionToolbarProps) {
   const host = usePortalHost(hostId);
   if (host === undefined) return null;
 
   const toolbar = (
     <div
-      className={clsx(
-        "track-selectbar",
-        host ? "track-selectbar-attached" : undefined,
-        className,
-      )}
+      className={clsx("track-selectbar", host && "track-selectbar-attached")}
       data-selecting={selectionMode}
     >
       <div className="track-selectbar-status" aria-live="polite">
@@ -86,9 +80,7 @@ export default function TrackSelectionToolbar({
             type="button"
             className="iconbtn track-selectbar-close"
             aria-label="Clear selection"
-            onClick={() => {
-              onClear();
-            }}
+            onClick={onClear}
           >
             <XMarkIcon className="size-4" />
           </button>

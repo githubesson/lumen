@@ -51,7 +51,6 @@ export function useEntityDetail<T>(
 
   useEffect(() => {
     const controller = new AbortController();
-    let cancelled = false;
     const gen = ++genRef.current;
     // A changed entity id invalidates the previous entity/track snapshot.
     const cached = readCache<Cached<T>>(key);
@@ -64,13 +63,13 @@ export function useEntityDetail<T>(
       listTracks(id, { signal: controller.signal }),
     ])
       .then(([e, t]) => {
-        if (cancelled || gen !== genRef.current) return;
+        if (controller.signal.aborted || gen !== genRef.current) return;
         writeCache(key, { entity: e, tracks: t ?? [] } satisfies Cached<T>);
         setEntity(e);
         setTracks(t ?? []);
       })
       .catch((err) => {
-        if (cancelled || controller.signal.aborted || gen !== genRef.current) return;
+        if (controller.signal.aborted || gen !== genRef.current) return;
         if (err instanceof ApiError && err.status === 404) {
           dropCache(key);
           setEntity("notfound");
@@ -78,10 +77,7 @@ export function useEntityDetail<T>(
         }
         setError(errorMessage(err, `Failed to load ${label}.`));
       });
-    return () => {
-      cancelled = true;
-      controller.abort();
-    };
+    return () => controller.abort();
   }, [id, key, get, listTracks, label]);
 
   const refreshing = useRef<AbortController | null>(null);

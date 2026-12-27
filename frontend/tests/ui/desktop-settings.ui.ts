@@ -1,6 +1,7 @@
-import { expect, test, type Page } from "playwright/test";
-import type { DesktopConfig, DesktopConfigPatch } from "../../src/contracts/desktop";
+import { expect, type Page } from "playwright/test";
+import type { DesktopConfig, DesktopConfigPatch, RendererElectronApi } from "../../src/contracts/desktop";
 import { checkUI, clickSettings, ready, settle, signedIn } from "./helpers";
+import { test } from "./mock-api";
 
 // Settings sections only the desktop app has. A stand-in for the Electron
 // bridge serves the desktop config and records what Settings saves.
@@ -26,8 +27,7 @@ const config: DesktopConfig = {
 async function desktopBridge(page: Page) {
   await page.addInitScript((config) => {
     const saves: DesktopConfigPatch[] = [];
-    Object.assign(window, { desktopSaves: saves, desktopConfig: config });
-    const bridge: Record<string, unknown> = {
+    const bridge: Partial<RendererElectronApi> = {
       isElectron: true,
       platform: "win32",
       getConfig: async () => config,
@@ -41,20 +41,16 @@ async function desktopBridge(page: Page) {
         return { ok: true, config: { ...config }, changed: false };
       },
       getSignOutIntent: async () => false,
+      setSignOutIntent: async () => {},
       newNowPlayingApiToken: async () => ({ ...Object.assign(config, { nowPlayingApiToken: "second-token-0123456789" }) }),
       setDiscordActivity: async () => ({ ok: true }),
       clearDiscordActivity: async () => ({ ok: true }),
-      // Optional methods an older desktop build lacks: absent, so the app
-      // keeps tweaks in localStorage and skips the updater.
-      getTweaks: undefined,
-      saveTweaks: undefined,
-      getUpdateStatus: undefined,
-      onUpdateStatus: undefined,
+      setTitleBarTheme: async () => ({ ok: true }),
+      minimizeWindow: async () => ({ ok: true }),
+      toggleMaximizeWindow: async () => ({ ok: true }),
+      closeWindow: async () => ({ ok: true }),
     };
-    // Window chrome and the rest of the bridge answer with a plain success.
-    window.electron = new Proxy(bridge, {
-      get: (target, key: string) => (key in target ? target[key] : async () => ({ ok: true })),
-    }) as unknown as typeof window.electron;
+    Object.assign(window, { electron: bridge, desktopSaves: saves, desktopConfig: config });
   }, config);
 }
 

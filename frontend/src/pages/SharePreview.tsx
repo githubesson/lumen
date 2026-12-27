@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import {
   ExternalLink as ArrowTopRightOnSquareIcon,
@@ -91,12 +91,8 @@ export default function SharePreview() {
     };
   }, [durationSec, id, sig, startSec]);
 
-  const duration = useMemo(() => {
-    if (mediaDuration > 0) return mediaDuration;
-    return Math.max(1, share?.preview_duration_sec ?? 30);
-  }, [mediaDuration, share?.preview_duration_sec]);
-
-  const progress = duration > 0 ? Math.min(1, currentTime / duration) : 0;
+  const duration = mediaDuration > 0 ? mediaDuration : Math.max(1, share?.preview_duration_sec ?? 30);
+  const progress = Math.min(1, currentTime / duration);
 
   const togglePlay = async () => {
     const video = videoRef.current;

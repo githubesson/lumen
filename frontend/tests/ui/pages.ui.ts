@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "playwright/test";
+import { expect, type Page } from "playwright/test";
 import {
   albums,
   artists,
@@ -12,7 +12,7 @@ import {
   tidalArtistId,
 } from "./fixtures";
 import { checkUI, go, ready, signedIn } from "./helpers";
-import { fixReplayDate } from "./mock-api";
+import { fixReplayDate, test } from "./mock-api";
 
 // Every signed-in screen, reached in-app so the player bar keeps its track.
 test.beforeEach(async ({ page }) => {

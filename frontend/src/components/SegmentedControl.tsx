@@ -10,11 +10,6 @@ export interface SegmentedOption<V extends string> {
   title?: string;
 }
 
-/**
- * The `.segmented` button group used for view tabs and toggles. Replaces the
- * hand-rolled copies in Admin / Library / PlaylistDetail, which had drifted on
- * a11y (only Admin set `role="tab"` / `aria-selected`).
- */
 export default function SegmentedControl<V extends string>({
   value,
   onChange,

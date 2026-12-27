@@ -1,5 +1,6 @@
-import { expect, test } from "playwright/test";
+import { expect } from "playwright/test";
 import { checkUI, go, loadedTrack, ready, signedIn } from "./helpers";
+import { test } from "./mock-api";
 import { playlists } from "./fixtures";
 
 test("import a playlist and review skipped tracks", async ({ page }, testInfo) => {

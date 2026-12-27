@@ -1,6 +1,6 @@
-import { expect, test, type Locator, type Page } from "playwright/test";
+import { expect, type Locator, type Page } from "playwright/test";
 import { listItem, tracks } from "./fixtures";
-import { expectAllMocked, mockApi } from "./mock-api";
+import { mockApi, test } from "./mock-api";
 
 async function loadGrid(page: Page) {
   await mockApi(page, { signedIn: true });
@@ -40,7 +40,7 @@ async function loadGrid(page: Page) {
   return { items, grid, cards, scroller, play };
 }
 
-test("the track grid pages through mixed rows and keeps Tab and playback in library order", async ({ page }, testInfo) => {
+test("the track grid pages through mixed rows and keeps Tab and playback in library order", async ({ page }) => {
   const { items, grid, cards, scroller, play } = await loadGrid(page);
   expect(await cards.count()).toBeLessThan(100);
   await expect(cards.last()).toHaveAttribute("aria-posinset", "303");
@@ -80,7 +80,6 @@ test("the track grid pages through mixed rows and keeps Tab and playback in libr
   await page.keyboard.press("Enter");
   await page.locator(".player-bar").getByRole("button", { name: "Queue", exact: true }).dispatchEvent("click");
   await expect(page.locator(".queue-pop-pos")).toHaveText("152 / 303");
-  expectAllMocked(page, testInfo);
 });
 
 async function scrollToMiddleRow(scroller: Locator, target: Locator) {
@@ -100,7 +99,7 @@ async function expectRowInPlace(target: Locator) {
   expect(Math.abs(y + 40)).toBeLessThan(2);
 }
 
-test("the track grid keeps the same song in place before each resize paints", async ({ page }, testInfo) => {
+test("the track grid keeps the same song in place before each resize paints", async ({ page }) => {
   const { items, grid, scroller, play } = await loadGrid(page);
   const target = play(150);
   await scrollToMiddleRow(scroller, target);
@@ -144,10 +143,9 @@ test("the track grid keeps the same song in place before each resize paints", as
   await expect(target).toBeInViewport();
   await expectRowInPlace(target);
   expect(await log.evaluate(({ errors }) => errors)).toEqual([]);
-  expectAllMocked(page, testInfo);
 });
 
-test("the track grid uses the new width when paging after a sort", async ({ page }, testInfo) => {
+test("the track grid uses the new width when paging after a sort", async ({ page }) => {
   const { cards, scroller } = await loadGrid(page);
   await scroller.evaluate(el => { el.scrollTop = 0; });
   await page.getByRole("combobox", { name: "Sort" }).click();
@@ -162,10 +160,9 @@ test("the track grid uses the new width when paging after a sort", async ({ page
   });
   await expect(cards.first()).toHaveAttribute("aria-setsize", "200");
   expect(await scroller.evaluate(el => el.scrollTop)).toBe(top);
-  expectAllMocked(page, testInfo);
 });
 
-test("the track grid stays with nearby songs when an edit moves the first visible song", async ({ page }, testInfo) => {
+test("the track grid stays with nearby songs when an edit moves the first visible song", async ({ page }) => {
   const { items, cards, scroller, play } = await loadGrid(page);
   await scrollToMiddleRow(scroller, play(150));
   const [edited] = items.splice(150, 1);
@@ -173,10 +170,9 @@ test("the track grid stays with nearby songs when an edit moves the first visibl
   await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
   await expect(cards.filter({ hasText: "Song 151" })).toHaveAttribute("aria-posinset", "151");
   await expectRowInPlace(play(151));
-  expectAllMocked(page, testInfo);
 });
 
-test("the track grid holds its position while a refresh error appears and clears", async ({ page }, testInfo) => {
+test("the track grid holds its position while a refresh error appears and clears", async ({ page }) => {
   const { scroller, play } = await loadGrid(page);
   await scrollToMiddleRow(scroller, play(150));
   await page.route(/\/api\/tracks\?/, route =>
@@ -187,5 +183,4 @@ test("the track grid holds its position while a refresh error appears and clears
   await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
   await expect(page.locator(".error-banner")).toBeHidden();
   await expectRowInPlace(play(150));
-  expectAllMocked(page, testInfo);
 });

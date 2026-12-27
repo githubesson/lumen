@@ -41,10 +41,6 @@ function inviteUrl(token: string, server: string): string {
   return url.toString();
 }
 
-/**
- * Section for the unified Admin page. Handles invite CRUD. The parent page
- * owns the `.view` wrapper and page title.
- */
 export function InvitesAdminSection() {
   const {
     data: rows,

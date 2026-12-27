@@ -109,7 +109,6 @@
 }
 
 .brand,
-.nav-item,
 .sidebar-playlist,
 .sidebar-footer,
 .nav {
@@ -135,9 +134,6 @@
    height between the avatar and the footer buttons. */
 [data-layout="compact"] .sidebar-footer .user-text {
   display: none;
-}
-[data-layout="compact"] .nav {
-  padding: 8px;
 }
 
 .nav {

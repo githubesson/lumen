@@ -1,9 +1,7 @@
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { act, cleanup, fireEvent, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ApiError, type PlaylistTrackEntry } from "../src/api";
-import PlaylistDetail from "../src/pages/PlaylistDetail";
-import { ConfirmProvider } from "../src/context/Confirm";
+import { renderPage } from "./playlist-page";
 import { claimResourceCache, clearResourceCache, readCache } from "../src/lib/resourceCache";
 import { advanceAuthGeneration } from "../../core/src/api-transport";
 
@@ -23,17 +21,8 @@ vi.mock("../../core/src/api", async (original) => ({
 }));
 const auth = vi.hoisted(() => ({ me: { id: "u1", role: "admin" } }));
 vi.mock("../src/context/Auth", () => ({ useAuth: () => auth }));
-const controls = vi.hoisted(() => ({ play: () => {}, shuffle: false }));
-vi.mock("../src/context/Player", () => ({ usePlayer: () => controls, usePlayerControls: () => controls }));
-const favorites = vi.hoisted(() => ({ isFavorite: () => false, toggle: () => Promise.resolve() }));
-vi.mock("../src/context/Favorites", () => ({ useFavorites: () => favorites }));
 const playlists = vi.hoisted(() => ({ data: [{ id: "p1" }], reload: vi.fn(), update: vi.fn() }));
 vi.mock("../src/context/Playlists", () => ({ usePlaylists: () => playlists }));
-vi.mock("../src/lib/keybindings", async (original) => ({
-  ...(await original<typeof import("../src/lib/keybindings")>()),
-  useKey: () => {},
-  useModalKeyScope: () => {},
-}));
 vi.mock("../src/pages/playlist/PlaylistTracksPanel", () => ({
   default: ({ onRemove }: { onRemove: (position: number) => void }) =>
     <button onClick={() => onRemove(0)}>Remove first track</button>,
@@ -63,16 +52,6 @@ afterEach(() => {
   clearResourceCache();
   claimResourceCache(null);
 });
-
-async function renderPage() {
-  render(
-    <MemoryRouter initialEntries={["/playlists/p1"]}>
-      <Routes><Route path="/playlists/:id" element={<PlaylistDetail />} /></Routes>
-    </MemoryRouter>,
-    { wrapper: ConfirmProvider },
-  );
-  await act(async () => {});
-}
 
 async function rename() {
   fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
@@ -536,8 +515,10 @@ it("stops polling when the page goes away mid-read", async () => {
   await renderPage();
   await act(async () => { vi.advanceTimersByTime(20_000); });
   expect(mock.listPlaylistTracksIfChanged).toHaveBeenCalledTimes(2);
-
+  const { signal } = mock.listPlaylistTracksIfChanged.mock.calls[1][2];
+  expect(signal.aborted).toBe(false);
   cleanup();
+  expect(signal.aborted).toBe(true);
   // Let the aborted read settle before the clock moves on.
   await act(async () => {});
   for (let i = 0; i < 6; i++) await act(async () => { vi.advanceTimersByTime(20_000); });

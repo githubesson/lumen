@@ -35,8 +35,9 @@ import { trackAlbumHref } from "../../lib/nowPlayingLinks";
 import { usePlayerControls } from "../../context/Player";
 import type { FavoritesState } from "../../context/Favorites";
 import { useApiResource, type ApiResource } from "../../lib/useApiResource";
+import { albumHref } from "../../lib/libraryDrill";
 import { displayText, fmtDurationMs, pluralize } from "../../lib/format";
-import { replayAlbumTarget, trackAlbumTarget, type EntityTarget } from "@music-library/core/entity-target";
+import { replayAlbumTarget, trackAlbumTarget } from "@music-library/core/entity-target";
 import { startListPlayback, usePlayFromList } from "@music-library/core/player/play-list";
 import { playableTracks, playlistEntryToTrack } from "@music-library/core/track";
 import { formatListeningTime, periodKey, type Period } from "@music-library/core/replay/period";
@@ -146,9 +147,6 @@ export function replayError(period: Period) {
 export function replayRequest(period: Period | undefined) {
   return replayQueries(period ?? DEFAULT_PERIOD);
 }
-
-const albumHref = (target: EntityTarget) =>
-  `/library?view=albums&${target.kind === "tidal" ? "tidalAlbum" : "album"}=${encodeURIComponent(target.id)}`;
 
 /** Tells Home how many items the panel's room asks for, while it's on the board. */
 function useWant(ctx: PanelContext, id: HomePanelId, count: number | null) {

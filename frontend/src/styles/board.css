@@ -213,11 +213,6 @@
   border-radius: var(--radius-md);
   background: var(--muted);
 }
-.board-art.card-art-icon {
-  display: grid;
-  place-items: center;
-  color: var(--muted-foreground);
-}
 .board-row-text {
   min-width: 0;
   display: grid;
