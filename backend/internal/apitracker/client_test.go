@@ -147,6 +147,28 @@ func TestFetchEntriesRespectsProviderPageSize(t *testing.T) {
 	}
 }
 
+func TestFetchEntriesKeepsFirstPageWhenNextRequestFails(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("offset") {
+		case "0":
+			_ = json.NewEncoder(w).Encode(entriesPage{Total: 5, Limit: 500, Items: []Entry{{ID: 11}, {ID: 12}}})
+		case "2":
+			http.Error(w, "try again", http.StatusServiceUnavailable)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	c := &Client{BaseURL: srv.URL, HTTP: srv.Client()}
+	got, err := c.FetchEntries(t.Context(), 7)
+	if err == nil || !strings.Contains(err.Error(), "503") {
+		t.Fatalf("expected the second page's HTTP 503, got %v", err)
+	}
+	if len(got) != 2 || got[0].ID != 11 || got[1].ID != 12 {
+		t.Fatalf("expected entries 11 and 12, got %+v", got)
+	}
+}
+
 func TestFetchEntriesStopsOnMissingProgress(t *testing.T) {
 	for _, page := range []entriesPage{
 		{Total: 7},
