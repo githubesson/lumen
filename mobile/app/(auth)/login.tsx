@@ -1,13 +1,10 @@
 import { useRef, useState } from "react";
 import {
   KeyboardAvoidingView,
-  Pressable,
   ScrollView,
-  Text,
   View,
   type TextInput,
 } from "react-native";
-import { useRouter } from "expo-router";
 import { useHeaderHeight } from "expo-router/react-navigation";
 import * as Haptics from "expo-haptics";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -19,6 +16,7 @@ import Animated, {
   withTiming,
 } from "react-native-reanimated";
 import { loginErrorMessage, useAuth } from "@music-library/core";
+import { InviteButton } from "../../components/auth/invite-button";
 import { PrimaryButton } from "../../components/buttons";
 import { FormError, FormTextInput } from "../../components/form-field";
 import { useTheme } from "../../theme/theme";
@@ -29,7 +27,6 @@ import { useTheme } from "../../theme/theme";
  */
 export default function LoginScreen() {
   const theme = useTheme();
-  const router = useRouter();
   const insets = useSafeAreaInsets();
   const headerHeight = useHeaderHeight();
   const { login } = useAuth();
@@ -128,23 +125,7 @@ export default function LoginScreen() {
 
         <FormError message={error} />
 
-        <Pressable
-          onPress={() => {
-            void Haptics.selectionAsync();
-            router.push("/(auth)/register");
-          }}
-          accessibilityRole="button"
-          accessibilityLabel="Create an account with an invite"
-          style={({ pressed }) => ({
-            alignItems: "center",
-            paddingVertical: 8,
-            opacity: pressed ? 0.6 : 1,
-          })}
-        >
-          <Text style={{ color: theme.color.fgSubtle, fontSize: 15 }}>
-            I have an invite
-          </Text>
-        </Pressable>
+        <InviteButton compact />
       </ScrollView>
 
       <View

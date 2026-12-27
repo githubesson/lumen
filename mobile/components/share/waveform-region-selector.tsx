@@ -9,9 +9,7 @@ import {
   StyleSheet,
   View,
   type LayoutChangeEvent,
-  type StyleProp,
   type TextStyle,
-  type ViewStyle,
 } from "react-native";
 import * as Haptics from "expo-haptics";
 import { formatDurationSec } from "../../lib/format";
@@ -45,7 +43,6 @@ export function WaveformRegionSelector({
   minSnippetDurationSec,
   maxSnippetDurationSec,
   onWindowChange,
-  style,
 }: {
   durationSec: number;
   startSec: number;
@@ -55,7 +52,6 @@ export function WaveformRegionSelector({
   minSnippetDurationSec: number;
   maxSnippetDurationSec: number;
   onWindowChange: (startSec: number, durationSec: number) => void;
-  style?: StyleProp<ViewStyle>;
 }) {
   const theme = useTheme();
   const [width, setWidth] = useState(0);
@@ -181,6 +177,38 @@ export function WaveformRegionSelector({
     onWindowChange(next.startSec, next.durationSec);
   };
 
+  const renderHandle = (kind: "start" | "end") => {
+    const start = kind === "start";
+    const now = start ? startSec : endSec;
+    return (
+      <View
+        pointerEvents="none"
+        accessible
+        accessibilityRole="adjustable"
+        accessibilityLabel={start ? "Clip start" : "Clip end"}
+        accessibilityValue={{
+          min: start ? minStartSec : minEndSec,
+          max: start ? maxResizeStartSec : maxEndSec,
+          now,
+          text: formatDurationSec(now),
+        }}
+        accessibilityActions={ADJUST_ACTIONS}
+        onAccessibilityAction={({ nativeEvent }) => {
+          if (nativeEvent.actionName === "decrement") stepBy(kind, -1);
+          if (nativeEvent.actionName === "increment") stepBy(kind, 1);
+        }}
+        style={[
+          styles.selectionHandle,
+          {
+            left: (start ? left : right) - 4,
+            backgroundColor: theme.color.accent,
+            borderColor: theme.color.bgElev1,
+          },
+        ]}
+      />
+    );
+  };
+
   const waveform = useMemo(() => bars.map((height, index) => {
     const center = (index + 0.5) / bars.length;
     const selected = center >= selectionStart && center <= selectionEnd;
@@ -212,7 +240,6 @@ export function WaveformRegionSelector({
           backgroundColor: theme.color.bg,
           borderColor: theme.color.separator,
         },
-        style,
       ]}
     >
       <View style={styles.waveformBars}>
@@ -246,56 +273,8 @@ export function WaveformRegionSelector({
               },
             ]}
           />
-          <View
-            pointerEvents="none"
-            accessible
-            accessibilityRole="adjustable"
-            accessibilityLabel="Clip start"
-            accessibilityValue={{
-              min: minStartSec,
-              max: maxResizeStartSec,
-              now: startSec,
-              text: formatDurationSec(startSec),
-            }}
-            accessibilityActions={ADJUST_ACTIONS}
-            onAccessibilityAction={({ nativeEvent }) => {
-              if (nativeEvent.actionName === "decrement") stepBy("start", -1);
-              if (nativeEvent.actionName === "increment") stepBy("start", 1);
-            }}
-            style={[
-              styles.selectionHandle,
-              {
-                left: left - 4,
-                backgroundColor: theme.color.accent,
-                borderColor: theme.color.bgElev1,
-              },
-            ]}
-          />
-          <View
-            pointerEvents="none"
-            accessible
-            accessibilityRole="adjustable"
-            accessibilityLabel="Clip end"
-            accessibilityValue={{
-              min: minEndSec,
-              max: maxEndSec,
-              now: endSec,
-              text: formatDurationSec(endSec),
-            }}
-            accessibilityActions={ADJUST_ACTIONS}
-            onAccessibilityAction={({ nativeEvent }) => {
-              if (nativeEvent.actionName === "decrement") stepBy("end", -1);
-              if (nativeEvent.actionName === "increment") stepBy("end", 1);
-            }}
-            style={[
-              styles.selectionHandle,
-              {
-                left: right - 4,
-                backgroundColor: theme.color.accent,
-                borderColor: theme.color.bgElev1,
-              },
-            ]}
-          />
+          {renderHandle("start")}
+          {renderHandle("end")}
           <View
             pointerEvents="none"
             style={[
@@ -312,6 +291,7 @@ export function WaveformRegionSelector({
   );
 }
 
+// Decorative bars. Only the selection and playhead represent track timing.
 function buildWaveformBars(count: number) {
   return Array.from({ length: count }, (_, index) => {
     const t = index / Math.max(1, count - 1);

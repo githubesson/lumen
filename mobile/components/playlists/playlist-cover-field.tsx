@@ -8,7 +8,6 @@ import {
   View,
 } from "react-native";
 import { CachedArtwork as Image } from "../cached-artwork";
-import * as ImagePicker from "expo-image-picker";
 import * as Haptics from "expo-haptics";
 import { useQueryClient } from "@tanstack/react-query";
 import {
@@ -20,6 +19,7 @@ import {
 } from "@music-library/core";
 import { SecondaryButton } from "../buttons";
 import { FormError, FormField } from "../form-field";
+import { pickCover } from "../../lib/pick-cover";
 import { qk } from "../../lib/query-keys";
 import { useTheme } from "../../theme/theme";
 
@@ -72,37 +72,17 @@ export function PlaylistCoverField({
 
   const pickAndUpload = async () => {
     if (busy) return;
-    let result: ImagePicker.ImagePickerResult;
-    try {
-      result = await ImagePicker.launchImageLibraryAsync({
-        mediaTypes: ["images"],
-        // Covers show square everywhere, so crop to square up front.
-        allowsEditing: true,
-        aspect: [1, 1],
-        // A quality < 1 makes expo-image-picker re-encode to JPEG, so HEIC
-        // photos from the iOS library arrive as something the server decodes.
-        quality: 0.9,
-      });
-    } catch {
-      setError("Couldn't open the photo library");
-      return;
-    }
-    if (result.canceled || result.assets.length === 0) return;
-    const asset = result.assets[0];
+    const cover = await pickCover(setError, "square");
+    if (!cover) return;
     // The picker doesn't always know the size; the server checks it anyway.
-    const tooLarge = playlistCoverSizeError(asset.fileSize);
+    const tooLarge = playlistCoverSizeError(cover.fileSize);
     if (tooLarge) {
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
       setError(tooLarge);
       return;
     }
     await run(
-      () =>
-        api.setPlaylistCover(playlist.id, {
-          uri: asset.uri,
-          name: asset.fileName ?? "cover.jpg",
-          type: asset.mimeType ?? "image/jpeg",
-        }),
+      () => api.setPlaylistCover(playlist.id, cover.file),
       "Cover upload failed.",
     );
   };

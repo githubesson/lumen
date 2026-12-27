@@ -1,12 +1,5 @@
 import { type ReactNode } from "react";
-import {
-  Pressable,
-  StyleSheet,
-  Text,
-  View,
-  type StyleProp,
-  type ViewStyle,
-} from "react-native";
+import { Pressable, StyleSheet, Text, View } from "react-native";
 import { SymbolView } from "expo-symbols";
 import * as Haptics from "expo-haptics";
 import { SectionLabel } from "../primitives";
@@ -15,30 +8,18 @@ import { useTheme } from "../../theme/theme";
 /** Horizontal padding inside the Settings cards. */
 export const SETTINGS_INSET = 16;
 
-/**
- * A Settings card: the elevated surface with the large radius the redesign
- * uses, clipping its rows. Spacing between cards belongs to the screen.
- */
-export function SettingsCard({
-  children,
-  style,
-}: {
-  children: ReactNode;
-  style?: StyleProp<ViewStyle>;
-}) {
+/** Spacing between cards belongs to the screen. */
+export function SettingsCard({ children }: { children: ReactNode }) {
   const theme = useTheme();
   return (
     <View
-      style={[
-        {
-          marginHorizontal: theme.space.lg,
-          borderRadius: theme.radius.lg,
-          borderCurve: "continuous",
-          backgroundColor: theme.color.bgElev1,
-          overflow: "hidden",
-        },
-        style,
-      ]}
+      style={{
+        marginHorizontal: theme.space.lg,
+        borderRadius: theme.radius.lg,
+        borderCurve: "continuous",
+        backgroundColor: theme.color.bgElev1,
+        overflow: "hidden",
+      }}
     >
       {children}
     </View>

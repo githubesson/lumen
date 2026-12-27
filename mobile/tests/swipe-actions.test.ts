@@ -39,6 +39,7 @@ describe("swipe release", () => {
     expect(swipeRelease(-97, -901, ROW)).toBe("commit");
     expect(swipeRelease(95, 2000, ROW)).toBe("open");
     expect(swipeRelease(150, -901, ROW)).toBe("close");
+    expect(swipeRelease(180, -901, ROW)).toBe("commit");
     expect(swipeRelease(150, 899, ROW)).toBe("open");
   });
 

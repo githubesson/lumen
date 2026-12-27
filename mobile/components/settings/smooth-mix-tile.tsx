@@ -188,19 +188,10 @@ export function SmoothMixTile() {
   const bandStyle = useAnimatedStyle(() => ({
     width: overlapWidth(overlap.get(), layout.get()),
   }));
-  const fadeOutStyle = useAnimatedStyle(() => ({
+  const fadeStyle = useAnimatedStyle(() => ({
     transform: [{ scaleX: fadeScale(overlap.get()) }],
   }));
-  const fadeInStyle = useAnimatedStyle(() => ({
-    transform: [{ scaleX: fadeScale(overlap.get()) }],
-  }));
-  const nextSolidStyle = useAnimatedStyle(() => ({
-    transform: [{ translateX: overlapWidth(overlap.get(), layout.get()) }],
-  }));
-  const endEdgeStyle = useAnimatedStyle(() => ({
-    transform: [{ translateX: overlapWidth(overlap.get(), layout.get()) }],
-  }));
-  const knobStyle = useAnimatedStyle(() => ({
+  const overlapEndStyle = useAnimatedStyle(() => ({
     transform: [{ translateX: overlapWidth(overlap.get(), layout.get()) }],
   }));
 
@@ -259,7 +250,7 @@ export function SmoothMixTile() {
                 style={{ left: geometry.start - DASH_WIDTH / 2 }}
               />
               <Animated.View
-                style={[styles.edge, { left: geometry.start - DASH_WIDTH / 2 }, endEdgeStyle]}
+                style={[styles.edge, { left: geometry.start - DASH_WIDTH / 2 }, overlapEndStyle]}
               >
                 <DashedEdge color={withAlpha(theme.color.fg, 0.35)} />
               </Animated.View>
@@ -279,7 +270,7 @@ export function SmoothMixTile() {
                     width: longest,
                     experimental_backgroundImage: `linear-gradient(to right, ${laneFill}, ${laneFillClear})`,
                   },
-                  fadeOutStyle,
+                  fadeStyle,
                 ]}
               />
               <View style={styles.laneAContent}>
@@ -301,11 +292,11 @@ export function SmoothMixTile() {
                       width: longest,
                       experimental_backgroundImage: `linear-gradient(to right, ${nextFillClear}, ${nextFill})`,
                     },
-                    fadeInStyle,
+                    fadeStyle,
                   ]}
                 />
                 <Animated.View
-                  style={[StyleSheet.absoluteFill, { backgroundColor: nextFill }, nextSolidStyle]}
+                  style={[StyleSheet.absoluteFill, { backgroundColor: nextFill }, overlapEndStyle]}
                 />
                 <View style={styles.laneBContent}>
                   <Text
@@ -319,7 +310,7 @@ export function SmoothMixTile() {
               </View>
 
               <Animated.View
-                style={[styles.knob, { left: geometry.start - KNOB / 2 }, knobStyle]}
+                style={[styles.knob, { left: geometry.start - KNOB / 2 }, overlapEndStyle]}
               />
 
               {CROSSFADE_DETENTS.map((detent) => {

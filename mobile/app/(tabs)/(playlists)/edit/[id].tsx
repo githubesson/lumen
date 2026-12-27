@@ -1,5 +1,5 @@
 import { ActivityIndicator, View } from "react-native";
-import { Stack, useLocalSearchParams, useRouter } from "expo-router";
+import { useLocalSearchParams, useRouter } from "expo-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   api,
@@ -14,11 +14,9 @@ import {
   type Playlist,
 } from "@music-library/core";
 import { EmptyState } from "../../../../components/empty-state";
-import {
-  FormError,
-} from "../../../../components/form-field";
+import { FormError } from "../../../../components/form-field";
 import { FormScreen } from "../../../../components/form-screen";
-import { HeaderTextButton } from "../../../../components/header-buttons";
+import { FormHeader } from "../../../../components/header-buttons";
 import { PlaylistFields } from "../../../../components/playlist-fields";
 import { PlaylistCoverField } from "../../../../components/playlists/playlist-cover-field";
 import { qk } from "../../../../lib/query-keys";
@@ -27,8 +25,7 @@ import { useTheme } from "../../../../theme/theme";
 /**
  * Edit an existing playlist's metadata and cover, which only its owner may
  * change. Pushed from the detail screen and filled from the cached playlist
- * query. `Save` / `Cancel` live in the sheet's nav bar via `HeaderButton` so
- * hit targets stay aligned when the button swaps between label and spinner.
+ * query.
  */
 export default function EditPlaylistScreen() {
   const theme = useTheme();
@@ -48,7 +45,7 @@ export default function EditPlaylistScreen() {
   if (!playlist || !id) {
     return (
       <>
-        <EditPlaylistHeader canSubmit={false} onSave={() => {}} />
+        <FormHeader submitLabel="Save" canSubmit={false} onSubmit={() => {}} />
         <FormScreen>
           <View style={{ paddingVertical: 48, alignItems: "center" }}>
             <ActivityIndicator color={theme.color.fgMuted} />
@@ -58,32 +55,6 @@ export default function EditPlaylistScreen() {
     );
   }
   return <PlaylistEditor key={playlist.id} id={id} playlist={playlist} />;
-}
-
-function EditPlaylistHeader({
-  canSubmit,
-  onSave,
-}: {
-  canSubmit: boolean;
-  onSave: () => void;
-}) {
-  const theme = useTheme();
-  const router = useRouter();
-  return (
-    <Stack.Screen
-      options={{
-        headerTransparent: false,
-        headerStyle: { backgroundColor: theme.color.bg },
-        contentStyle: { backgroundColor: theme.color.bg },
-        headerLeft: () => (
-          <HeaderTextButton label="Cancel" onPress={() => router.back()} />
-        ),
-        headerRight: () => (
-          <HeaderTextButton label="Save" disabled={!canSubmit} onPress={onSave} />
-        ),
-      }}
-    />
-  );
 }
 
 function PlaylistEditor({ id, playlist }: { id: string; playlist: Playlist }) {
@@ -130,7 +101,7 @@ function PlaylistEditor({ id, playlist }: { id: string; playlist: Playlist }) {
 
   return (
     <>
-      <EditPlaylistHeader canSubmit={canSubmit} onSave={onSave} />
+      <FormHeader submitLabel="Save" canSubmit={canSubmit} onSubmit={onSave} />
       <FormScreen>
         {forbidden ? (
           <EmptyState message="Only the playlist's owner can edit its details" />

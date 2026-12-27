@@ -1,13 +1,8 @@
 import { useCallback } from "react";
 import { StyleSheet, Text, View, useWindowDimensions } from "react-native";
 import { FlashList, type ListRenderItemInfo } from "@shopify/flash-list";
-import * as Haptics from "expo-haptics";
 import type { TrackListItem } from "@music-library/core";
 import { useSortedTracks } from "../../../lib/sort-track-rows";
-import {
-  startListPlayback,
-  startShuffledListPlayback,
-} from "@music-library/core/player/play-list";
 import { DownloadCoverFan } from "../../../components/download-cover-fan";
 import { EmptyState } from "../../../components/empty-state";
 import {
@@ -18,12 +13,12 @@ import { TRACK_FLASH_LIST_PERFORMANCE_PROPS } from "../../../components/list-per
 import type { SortMenuOption } from "../../../components/playlists/playlist-detail-header";
 import { TrackListControls } from "../../../components/track-list-controls";
 import { TrackRow } from "../../../components/track-row";
-import { usePlayerPlayback, usePlayTrack } from "../../../context/player";
 import { useDownloadSummary } from "../../../lib/downloads/download-summary";
 import { useDownloadedTracks } from "../../../lib/downloads/downloaded-tracks";
 import { LOCAL_DEVICE_PHRASE } from "../../../lib/device-name";
 import { formatBytes, pluralize } from "../../../lib/format";
-import { listPlaybackQueue, usePlayQueue } from "../../../lib/use-play-queue";
+import { useListPlaybackActions } from "../../../lib/use-list-playback-actions";
+import { usePlayQueue } from "../../../lib/use-play-queue";
 import { useTrackSort } from "../../../lib/use-track-sort";
 import { useTheme } from "../../../theme/theme";
 
@@ -47,8 +42,6 @@ export default function DownloadsScreen() {
   const theme = useTheme();
   const dockInset = useBottomDockInset();
   const dockScroll = useDockScrollHandler();
-  const play = usePlayTrack();
-  const { shuffle } = usePlayerPlayback();
   const summary = useDownloadSummary();
   const downloaded = useDownloadedTracks();
   const { width } = useWindowDimensions();
@@ -59,19 +52,7 @@ export default function DownloadsScreen() {
   // Display-only, like Favorites' sort; it resets when the screen closes.
   const tracks = useSortedTracks(downloaded.tracks, sortKey, sortAsc);
   const onTrackPress = usePlayQueue(tracks);
-
-  const onPlay = useCallback(() => {
-    const startable = listPlaybackQueue(tracks);
-    if (startable.length === 0) return;
-    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-    startListPlayback(play, startable, shuffle);
-  }, [play, shuffle, tracks]);
-  const onShuffle = useCallback(() => {
-    const startable = listPlaybackQueue(tracks);
-    if (startable.length === 0) return;
-    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-    startShuffledListPlayback(play, startable);
-  }, [play, tracks]);
+  const { onPlay, onShuffle } = useListPlaybackActions(tracks);
 
   const renderItem = useCallback(
     ({ item }: ListRenderItemInfo<TrackListItem>) => (

@@ -1,16 +1,14 @@
 import type { ReactElement } from "react";
-import { FlatList, View, type StyleProp, type ViewStyle } from "react-native";
+import { FlatList, View } from "react-native";
 import { useTheme } from "../theme/theme";
 
 /** Fixed-width tiles keep a long discography cheap to lay out and scroll. */
 export function HorizontalShelf<T extends { id: string }>({
-  style,
   inset = 0,
   data,
   tileWidth,
   renderTile,
 }: {
-  style?: StyleProp<ViewStyle>;
   /** Extra room before and after the shelf for a centred iPad column. */
   inset?: number;
   data: readonly T[];
@@ -37,7 +35,6 @@ export function HorizontalShelf<T extends { id: string }>({
       })}
       ItemSeparatorComponent={() => <View style={{ width: gap }} />}
       contentContainerStyle={{ paddingHorizontal: padding }}
-      style={style}
     />
   );
 }

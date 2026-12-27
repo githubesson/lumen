@@ -1,12 +1,8 @@
-import { useEffect } from "react";
 import { Pressable, StyleSheet, View } from "react-native";
 import Animated, {
   Extrapolation,
   interpolate,
   useAnimatedStyle,
-  useReducedMotion,
-  useSharedValue,
-  withTiming,
   type SharedValue,
 } from "react-native-reanimated";
 import { SymbolView } from "expo-symbols";
@@ -14,7 +10,7 @@ import * as Haptics from "expo-haptics";
 import type { BottomTabBarProps } from "expo-router/js-tabs";
 import {
   DOCK,
-  DOCK_CAPSULE_TIMING,
+  useCapsuleIndex,
   useDockColors,
   useDockControls,
 } from "./dock-context";
@@ -55,14 +51,7 @@ export function FloatingTabBar({
 }) {
   const { collapseProgress, expand } = useDockControls();
   const colors = useDockColors();
-  const reducedMotion = useReducedMotion();
-  const capsuleIndex = useSharedValue(state.index);
-
-  useEffect(() => {
-    capsuleIndex.value = reducedMotion
-      ? state.index
-      : withTiming(state.index, DOCK_CAPSULE_TIMING);
-  }, [capsuleIndex, reducedMotion, state.index]);
+  const capsuleIndex = useCapsuleIndex(state.index);
 
   const pillStyle = useAnimatedStyle(() => {
     const p = collapseProgress.value;

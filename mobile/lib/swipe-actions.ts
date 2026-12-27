@@ -19,9 +19,8 @@ export const SWIPE_COMMIT_RATIO = 0.45;
 export const SWIPE_FLICK_VELOCITY = 900;
 export const SWIPE_FLICK_DISTANCE = 96;
 
-/** The action capsule: inset from the screen edge, the row edge and the top. */
+/** Horizontal inset and height of the action capsule. */
 export const ACTION_INSET = 8;
-export const ACTION_TOP = 6;
 export const ACTION_HEIGHT = 44;
 /** Space between the capsule's content and its ends. */
 export const ACTION_PADDING = 16;
@@ -37,7 +36,7 @@ export type SwipeRelease = "close" | "open" | "commit";
 
 /**
  * What a release at offset `dx` (positive: swiped right) moving at `vx` does.
- * A flick toward closed closes even from far out.
+ * A flick back closes the row only below the commit distance.
  */
 export function swipeRelease(dx: number, vx: number, rowWidth: number): SwipeRelease {
   "worklet";

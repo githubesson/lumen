@@ -135,8 +135,3 @@ module.exports = plugin;
 module.exports.applySiriEntitlements = applySiriEntitlements;
 module.exports.applySiriInfoPlist = applySiriInfoPlist;
 module.exports.transformAppDelegate = transformAppDelegate;
-module.exports.constants = {
-  MUSIC_CATEGORY,
-  PLAY_MEDIA_INTENT,
-  SIRI_ENTITLEMENT,
-};

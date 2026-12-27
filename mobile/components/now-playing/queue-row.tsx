@@ -1,12 +1,5 @@
 import { memo } from "react";
-import {
-  Pressable,
-  StyleSheet,
-  Text,
-  View,
-  type StyleProp,
-  type ViewStyle,
-} from "react-native";
+import { Pressable, StyleSheet, Text, View } from "react-native";
 import Animated, {
   useAnimatedStyle,
   type SharedValue,
@@ -29,7 +22,6 @@ function QueueRowImpl({
   queuePosition,
   advanceOffset,
   onJumpToPosition,
-  style,
 }: {
   track: TrackListItem;
   /** Index in the displayed queue, which is what `jumpTo` takes. */
@@ -38,7 +30,6 @@ function QueueRowImpl({
   queuePosition: number;
   advanceOffset: SharedValue<number>;
   onJumpToPosition: (position: number) => void;
-  style?: StyleProp<ViewStyle>;
 }) {
   const theme = useTheme();
   const title = displayText(track.title);
@@ -48,7 +39,7 @@ function QueueRowImpl({
   }));
 
   return (
-    <Animated.View style={[advanceStyle, style]}>
+    <Animated.View style={advanceStyle}>
       <Pressable
         onPress={() => onJumpToPosition(position)}
         accessibilityRole="button"

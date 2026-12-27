@@ -305,10 +305,14 @@ describe("diagnosticsLog", () => {
 
   it("clears both files and re-identifies the build afterwards", async () => {
     log.configure({ describeBuild: () => "build-a" });
+    log.append({ scope: "download", level: "info", event: "bulky", message: "x".repeat(600 * 1024) });
     log.append({ scope: "download", level: "error", event: "e", message: "e" });
-    expect((await log.read()).length).toBeGreaterThan(0);
+    expect(h.files.has(ARCHIVE)).toBe(true);
+    expect(h.files.has(CURRENT)).toBe(true);
 
     log.clear();
+    expect(h.files.has(ARCHIVE)).toBe(false);
+    expect(h.files.has(CURRENT)).toBe(false);
     expect(await log.read()).toEqual([]);
     expect(log.sizeBytes()).toBe(0);
 

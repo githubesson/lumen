@@ -26,7 +26,6 @@ import { diagnosticsLog } from "../lib/diagnostics/log";
 import { offlineStore } from "../lib/offline-mode";
 import { startableListTracks } from "../lib/use-play-queue";
 import { qk } from "../lib/query-keys";
-import { QUERY_STALE_TIME } from "../lib/query-policy";
 import {
   addSiriPlayMediaRequestListener,
   completeSiriMediaPlayback,
@@ -83,7 +82,6 @@ export function SiriMediaBridge() {
     queryKey: qk.playlists(userId),
     queryFn: ({ signal }) => api.listPlaylists({ signal }),
     enabled: available && authorization === "authorized" && status === "authed",
-    staleTime: QUERY_STALE_TIME.default,
   });
 
   useEffect(() => {
@@ -112,9 +110,6 @@ export function SiriMediaBridge() {
 
   const handleRequest = useCallback(
     async (request: SiriPlayMediaRequest) => {
-      // Auth hydration is normally quick. Leave the request in native pending
-      // storage and let the effect below drain it again on the next render.
-      if (status === "loading") return;
       if (!rememberRequest(request.requestId)) return;
 
       const requestedTitle = requestTitle(request);
@@ -280,15 +275,13 @@ export function SiriMediaBridge() {
     const subscription = addSiriPlayMediaRequestListener((request) =>
       onRequest(request),
     );
-    // Also re-run when auth settles: requests that arrived while it was
-    // loading were left in the native queue for this drain.
     void getPendingSiriMediaRequests().then((requests) => {
       for (const request of requests) onRequest(request);
     });
     return () => {
       subscription.remove();
     };
-  }, [available, status]);
+  }, [available]);
 
   useEffect(() => {
     if (authorization !== "authorized" || !current || !isPlaying) return;

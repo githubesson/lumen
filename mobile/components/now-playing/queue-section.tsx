@@ -15,8 +15,6 @@ import {
   VirtualizedList,
   type ListRenderItemInfo,
   type ViewToken,
-  type StyleProp,
-  type ViewStyle,
 } from "react-native";
 import {
   Easing,
@@ -72,7 +70,6 @@ export const QueueSection = memo(function QueueSection({
   onJumpToPosition,
   onToggleShuffle,
   onCycleRepeat,
-  style,
 }: {
   queueOpen: boolean;
   /** The queue as displayed: a remote device sends a window of a longer one. */
@@ -87,7 +84,6 @@ export const QueueSection = memo(function QueueSection({
   onJumpToPosition: (position: number) => void;
   onToggleShuffle: () => void;
   onCycleRepeat: () => void;
-  style?: StyleProp<ViewStyle>;
 }) {
   const theme = useTheme();
   const upcomingLength = Math.max(0, queue.length - startIndex);
@@ -174,9 +170,7 @@ export const QueueSection = memo(function QueueSection({
       currentQueue.queue === queue &&
       currentQueue.positionOffset === positionOffset &&
       currentQueue.startIndex + 1 === startIndex &&
-      currentQueue.startIndex + 1 < currentQueue.queue.length &&
-      currentQueue.queue[currentQueue.startIndex + 1]?.id ===
-        queue[startIndex]?.id;
+      startIndex < queue.length;
 
     if (!canAnimateAdvance) {
       pendingQueueRef.current = null;
@@ -251,7 +245,7 @@ export const QueueSection = memo(function QueueSection({
   );
 
   return (
-    <View style={[styles.inner, style]}>
+    <View style={styles.inner}>
       <View style={styles.header}>
         <View style={styles.heading}>
           <Text
@@ -266,7 +260,6 @@ export const QueueSection = memo(function QueueSection({
         </View>
         <View style={styles.pillsRow}>
           <ModePill
-            style={styles.modePill}
             icon="shuffle"
             selected={shuffle}
             accessibilityLabel={
@@ -275,7 +268,6 @@ export const QueueSection = memo(function QueueSection({
             onPress={onToggleShuffle}
           />
           <ModePill
-            style={styles.modePill}
             icon={repeatModeIcon(repeat)}
             selected={repeat !== "off"}
             accessibilityLabel={repeatModeLabel(repeat)}
@@ -335,12 +327,6 @@ const styles = StyleSheet.create({
     fontSize: 20,
     fontWeight: "600",
     letterSpacing: -0.3,
-  },
-  modePill: {
-    flex: 0,
-    width: 44,
-    height: 44,
-    borderRadius: 22,
   },
   pillsRow: {
     flexDirection: "row",

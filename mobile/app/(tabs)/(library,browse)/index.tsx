@@ -6,7 +6,6 @@ import * as Haptics from "expo-haptics";
 import {
   api,
   errorMessage,
-  playsById,
   replayAlbumTarget,
   replayRequest,
   startShuffledListPlayback,
@@ -127,11 +126,10 @@ export default function HomeScreen() {
 
   const replay = replayQuery.data;
   const hasReplay = !!replay && replay.summary.total_plays > 0;
-  const topTracks = useMemo<TrackListItem[]>(
-    () => ((replay?.top_tracks ?? []) as TrackListItem[]).slice(0, 5),
+  const topTracks = useMemo(
+    () => (replay?.top_tracks ?? []).slice(0, 5),
     [replay?.top_tracks],
   );
-  const topTrackPlays = useMemo(() => playsById(replay?.top_tracks), [replay?.top_tracks]);
   const topAlbums = useMemo(
     () => (replay?.top_albums ?? []).slice(0, 10),
     [replay?.top_albums],
@@ -196,15 +194,8 @@ export default function HomeScreen() {
     (album: ReplayAlbum) => {
       void Haptics.selectionAsync();
       const target = replayAlbumTarget(album);
-      if (target.kind === "tidal") {
-        router.push({
-          pathname: "/(tabs)/tidal-albums/[id]" as never,
-          params: { id: target.id },
-        });
-        return;
-      }
       router.push({
-        pathname: "/(tabs)/albums/[id]",
+        pathname: target.kind === "tidal" ? "/(tabs)/tidal-albums/[id]" : "/(tabs)/albums/[id]",
         params: { id: target.id },
       });
     },
@@ -349,7 +340,7 @@ export default function HomeScreen() {
                       key={t.id}
                       rank={i + 1}
                       track={t}
-                      plays={topTrackPlays.get(t.id) ?? 0}
+                      plays={t.plays ?? 0}
                       onPress={onTopTrackPress}
                     />
                   ))}

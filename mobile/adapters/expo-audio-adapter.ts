@@ -368,6 +368,14 @@ export function useExpoAudioAdapter(streamingDisabled?: () => boolean): ExpoAudi
       else applyVolume();
     };
 
+    const discardPrepared = () => {
+      pendingPreparedPlaybackRef.current = null;
+      const prepared = preparedRef.current;
+      preparedRef.current = null;
+      prepareGenerationRef.current += 1;
+      if (prepared) void clearPreloadedSource(prepared.url).catch(() => {});
+    };
+
     const blocked = (url: string) => !url.startsWith("file:") && streamingDisabled?.();
     const permittedMetadata = (metadata: AudioMetadata): AudioMetadata => {
       if (!metadata.artworkUrl || !blocked(metadata.artworkUrl)) return metadata;
@@ -552,11 +560,7 @@ export function useExpoAudioAdapter(streamingDisabled?: () => boolean): ExpoAudi
       },
       clearPrepared() {
         if (pendingPreparedPlaybackRef.current) diagnostics.record("audio-pending-start-cleared");
-        pendingPreparedPlaybackRef.current = null;
-        const prepared = preparedRef.current;
-        preparedRef.current = null;
-        prepareGenerationRef.current += 1;
-        if (prepared) void clearPreloadedSource(prepared.url).catch(() => {});
+        discardPrepared();
       },
       async play() {
         if (sourceRef.current && blocked(sourceRef.current)) {
@@ -586,12 +590,7 @@ export function useExpoAudioAdapter(streamingDisabled?: () => boolean): ExpoAudi
           await pendingSeek.done;
           // A newer source, pause or disposal owns playback now; the old
           // seek completion must not restart it.
-          if (
-            generation !== playbackGenerationRef.current ||
-            pendingPreparedPlaybackRef.current
-          ) {
-            return;
-          }
+          if (generation !== playbackGenerationRef.current) return;
         }
         activePlayer().play();
         diagnostics.record("audio-play-issued");
@@ -667,11 +666,7 @@ export function useExpoAudioAdapter(streamingDisabled?: () => boolean): ExpoAudi
         finishFade();
         playbackGenerationRef.current += 1;
         pendingSeekRef.current = null;
-        pendingPreparedPlaybackRef.current = null;
-        const prepared = preparedRef.current;
-        preparedRef.current = null;
-        prepareGenerationRef.current += 1;
-        if (prepared) void clearPreloadedSource(prepared.url).catch(() => {});
+        discardPrepared();
         listeners.clear();
       },
     };

@@ -1,11 +1,4 @@
-import {
-  Pressable,
-  StyleSheet,
-  Text,
-  View,
-  type StyleProp,
-  type ViewStyle,
-} from "react-native";
+import { Pressable, StyleSheet, Text, View } from "react-native";
 import { SymbolView } from "expo-symbols";
 import { formatDurationSec } from "../../lib/format";
 import { useTheme } from "../../theme/theme";
@@ -31,7 +24,6 @@ export function SnippetPanel({
   playing,
   onWindowChange,
   onTogglePreview,
-  style,
 }: {
   durationSec: number;
   startSec: number;
@@ -46,7 +38,6 @@ export function SnippetPanel({
   playing: boolean;
   onWindowChange: (startSec: number, durationSec: number) => void;
   onTogglePreview: () => void;
-  style?: StyleProp<ViewStyle>;
 }) {
   const theme = useTheme();
 
@@ -64,7 +55,6 @@ export function SnippetPanel({
           {formatDurationSec(startSec)} - {formatDurationSec(endSec)}
         </Text>
       }
-      style={style}
     >
       <View style={styles.lengthHeader}>
         <Text style={{ color: theme.color.fgMuted }}>Clip length</Text>

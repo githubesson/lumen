@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Playlist, TrackListItem } from "@music-library/core";
 import PlaylistPickerScreen from "../app/playlist-picker";
 import { setPlaylistPickerTrack } from "../components/playlist-picker/subject";
+import { playlist } from "./fixtures/playlist";
 
 type Item = { type: string; id: string; name?: string };
 const mock = vi.hoisted(() => ({
@@ -132,20 +133,6 @@ const track: TrackListItem = {
   duration_ms: 185000,
 };
 
-function playlist(id: string, name: string, extra: Partial<Playlist> = {}): Playlist {
-  return {
-    id,
-    owner_id: "u1",
-    name,
-    visibility: "private",
-    is_smart: false,
-    effective_role: "owner",
-    created_at: "2026-01-01T00:00:00Z",
-    updated_at: "2026-01-01T00:00:00Z",
-    ...extra,
-  };
-}
-
 beforeEach(() => {
   vi.clearAllMocks();
   mock.trackId = "t1";
@@ -184,6 +171,8 @@ describe("PlaylistPickerScreen", () => {
   it("leaves everything pickable for a server without the field", () => {
     mock.playlists = [playlist("p1", "late night"), playlist("p2", "gym")];
     const html = renderToStaticMarkup(<PlaylistPickerScreen />);
+    expect(html).toContain('<button aria-label="late night"');
+    expect(html).toContain('<button aria-label="gym"');
     expect(html).not.toContain(">Added<");
     expect(html).not.toContain("disabled");
   });
@@ -224,7 +213,9 @@ describe("PlaylistPickerScreen", () => {
   it("lets offline picks through, where the add's alert explains", () => {
     mock.query = { isPlaceholderData: true, fetchStatus: "paused" };
     mock.playlists = [playlist("p1", "late night")];
-    expect(renderToStaticMarkup(<PlaylistPickerScreen />)).not.toContain("disabled");
+    const html = renderToStaticMarkup(<PlaylistPickerScreen />);
+    expect(html).toContain('<button aria-label="late night"');
+    expect(html).not.toContain("disabled");
   });
 
   it("says so when opened without a track, rather than listing playlists", () => {

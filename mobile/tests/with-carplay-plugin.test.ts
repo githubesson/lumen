@@ -12,13 +12,6 @@ const plugin = require("../plugins/withCarPlay.js") as {
   applyCarPlayPodfileProperties(
     properties: Record<string, unknown>,
   ): Record<string, unknown>;
-  constants: {
-    CARPLAY_ROLE: string;
-    PHONE_ROLE: string;
-    DEV_CLIENT_DEFAULT_URL_KEY: string;
-    DEV_LAUNCH_URL_BUILD_SETTING: string;
-    BUILD_REACT_NATIVE_FROM_SOURCE_KEY: string;
-  };
 };
 
 const fixturePath = fileURLToPath(
@@ -36,6 +29,9 @@ describe("withCarPlay AppDelegate transform", () => {
     );
     expect(transformed).toContain("private var reactRootViewController");
     expect(transformed).toContain("guard !reactRuntimeStarted else { return }");
+    expect(transformed).toMatch(
+      /func connectPhoneScene\([^{]+\{\s+dispatchPrecondition\(.*\)\s+ensureReactRuntimeStarted\(\)/,
+    );
     expect(transformed).toContain("in: nil");
     expect(transformed).toContain("rootView.frame = UIScreen.main.bounds");
     expect(transformed).toContain('NSSelectorFromString("synchronouslyWaitFor:")');
@@ -89,22 +85,22 @@ describe("withCarPlay AppDelegate transform", () => {
 
 describe("withCarPlay Podfile properties", () => {
   it("builds React Native from source so CarPlay scene safety patches are compiled", () => {
-    const { BUILD_REACT_NATIVE_FROM_SOURCE_KEY } = plugin.constants;
     const result = plugin.applyCarPlayPodfileProperties({
       "ios.deploymentTarget": "16.4",
-      [BUILD_REACT_NATIVE_FROM_SOURCE_KEY]: "false",
+      "ios.buildReactNativeFromSource": "false",
     });
 
     expect(result).toEqual({
       "ios.deploymentTarget": "16.4",
-      [BUILD_REACT_NATIVE_FROM_SOURCE_KEY]: "true",
+      "ios.buildReactNativeFromSource": "true",
     });
   });
 });
 
 describe("withCarPlay scene manifest", () => {
   it("preserves unrelated scenes and emits exactly one Lumen scene per role", () => {
-    const { CARPLAY_ROLE, PHONE_ROLE } = plugin.constants;
+    const CARPLAY_ROLE = "CPTemplateApplicationSceneSessionRoleApplication";
+    const PHONE_ROLE = "UIWindowSceneSessionRoleApplication";
     const existingCarScene = {
       UISceneConfigurationName: "Another-CarPlay-Configuration",
     };
@@ -149,16 +145,13 @@ describe("withCarPlay scene manifest", () => {
   });
 
   it("injects the optional build variable as Expo Dev Client's default URL", () => {
-    const { DEV_CLIENT_DEFAULT_URL_KEY, DEV_LAUNCH_URL_BUILD_SETTING } =
-      plugin.constants;
-
-    expect(plugin.applyCarPlayInfoPlist({})[DEV_CLIENT_DEFAULT_URL_KEY]).toBe(
-      DEV_LAUNCH_URL_BUILD_SETTING,
+    expect(plugin.applyCarPlayInfoPlist({}).DEV_CLIENT_DEFAULT_LAUNCHER_URL).toBe(
+      "$(LUMEN_DEV_LAUNCH_URL)",
     );
     expect(
       plugin.applyCarPlayInfoPlist({
-        [DEV_CLIENT_DEFAULT_URL_KEY]: "http://metro.example:8081",
-      })[DEV_CLIENT_DEFAULT_URL_KEY],
+        DEV_CLIENT_DEFAULT_LAUNCHER_URL: "http://metro.example:8081",
+      }).DEV_CLIENT_DEFAULT_LAUNCHER_URL,
     ).toBe("http://metro.example:8081");
   });
 });

@@ -1,4 +1,4 @@
-import { ApiError } from "@music-library/core";
+import { ApiError, type PlaylistUpdate } from "@music-library/core";
 import { QueryClient } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -13,6 +13,25 @@ import {
 } from "../lib/siri-media";
 import type { SiriPlayMediaRequest } from "../modules/siri-media";
 import { qk } from "../lib/query-keys";
+import { playlist } from "./fixtures/playlist";
+
+type SiriClient = NonNullable<Parameters<typeof cachedSiriCatalog>[3]>;
+
+function catalogClient() {
+  const unexpected = (): never => { throw new Error("Unexpected Siri catalog request"); };
+  return {
+    getTrack: vi.fn<SiriClient["getTrack"]>(unexpected),
+    listAlbumsPage: vi.fn<SiriClient["listAlbumsPage"]>(unexpected),
+    listAlbumTracks: vi.fn<SiriClient["listAlbumTracks"]>(unexpected),
+    listArtistsPage: vi.fn<SiriClient["listArtistsPage"]>(unexpected),
+    listArtistTracks: vi.fn<SiriClient["listArtistTracks"]>(unexpected),
+    listPlaylists: vi.fn<SiriClient["listPlaylists"]>(unexpected),
+    listPlaylistTracks: vi.fn<SiriClient["listPlaylistTracks"]>(unexpected),
+    listRecent: vi.fn<SiriClient["listRecent"]>(unexpected),
+    searchTracks: vi.fn<SiriClient["searchTracks"]>(unexpected),
+    playlistTracksUpdate: vi.fn<SiriClient["playlistTracksUpdate"]>(unexpected),
+  } satisfies SiriClient;
+}
 
 function request(
   input: Partial<SiriPlayMediaRequest>,
@@ -40,6 +59,8 @@ describe("Siri media identifiers", () => {
 });
 
 describe("Siri catalog matching", () => {
+  const defaults = { owner_id: "u-1", created_at: "", updated_at: "" };
+
   it("ranks exact and accent-insensitive playlist names first", () => {
     const playlists = ["Cafe", "Café del Mar", "Café", "Late Café"];
     expect(rankNamedSiriItems(playlists, "cafe", (name) => name)).toEqual([
@@ -51,33 +72,16 @@ describe("Siri catalog matching", () => {
   });
 
   it("resolves a spoken playlist to stable app identifiers", async () => {
-    const client = {
-      listPlaylists: vi.fn().mockResolvedValue([
-        {
-          id: "p-1",
-          owner_id: "u-1",
-          name: "Road Trip",
-          visibility: "private",
-          is_smart: false,
-          created_at: "",
-          updated_at: "",
-        },
-        {
-          id: "p-2",
-          owner_id: "u-1",
-          name: "Road Trip Oldies",
-          visibility: "private",
-          is_smart: false,
-          created_at: "",
-          updated_at: "",
-        },
-      ]),
-    };
+    const client = catalogClient();
+    client.listPlaylists.mockResolvedValue([
+      playlist("p-1", "Road Trip", defaults),
+      playlist("p-2", "Road Trip Oldies", defaults),
+    ]);
 
     const result = await resolveSiriMediaRequest(
       request({ mediaType: "playlist", mediaName: "Road Trip" }),
       undefined,
-      client as never,
+      client,
     );
 
     expect(result.map(({ lumenId, title }) => ({ lumenId, title }))).toEqual([
@@ -87,7 +91,7 @@ describe("Siri catalog matching", () => {
   });
 
   it("uses a donated playlist container when Siri omits media items", async () => {
-    const listPlaylists = vi.fn();
+    const client = catalogClient();
     const result = await resolveSiriMediaRequest(
       request({
         mediaType: "playlist",
@@ -98,7 +102,7 @@ describe("Siri catalog matching", () => {
         },
       }),
       undefined,
-      { listPlaylists } as never,
+      client,
     );
 
     expect(result).toEqual([
@@ -109,21 +113,12 @@ describe("Siri catalog matching", () => {
         type: "playlist",
       },
     ]);
-    expect(listPlaylists).not.toHaveBeenCalled();
+    expect(client.listPlaylists).not.toHaveBeenCalled();
   });
 
   it("searches playlists by a non-donated media container title", async () => {
-    const listPlaylists = vi.fn().mockResolvedValue([
-      {
-        id: "p-1",
-        owner_id: "u-1",
-        name: "Night Drive",
-        visibility: "private",
-        is_smart: false,
-        created_at: "",
-        updated_at: "",
-      },
-    ]);
+    const client = catalogClient();
+    client.listPlaylists.mockResolvedValue([playlist("p-1", "Night Drive", defaults)]);
 
     const result = await resolveSiriMediaRequest(
       request({
@@ -135,7 +130,7 @@ describe("Siri catalog matching", () => {
         },
       }),
       undefined,
-      { listPlaylists } as never,
+      client,
     );
 
     expect(result[0]).toMatchObject({
@@ -146,19 +141,18 @@ describe("Siri catalog matching", () => {
   });
 
   it("loads a resolved playlist as a player queue", async () => {
-    const client = {
-      listPlaylistTracks: vi.fn().mockResolvedValue({
-        tracks: [
-          {
-            position: 0,
-            track_id: "track-1",
-            title: "Opening Track",
-            duration_ms: 120_000,
-            added_at: "",
-          },
-        ],
-      }),
-    };
+    const client = catalogClient();
+    client.listPlaylistTracks.mockResolvedValue({
+      tracks: [
+        {
+          position: 0,
+          track_id: "track-1",
+          title: "Opening Track",
+          duration_ms: 120_000,
+          added_at: "",
+        },
+      ],
+    });
 
     const queue = await loadSiriMediaQueue(
       {
@@ -168,7 +162,7 @@ describe("Siri catalog matching", () => {
         type: "playlist",
       },
       undefined,
-      client as never,
+      client,
     );
 
     expect(queue).toEqual([
@@ -197,13 +191,8 @@ describe("cachedSiriCatalog", () => {
   it("reads what the screens cached while offline", async () => {
     const queryClient = new QueryClient();
     queryClient.setQueryData(qk.playlistTracks("u-1", "p-1"), playlistTracks);
-    const client = { playlistTracksUpdate: vi.fn() };
-    const catalog = cachedSiriCatalog(
-      queryClient,
-      "u-1",
-      () => true,
-      client as unknown as Parameters<typeof cachedSiriCatalog>[3],
-    );
+    const client = catalogClient();
+    const catalog = cachedSiriCatalog(queryClient, "u-1", () => true, client);
 
     await expect(
       loadSiriMediaQueue({ identifier: "x", lumenId: "p-1", title: "Road Trip", type: "playlist" }, undefined, catalog),
@@ -217,13 +206,9 @@ describe("cachedSiriCatalog", () => {
     const queryClient = new QueryClient();
     queryClient.setQueryData(qk.playlistTracks("u-1", "p-1"), { etag: "v1" });
     const { signal } = new AbortController();
-    const client = { playlistTracksUpdate: vi.fn().mockResolvedValue({ data: playlistTracks }) };
-    const catalog = cachedSiriCatalog(
-      queryClient,
-      "u-1",
-      () => false,
-      client as unknown as Parameters<typeof cachedSiriCatalog>[3],
-    );
+    const client = catalogClient();
+    client.playlistTracksUpdate.mockResolvedValue({ data: playlistTracks });
+    const catalog = cachedSiriCatalog(queryClient, "u-1", () => false, client);
 
     await expect(catalog.listPlaylistTracks("p-1", { signal })).resolves.toBe(playlistTracks);
     expect(client.playlistTracksUpdate).toHaveBeenCalledWith("p-1", "u-1", undefined, undefined, { signal });
@@ -235,16 +220,10 @@ describe("cachedSiriCatalog", () => {
     const queryClient = new QueryClient();
     queryClient.setQueryData(qk.playlistTracks("u-1", "p-1"), playlistTracks);
     const unreachable = new Error("Network request failed");
-    const client = {
-      playlistTracksUpdate: vi.fn().mockRejectedValue(unreachable),
-      listAlbumTracks: vi.fn().mockRejectedValue(unreachable),
-    };
-    const catalog = cachedSiriCatalog(
-      queryClient,
-      "u-1",
-      () => false,
-      client as unknown as Parameters<typeof cachedSiriCatalog>[3],
-    );
+    const client = catalogClient();
+    client.playlistTracksUpdate.mockRejectedValue(unreachable);
+    client.listAlbumTracks.mockRejectedValue(unreachable);
+    const catalog = cachedSiriCatalog(queryClient, "u-1", () => false, client);
 
     await expect(catalog.listPlaylistTracks("p-1")).resolves.toBe(playlistTracks);
     await expect(catalog.listAlbumTracks("a-1")).rejects.toBe(unreachable);
@@ -255,22 +234,18 @@ describe("cachedSiriCatalog", () => {
     const refreshed = { tracks: [] };
     const cached = { ...playlistTracks, etag: "v1" };
     let queryClient: QueryClient;
-    let answer: { resolve: (data: unknown) => void; reject: (error: Error) => void };
+    let answer: { resolve: (data: PlaylistUpdate) => void; reject: (error: Error) => void };
     let read: () => Promise<unknown>;
 
     beforeEach(() => {
       vi.useFakeTimers();
       queryClient = new QueryClient();
       queryClient.setQueryData(key, cached);
-      const client = {
-        playlistTracksUpdate: () => new Promise((resolve, reject) => { answer = { resolve, reject }; }),
-      };
-      const catalog = cachedSiriCatalog(
-        queryClient,
-        "u-1",
-        () => false,
-        client as unknown as Parameters<typeof cachedSiriCatalog>[3],
+      const client = catalogClient();
+      client.playlistTracksUpdate.mockImplementation(
+        () => new Promise((resolve, reject) => { answer = { resolve, reject }; }),
       );
+      const catalog = cachedSiriCatalog(queryClient, "u-1", () => false, client);
       read = () => catalog.listPlaylistTracks("p-1");
     });
     afterEach(() => vi.useRealTimers());
@@ -378,14 +353,9 @@ describe("cachedSiriCatalog", () => {
     const queryClient = new QueryClient();
     queryClient.setQueryData(qk.playlistTracks("u-1", "p-1"), playlistTracks);
     const deleted = new ApiError(404, "not found");
-    const catalog = cachedSiriCatalog(
-      queryClient,
-      "u-1",
-      () => false,
-      { playlistTracksUpdate: vi.fn().mockRejectedValue(deleted) } as unknown as Parameters<
-        typeof cachedSiriCatalog
-      >[3],
-    );
+    const client = catalogClient();
+    client.playlistTracksUpdate.mockRejectedValue(deleted);
+    const catalog = cachedSiriCatalog(queryClient, "u-1", () => false, client);
 
     await expect(catalog.listPlaylistTracks("p-1")).rejects.toBe(deleted);
     // Dropped, so a later request without a network can't play it either.

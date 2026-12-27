@@ -492,13 +492,7 @@ export default function ShareTrackScreen() {
                 loading={storyBusy}
                 hasCustomBackground={Boolean(customBackground)}
                 onGenerated={() => void shareInstagramStory("generated-colors")}
-                onCustom={() => {
-                  if (customBackground) {
-                    void shareInstagramStory("custom-image");
-                  } else {
-                    void pickCustomBackground();
-                  }
-                }}
+                onCustom={() => void shareInstagramStory("custom-image")}
                 onPickCustom={() => void pickCustomBackground()}
               />
               <ShareActionButton

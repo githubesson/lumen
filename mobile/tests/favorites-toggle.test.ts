@@ -382,10 +382,11 @@ describe("compact favorites", () => {
 
 it("reorders and removes known rows on a server edit without reloading pages", async () => {
   const other = { ...track, id: "other" };
-  state.client.setQueryData(qk.favorites("user"), [track, other]);
-  state.summary.mockResolvedValue({ ids: [other.id], tracks: [other] });
+  const removed = { ...track, id: "removed" };
+  state.client.setQueryData(qk.favorites("user"), [track, removed, other]);
+  state.summary.mockResolvedValue({ ids: [other.id, track.id], tracks: [other, track] });
   await state.client.fetchQuery(favoriteSummaryOptions(state.client, "user"));
-  expect(rows()).toEqual([other]);
+  expect(rows()).toEqual([other, track]);
   expect(state.list).not.toHaveBeenCalled();
 });
 

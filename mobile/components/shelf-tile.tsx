@@ -1,11 +1,5 @@
 import { type ReactNode } from "react";
-import {
-  Pressable,
-  Text,
-  View,
-  type StyleProp,
-  type ViewStyle,
-} from "react-native";
+import { Pressable, Text, View } from "react-native";
 import { useTheme } from "../theme/theme";
 
 /**
@@ -23,7 +17,6 @@ export function ShelfTile({
   width,
   accessibilityLabel,
   onPress,
-  style,
 }: {
   artwork: ReactNode;
   title: string;
@@ -36,7 +29,6 @@ export function ShelfTile({
   accessibilityLabel: string;
   /** Omitted when the tile has nothing to open or play. */
   onPress?: () => void;
-  style?: StyleProp<ViewStyle>;
 }) {
   const theme = useTheme();
   return (
@@ -45,7 +37,7 @@ export function ShelfTile({
       // Not `disabled`: VoiceOver would read a tile with nothing to do as dimmed.
       accessibilityRole={onPress ? "button" : undefined}
       accessibilityLabel={accessibilityLabel}
-      style={({ pressed }) => [{ width, opacity: pressed && onPress ? 0.7 : 1 }, style]}
+      style={({ pressed }) => ({ width, opacity: pressed && onPress ? 0.7 : 1 })}
     >
       {artwork}
       <Text

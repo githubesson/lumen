@@ -127,10 +127,6 @@ const RUNTIME_HOST_IMPLEMENTATION = `${HOST_BEGIN}
     } else {
       assertionFailure("Expo main root is not a Fabric surface")
     }
-
-    precondition(
-      reactRootViewController != nil,
-      "Expo did not create the retained React root view controller")
   }
 
   /// Gives the retained React controller a scene-native window when the phone
@@ -371,10 +367,3 @@ module.exports = plugin;
 module.exports.transformAppDelegate = transformAppDelegate;
 module.exports.applyCarPlayInfoPlist = applyCarPlayInfoPlist;
 module.exports.applyCarPlayPodfileProperties = applyCarPlayPodfileProperties;
-module.exports.constants = {
-  CARPLAY_ROLE,
-  PHONE_ROLE,
-  DEV_CLIENT_DEFAULT_URL_KEY,
-  DEV_LAUNCH_URL_BUILD_SETTING,
-  BUILD_REACT_NATIVE_FROM_SOURCE_KEY,
-};

@@ -1234,7 +1234,6 @@ type FailDetails = Partial<
   >
 >;
 
-/** Readable one-liner for an unknown thrown value. */
 function sanitizeId(id: string): string {
   return id.replace(/[^a-zA-Z0-9._-]/g, "_");
 }

@@ -1,8 +1,4 @@
 import { useCallback } from "react";
-import {
-  type StyleProp,
-  type ViewStyle,
-} from "react-native";
 import * as Haptics from "expo-haptics";
 import { useTheme } from "../../theme/theme";
 import { ShareActionButton } from "./share-action-button";
@@ -20,7 +16,6 @@ export function StoryShareMenuButton({
   onGenerated,
   onCustom,
   onPickCustom,
-  style,
 }: {
   disabled: boolean;
   loading: boolean;
@@ -28,7 +23,6 @@ export function StoryShareMenuButton({
   onGenerated: () => void;
   onCustom: () => void;
   onPickCustom: () => void;
-  style?: StyleProp<ViewStyle>;
 }) {
   const theme = useTheme();
   const label = loading ? "Rendering story…" : "Instagram Story";
@@ -73,7 +67,6 @@ export function StoryShareMenuButton({
       disabled={disabled}
       loading={loading}
       onPress={openStoryOptions}
-      style={style}
     />
   );
 }

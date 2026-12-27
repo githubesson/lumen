@@ -1,10 +1,4 @@
-import {
-  Pressable,
-  StyleSheet,
-  View,
-  type StyleProp,
-  type ViewStyle,
-} from "react-native";
+import { Pressable, StyleSheet, View } from "react-native";
 import { useTheme } from "../../theme/theme";
 
 /**
@@ -12,18 +6,12 @@ import { useTheme } from "../../theme/theme";
  * is a tap target that dismisses the screen; the visible bar uses the
  * scheme-aware grabber overlay token.
  */
-export function SheetGrabber({
-  onPress,
-  style,
-}: {
-  onPress: () => void;
-  style?: StyleProp<ViewStyle>;
-}) {
+export function SheetGrabber({ onPress }: { onPress: () => void }) {
   const theme = useTheme();
   return (
     <Pressable
       onPress={onPress}
-      style={[styles.tap, style]}
+      style={styles.tap}
       accessibilityRole="button"
       accessibilityLabel="Close now playing"
     >

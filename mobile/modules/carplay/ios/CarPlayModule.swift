@@ -29,7 +29,6 @@ public final class LumenPhoneSceneDelegate: UIResponder, UIWindowSceneDelegate {
       return
     }
 
-    runtimeHost.ensureReactRuntimeStarted()
     window = runtimeHost.connectPhoneScene(windowScene)
   }
 
@@ -577,14 +576,9 @@ public class CarPlayModule: Module {
     }
 
     let placeholder = loader.placeholder(size: size, scale: scale)
-    let row = makeImageRowItem(
-      text: spec.text,
-      images: cached.map { $0 ?? placeholder }
-    )
-    let artwork = CarPlayImageRowArtwork(
-      row: row,
-      images: cached.map { $0 ?? placeholder }
-    )
+    let images = cached.map { $0 ?? placeholder }
+    let row = makeImageRowItem(text: spec.text, images: images)
+    let artwork = CarPlayImageRowArtwork(row: row, images: images)
     row.userInfo = artwork
 
     for (index, tile) in tiles.enumerated() where cached[index] == nil {

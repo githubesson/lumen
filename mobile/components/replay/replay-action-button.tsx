@@ -1,11 +1,5 @@
 import { type ComponentProps } from "react";
-import {
-  ActivityIndicator,
-  Pressable,
-  Text,
-  type StyleProp,
-  type ViewStyle,
-} from "react-native";
+import { ActivityIndicator, Pressable, Text } from "react-native";
 import { SymbolView } from "expo-symbols";
 import { useTheme } from "../../theme/theme";
 
@@ -20,14 +14,12 @@ export function ReplayActionButton({
   accessibilityLabel,
   busy,
   onPress,
-  style,
 }: {
   icon: ComponentProps<typeof SymbolView>["name"];
   label: string;
   accessibilityLabel: string;
   busy: boolean;
   onPress: () => void;
-  style?: StyleProp<ViewStyle>;
 }) {
   const theme = useTheme();
   return (
@@ -36,21 +28,18 @@ export function ReplayActionButton({
       disabled={busy}
       accessibilityRole="button"
       accessibilityLabel={accessibilityLabel}
-      style={({ pressed }) => [
-        {
-          backgroundColor: theme.color.bgElev1,
-          borderRadius: theme.radius.md,
-          borderCurve: "continuous",
-          minHeight: 48,
-          paddingVertical: 12,
-          flexDirection: "row",
-          alignItems: "center",
-          justifyContent: "center",
-          gap: 8,
-          opacity: pressed || busy ? 0.6 : 1,
-        },
-        style,
-      ]}
+      style={({ pressed }) => ({
+        backgroundColor: theme.color.bgElev1,
+        borderRadius: theme.radius.md,
+        borderCurve: "continuous",
+        minHeight: 48,
+        paddingVertical: 12,
+        flexDirection: "row",
+        alignItems: "center",
+        justifyContent: "center",
+        gap: 8,
+        opacity: pressed || busy ? 0.6 : 1,
+      })}
     >
       {busy ? (
         <ActivityIndicator color={theme.color.fgMuted} />

@@ -5,9 +5,7 @@ import {
   StyleSheet,
   Text,
   View,
-  type StyleProp,
   type TextStyle,
-  type ViewStyle,
 } from "react-native";
 import * as Haptics from "expo-haptics";
 import { Image } from "expo-image";
@@ -36,7 +34,6 @@ export function StoryBackgroundCropEditor({
   onChangeCrop,
   onPickPhoto,
   onReset,
-  style,
 }: {
   image: PickedStoryBackground;
   crop: StoryBackgroundCrop;
@@ -44,7 +41,6 @@ export function StoryBackgroundCropEditor({
   onChangeCrop: (crop: StoryBackgroundCrop) => void;
   onPickPhoto: () => void;
   onReset: () => void;
-  style?: StyleProp<ViewStyle>;
 }) {
   const theme = useTheme();
   const [layout, setLayout] = useState({ width: 0, height: 0 });
@@ -133,7 +129,6 @@ export function StoryBackgroundCropEditor({
           />
         </View>
       }
-      style={style}
     >
       <View
         onLayout={(event) => {

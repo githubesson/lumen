@@ -4,6 +4,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { expect, it, vi } from "vitest";
 import { TrackActionsContextMenu } from "../components/track-actions-menu";
 
+const hostStyle = vi.hoisted(() => vi.fn());
 vi.mock("../components/optional-swift-ui", () => {
   const content = ({ children }: { children: ReactNode }) => children;
   const ContextMenu = Object.assign(content, {
@@ -11,9 +12,10 @@ vi.mock("../components/optional-swift-ui", () => {
     Trigger: content,
     Preview: () => null,
   });
-  const Host = ({ children, ignoreSafeArea }: HostProps) => (
-    <section data-ignore-safe-area={ignoreSafeArea}>{children}</section>
-  );
+  const Host = ({ children, ignoreSafeArea, style }: HostProps) => {
+    hostStyle(style);
+    return <section data-ignore-safe-area={ignoreSafeArea}>{children}</section>;
+  };
   return {
     getOptionalSwiftUI: () => ({ Host, ContextMenu, Group: content, RNHostView: content }),
     swiftOnAppear: vi.fn(),
@@ -47,6 +49,7 @@ it("opts the track's SwiftUI menu trigger out of the navigation bar inset", () =
   const html = renderToStaticMarkup(
     <TrackActionsContextMenu
       track={track}
+      height={64}
       presentation={{
         title: track.title, artist: "", subtitle: "", dimmed: false, removed: false,
         accessibilityLabel: track.title, accessibilityHint: undefined,
@@ -60,5 +63,6 @@ it("opts the track's SwiftUI menu trigger out of the navigation bar inset", () =
     </TrackActionsContextMenu>,
   );
   expect(html).toContain('data-ignore-safe-area="container"');
+  expect(hostStyle).toHaveBeenCalledWith(expect.arrayContaining([{ height: 64 }]));
   expect(html).toContain("<button>Intro</button>");
 });

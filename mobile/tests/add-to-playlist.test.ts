@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError, type Playlist } from "@music-library/core";
 import { addTrackToPlaylist } from "../lib/add-to-playlist";
 import { qk } from "../lib/query-keys";
+import { playlist as makePlaylist } from "./fixtures/playlist";
 
 const mock = vi.hoisted(() => ({
   createPlaylist: vi.fn(),
@@ -21,17 +22,7 @@ vi.mock("../lib/recent-playlists", () => ({
 }));
 
 function playlist(id: string, extra: Partial<Playlist> = {}): Playlist {
-  return {
-    id,
-    owner_id: "u1",
-    name: id,
-    visibility: "private",
-    is_smart: false,
-    effective_role: "owner",
-    created_at: "2026-01-01T00:00:00Z",
-    updated_at: "2026-01-01T00:00:00Z",
-    ...extra,
-  };
+  return makePlaylist(id, id, extra);
 }
 
 let queryClient: QueryClient;

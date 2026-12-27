@@ -33,14 +33,13 @@ import {
   type PlaylistTracks,
   type TrackListItem,
 } from "@music-library/core";
+import { TrackListControls } from "../../../components/track-list-controls";
 import { CoverArt } from "../../../components/cover-art";
-import { EmptyState } from "../../../components/empty-state";
+import { EmptyState, retryAction } from "../../../components/empty-state";
 import {
   PlaylistHero,
   PlaylistMoreMenu,
   PlaylistStatusGlyphs,
-  PLAYLIST_CONTROL_SIZE as CONTROL_SIZE,
-  SortMenuButton,
 } from "../../../components/playlists/playlist-detail-header";
 import {
   TRACK_FLASH_LIST_PERFORMANCE_PROPS,
@@ -108,14 +107,6 @@ type PlaylistTrackRowModel = {
 
 const entryOf = (row: PlaylistTrackRowModel) => row.entry;
 
-// ── Local sorting ────────────────────────────────────────────────────────────
-// Display-only: never touches the saved playlist order on the server.
-//
-// The comparator, the emoji-stripped collation key and the default directions
-// live in `core/src/track-sort.ts` — the web playlist screen had an identical
-// copy. Only the option list stays here: it is menu-shaped and worded for a
-// phone context menu ("Custom" rather than the desktop's "Custom order").
-
 export default function PlaylistDetailScreen() {
   const theme = useTheme();
   const router = useRouter();
@@ -173,6 +164,7 @@ export default function PlaylistDetailScreen() {
   // server list. The override is tied to the snapshot it was made from, so the
   // next fetched snapshot replaces it without an effect having to reset it.
   const [override, setOverride] = useState<TracksOverride | null>(null);
+  // Sorting changes only the display order, never the saved playlist.
   const { sortKey, sortAsc, onSelectSort, onToggleSortDirection, resetSort } =
     useTrackSort();
   // An interrupted read can be played while it is being checked. Keep it
@@ -183,7 +175,7 @@ export default function PlaylistDetailScreen() {
     override && override.base === serverData ? override : null;
   const downloadedTracks = useDownloadedPlaylistTracks(
     id ?? "",
-    offline && !preview && !serverData && !activeOverride,
+    offline && !preview && !serverData,
   );
   const localTracks = useMemo<PlaylistTrackEntry[]>(() => {
     if (activeOverride) return activeOverride.tracks;
@@ -513,88 +505,32 @@ export default function PlaylistDetailScreen() {
             gap: 12,
           }}
         >
-          {tracks.length > 1 ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Shuffle play"
-              onPress={onShuffle}
-              style={({ pressed }) => ({
-                height: CONTROL_SIZE,
-                width: CONTROL_SIZE,
-                alignItems: "center",
-                justifyContent: "center",
-                backgroundColor: theme.color.bgElev1,
-                borderRadius: CONTROL_SIZE / 2,
-                opacity: pressed ? 0.8 : 1,
-                borderCurve: "continuous",
-              })}
-            >
-              <SymbolView name="shuffle" size={16} tintColor={theme.color.fg} />
-            </Pressable>
-          ) : null}
           {tracks.length > 0 ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Play playlist"
-              onPress={() => {
-                void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-                // With shuffle mode on, start somewhere random like the artist
-                // page does; from the top, every shuffled play would open on
-                // the same song.
-                startListPlayback(play, listPlaybackQueue(tracks), shuffle);
-              }}
-              style={({ pressed }) => ({
-                flex: 1,
-                flexDirection: "row",
-                alignItems: "center",
-                justifyContent: "center",
-                gap: 8,
-                height: CONTROL_SIZE,
-                backgroundColor: theme.color.accent,
-                borderRadius: CONTROL_SIZE / 2,
-                opacity: pressed ? 0.85 : 1,
-                borderCurve: "continuous",
-              })}
-            >
-              <SymbolView
-                name="play.fill"
-                size={15}
-                tintColor={theme.color.onAccent}
-              />
-              <Text
-                style={{
-                  color: theme.color.onAccent,
-                  fontWeight: "600",
-                  fontSize: 16,
-                }}
-              >
-                Play
-              </Text>
-            </Pressable>
-          ) : null}
-          {tracks.length > 1 ? (
-            <SortMenuButton
+            <TrackListControls
               theme={theme}
+              trackCount={tracks.length}
+              playAccessibilityLabel="Play playlist"
               sortKey={sortKey}
               sortAsc={sortAsc}
-              onSelect={onSelectSort}
-              onToggleDirection={onToggleSortDirection}
+              onSelectSort={onSelectSort}
+              onToggleSortDirection={onToggleSortDirection}
+              onPlay={() => {
+                void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+                startListPlayback(play, listPlaybackQueue(tracks), shuffle);
+              }}
+              onShuffle={onShuffle}
             />
           ) : null}
         </View>
       </View>
     );
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     playlist,
     tracks,
     theme,
-    deleteMutation.isPending,
-    canDelete,
     play,
     shuffle,
     onShuffle,
-    router,
     sortKey,
     sortAsc,
     onSelectSort,
@@ -607,14 +543,13 @@ export default function PlaylistDetailScreen() {
     ({ item }: { item: PlaylistTrackRowModel }) => (
       <DraggablePlaylistRow
         model={item}
-        canEdit={canEdit}
         canRemove={canRemove}
         theme={theme}
         onPress={onTrackPress}
         onRemove={onRemove}
       />
     ),
-    [canEdit, canRemove, theme, onTrackPress, onRemove],
+    [canRemove, theme, onTrackPress, onRemove],
   );
 
   const renderReadOnlyItem = useCallback(
@@ -622,7 +557,6 @@ export default function PlaylistDetailScreen() {
       <PlaylistTrackRow
         entry={item.entry}
         track={item.track}
-        canEdit={false}
         canRemove={false}
         theme={theme}
         onPress={onTrackPress}
@@ -636,9 +570,14 @@ export default function PlaylistDetailScreen() {
     return <EmptyState fill loading />;
   }
   if (playlistQuery.isError || (!preview && tracksQuery.isError) || !playlist) {
-    return <EmptyState fill selectable message="Couldn't load playlist"
-      action={{ label: playlistQuery.isFetching || tracksQuery.isFetching ? "Retrying…" : "Try again", disabled: playlistQuery.isFetching || tracksQuery.isFetching,
-        onPress: () => { void playlistQuery.refetch(); void tracksQuery.refetch(); } }} />;
+    return (
+      <EmptyState
+        fill
+        selectable
+        message="Couldn't load playlist"
+        action={retryAction(playlistQuery, tracksQuery)}
+      />
+    );
   }
 
   return (
@@ -743,14 +682,12 @@ export default function PlaylistDetailScreen() {
  */
 function DraggablePlaylistRow({
   model,
-  canEdit,
   canRemove,
   theme,
   onPress,
   onRemove,
 }: {
   model: PlaylistTrackRowModel;
-  canEdit: boolean;
   canRemove: boolean;
   theme: ThemeTokens;
   onPress: (track: TrackListItem) => void;
@@ -764,7 +701,6 @@ function DraggablePlaylistRow({
       track={model.track}
       drag={drag}
       isActive={isActive}
-      canEdit={canEdit}
       canRemove={canRemove}
       theme={theme}
       onPress={onPress}
@@ -778,7 +714,6 @@ const PlaylistTrackRow = memo(function PlaylistTrackRow({
   track,
   drag,
   isActive,
-  canEdit,
   canRemove,
   theme,
   onPress,
@@ -788,13 +723,12 @@ const PlaylistTrackRow = memo(function PlaylistTrackRow({
   track: TrackListItem;
   drag?: () => void;
   isActive?: boolean;
-  canEdit: boolean;
   canRemove: boolean;
   theme: ThemeTokens;
   onPress: (track: TrackListItem) => void;
   onRemove: (position: number) => void;
 }) {
-  const canReorder = canEdit && !!drag;
+  const canReorder = !!drag;
   // Reordering rows go without the track menu (see the end).
   const presentation = useTrackRowPresentation(track, { menu: !canReorder });
   const { removed } = presentation;
@@ -826,7 +760,7 @@ const PlaylistTrackRow = memo(function PlaylistTrackRow({
           height: theme.row.height,
           paddingLeft: theme.space.lg,
           // The edit buttons bring their own padding.
-          paddingRight: canEdit ? theme.space.sm : theme.space.lg,
+          paddingRight: canReorder ? theme.space.sm : theme.space.lg,
           gap: theme.space.md,
           backgroundColor:
             pressed || isActive ? theme.color.bgElev1 : "transparent",
@@ -860,7 +794,7 @@ const PlaylistTrackRow = memo(function PlaylistTrackRow({
           </Text>
         ) : null}
       </View>
-      {canEdit ? (
+      {canReorder ? (
         <>
           <Pressable
             onPress={handleRemove}
@@ -877,24 +811,22 @@ const PlaylistTrackRow = memo(function PlaylistTrackRow({
               tintColor={theme.color.danger}
             />
           </Pressable>
-          {canReorder ? (
-            <Pressable
-              onPressIn={drag}
-              hitSlop={8}
-              style={{ padding: 8 }}
-              accessibilityRole="button"
-              accessibilityLabel={`Drag to reorder ${presentation.title}`}
-            >
-              <SymbolView
-                name="line.3.horizontal"
-                size={18}
-                tintColor={theme.color.fgMuted}
-              />
-            </Pressable>
-          ) : null}
+          <Pressable
+            onPressIn={drag}
+            hitSlop={8}
+            style={{ padding: 8 }}
+            accessibilityRole="button"
+            accessibilityLabel={`Drag to reorder ${presentation.title}`}
+          >
+            <SymbolView
+              name="line.3.horizontal"
+              size={18}
+              tintColor={theme.color.fgMuted}
+            />
+          </Pressable>
         </>
       ) : (
-        <View style={styles.detail}>
+        <View style={styles.row}>
           {swipe?.favoriteMark()}
           <Text style={{ fontSize: 13, color: theme.color.fgMuted }}>
             {formatDurationMs(track.duration_ms)}
@@ -954,10 +886,6 @@ function playlistTrackKey(e: PlaylistTrackEntry): string {
 
 const styles = StyleSheet.create({
   row: {
-    flexDirection: "row",
-    alignItems: "center",
-  },
-  detail: {
     flexDirection: "row",
     alignItems: "center",
   },

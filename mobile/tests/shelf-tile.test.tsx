@@ -8,7 +8,7 @@ interface PressableProps {
   accessibilityRole?: string;
   disabled?: boolean;
   onPress?: () => void;
-  style: (state: { pressed: boolean }) => { opacity: number }[];
+  style: (state: { pressed: boolean }) => { opacity: number };
 }
 
 const mock = vi.hoisted(() => ({ pressable: undefined as PressableProps | undefined }));
@@ -46,7 +46,7 @@ beforeEach(() => {
 it("is a button with press feedback when it does something", () => {
   const tile = render(vi.fn());
   expect(tile.accessibilityRole).toBe("button");
-  expect(tile.style({ pressed: true })[0].opacity).toBe(0.7);
+  expect(tile.style({ pressed: true }).opacity).toBe(0.7);
 });
 
 it("is plain, not dimmed for VoiceOver, when it has nothing to do", () => {
@@ -54,5 +54,5 @@ it("is plain, not dimmed for VoiceOver, when it has nothing to do", () => {
   expect(tile.accessibilityRole).toBeUndefined();
   expect(tile.disabled).toBeUndefined();
   expect(tile.accessibilityLabel).toBe("Clayco");
-  expect(tile.style({ pressed: true })[0].opacity).toBe(1);
+  expect(tile.style({ pressed: true }).opacity).toBe(1);
 });

@@ -13,7 +13,7 @@ import { Stack, useLocalSearchParams, useRouter } from "expo-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { CachedArtwork as Image } from "../../../../components/cached-artwork";
 import { updateAlbumCover } from "../../../../lib/album-cover-revisions";
-import * as ImagePicker from "expo-image-picker";
+import { pickCover } from "../../../../lib/pick-cover";
 import * as Haptics from "expo-haptics";
 import {
   albumCoverUrl,
@@ -96,8 +96,6 @@ function AlbumEditor({ id, album }: { id: string; album: Album }) {
   // the updated album into the cache.
   const hasCover = album.has_cover;
 
-  // Push an updated album back into the caches the album screen reads, and
-  // bump the shared cover-bust entry so its <Image> reloads the new artwork.
   const applyAlbumUpdate = useCallback(
     (updated: Album, coverChanged = false) => {
       if (coverChanged) setCoverNonce(updateAlbumCover(id));
@@ -113,28 +111,12 @@ function AlbumEditor({ id, album }: { id: string; album: Album }) {
 
   const pickAndUploadCover = async () => {
     if (coverBusy) return;
-    let result: ImagePicker.ImagePickerResult;
-    try {
-      result = await ImagePicker.launchImageLibraryAsync({
-        mediaTypes: ["images"],
-        // A quality < 1 makes expo-image-picker re-encode to JPEG, so HEIC
-        // photos from the iOS library arrive as something the server decodes.
-        quality: 0.9,
-      });
-    } catch {
-      setError("Couldn't open the photo library");
-      return;
-    }
-    if (result.canceled || result.assets.length === 0) return;
-    const asset = result.assets[0];
+    const cover = await pickCover(setError);
+    if (!cover) return;
     setCoverBusy(true);
     setError(null);
     try {
-      const updated = await api.setAlbumCover(id, {
-        uri: asset.uri,
-        name: asset.fileName ?? "cover.jpg",
-        type: asset.mimeType ?? "image/jpeg",
-      });
+      const updated = await api.setAlbumCover(id, cover.file);
       applyAlbumUpdate(updated, true);
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
     } catch (err) {

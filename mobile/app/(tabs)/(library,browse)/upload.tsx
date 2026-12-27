@@ -89,7 +89,8 @@ export default function UploadScreen() {
       });
       if (res.canceled) return;
       if (!mounted.current) return releaseCopies(res.assets);
-      releaseCopies(res.assets.filter((asset) => !isUploadableFile(asset.name)));
+      const rejected = res.assets.filter((asset) => !isUploadableFile(asset.name));
+      releaseCopies(rejected);
       // The picker offers any audio, but the server only imports some
       // formats; leave the rest out here rather than send them to be skipped.
       const picked: PickedFile[] = res.assets
@@ -100,9 +101,7 @@ export default function UploadScreen() {
           type: a.mimeType ?? "audio/mpeg",
           size: a.size,
         }));
-      const unsupported = res.assets
-        .filter((a) => !isUploadableFile(a.name))
-        .map((a) => a.name);
+      const unsupported = rejected.map((asset) => asset.name);
       void Haptics.selectionAsync();
       owned.current = dedupeByUri([...owned.current, ...picked]);
       setFiles(owned.current);

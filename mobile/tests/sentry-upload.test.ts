@@ -21,6 +21,13 @@ beforeEach(() => {
 });
 afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
 
+function enableUploads() {
+  vi.stubEnv("SENTRY_UPLOAD_SOURCEMAPS", "1");
+  vi.stubEnv("SENTRY_ORG", "org");
+  vi.stubEnv("SENTRY_PROJECT", "project");
+  vi.stubEnv("SENTRY_AUTH_TOKEN", "private-token");
+}
+
 function loadAppConfig() {
   const require = createRequire(import.meta.url);
   const source = readFileSync(new URL("../app.config.js", import.meta.url), "utf8");
@@ -46,10 +53,7 @@ describe("optional release uploads", () => {
   });
 
   it("uploads the maps from the same export after publishing", async () => {
-    vi.stubEnv("SENTRY_UPLOAD_SOURCEMAPS", "1");
-    vi.stubEnv("SENTRY_ORG", "org");
-    vi.stubEnv("SENTRY_PROJECT", "project");
-    vi.stubEnv("SENTRY_AUTH_TOKEN", "private-token");
+    enableUploads();
     await import("../scripts/publish-update.mjs");
     expect(shell.run).toHaveBeenCalledTimes(3);
     expect(shell.run.mock.calls[2]?.[1]).toEqual([
@@ -72,10 +76,7 @@ describe("optional release uploads", () => {
   it.each(["http://sentry.example.com/", "not-a-url"])(
     "rejects unsafe upload URL %s before native configuration or OTA publishing",
     async (url) => {
-      vi.stubEnv("SENTRY_UPLOAD_SOURCEMAPS", "1");
-      vi.stubEnv("SENTRY_ORG", "org");
-      vi.stubEnv("SENTRY_PROJECT", "project");
-      vi.stubEnv("SENTRY_AUTH_TOKEN", "private-token");
+      enableUploads();
       vi.stubEnv("SENTRY_URL", url);
       expect(() => loadAppConfig()({ config: {} })).toThrow("valid HTTPS URL");
       await expect(import("../scripts/publish-update.mjs")).rejects.toThrow("valid HTTPS URL");
@@ -84,10 +85,7 @@ describe("optional release uploads", () => {
   );
 
   it("supports HTTPS self-hosted endpoints for native and OTA uploads", async () => {
-    vi.stubEnv("SENTRY_UPLOAD_SOURCEMAPS", "1");
-    vi.stubEnv("SENTRY_ORG", "org");
-    vi.stubEnv("SENTRY_PROJECT", "project");
-    vi.stubEnv("SENTRY_AUTH_TOKEN", "private-token");
+    enableUploads();
     vi.stubEnv("SENTRY_URL", "https://sentry.example.com/");
     expect(loadAppConfig()({ config: {} }).plugins[0][1].url).toBe("https://sentry.example.com/");
     await import("../scripts/publish-update.mjs");

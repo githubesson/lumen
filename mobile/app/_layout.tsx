@@ -275,7 +275,7 @@ function AuthGate() {
   useEffect(() => setCrashRoute(route), [route]);
 
   useEffect(() => {
-    if (status === "loading" || waiting) return;
+    if (waiting) return;
     const routeSegments = Array.from(segments);
     const inAuthGroup = segments[0] === "(auth)";
     const atResetPassword =
@@ -297,9 +297,7 @@ function AuthGate() {
     }
   }, [status, me, segments, router, waiting]);
 
-  if (status === "loading" || waiting) {
-    return <LoadingSplash />;
-  }
+  if (waiting) return <LoadingSplash />;
 
   return (
     <Stack

@@ -415,10 +415,7 @@ export default function NowPlayingScreen() {
       <SheetGrabber onPress={() => router.back()} />
 
       <View
-        onLayout={(event) => {
-          const next = event.nativeEvent.layout.height;
-          setBodyHeight((prev) => (prev === next ? prev : next));
-        }}
+        onLayout={(event) => setBodyHeight(event.nativeEvent.layout.height)}
         style={[styles.body, { paddingHorizontal: pad }]}
       >
         <View style={[styles.hero, { height: heroExpandedHeight }]}>
@@ -606,10 +603,7 @@ export default function NowPlayingScreen() {
         ) : null}
 
         <View
-          onLayout={(event) => {
-            const next = event.nativeEvent.layout.height;
-            setBottomControlsHeight((prev) => (prev === next ? prev : next));
-          }}
+          onLayout={(event) => setBottomControlsHeight(event.nativeEvent.layout.height)}
           style={[styles.bottomControls, { left: pad, right: pad }]}
         >
           <NowPlayingBottomControls
@@ -660,15 +654,11 @@ const styles = StyleSheet.create({
   },
   queueSection: {
     position: "absolute",
-    left: 0,
-    right: 0,
     overflow: "hidden",
     zIndex: 1,
   },
   bottomControls: {
     position: "absolute",
-    left: 0,
-    right: 0,
     bottom: 0,
   },
 });

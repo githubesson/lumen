@@ -9,10 +9,7 @@ const FALLBACK_BLUR_TINT = "systemChromeMaterial";
 const FALLBACK_BLUR_INTENSITY = 80;
 
 /**
- * Liquid Glass surface with a blur fallback. Previously reimplemented in
- * three places (Now Playing's `AdaptiveGlass`, the track-actions
- * `GlassCircle`, and the library header's `GlassSurface`); centralized here so
- * the fallback material stays consistent.
+ * Liquid Glass surface with a blur fallback.
  *
  * The caller's `style` should include the shape (size, borderRadius,
  * `overflow: "hidden"`); children render inside the glass.

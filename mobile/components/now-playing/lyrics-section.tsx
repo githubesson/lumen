@@ -62,7 +62,7 @@ export interface LyricsTranslationState extends LyricsTranslationRequest {
 }
 
 type LyricsTranslationResult =
-  | { success: true; detectedSourceLanguage: string | null }
+  | { success: true }
   | { success: false; message: string };
 
 export interface LyricsSectionHandle {
@@ -216,10 +216,6 @@ export const LyricsSection = forwardRef<
     () => lyricsContent(lyricsQuery.data),
     [lyricsQuery.data],
   );
-  const syncedLines = useMemo(
-    () => (content.kind === "synced" ? content.lines : []),
-    [content],
-  );
   const displayedLines = useMemo(
     () =>
       content.kind === "synced" || content.kind === "plain" ? content.lines : [],
@@ -288,7 +284,7 @@ export const LyricsSection = forwardRef<
         const restored = cached.visible ? cached : { ...cached, visible: true };
         cacheTranslation(restored);
         setTranslation(restored);
-        return { success: true, detectedSourceLanguage: sourceLanguage };
+        return { success: true };
       }
 
       const translatableLines = displayedLines
@@ -345,10 +341,7 @@ export const LyricsSection = forwardRef<
         };
         cacheTranslation(completedTranslation);
         setTranslation(completedTranslation);
-        return {
-          success: true,
-          detectedSourceLanguage: result.sourceLanguage,
-        };
+        return { success: true };
       } catch (error) {
         if (__DEV__) console.warn("Unable to translate lyrics", error);
         return {
@@ -414,12 +407,12 @@ export const LyricsSection = forwardRef<
     return <LyricsMessage text={LYRICS_NOT_FOUND_MESSAGE} />;
   }
 
-  if (syncedLines.length) {
+  if (content.kind === "synced") {
     return (
       <SyncedLyricLines
         key={track.id}
         track={track}
-        lines={syncedLines}
+        lines={content.lines}
         translatedLines={activeTranslation?.visible ? activeTranslation.lines : null}
       />
     );

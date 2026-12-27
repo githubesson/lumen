@@ -25,7 +25,7 @@ import {
 } from "../../../../components/artist/artist-hero";
 import { ArtistDiscography } from "../../../../components/artist/artist-discography";
 import { ArtistPlayControls } from "../../../../components/artist/artist-play-controls";
-import { PopularTrackRow } from "../../../../components/artist/popular-track-row";
+import { RankedTrackRow } from "../../../../components/library/ranked-track-row";
 import { EmptyState } from "../../../../components/empty-state";
 import { SecondaryButton } from "../../../../components/buttons";
 import { Section } from "../../../../components/section";
@@ -87,7 +87,7 @@ export default function TidalArtistScreen() {
   );
   const renderItem = useCallback(
     ({ item, index }: ListRenderItemInfo<TrackListItem>) => (
-      <PopularTrackRow rank={index + 1} track={item} onPress={onTrackPress} />
+      <RankedTrackRow rank={index + 1} track={item} onPress={onTrackPress} />
     ),
     [onTrackPress],
   );

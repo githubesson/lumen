@@ -14,15 +14,7 @@ import Animated, {
   type AnimatedRef,
   type SharedValue,
 } from "react-native-reanimated";
-import * as Haptics from "expo-haptics";
-import {
-  type SortKey,
-  type TrackListItem,
-} from "@music-library/core";
-import {
-  startListPlayback,
-  startShuffledListPlayback,
-} from "@music-library/core/player/play-list";
+import type { SortKey, TrackListItem } from "@music-library/core";
 import { EmptyState, retryAction } from "../empty-state";
 import { TRACK_FLASH_LIST_PERFORMANCE_PROPS } from "../list-performance";
 import { TrackRow } from "../track-row";
@@ -32,7 +24,6 @@ import {
 } from "../dock/dock-context";
 import { FavoritesListHeader } from "./favorites-list-header";
 import { usePendingFavoriteRemovalIds } from "../../context/favorites";
-import { usePlayerPlayback, usePlayTrack } from "../../context/player";
 import {
   FAVORITES_HEADER,
   countedTracks,
@@ -40,7 +31,8 @@ import {
   type FavoritesMode,
   type HeaderGeometry,
 } from "../../lib/favorites-header";
-import { listPlaybackQueue, usePlayQueue } from "../../lib/use-play-queue";
+import { useListPlaybackActions } from "../../lib/use-list-playback-actions";
+import { usePlayQueue } from "../../lib/use-play-queue";
 import { useTrackSort } from "../../lib/use-track-sort";
 import { usePullToRefresh } from "../../lib/use-pull-to-refresh";
 import type { ThemeTokens } from "../../theme/theme";
@@ -70,8 +62,6 @@ export function useFavoritesListModel(
   mode: FavoritesMode,
   data: TrackListItem[] | undefined,
 ): FavoritesListModel {
-  const play = usePlayTrack();
-  const { shuffle } = usePlayerPlayback();
   const pendingRemovalIds = usePendingFavoriteRemovalIds();
   const { sortKey, sortAsc, onSelectSort, onToggleSortDirection } = useTrackSort();
 
@@ -81,23 +71,7 @@ export function useFavoritesListModel(
     [mode, tracks, pendingRemovalIds],
   );
   const summary = useMemo(() => listSummary(mode, queue), [mode, queue]);
-
-  // With shuffle mode on, Play starts somewhere random like the playlist
-  // page's; from the top, every shuffled play would open on the same song.
-  const onPlay = useCallback(() => {
-    const startable = listPlaybackQueue(queue);
-    if (startable.length === 0) return;
-    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-    startListPlayback(play, startable, shuffle);
-  }, [play, shuffle, queue]);
-
-  // Shuffle is queue-level: shuffle mode on, from a random track.
-  const onShuffle = useCallback(() => {
-    const startable = listPlaybackQueue(queue);
-    if (startable.length === 0) return;
-    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-    startShuffledListPlayback(play, startable);
-  }, [play, queue]);
+  const { onPlay, onShuffle } = useListPlaybackActions(queue);
 
   return useMemo(
     () => ({

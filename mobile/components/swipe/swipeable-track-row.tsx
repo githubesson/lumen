@@ -641,7 +641,6 @@ export function SwipeableTrackRow({
   );
   const onAccessibilityAction = useCallback(
     (event: AccessibilityActionEvent) => {
-      setActionsMounted(true);
       if (event.nativeEvent.actionName === "playNext") perform("next", false);
       else if (event.nativeEvent.actionName === "favorite") perform(trailKind, false);
     },

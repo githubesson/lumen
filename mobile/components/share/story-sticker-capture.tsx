@@ -1,11 +1,5 @@
 import { forwardRef } from "react";
-import {
-  StyleSheet,
-  Text,
-  View,
-  type StyleProp,
-  type ViewStyle,
-} from "react-native";
+import { StyleSheet, Text, View } from "react-native";
 import { CachedArtwork as Image } from "../cached-artwork";
 import { type PublicTrackShare } from "@music-library/core";
 
@@ -19,22 +13,18 @@ const STORY_STICKER_TITLE_MAX_LINES = 3;
 const STORY_STICKER_TITLE_UNITS_PER_LINE = 22;
 
 /**
- * Offscreen Instagram-story sticker card rendered only while a story share is
- * being prepared, then rasterized with react-native-view-shot via the
- * forwarded ref. Colors are intentionally fixed (not theme tokens) because
- * the capture must look identical on top of any story background.
- * `onCoverLoadEnd` fires once the cover image is decoded so the caller knows
- * it is safe to capture.
+ * The offscreen view stays mounted between captures. The no-cover path
+ * waits only three frames for the native ref and layout. Fixed colors keep
+ * the sticker consistent on every story background.
  */
 export const StoryStickerCapture = forwardRef<View, {
   share: PublicTrackShare | null;
   onCoverLoadEnd: () => void;
-  style?: StyleProp<ViewStyle>;
-}>(({ share, onCoverLoadEnd, style }, ref) => {
+}>(({ share, onCoverLoadEnd }, ref) => {
   const title = share?.title?.trim() || "Untitled track";
   const artist = share?.artist?.trim() || "Unknown artist";
   const titleLineCount = getStoryStickerTitleLineCount(title);
-  const stickerHeight = getStoryStickerHeight(title);
+  const stickerHeight = heightForLines(titleLineCount);
   const wrappedTitle = titleLineCount > 1;
 
   return (
@@ -43,7 +33,6 @@ export const StoryStickerCapture = forwardRef<View, {
       style={[
         styles.storyStickerHost,
         wrappedTitle && { height: stickerHeight },
-        style,
       ]}
     >
       <View
@@ -93,18 +82,15 @@ StoryStickerCapture.displayName = "StoryStickerCapture";
 
 /** Sticker canvas height for a title, growing per wrapped title line. */
 export function getStoryStickerHeight(title?: string | null) {
-  const lineCount = getStoryStickerTitleLineCount(
-    title?.trim() || "Untitled track",
-  );
-  return (
-    STORY_STICKER_HEIGHT +
-    (lineCount - 1) * STORY_STICKER_TITLE_LINE_HEIGHT
-  );
+  return heightForLines(getStoryStickerTitleLineCount(title?.trim() || "Untitled track"));
+}
+
+function heightForLines(lineCount: number) {
+  return STORY_STICKER_HEIGHT + (lineCount - 1) * STORY_STICKER_TITLE_LINE_HEIGHT;
 }
 
 function getStoryStickerTitleLineCount(title: string) {
-  const words = title.trim().split(/\s+/).filter(Boolean);
-  if (words.length === 0) return 1;
+  const words = title.split(/\s+/);
 
   let lineCount = 1;
   let lineUnits = 0;

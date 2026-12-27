@@ -1,26 +1,8 @@
-import type { HostProps } from "@expo/ui/swift-ui";
-import type { ComponentType, ReactNode } from "react";
 import { requireOptionalNativeModule } from "expo-modules-core";
 
 declare const require: (id: string) => unknown;
 
-type SwiftContextMenu = ComponentType<{ children: ReactNode }> & {
-  Items: ComponentType<{ children: ReactNode }>;
-  Trigger: ComponentType<{ children: ReactNode }>;
-  Preview: ComponentType<{ children: ReactNode }>;
-};
-
-export type SwiftUIComponents = {
-  Button: ComponentType<any>;
-  ControlGroup: ComponentType<any>;
-  ContextMenu: SwiftContextMenu;
-  Divider: ComponentType<any>;
-  Group: ComponentType<any>;
-  Host: ComponentType<HostProps>;
-  Menu: ComponentType<any>;
-  RNHostView: ComponentType<any>;
-  Section: ComponentType<any>;
-};
+export type SwiftUIComponents = typeof import("@expo/ui/swift-ui");
 
 let cachedSwiftUI: SwiftUIComponents | null | undefined;
 
@@ -33,18 +15,7 @@ export function getOptionalSwiftUI(): SwiftUIComponents | null {
   }
 
   try {
-    const swiftUI = require("@expo/ui/swift-ui") as SwiftUIComponents;
-    cachedSwiftUI = {
-      Button: swiftUI.Button,
-      ControlGroup: swiftUI.ControlGroup,
-      ContextMenu: swiftUI.ContextMenu,
-      Divider: swiftUI.Divider,
-      Group: swiftUI.Group,
-      Host: swiftUI.Host,
-      Menu: swiftUI.Menu,
-      RNHostView: swiftUI.RNHostView,
-      Section: swiftUI.Section,
-    };
+    cachedSwiftUI = require("@expo/ui/swift-ui") as SwiftUIComponents;
   } catch (error) {
     console.warn(
       `ExpoUI is not available in this iOS binary. Rebuild the native app to enable Liquid Glass menus. ${

@@ -15,14 +15,6 @@ import { otaStatus, otaStatusLabel, type OtaStatus } from "../lib/settings/ota-s
 import { useTheme, type ThemeTokens } from "../theme/theme";
 
 /**
- * Rows for the settings Updates card: one "Lumen <version>" row with the
- * over-the-air status and a disclosure chevron, which a tap opens onto the
- * build details (which OTA bundle is actually running) and the manual check
- * that downloads one. Before anything has been checked the status reads
- * "Check for updates", and that tap runs the check as it opens. An update
- * that's downloaded or waiting shows as the exception: a badge on the row
- * and its action below, without opening anything.
- *
  * `expo-updates` is inert outside release builds (`Updates.isEnabled` is false
  * in the dev client), where every field below is undefined — so that case gets
  * a single explanatory row instead of a wall of dashes.

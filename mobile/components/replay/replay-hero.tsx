@@ -1,7 +1,6 @@
-import { Text, View, type StyleProp, type ViewStyle } from "react-native";
-import type { ReplayData } from "@music-library/core";
+import { Text, View } from "react-native";
+import { formatListeningTime, pluralize, type ReplayData } from "@music-library/core";
 import { useTheme } from "../../theme/theme";
-import { formatListeningTime, pluralize } from "./format";
 
 /**
  * Headline block for the Replay screen: a huge total-plays figure and the
@@ -10,11 +9,9 @@ import { formatListeningTime, pluralize } from "./format";
 export function ReplayHero({
   periodTitle,
   summary,
-  style,
 }: {
   periodTitle: string;
   summary: ReplayData["summary"];
-  style?: StyleProp<ViewStyle>;
 }) {
   const theme = useTheme();
   const plays = pluralize(summary.total_plays, "play", undefined, { locale: true });
@@ -27,7 +24,7 @@ export function ReplayHero({
     <View
       accessible
       accessibilityLabel={`Replay, ${periodTitle}: ${plays}, ${listened}`}
-      style={[{ paddingHorizontal: theme.space.lg, gap: 4 }, style]}
+      style={{ paddingHorizontal: theme.space.lg, gap: 4 }}
     >
       <Text
         style={{

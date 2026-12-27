@@ -1,15 +1,8 @@
-import { useEffect } from "react";
 import { Pressable, StyleSheet, View } from "react-native";
-import Animated, {
-  useAnimatedStyle,
-  useReducedMotion,
-  useSharedValue,
-  withTiming,
-  type SharedValue,
-} from "react-native-reanimated";
+import Animated, { useAnimatedStyle, type SharedValue } from "react-native-reanimated";
 import { SymbolView } from "expo-symbols";
 import * as Haptics from "expo-haptics";
-import { DOCK_CAPSULE_TIMING, useDockColors } from "../dock/dock-context";
+import { useCapsuleIndex, useDockColors } from "../dock/dock-context";
 import { DockSurface } from "../dock/dock-surface";
 import {
   FAVORITES_HEADER,
@@ -84,15 +77,7 @@ export function ModeSwitch({
   fadeProgress?: SharedValue<number>;
 }) {
   const colors = useDockColors();
-  const reducedMotion = useReducedMotion();
-  const index = ORDER.indexOf(mode);
-  const capsuleIndex = useSharedValue(index);
-
-  useEffect(() => {
-    capsuleIndex.set(
-      reducedMotion ? index : withTiming(index, DOCK_CAPSULE_TIMING),
-    );
-  }, [capsuleIndex, index, reducedMotion]);
+  const capsuleIndex = useCapsuleIndex(ORDER.indexOf(mode));
 
   const width = FAVORITES_HEADER.switchWidth * scale;
   const height = FAVORITES_HEADER.switchHeight * scale;

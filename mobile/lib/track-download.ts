@@ -94,7 +94,6 @@ export function looksLikeMediaBytes(bytes: Uint8Array, contentType?: string) {
   // file's name.
   if (String.fromCharCode(...bytes.slice(0, 7)) === "#EXTM3U") return false;
   const type = contentType?.split(";")[0]?.toLowerCase().trim();
-  if (type?.startsWith("audio/") || type?.startsWith("video/")) return true;
   if (type === "application/octet-stream" || !type) {
     return extensionForMediaBytes(bytes) !== undefined;
   }

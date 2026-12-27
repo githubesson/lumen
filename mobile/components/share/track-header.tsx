@@ -1,10 +1,4 @@
-import {
-  StyleSheet,
-  Text,
-  View,
-  type StyleProp,
-  type ViewStyle,
-} from "react-native";
+import { StyleSheet, Text, View } from "react-native";
 import { primaryArtistName, type TrackDetail, type TrackListItem } from "@music-library/core";
 import { CoverArt } from "../cover-art";
 import { formatDurationSec } from "../../lib/format";
@@ -15,18 +9,12 @@ import { useTheme } from "../../theme/theme";
  * Sits at the top of the share sheet so the user can confirm which track the
  * generated link points at.
  */
-export function TrackHeader({
-  track,
-  style,
-}: {
-  track: TrackDetail | TrackListItem;
-  style?: StyleProp<ViewStyle>;
-}) {
+export function TrackHeader({ track }: { track: TrackDetail | TrackListItem }) {
   const theme = useTheme();
   const artist = "artists" in track ? primaryArtistName(track) : track.artist || "Unknown artist";
 
   return (
-    <View style={[styles.header, { gap: theme.space.md }, style]}>
+    <View style={[styles.header, { gap: theme.space.md }]}>
       <CoverArt track={track} size={72} priority="high" />
       <View style={{ flex: 1, minWidth: 0 }}>
         <Text

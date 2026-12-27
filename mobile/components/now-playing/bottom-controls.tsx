@@ -1,11 +1,5 @@
 import { memo } from "react";
-import {
-  StyleSheet,
-  View,
-  useWindowDimensions,
-  type StyleProp,
-  type ViewStyle,
-} from "react-native";
+import { StyleSheet, View, useWindowDimensions } from "react-native";
 import * as Haptics from "expo-haptics";
 import {
   usePlayerControls,
@@ -37,13 +31,11 @@ export const NowPlayingBottomControls = memo(function NowPlayingBottomControls({
   lyricsOpen,
   onToggleQueueOpen,
   onToggleLyricsOpen,
-  style,
 }: {
   queueOpen: boolean;
   lyricsOpen: boolean;
   onToggleQueueOpen: () => void;
   onToggleLyricsOpen: () => void;
-  style?: StyleProp<ViewStyle>;
 }) {
   const controls = usePlayerControls();
   const { isPlaying, shuffle } = usePlayerPlayback();
@@ -60,7 +52,7 @@ export const NowPlayingBottomControls = memo(function NowPlayingBottomControls({
   };
 
   return (
-    <View style={style}>
+    <View>
       <ConnectedProgressScrubber onSeek={controls.seek} />
 
       <TransportControls
@@ -78,7 +70,7 @@ export const NowPlayingBottomControls = memo(function NowPlayingBottomControls({
 
       <View style={[styles.toolbar, isTabletLayout && styles.toolbarTablet]}>
         <AirPlayButton />
-        <PlaybackDeviceButton glass />
+        <PlaybackDeviceButton />
         <LyricsToggleButton lyricsOpen={lyricsOpen} onPress={toggleLyrics} />
         <QueueToggleButton
           queueOpen={queueOpen}

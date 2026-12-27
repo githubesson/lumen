@@ -1,13 +1,5 @@
 import { useState } from "react";
-import {
-  Modal,
-  Pressable,
-  StyleSheet,
-  Text,
-  View,
-  type StyleProp,
-  type ViewStyle,
-} from "react-native";
+import { Modal, Pressable, StyleSheet, Text, View } from "react-native";
 import { SymbolView } from "expo-symbols";
 import * as Haptics from "expo-haptics";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -32,17 +24,10 @@ import {
   swiftLabelStyle,
 } from "./optional-swift-ui";
 
-export function PlaybackDeviceButton({
-  size = 44,
-  glass = false,
-  tintColor,
-  style,
-}: {
-  size?: number;
-  glass?: boolean;
-  tintColor?: string;
-  style?: StyleProp<ViewStyle>;
-}) {
+const BUTTON_SIZE = 44;
+const BUTTON_FRAME = { width: BUTTON_SIZE, height: BUTTON_SIZE };
+
+export function PlaybackDeviceButton() {
   const theme = useTheme();
   const insets = useSafeAreaInsets();
   const {
@@ -58,6 +43,13 @@ export function PlaybackDeviceButton({
   const commandError = remoteCommandError(lastCommandResult);
   const accessibilityLabel = playbackDeviceButtonLabel(targetDevice);
   const localIcon = DEVICE_SYMBOLS[playbackDeviceKind(LOCAL_DEVICE_NAME)];
+  const glyph = (
+    <TriggerGlyph
+      targetSelected={!!targetDevice}
+      commandPending={commandPending}
+      commandError={!!commandError}
+    />
+  );
 
   const swiftUI = getOptionalSwiftUI();
 
@@ -65,19 +57,13 @@ export function PlaybackDeviceButton({
     const { Button, Divider, Host, Menu, RNHostView, Section } = swiftUI;
 
     return (
-      <Host colorScheme={theme.scheme} style={{ width: size, height: size }}>
+      <Host colorScheme={theme.scheme} style={BUTTON_FRAME}>
         <Menu
           label={
-            <RNHostView style={{ width: size, height: size }}>
-              <PlaybackDeviceTriggerVisual
-                size={size}
-                glass={glass}
-                tintColor={tintColor}
-                style={style}
-                targetSelected={!!targetDevice}
-                commandPending={commandPending}
-                commandError={!!commandError}
-              />
+            <RNHostView matchContents>
+              <AdaptiveGlass interactive style={styles.glass}>
+                <View style={styles.trigger}>{glyph}</View>
+              </AdaptiveGlass>
             </RNHostView>
           }
           modifiers={[
@@ -85,7 +71,7 @@ export function PlaybackDeviceButton({
             swiftButtonStyle("plain"),
             swiftControlSize("small"),
             swiftLabelStyle("iconOnly"),
-            swiftFrame({ width: size, height: size }),
+            swiftFrame(BUTTON_FRAME),
           ]}
         >
           <Section title={connected ? "Playback device" : "Reconnecting…"}>
@@ -138,52 +124,26 @@ export function PlaybackDeviceButton({
     );
   }
 
-  const trigger = (
-    <Pressable
-      onPress={() => {
-        void Haptics.selectionAsync();
-        setOpen(true);
-      }}
-      hitSlop={10}
-      accessibilityRole="button"
-      accessibilityLabel={accessibilityLabel}
-      accessibilityState={{ selected: !!targetDevice }}
-      style={({ pressed }) => [
-        styles.trigger,
-        { width: size, height: size, opacity: pressed ? 0.55 : 1 },
-        !glass ? style : null,
-      ]}
-    >
-      <TriggerGlyph
-        size={size}
-        tintColor={tintColor}
-        targetSelected={!!targetDevice}
-        commandPending={commandPending}
-        commandError={!!commandError}
-      />
-    </Pressable>
-  );
-
   return (
     <>
-      {glass ? (
-        <AdaptiveGlass
-          interactive
-          style={[
-            {
-              width: size,
-              height: size,
-              borderRadius: size / 2,
-              overflow: "hidden",
-            },
-            style,
+      <AdaptiveGlass interactive style={styles.glass}>
+        <Pressable
+          onPress={() => {
+            void Haptics.selectionAsync();
+            setOpen(true);
+          }}
+          hitSlop={10}
+          accessibilityRole="button"
+          accessibilityLabel={accessibilityLabel}
+          accessibilityState={{ selected: !!targetDevice }}
+          style={({ pressed }) => [
+            styles.trigger,
+            { opacity: pressed ? 0.55 : 1 },
           ]}
         >
-          {trigger}
-        </AdaptiveGlass>
-      ) : (
-        trigger
-      )}
+          {glyph}
+        </Pressable>
+      </AdaptiveGlass>
 
       <Modal
         visible={open}
@@ -325,74 +285,19 @@ export function PlaybackDeviceButton({
 type SymbolName = Parameters<typeof SymbolView>[0]["name"];
 
 /** SF Symbol for each kind of device, matching the web picker's icons. */
-const DEVICE_SYMBOLS: Record<PlaybackDeviceKind, SymbolName> = {
+const DEVICE_SYMBOLS = {
   tablet: "ipad",
   phone: "iphone",
   web: "globe",
   desktop: "desktopcomputer",
-};
-
-function PlaybackDeviceTriggerVisual({
-  size,
-  glass,
-  tintColor,
-  style,
-  targetSelected,
-  commandPending,
-  commandError,
-}: {
-  size: number;
-  glass: boolean;
-  tintColor?: string;
-  style?: StyleProp<ViewStyle>;
-  targetSelected: boolean;
-  commandPending: boolean;
-  commandError: boolean;
-}) {
-  const content = (
-    <View style={[styles.trigger, { width: size, height: size }]}>
-      <TriggerGlyph
-        size={size}
-        tintColor={tintColor}
-        targetSelected={targetSelected}
-        commandPending={commandPending}
-        commandError={commandError}
-      />
-    </View>
-  );
-
-  if (!glass) {
-    return <View style={style}>{content}</View>;
-  }
-
-  return (
-    <AdaptiveGlass
-      interactive
-      style={[
-        {
-          width: size,
-          height: size,
-          borderRadius: size / 2,
-          overflow: "hidden",
-        },
-        style,
-      ]}
-    >
-      {content}
-    </AdaptiveGlass>
-  );
-}
+} satisfies Record<PlaybackDeviceKind, SymbolName>;
 
 /** Speaker icon plus the live dot and pending ring, shared by both triggers. */
 function TriggerGlyph({
-  size,
-  tintColor,
   targetSelected,
   commandPending,
   commandError,
 }: {
-  size: number;
-  tintColor?: string;
   targetSelected: boolean;
   commandPending: boolean;
   commandError: boolean;
@@ -402,13 +307,13 @@ function TriggerGlyph({
     <>
       <SymbolView
         name={targetSelected ? "hifispeaker.2.fill" : "hifispeaker.2"}
-        size={Math.round(size * 0.52)}
+        size={Math.round(BUTTON_SIZE * 0.52)}
         tintColor={
           commandError
             ? theme.color.danger
             : targetSelected
               ? theme.color.accent
-              : tintColor ?? theme.color.fgMuted
+              : theme.color.fgMuted
         }
       />
       {targetSelected ? (
@@ -517,7 +422,13 @@ function DeviceRow({
 }
 
 const styles = StyleSheet.create({
+  glass: {
+    ...BUTTON_FRAME,
+    borderRadius: BUTTON_SIZE / 2,
+    overflow: "hidden",
+  },
   trigger: {
+    ...BUTTON_FRAME,
     alignItems: "center",
     justifyContent: "center",
   },

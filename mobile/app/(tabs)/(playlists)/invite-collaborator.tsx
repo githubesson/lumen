@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Stack, useLocalSearchParams, useRouter } from "expo-router";
+import { useLocalSearchParams, useRouter } from "expo-router";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { api, errorMessage, type CollaboratorRole } from "@music-library/core";
 import {
@@ -8,10 +8,9 @@ import {
   FormTextInput,
 } from "../../../components/form-field";
 import { FormScreen } from "../../../components/form-screen";
-import { HeaderTextButton } from "../../../components/header-buttons";
+import { FormHeader } from "../../../components/header-buttons";
 import { SegmentedControl } from "../../../components/segmented-control";
 import { qk } from "../../../lib/query-keys";
-import { useTheme } from "../../../theme/theme";
 
 /**
  * Invite a user to collaborate on a playlist. Pushed from the collaborators
@@ -19,7 +18,6 @@ import { useTheme } from "../../../theme/theme";
  * can't nest under `collaborators/[id]/` without restructuring `[id].tsx`.
  */
 export default function InviteCollaboratorScreen() {
-  const theme = useTheme();
   const router = useRouter();
   const queryClient = useQueryClient();
   const { id: playlistId } = useLocalSearchParams<{ id: string }>();
@@ -46,22 +44,10 @@ export default function InviteCollaboratorScreen() {
 
   return (
     <>
-      <Stack.Screen
-        options={{
-          headerTransparent: false,
-          headerStyle: { backgroundColor: theme.color.bg },
-          contentStyle: { backgroundColor: theme.color.bg },
-          headerLeft: () => (
-            <HeaderTextButton label="Cancel" onPress={() => router.back()} />
-          ),
-          headerRight: () => (
-            <HeaderTextButton
-              label="Invite"
-              disabled={!canSubmit}
-              onPress={() => inviteMutation.mutate()}
-            />
-          ),
-        }}
+      <FormHeader
+        submitLabel="Invite"
+        canSubmit={canSubmit}
+        onSubmit={() => inviteMutation.mutate()}
       />
       <FormScreen>
         <FormField label="Username">

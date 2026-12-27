@@ -1,9 +1,4 @@
-import {
-  Text,
-  View,
-  type StyleProp,
-  type ViewStyle,
-} from "react-native";
+import { Text, View } from "react-native";
 import * as Haptics from "expo-haptics";
 import { CachedArtwork as Image } from "../cached-artwork";
 import { SymbolView } from "expo-symbols";
@@ -34,7 +29,6 @@ export function RankedShelfTile({
   accessibilityLabel,
   art,
   onPress,
-  style,
 }: {
   rank: number;
   title: string;
@@ -45,7 +39,6 @@ export function RankedShelfTile({
   art: ShelfTileArt;
   /** Omitted when the tile has nothing to open or play. */
   onPress?: () => void;
-  style?: StyleProp<ViewStyle>;
 }) {
   return (
     <ShelfTile
@@ -69,7 +62,6 @@ export function RankedShelfTile({
             }
           : undefined
       }
-      style={style}
     />
   );
 }
@@ -124,8 +116,7 @@ function AlbumArt({ albumId, rank }: { albumId: string; rank: number }) {
   );
 }
 
-// Fixed scrim colors: the badge sits on top of artwork, so it must stay
-// dark-on-light regardless of theme scheme.
+// White text on a dark scrim stays legible over artwork in either theme.
 function RankBadge({ rank }: { rank: number }) {
   return (
     <View
