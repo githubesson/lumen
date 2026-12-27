@@ -440,12 +440,13 @@ function upNextRows(
   coverFor: CoverResolver,
 ): CarPlayListItem[] {
   const start = index + 1;
-  return queue.slice(start, start + Math.max(0, budget)).map((track, offset) =>
-    trackRow(track, {
+  return queue.slice(start, start + Math.max(0, budget)).map((track, offset) => ({
+    ...trackRow(track, {
       coverFor,
       id: encodeDestination({ kind: "queued", id: String(start + offset) }),
     }),
-  );
+    queueTrackId: track.id,
+  }));
 }
 
 /** Rows of a shelf's worth of playlists, before the full list is worth a tap. */
@@ -720,6 +721,7 @@ export function buildLibraryTabs(options: {
       loading:
         options.recent.loading ||
         options.favorites.loading ||
+        options.playlists.loading ||
         options.albums.loading,
     }),
     buildTrackListTemplate({

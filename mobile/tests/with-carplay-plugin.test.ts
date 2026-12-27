@@ -81,6 +81,48 @@ describe("withCarPlay AppDelegate transform", () => {
       ),
     ).toThrow(/incomplete generated runtime-host block/i);
   });
+
+  it("does not mistake the delegate hook for a removed runtime host", () => {
+    const output = plugin.transformAppDelegate(expoAppDelegate);
+    const missingHost = output.replace(
+      /^  \/\/ @generated begin withCarPlay runtime host$[\s\S]*?^  \/\/ @generated end withCarPlay runtime host$/m,
+      "",
+    );
+    expect(missingHost).toContain("runtime host delegate hook");
+    expect(missingHost).not.toContain("func ensureReactRuntimeStarted()");
+    expect(() => plugin.transformAppDelegate(missingHost)).toThrow(/incomplete generated/i);
+  });
+
+  it.each([
+    "  var reactNativeFactory: RCTReactNativeFactory?",
+    "import ReactAppDependencyProvider",
+    "class ReactNativeDelegate: ExpoReactNativeFactoryDelegate {",
+    "  // Linking API",
+  ])("rejects a changed or duplicated insertion point %s", (anchor) => {
+    const changed = expoAppDelegate.replace(anchor, anchor.startsWith(" ") ? anchor.slice(1) : anchor + " ");
+    const duplicated = expoAppDelegate.replace(anchor, anchor + "\n" + anchor);
+    expect(() => plugin.transformAppDelegate(changed)).toThrow(/template may have changed/i);
+    expect(() => plugin.transformAppDelegate(duplicated)).toThrow(/template may have changed/i);
+  });
+
+  it("rejects missing generated markers and preserves the import upgrade", () => {
+    const output = plugin.transformAppDelegate(expoAppDelegate);
+    const legacy = output.replace("internal import LumenCarPlay", "import LumenCarPlay");
+    expect(plugin.transformAppDelegate(legacy)).toBe(output);
+    for (const marker of output.split("\n").filter((line) => line.includes("withCarPlay"))) {
+      expect(() => plugin.transformAppDelegate(output.replace(marker + "\n", ""))).toThrow(/incomplete generated/i);
+    }
+  });
+
+  it.each([
+    "    ensureReactRuntimeStarted()",
+    "  var reactNativeFactory: RCTReactNativeFactory?",
+    "internal import LumenCarPlay",
+  ])("rejects a missing %s even when generated markers remain", (line) => {
+    const output = plugin.transformAppDelegate(expoAppDelegate);
+    const incomplete = output.replace(line + "\n", "");
+    expect(() => plugin.transformAppDelegate(incomplete)).toThrow(/incomplete generated/i);
+  });
 });
 
 describe("withCarPlay Podfile properties", () => {

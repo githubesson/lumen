@@ -41,7 +41,7 @@ const EXPO_RUNTIME_STATE = `${STATE_BEGIN}
   ${STATE_END}`;
 
 const EXPO_STARTUP_PATTERN =
-  /    let delegate = ReactNativeDelegate\(\)\n    let factory = ExpoReactNativeFactory\(delegate: delegate\)\n    delegate\.dependencyProvider = RCTAppDependencyProvider\(\)\n\n    reactNativeDelegate = delegate\n    reactNativeFactory = factory\n\n#if os\(iOS\) \|\| os\(tvOS\)\n    window = UIWindow\(frame: UIScreen\.main\.bounds\)\n    factory\.startReactNative\(\n      withModuleName: "main",\n      in: window,\n      launchOptions: launchOptions\)\n#endif/;
+  /^    let delegate = ReactNativeDelegate\(\)\n    let factory = ExpoReactNativeFactory\(delegate: delegate\)\n    delegate\.dependencyProvider = RCTAppDependencyProvider\(\)\n\n    reactNativeDelegate = delegate\n    reactNativeFactory = factory\n\n#if os\(iOS\) \|\| os\(tvOS\)\n    window = UIWindow\(frame: UIScreen\.main\.bounds\)\n    factory\.startReactNative\(\n      withModuleName: "main",\n      in: window,\n      launchOptions: launchOptions\)\n#endif$/gm;
 
 const EXPO_SCENE_INDEPENDENT_STARTUP = `    ${LAUNCH_BEGIN}
     reactLaunchOptions = launchOptions
@@ -171,9 +171,44 @@ const DELEGATE_CONTROLLER_HOOK = `  ${HOST_BEGIN} delegate hook
     didCreateRootViewController?(controller)
     return controller
   }
-  ${HOST_END} delegate hook
+  ${HOST_END} delegate hook`;
 
-`;
+const FACTORY_DECLARATION = "  var reactNativeFactory: RCTReactNativeFactory?";
+const DELEGATE_DECLARATION = "class ReactNativeDelegate: ExpoReactNativeFactoryDelegate {";
+const DEPENDENCY_IMPORT = "import ReactAppDependencyProvider";
+const LINKING_MARKER = "  // Linking API";
+
+// Match whole lines so an incomplete host cannot pass on the longer
+// "runtime host delegate hook" markers alone.
+const RUNTIME_MARKERS = [
+  IMPORT_MARKER, STATE_BEGIN, STATE_END, LAUNCH_BEGIN, LAUNCH_END,
+  HOST_BEGIN, HOST_END, `${HOST_BEGIN} delegate hook`, `${HOST_END} delegate hook`,
+];
+
+function validateRuntime(contents) {
+  const lines = contents.split("\n").map((line) => line.trim());
+  const markers = lines.filter((line) => RUNTIME_MARKERS.includes(line));
+  if (
+    markers.length !== RUNTIME_MARKERS.length ||
+    markers.some((marker, index) => marker !== RUNTIME_MARKERS[index]) ||
+    !lines.includes(DEPENDENCY_IMPORT) ||
+    !lines.includes("internal import LumenCarPlay") ||
+    !lines.includes(HOSTING_APP_DELEGATE_DECLARATION) ||
+    !lines.includes(FACTORY_DECLARATION.trim()) ||
+    !lines.includes(DELEGATE_DECLARATION) ||
+    !contents.includes(EXPO_RUNTIME_STATE) ||
+    !contents.includes(EXPO_SCENE_INDEPENDENT_STARTUP) ||
+    !lines.includes("func ensureReactRuntimeStarted() {") ||
+    !lines.includes("func connectPhoneScene(_ windowScene: UIWindowScene) -> UIWindow {") ||
+    !lines.includes("func disconnectPhoneScene(_ windowScene: UIWindowScene) {") ||
+    !contents.includes(DELEGATE_CONTROLLER_HOOK)
+  ) {
+    throw new Error(
+      "withCarPlay found an incomplete generated runtime-host block in AppDelegate.swift. Run a clean Expo prebuild before retrying.",
+    );
+  }
+  return contents;
+}
 
 /**
  * Rewrites the stock Expo AppDelegate into a scene-independent React host.
@@ -184,81 +219,38 @@ const DELEGATE_CONTROLLER_HOOK = `  ${HOST_BEGIN} delegate hook
  * delegate handler.
  */
 function transformAppDelegate(contents) {
-  const generatedMarkers = [STATE_BEGIN, LAUNCH_BEGIN, HOST_BEGIN];
-  const markerCount = generatedMarkers.filter((marker) =>
-    contents.includes(marker),
-  ).length;
-
-  if (markerCount > 0) {
-    if (
-      markerCount !== generatedMarkers.length ||
-      !contents.includes(STATE_END) ||
-      !contents.includes(LAUNCH_END) ||
-      !contents.includes(HOST_END) ||
-      !contents.includes(`${HOST_END} delegate hook`) ||
-      !contents.includes(HOSTING_APP_DELEGATE_DECLARATION)
-    ) {
-      throw new Error(
-        "withCarPlay found an incomplete generated runtime-host block in AppDelegate.swift. Run a clean Expo prebuild before retrying.",
-      );
-    }
+  if (contents.includes("withCarPlay runtime") || contents.includes(IMPORT_MARKER)) {
     // Xcode 26 generates ExpoModulesProvider with explicit internal imports.
-    // Keep our import at the same access level even when upgrading output
-    // produced by an earlier version of this plugin.
-    return contents.replace(
+    // Keep our import at the same access level for older output too.
+    return validateRuntime(contents.replace(
       "\nimport LumenCarPlay\n",
       "\ninternal import LumenCarPlay\n",
-    );
+    ));
   }
 
-  if (!contents.includes(APP_DELEGATE_DECLARATION)) {
-    throw new Error(
-      "withCarPlay could not recognize Expo's AppDelegate declaration. The Expo iOS template may have changed; update the plugin before prebuilding.",
-    );
-  }
-  if (!EXPO_STARTUP_PATTERN.test(contents)) {
+  if (contents.match(EXPO_STARTUP_PATTERN)?.length !== 1) {
     throw new Error(
       "withCarPlay could not recognize Expo's React startup block in AppDelegate.swift. The Expo iOS template may have changed; update the plugin before prebuilding.",
     );
   }
-  if (
-    !contents.includes(
-      "class ReactNativeDelegate: ExpoReactNativeFactoryDelegate {",
-    )
-  ) {
-    throw new Error(
-      "withCarPlay could not find Expo's ReactNativeDelegate in AppDelegate.swift. The Expo iOS template may have changed; update the plugin before prebuilding.",
-    );
-  }
-  if (!contents.includes("  // Linking API")) {
-    throw new Error(
-      "withCarPlay could not find the AppDelegate linking insertion point. The Expo iOS template may have changed; update the plugin before prebuilding.",
-    );
-  }
 
-  let result = contents.replace(
-    "import ReactAppDependencyProvider",
-    `import ReactAppDependencyProvider\ninternal import LumenCarPlay\n${IMPORT_MARKER}`,
-  );
-  result = result.replace(
-    APP_DELEGATE_DECLARATION,
-    HOSTING_APP_DELEGATE_DECLARATION,
-  );
-  result = result.replace(
-    "  var reactNativeFactory: RCTReactNativeFactory?",
-    `  var reactNativeFactory: RCTReactNativeFactory?\n\n  ${EXPO_RUNTIME_STATE}`,
-  );
-  result = result.replace(EXPO_STARTUP_PATTERN, EXPO_SCENE_INDEPENDENT_STARTUP);
-  result = result.replace(
-    "  // Linking API",
-    `  ${RUNTIME_HOST_IMPLEMENTATION}\n\n  // Linking API`,
-  );
-  result = result.replace(
-    "class ReactNativeDelegate: ExpoReactNativeFactoryDelegate {\n",
-    `class ReactNativeDelegate: ExpoReactNativeFactoryDelegate {\n${DELEGATE_CONTROLLER_HOOK}`,
-  );
+  const lines = contents.split("\n");
+  const insert = (anchor, replacement) => {
+    const index = lines.indexOf(anchor);
+    if (index < 0 || lines.lastIndexOf(anchor) !== index) {
+      throw new Error(
+        `withCarPlay expected one "${anchor}" line in AppDelegate.swift. The Expo iOS template may have changed; update the plugin before prebuilding.`,
+      );
+    }
+    lines[index] = replacement;
+  };
+  insert(DEPENDENCY_IMPORT, `${DEPENDENCY_IMPORT}\ninternal import LumenCarPlay\n${IMPORT_MARKER}`);
+  insert(APP_DELEGATE_DECLARATION, HOSTING_APP_DELEGATE_DECLARATION);
+  insert(FACTORY_DECLARATION, `${FACTORY_DECLARATION}\n\n  ${EXPO_RUNTIME_STATE}`);
+  insert(LINKING_MARKER, `  ${RUNTIME_HOST_IMPLEMENTATION}\n\n${LINKING_MARKER}`);
+  insert(DELEGATE_DECLARATION, `${DELEGATE_DECLARATION}\n${DELEGATE_CONTROLLER_HOOK}\n`);
 
-  return result;
+  return validateRuntime(lines.join("\n").replace(EXPO_STARTUP_PATTERN, EXPO_SCENE_INDEPENDENT_STARTUP));
 }
 
 function applyCarPlayInfoPlist(infoPlist) {

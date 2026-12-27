@@ -10,6 +10,8 @@ export type CarPlayImage = {
 export type CarPlayListItem = {
   /** Stable id echoed back in `onSelect`; use track/album/playlist ids. */
   id: string;
+  /** Track shown at an Up Next position, to ignore taps during a refresh. */
+  queueTrackId?: string;
   text: string;
   detailText?: string;
   /** Draws the CarPlay now-playing bars on the row. */
@@ -90,6 +92,7 @@ export type CarPlaySelectEvent = {
   selectionId: string;
   templateId: string;
   itemId: string;
+  queueTrackId?: string;
 };
 
 export type CarPlayNowPlayingButtonEvent = { buttonId: string };

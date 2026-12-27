@@ -216,6 +216,7 @@ function ConnectedCarPlayBridge({ protectedDataReady }: { protectedDataReady: bo
   /** Track lists reachable from a row tap: the tabs, plus what's been pushed. */
   const tabListsRef = useRef(new Map<string, TrackedList>());
   const pushedRef = useRef(new Map<string, TrackedList>());
+  const queuePushed = useRef(false);
   /** Counts pushed lists refreshed in place, to rebuild them. */
   const [pushedRefreshes, setPushedRefreshes] = useState(0);
   /** The installed tabs, and the copies iOS 16 pushes in place of selecting
@@ -358,6 +359,7 @@ function ConnectedCarPlayBridge({ protectedDataReady }: { protectedDataReady: bo
     const pushed = pushedRef.current;
     return () => {
       installedKeyRef.current = null;
+      queuePushed.current = false;
       for (const list of pushed.values()) list.stop?.();
       pushed.clear();
     };
@@ -398,6 +400,14 @@ function ConnectedCarPlayBridge({ protectedDataReady }: { protectedDataReady: bo
       );
     }
   }, [coverFor, currentTrackId, isPlayable, limits, navButton, pushedRefreshes]);
+
+  const upNextTemplate = useCallback(
+    () => buildQueueTemplate({ limits, coverFor, queue, index, upcoming: queueProgress.upcoming }),
+    [coverFor, index, limits, queue, queueProgress.upcoming],
+  );
+  useEffect(() => {
+    if (queuePushed.current) void updateCarPlayList(upNextTemplate());
+  }, [upNextTemplate]);
 
   // What the now-playing screen shows about itself: shuffle and repeat light
   // up when they're on, the heart matches the phone, and the two system
@@ -544,8 +554,8 @@ function ConnectedCarPlayBridge({ protectedDataReady }: { protectedDataReady: bo
     [],
   );
 
-  const handleSelect = useCallback(
-    async ({ selectionId, templateId, itemId }: CarPlaySelectEvent) => {
+  const handleSelect = useEffectEvent(
+    async ({ selectionId, templateId, itemId, queueTrackId }: CarPlaySelectEvent) => {
       // The row spins until the selection is finished, so every path — including
       // an unrecognised row or a failed fetch — has to reach the `finally`.
       try {
@@ -584,7 +594,11 @@ function ConnectedCarPlayBridge({ protectedDataReady }: { protectedDataReady: bo
           // queue, and stay on the list so the driver sees it advance.
           case "queued": {
             const position = Number(destination.id);
-            if (Number.isInteger(position)) controls.jumpTo(position);
+            // A tap on an old row may cross the in-place update. Older
+            // binaries only return the position, so keep accepting it.
+            if (!Number.isInteger(position) || position <= index || !queue[position]) return;
+            if (queueTrackId !== undefined && queue[position].id !== queueTrackId) return;
+            controls.jumpTo(position);
             return;
           }
 
@@ -628,7 +642,6 @@ function ConnectedCarPlayBridge({ protectedDataReady }: { protectedDataReady: bo
         void finishCarPlaySelection(selectionId);
       }
     },
-    [controls, listFor, shuffle, templateFor],
   );
 
   useEffect(() => {
@@ -638,7 +651,7 @@ function ConnectedCarPlayBridge({ protectedDataReady }: { protectedDataReady: bo
     return () => {
       subscription.remove();
     };
-  }, [handleSelect]);
+  }, []);
 
   // Effect events read the latest track and queue when a button fires, so the
   // native listeners are installed once instead of on every track change.
@@ -650,15 +663,8 @@ function ConnectedCarPlayBridge({ protectedDataReady }: { protectedDataReady: bo
     }
   });
   const onUpNext = useEffectEvent(() => {
-    void pushCarPlayList(
-      buildQueueTemplate({
-        limits,
-        coverFor,
-        queue,
-        index,
-        upcoming: queueProgress.upcoming,
-      }),
-    );
+    queuePushed.current = true;
+    void pushCarPlayList(upNextTemplate());
   });
   const onAlbumArtist = useEffectEvent(() => {
     const albumId = currentTrack ? carPlayAlbumId(currentTrack) : null;

@@ -92,7 +92,7 @@ export function SiriMediaBridge() {
 
   useEffect(() => {
     const playlists = playlistsQuery.data;
-    if (!playlists?.length) return;
+    if (playlists === undefined) return;
     void setSiriPlaylistVocabulary(
       playlists.map((playlist: Playlist) => playlist.name),
     );
