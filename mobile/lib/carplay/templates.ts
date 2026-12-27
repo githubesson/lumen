@@ -385,8 +385,6 @@ export type TrackListTemplateOptions = {
   /** Rows that fail this are dimmed — offline and not downloaded. */
   isPlayable?: (trackId: string) => boolean;
   coverFor?: CoverResolver;
-  /** Suppresses the Play/Shuffle rows; used where they'd be nonsense. */
-  showActions?: boolean;
   tab?: { title: string; symbol: string };
   navButton?: CarPlayNavButton;
 } & LoadState;
@@ -399,13 +397,12 @@ export function buildTrackListTemplate({
   currentTrackId,
   isPlayable,
   coverFor = trackArtwork,
-  showActions = true,
   emptyText = "No songs here yet.",
   loading,
   tab,
   navButton,
 }: TrackListTemplateOptions): CarPlayListTemplate {
-  const actions = showActions && tracks && tracks.length > 1 ? actionSection() : null;
+  const actions = tracks && tracks.length > 1 ? actionSection() : null;
   const shown = take(tracks ?? [], limits.maximumItemCount - (actions ? 2 : 0));
 
   return listTemplate(
@@ -442,10 +439,11 @@ function upNextRows(
   budget: number,
   coverFor: CoverResolver,
 ): CarPlayListItem[] {
-  return take(queue.slice(index + 1), budget).map((track, offset) =>
+  const start = index + 1;
+  return queue.slice(start, start + Math.max(0, budget)).map((track, offset) =>
     trackRow(track, {
       coverFor,
-      id: encodeDestination({ kind: "queued", id: String(index + 1 + offset) }),
+      id: encodeDestination({ kind: "queued", id: String(start + offset) }),
     }),
   );
 }

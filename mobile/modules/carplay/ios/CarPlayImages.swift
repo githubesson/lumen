@@ -52,10 +52,7 @@ final class CarPlayImageLoader {
     cache.object(forKey: cacheKey(url, size, scale) as NSString)
   }
 
-  /// Fetches `url`, then calls `completion` on the main thread. Never calls
-  /// back for a load it joined to an in-flight request that later fails, and
-  /// passes `nil` rather than throwing — artwork is decoration, a row without
-  /// it is still usable.
+  /// Calls every listener on the main thread with the image or `nil` on failure.
   func loadImage(
     url: String,
     size: CGSize,

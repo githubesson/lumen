@@ -217,18 +217,18 @@ describe("root", () => {
   });
 });
 
+const album: Album = {
+  id: "a1",
+  title: "An Album",
+  artist_name: "Someone",
+  is_compilation: false,
+  track_count: 9,
+  duration_ms: 0,
+  has_cover: true,
+};
+
 describe("home tab", () => {
-  const albums: Album[] = [
-    {
-      id: "a1",
-      title: "An Album",
-      artist_name: "Someone",
-      is_compilation: false,
-      track_count: 9,
-      duration_ms: 0,
-      has_cover: true,
-    },
-  ];
+  const albums = [album];
 
   it("greets by time of day", () => {
     expect(greetingFor(new Date(2026, 0, 1, 8))).toBe("Good morning");
@@ -335,6 +335,12 @@ describe("home tab", () => {
 });
 
 describe("queue", () => {
+  it("caps rows before the first track has started", () => {
+    const queue = [track("t1"), track("t2"), track("t3")];
+    const limits = { ...LIMITS, maximumItemCount: 2 };
+    expect(ids(buildQueueTemplate({ limits, queue, index: -1 }))).toEqual(["queued:0", "queued:1"]);
+  });
+
   it("numbers pushed queue rows from the current position", () => {
     const queue = [track("t1"), track("t2"), track("t3"), track("t4")];
     const pushed = buildQueueTemplate({ limits: LIMITS, queue, index: 1 });
@@ -541,15 +547,7 @@ describe("browse templates", () => {
   ];
 
   const albums: Album[] = [
-    {
-      id: "a1",
-      title: "An Album",
-      artist_name: "Someone",
-      is_compilation: false,
-      track_count: 9,
-      duration_ms: 0,
-      has_cover: true,
-    },
+    album,
     {
       id: "a2",
       title: "Coverless",
@@ -595,7 +593,7 @@ describe("browse templates", () => {
     expect(rows[1].imageUrl).toContain("/api/albums/a2/cover");
     // No tracks yet: the symbol alone, not a broken image.
     expect(rows[2].imageUrl).toBeUndefined();
-    expect(rows[2].symbol).toBe(rows[1].symbol);
+    expect(rows[2].symbol).toBe("music.note.list");
   });
 
   it("builds album rows with their cover and their artist", () => {

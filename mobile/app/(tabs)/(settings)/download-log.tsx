@@ -36,8 +36,6 @@ const WARN_COLOR = "#FF9500";
 interface Row {
   key: string;
   entry: LogEntry;
-  /** Lines collapsed into this row (grouped mode); 1 otherwise. */
-  count: number;
   /** Attempts represented, including ones the log suppressed as duplicates. */
   attempts: number;
   firstAt?: number;
@@ -63,7 +61,7 @@ export default function DownloadLogScreen() {
   const rows = useMemo<Row[]>(() => available.slice(0, limit).map((entry, index) =>
     "entry" in entry ? entry : {
       key: `${entry.at}-${available.length - index}`,
-      entry, count: 1, attempts: entry.attempt ?? 1,
+      entry, attempts: entry.attempt ?? 1,
     }), [available, limit]);
 
   const problemCount = useMemo(
@@ -393,7 +391,6 @@ function groupRows(entries: LogEntry[]): Row[] {
     const key = `${entry.event}|${entry.trackId ?? ""}|${entry.message}`;
     const existing = groups.get(key);
     if (existing) {
-      existing.count += 1;
       existing.attempts += entry.attempt ?? 1;
       // `entries` is newest-first, so anything seen later is older.
       existing.firstAt = entry.at;
@@ -402,7 +399,6 @@ function groupRows(entries: LogEntry[]): Row[] {
     groups.set(key, {
       key,
       entry,
-      count: 1,
       attempts: entry.attempt ?? 1,
       firstAt: entry.at,
     });

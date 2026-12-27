@@ -130,8 +130,6 @@ class DiagnosticsLog {
     };
   };
 
-  getVersion = (): number => this.version;
-
   /**
    * Supply the ambient state stamped onto each entry — read at write time, so
    * an entry recorded from a background callback reports the state it actually

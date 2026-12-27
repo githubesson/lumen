@@ -21,12 +21,6 @@ import { SmoothMixTile } from "../../../components/settings/smooth-mix-tile";
 import { useTheme } from "../../../theme/theme";
 import { diagnosticsLog } from "../../../lib/diagnostics/log";
 
-/**
- * Settings, you first: the account, then what you listen to (Replay,
- * Last.fm), then the sound (Smooth mix), this device (downloads, Offline
- * mode, the download log), the look, the server (admins), and last the build.
- * The live controls show what they do rather than describe it.
- */
 export default function SettingsScreen() {
   const theme = useTheme();
   const router = useRouter();

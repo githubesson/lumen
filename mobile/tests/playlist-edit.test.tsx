@@ -4,7 +4,10 @@ import { beforeEach, expect, it, vi } from "vitest";
 import type { Playlist } from "@music-library/core";
 import EditPlaylistScreen from "../app/(tabs)/(playlists)/edit/[id]";
 
-type HeaderOptions = { headerRight?: () => ReactElement<{ onPress: () => void }> };
+type HeaderOptions = {
+  headerLeft: () => ReactElement<{ label: string; onPress: () => void }>;
+  headerRight: () => ReactElement<{ label: string; disabled: boolean; onPress: () => void }>;
+};
 const mock = vi.hoisted(() => ({
   playlist: undefined as Playlist | undefined,
   options: undefined as HeaderOptions | undefined,
@@ -42,7 +45,7 @@ vi.mock("../components/form-field", () => ({ FormError: () => null }));
 vi.mock("../components/form-screen", () => ({
   FormScreen: ({ children }: { children: ReactNode }) => <main>{children}</main>,
 }));
-vi.mock("../components/header-buttons", () => ({ HeaderTextButton: () => null }));
+vi.mock("expo-symbols", () => ({ SymbolView: () => null }));
 vi.mock("../components/playlist-fields", () => ({
   PlaylistFields: ({ name, description }: { name: string; description: string }) => (
     <form>
@@ -80,6 +83,11 @@ it("waits for the playlist before showing the form", () => {
   const html = renderToStaticMarkup(<EditPlaylistScreen />);
   expect(html).toContain("loading");
   expect(html).not.toContain("<form>");
+  expect(mock.options?.headerRight().props).toMatchObject({ label: "Save", disabled: true });
+  const cancel = mock.options?.headerLeft().props;
+  expect(cancel?.label).toBe("Cancel");
+  cancel?.onPress();
+  expect(mock.back).toHaveBeenCalledOnce();
 });
 
 it("fills the form from the playlist", () => {
@@ -87,12 +95,13 @@ it("fills the form from the playlist", () => {
   const html = renderToStaticMarkup(<EditPlaylistScreen />);
   expect(html).toContain('value="Road trip"');
   expect(html).toContain("Windows down");
+  expect(mock.options?.headerRight().props).toMatchObject({ label: "Save", disabled: false });
 });
 
 it("saves nothing when no field changed, so older details can't overwrite newer ones", () => {
   mock.playlist = playlist();
   renderToStaticMarkup(<EditPlaylistScreen />);
-  mock.options?.headerRight?.().props.onPress();
+  mock.options?.headerRight().props.onPress();
   expect(mock.mutate).not.toHaveBeenCalled();
   expect(mock.back).toHaveBeenCalledOnce();
 });

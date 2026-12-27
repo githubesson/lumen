@@ -1,4 +1,4 @@
-import { useCallback, useMemo, type ReactNode } from "react";
+import { useCallback, useMemo, type ReactElement } from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -10,7 +10,7 @@ import {
 } from "react-native";
 import * as Haptics from "expo-haptics";
 import { CachedArtwork as Image } from "../cached-artwork";
-import { SymbolView } from "expo-symbols";
+import { SymbolView, type SFSymbol } from "expo-symbols";
 import {
   playlistCoverUrl,
   type SortKey,
@@ -31,6 +31,7 @@ import {
   useAutoDownload,
   usePlaylistDownload,
 } from "../../lib/downloads";
+import { coverCollage } from "../../lib/cover-collage";
 import { useIsOffline } from "../../lib/offline-mode";
 import { useImageFailure } from "../../lib/use-image-failure";
 import type { ThemeTokens } from "../../theme/theme";
@@ -39,7 +40,7 @@ import type { ThemeTokens } from "../../theme/theme";
 export interface SortMenuOption {
   key: SortKey;
   label: string;
-  symbol?: string;
+  symbol?: SFSymbol;
 }
 
 const SORT_OPTIONS: SortMenuOption[] = [
@@ -49,7 +50,7 @@ const SORT_OPTIONS: SortMenuOption[] = [
   { key: "plays", label: "Plays" },
 ];
 
-const SORT_MENU_SYMBOLS: Record<SortKey, string> = {
+const SORT_MENU_SYMBOLS: Record<SortKey, SFSymbol> = {
   custom: "line.3.horizontal",
   title: "textformat",
   duration: "clock",
@@ -85,7 +86,7 @@ export function PlaylistHero({
     : null;
   const customCoverFailure = useImageFailure(customUri);
   const showCustom = customUri != null && !customCoverFailure.failed;
-  const covers = useMemo(() => {
+  const cells = useMemo(() => {
     const seen = new Set<string>();
     const unique: TrackListItem[] = [];
     for (const track of tracks) {
@@ -96,15 +97,8 @@ export function PlaylistHero({
       unique.push(track);
       if (unique.length === 4) break;
     }
-    return unique;
+    return coverCollage(unique);
   }, [tracks]);
-
-  const cells = useMemo(() => {
-    if (covers.length <= 1) return covers;
-    const filled = [...covers];
-    while (filled.length < 4) filled.push(covers[filled.length % covers.length]);
-    return filled;
-  }, [covers]);
 
   return (
     <View
@@ -203,18 +197,18 @@ export function SortMenuButton({
 }) {
   const swiftUI = getOptionalSwiftUI();
 
+  const circle = {
+    height: PLAYLIST_CONTROL_SIZE,
+    width: PLAYLIST_CONTROL_SIZE,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: theme.color.bgElev1,
+    borderRadius: PLAYLIST_CONTROL_SIZE / 2,
+    borderCurve: "continuous",
+  } as const;
+
   const label = (
-    <View
-      style={{
-        height: PLAYLIST_CONTROL_SIZE,
-        width: PLAYLIST_CONTROL_SIZE,
-        alignItems: "center",
-        justifyContent: "center",
-        backgroundColor: theme.color.bgElev1,
-        borderRadius: PLAYLIST_CONTROL_SIZE / 2,
-        borderCurve: "continuous",
-      }}
-    >
+    <View style={circle}>
       <SymbolView
         name="arrow.up.arrow.down"
         size={15}
@@ -282,16 +276,7 @@ export function SortMenuButton({
             void Haptics.selectionAsync();
             onToggleDirection();
           }}
-          style={({ pressed }) => ({
-            height: PLAYLIST_CONTROL_SIZE,
-            width: PLAYLIST_CONTROL_SIZE,
-            alignItems: "center",
-            justifyContent: "center",
-            backgroundColor: theme.color.bgElev1,
-            borderRadius: PLAYLIST_CONTROL_SIZE / 2,
-            borderCurve: "continuous",
-            opacity: pressed ? 0.7 : 1,
-          })}
+          style={({ pressed }) => [circle, { opacity: pressed ? 0.7 : 1 }]}
         >
           <SymbolView
             name={sortAsc ? "arrow.up" : "arrow.down"}
@@ -408,7 +393,7 @@ export function PlaylistMoreMenu({
     checking: boolean;
     onCheck: () => void;
   };
-  trigger: ReactNode;
+  trigger: ReactElement;
 }) {
   const swiftUI = getOptionalSwiftUI();
   const { status, total, downloaded } = usePlaylistDownload(tracks);

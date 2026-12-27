@@ -8,11 +8,7 @@ import {
 } from "./playlists/playlist-detail-header";
 import type { ThemeTokens } from "../theme/theme";
 
-/**
- * The playlist page's Shuffle / Play / Sort buttons, for the track lists
- * that copy its header (Favorites, Downloads). Shuffle and Sort only show
- * with two or more songs. The caller lays out the row they sit in.
- */
+/** Play, plus Shuffle and Sort for lists with at least two tracks. */
 export function TrackListControls({
   theme,
   trackCount,
@@ -31,8 +27,8 @@ export function TrackListControls({
   playAccessibilityLabel: string;
   sortKey: SortKey;
   sortAsc: boolean;
-  sortOptions: SortMenuOption[];
-  sortAccessibilityLabel: string;
+  sortOptions?: SortMenuOption[];
+  sortAccessibilityLabel?: string;
   onSelectSort: (key: SortKey) => void;
   onToggleSortDirection: () => void;
   onPlay: () => void;

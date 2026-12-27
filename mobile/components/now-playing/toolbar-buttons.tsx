@@ -121,7 +121,7 @@ function QueueButtonLabel({
   const theme = useTheme();
 
   return (
-    <View style={[styles.button, styles.queueButton]}>
+    <View style={styles.button}>
       <View
         style={
           queueOpen
@@ -169,12 +169,6 @@ const styles = StyleSheet.create({
   button: {
     width: 44,
     height: 44,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  queueButton: {
-    minWidth: 42,
-    minHeight: 42,
     alignItems: "center",
     justifyContent: "center",
   },

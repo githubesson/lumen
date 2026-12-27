@@ -104,7 +104,7 @@ export function ListRow({
       </View>
       {typeof trailing === "string" ? (
         detailAccessory ? (
-          <View style={styles.detail}>
+          <View style={styles.row}>
             {detailAccessory}
             {detailText(trailing, theme.color.fgMuted)}
           </View>
@@ -130,9 +130,5 @@ const styles = StyleSheet.create({
   body: {
     flex: 1,
     minWidth: 0,
-  },
-  detail: {
-    flexDirection: "row",
-    alignItems: "center",
   },
 });

@@ -4,6 +4,7 @@
  * faked in-memory; the store itself is the real module under test.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { QueryClient } from "@tanstack/react-query";
 import type { PlaylistTracks, TrackListItem } from "@music-library/core";
 import { completeHandler, createDownloadTask, getExistingDownloadTasks } from "@kesha-antonov/react-native-background-downloader";
 import type { downloadStore as storeType } from "../lib/downloads/download-store";
@@ -257,12 +258,7 @@ async function finishTask(
   h.dirs.add(`${h.DOC}/offline-audio-v2/https_3A_2F_2Fapi.test/alice`);
   h.files.set(partUri(id), bytes);
   task.cbs.begin?.({ headers: { "content-type": contentType } });
-  // Hand-rolled deferred rather than Promise.withResolvers, which Node 20
-  // (still allowed for local runs) lacks.
-  let resolve!: () => void;
-  const promise = new Promise<void>((res) => {
-    resolve = res;
-  });
+  const { promise, resolve } = deferred<void>();
   const unsubscribe = store.subscribe(() => {
     if (store.isActive(id)) return;
     unsubscribe();
@@ -291,13 +287,12 @@ beforeEach(() => {
 });
 
 const INDEX_KEY = `offline-downloads.v2:${JSON.stringify(["https://api.test", "alice"])}`;
+const index = `${h.DOC}/offline-audio-v2/https_3A_2F_2Fapi.test/alice/index.v3.jsonl`;
 
 describe("downloadStore", () => {
   it("never overwrites an index it could not read", async () => {
-    const stored = JSON.stringify({
-      records: [{ trackId: "kept", filename: "kept.mp3", size: 10, downloadedAt: 1, owners: ["track"] }],
-    });
-    h.kv.set(INDEX_KEY, stored);
+    seedDownloads(["kept"], "track");
+    const stored = h.kv.get(INDEX_KEY);
     h.readError = new Error("disk busy");
     const store = await freshStore();
     await store.hydrate();
@@ -306,6 +301,13 @@ describe("downloadStore", () => {
     await finishTask(store, "a", MP3_HEAD);
     expect(store.isDownloaded("a")).toBe(true);
     expect(h.kv.get(INDEX_KEY)).toBe(stored);
+    expect(h.files.has(index)).toBe(false);
+
+    h.readError = null;
+    const restored = await freshStore();
+    await restored.hydrate();
+    expect(restored.isDownloaded("kept")).toBe(true);
+    expect(restored.isDownloaded("a")).toBe(false);
   });
 
   it("replaces an unparseable index", async () => {
@@ -380,11 +382,7 @@ describe("downloadStore", () => {
   });
 
   it("shares an album cover between tracks and frees it with the last one", async () => {
-    h.fetchImpl = async () =>
-      new Response(new Uint8Array([1, 2, 3, 4]).buffer, {
-        status: 200,
-        headers: { "content-type": "image/jpeg" },
-      });
+    h.fetchImpl = async () => coverResponse();
     const store = await freshStore();
     await store.downloadTrack(t("a"), "track");
     await store.downloadTrack(t("b"), "track");
@@ -395,7 +393,6 @@ describe("downloadStore", () => {
     await vi.waitFor(() => expect(store.coverUriFor("b")).toBe(coverUri));
     expect(h.files.has(coverUri)).toBe(true);
     expect(store.coverUriFor("a")).toBe(coverUri);
-    expect(store.coverUriFor("b")).toBe(coverUri);
 
     await store.removeOwner("a", "track");
     expect(h.files.has(coverUri)).toBe(true);
@@ -782,10 +779,10 @@ describe("artwork reuse", () => {
   });
 });
 
-async function autoStore(store: typeof storeType, playlistId = "p2") {
+async function autoStore(store: typeof storeType, playlistId = "p2", client?: QueryClient) {
   h.kv.set(`auto-download.playlists.v1:v2:${store.accountKey}`, JSON.stringify([playlistId]));
   const { setAutoDownloadAccount } = await import("../lib/downloads/auto-download");
-  return setAutoDownloadAccount(store);
+  return setAutoDownloadAccount(store, client);
 }
 
 function serverTracks(ids: string[]) {
@@ -966,8 +963,6 @@ describe("pending ownership after restart", () => {
 });
 
 describe("journal and transfer scheduling", () => {
-  const index = `${h.DOC}/offline-audio-v2/https_3A_2F_2Fapi.test/alice/index.v3.jsonl`;
-
   it("lets a user retry a queued transfer after the native task search failed", async () => {
     const store = await freshStore();
     await store.downloadTrack(t("a"), "playlist:p");
@@ -1407,21 +1402,29 @@ describe("conditional download reads", () => {
 
   it("does not mistake the screen observing our own response for another edit", async () => {
     const store = await freshStore();
-    const auto = await autoStore(store);
+    const { QueryClient } = await import("@tanstack/react-query");
+    const { qk } = await import("../lib/query-keys");
+    const client = new QueryClient();
+    const auto = await autoStore(store, "p2", client);
+    const key = qk.playlistTracks("alice", "p2");
+    client.setQueryData(key, { ...serverTracks(["a"]), etag: "v1" });
     const response = serverTracks(["a"]);
-    h.listPlaylistTracks.mockResolvedValue(response);
+    h.conditional.mockResolvedValue({ data: response, etag: "v2" });
     const gate = deferred<Record<string, never>>();
     const cookies = vi.fn(() => gate.promise);
     h.cookieRead = cookies;
     const sync = auto.syncAll();
     await vi.waitFor(() => expect(cookies).toHaveBeenCalledOnce());
-    await auto.syncWithTracks("p2", [t("a")], {
-      entries: response.tracks as unknown as PlaylistTracks["tracks"],
-    });
+    const observed = client.getQueryData<PlaylistTracks>(key)!;
+    // React Query reuses the equal rows even though the validator changed.
+    expect(observed).toMatchObject({ etag: "v2" });
+    expect(observed.tracks).not.toBe(response.tracks);
+    await auto.syncWithTracks("p2", [t("a")], { entries: observed.tracks });
     gate.resolve({});
     await sync;
-    expect(h.listPlaylistTracks).toHaveBeenCalledOnce();
+    expect(h.conditional).toHaveBeenCalledOnce();
     expect(h.tasks).toHaveLength(1);
+    client.clear();
   });
 
   it("joins a screen read and reuses a complete 304 snapshot to repair a missing file", async () => {

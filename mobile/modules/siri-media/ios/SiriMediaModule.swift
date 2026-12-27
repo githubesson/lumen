@@ -394,9 +394,6 @@ public final class SiriMediaModule: Module {
     Events("onPlayMediaRequest")
 
     OnCreate {
-      // Link-time reference: AppDelegate constructs this class by name from a
-      // separate static framework, so keep its object file in the final app.
-      _ = LumenPlayMediaIntentHandler.shared
       self.coordinator.onRequest = { [weak self] request in
         self?.sendEvent("onPlayMediaRequest", request.eventPayload)
       }

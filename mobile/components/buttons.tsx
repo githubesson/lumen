@@ -3,13 +3,6 @@ import { useTheme } from "../theme/theme";
 
 const BUTTON_HEIGHT = 48;
 
-/**
- * Full-width filled accent button used for primary form actions (sign in,
- * create account, upload, save). Previously hand-rolled in six screens with
- * drifting opacity ladders and a hardcoded white label; centralized here so the
- * accent background, on-accent foreground, and pressed/disabled/loading states
- * stay consistent.
- */
 export function PrimaryButton({
   label,
   onPress,

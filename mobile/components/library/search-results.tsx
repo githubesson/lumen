@@ -39,7 +39,7 @@ export function SearchResults({ search }: { search: string }) {
   const dockScroll = useDockScrollHandler();
   const query = useInfiniteQuery({
     queryKey: qk.search(me?.id, search, type),
-    enabled: !!search && !!me,
+    enabled: !!me,
     // A page TIDAL's results are missing from is shown, but asked for again
     // the next time the search is opened or the connection returns.
     staleTime: (query: { state: { data?: { pages: SearchPage[] } } }) =>
@@ -184,9 +184,7 @@ export function SearchResults({ search }: { search: string }) {
         </View>
       }
       ListEmptyComponent={
-        !search ? (
-          <EmptyState message="Search for songs, albums, and artists" />
-        ) : query.isLoading ? (
+        query.isLoading ? (
           <EmptyState loading />
         ) : query.isError || warnings.length === 0 ? (
           <EmptyState

@@ -14,6 +14,7 @@ import {
 } from "@music-library/core";
 import { SETTINGS_INSET } from "./settings-card";
 import { subscribeAppActive } from "../../lib/app-resume";
+import { coverCollage } from "../../lib/cover-collage";
 import { qk } from "../../lib/query-keys";
 import { QUERY_STALE_TIME } from "../../lib/query-policy";
 import { replayTeaser, type ReplayTeaser } from "../../lib/settings/replay-teaser";
@@ -93,18 +94,9 @@ export function ReplayRow({
   );
 }
 
-/**
- * Two-by-two top covers. One cover fills the tile; two or three repeat to
- * fill the grid (as the playlist hero does); none shows a waveform.
- */
 function Collage({ covers }: { covers: string[] }) {
   const theme = useTheme();
-  const cells = useMemo(() => {
-    if (covers.length <= 1) return covers;
-    const filled = [...covers];
-    while (filled.length < 4) filled.push(covers[filled.length % covers.length]);
-    return filled.slice(0, 4);
-  }, [covers]);
+  const cells = useMemo(() => coverCollage(covers), [covers]);
   const cell = cells.length === 1 ? COLLAGE : COLLAGE / 2;
   return (
     <View style={[styles.collage, { backgroundColor: theme.color.bgElev2 }]}>

@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Stack, useRouter } from "expo-router";
+import { useRouter } from "expo-router";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { addMusicRootInput, api, errorMessage } from "@music-library/core";
 import {
@@ -8,12 +8,10 @@ import {
   FormTextInput,
 } from "../../../components/form-field";
 import { FormScreen } from "../../../components/form-screen";
-import { HeaderTextButton } from "../../../components/header-buttons";
+import { FormHeader } from "../../../components/header-buttons";
 import { qk } from "../../../lib/query-keys";
-import { useTheme } from "../../../theme/theme";
 
 export default function AdminAddRootScreen() {
-  const theme = useTheme();
   const router = useRouter();
   const queryClient = useQueryClient();
   const [path, setPath] = useState("");
@@ -35,23 +33,11 @@ export default function AdminAddRootScreen() {
 
   return (
     <>
-      <Stack.Screen
-        options={{
-          headerTransparent: false,
-          headerStyle: { backgroundColor: theme.color.bg },
-          contentStyle: { backgroundColor: theme.color.bg },
-          headerLeft: () => (
-            <HeaderTextButton label="Cancel" onPress={() => router.back()} />
-          ),
-          headerRight: () => (
-            <HeaderTextButton
-              label="Add"
-              disabled={!canSubmit}
-              onPress={() => {
-                if (input) createMutation.mutate(input);
-              }}
-            />
-          ),
+      <FormHeader
+        submitLabel="Add"
+        canSubmit={canSubmit}
+        onSubmit={() => {
+          if (input) createMutation.mutate(input);
         }}
       />
       <FormScreen>

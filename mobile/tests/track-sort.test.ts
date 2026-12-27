@@ -1,9 +1,12 @@
+import { act, createElement } from "react";
 import { describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_TRACK_SORT,
   selectTrackSort,
   toggleTrackSortDirection,
+  useTrackSort,
 } from "../lib/use-track-sort";
+import { mountHeadless } from "./fixtures/headless-root";
 
 vi.mock("expo-haptics", () => ({ selectionAsync: vi.fn() }));
 
@@ -18,16 +21,36 @@ describe("selectTrackSort", () => {
     expect(selectTrackSort(flipped, "title")).toBe(flipped);
   });
 
-  it("builds on the latest state across back-to-back picks", () => {
-    const picked = selectTrackSort(selectTrackSort(DEFAULT_TRACK_SORT, "plays"), "duration");
-    expect(picked).toEqual({ key: "duration", asc: true });
-  });
-
   it("is pure: running it twice gives the same result and leaves the input alone", () => {
     const prev = { key: "custom" as const, asc: true };
     expect(selectTrackSort(prev, "plays")).toEqual(selectTrackSort(prev, "plays"));
     expect(prev).toEqual({ key: "custom", asc: true });
   });
+});
+
+it("uses the latest sort when two picks are batched", async () => {
+  let sort!: ReturnType<typeof useTrackSort>;
+  function List() {
+    sort = useTrackSort();
+    return null;
+  }
+  const unmount = await mountHeadless(createElement(List));
+  try {
+    await act(() => sort.onSelectSort("duration"));
+    await act(() => {
+      sort.onToggleSortDirection();
+      sort.onSelectSort("duration");
+    });
+    expect(sort).toMatchObject({ sortKey: "duration", sortAsc: false });
+    await act(() => {
+      sort.onSelectSort("plays");
+      sort.onSelectSort("duration");
+    });
+    expect(sort).toMatchObject({ sortKey: "duration", sortAsc: true });
+  } finally {
+    await unmount();
+    vi.unstubAllGlobals();
+  }
 });
 
 describe("toggleTrackSortDirection", () => {

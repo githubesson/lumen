@@ -28,7 +28,7 @@ import {
   type MusicRoot,
   type RescanStatus,
 } from "@music-library/core";
-import { EmptyState } from "../../../components/empty-state";
+import { EmptyState, retryAction } from "../../../components/empty-state";
 import { HeaderIconButton } from "../../../components/header-buttons";
 import { Card } from "../../../components/primitives";
 import { qk } from "../../../lib/query-keys";
@@ -188,11 +188,7 @@ export default function AdminLibraryScreen() {
             <EmptyState
               selectable
               message="Couldn't load music roots"
-              action={{
-                label: rootsQuery.isFetching ? "Retrying…" : "Try again",
-                disabled: rootsQuery.isFetching,
-                onPress: () => void rootsQuery.refetch(),
-              }}
+              action={retryAction(rootsQuery)}
             />
           ) : (
             <EmptyState

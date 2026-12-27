@@ -203,7 +203,6 @@ export default function AlbumDetailScreen() {
         artist={albumArtists(album)}
         onOpenArtist={openArtist}
         coverUri={shownCover}
-        coverKey={shownCover ?? undefined}
         onCoverError={coverFailure.onError}
         metadata={metaLine([
           ...libraryAlbumMetaParts(album),

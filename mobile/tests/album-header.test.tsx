@@ -100,7 +100,7 @@ const render = (props: Partial<React.ComponentProps<typeof AlbumHeader>> = {}) =
 
 it("puts the version switcher above Play", () => {
   const html = render();
-  expect(html.indexOf("Explicit | Clean")).toBeLessThan(html.indexOf("Play"));
+  expect(html).toMatch(/Explicit \| Clean.*>Play</);
   expect(html).not.toContain("disabled");
 });
 

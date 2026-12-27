@@ -12,11 +12,6 @@ import { formatBytes, pluralize } from "../../lib/format";
 import { offlineStore, useOfflineForced } from "../../lib/offline-mode";
 import { useTheme } from "../../theme/theme";
 
-/**
- * "This iPhone" (or iPad): what's downloaded here (a fan of recent covers, the song
- * count and the space they take, opening the list of them), the Offline mode
- * switch that plays only those, and the download log with its problem count.
- */
 export function DeviceCard({
   logProblems,
   onOpenDownloads,

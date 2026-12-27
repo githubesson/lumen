@@ -1,7 +1,4 @@
-const { createRunOncePlugin, withPodfile } = require("expo/config-plugins");
-
-const PLUGIN_NAME = "withExpoModulesCoreSwiftWorkaround";
-const PLUGIN_VERSION = "1.0.0";
+const createPodfileWorkaround = require("./createPodfileWorkaround");
 
 const WORKAROUND_COMMENT =
   "# Work around Xcode 26 Swift compiler crash in ExpoModulesCore";
@@ -17,36 +14,10 @@ const WORKAROUND_SNIPPET = `    ${WORKAROUND_COMMENT}
       end
     end`;
 
-function addExpoModulesCoreSwiftWorkaround(contents) {
-  if (contents.includes(WORKAROUND_COMMENT)) {
-    return contents;
-  }
-
-  const reactNativePostInstallPattern =
-    /(react_native_post_install\([\s\S]*?\n\s*\))/m;
-
-  if (!reactNativePostInstallPattern.test(contents)) {
-    throw new Error(
-      "Cannot add ExpoModulesCore Swift workaround because ios/Podfile format was not recognized."
-    );
-  }
-
-  return contents.replace(
-    reactNativePostInstallPattern,
-    `$1\n\n${WORKAROUND_SNIPPET}`
-  );
-}
-
-const withExpoModulesCoreSwiftWorkaround = config =>
-  withPodfile(config, config => {
-    config.modResults.contents = addExpoModulesCoreSwiftWorkaround(
-      config.modResults.contents
-    );
-    return config;
-  });
-
-module.exports = createRunOncePlugin(
-  withExpoModulesCoreSwiftWorkaround,
-  PLUGIN_NAME,
-  PLUGIN_VERSION
-);
+module.exports = createPodfileWorkaround({
+  name: "withExpoModulesCoreSwiftWorkaround",
+  version: "1.0.0",
+  label: "ExpoModulesCore Swift",
+  marker: WORKAROUND_COMMENT,
+  snippet: WORKAROUND_SNIPPET,
+});

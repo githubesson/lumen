@@ -116,8 +116,7 @@ function AlbumArt({ albumId, rank }: { albumId: string; rank: number }) {
   );
 }
 
-// Fixed scrim colors: the badge sits on top of artwork, so it must stay
-// dark-on-light regardless of theme scheme.
+// White text on a dark scrim stays legible over artwork in either theme.
 function RankBadge({ rank }: { rank: number }) {
   return (
     <View

@@ -19,7 +19,6 @@ import {
   displayText,
   errorMessage,
   periodTitle,
-  playsById as playsByIdFor,
   pluralize,
   replayAlbumSubtitle,
   replayAlbumTarget,
@@ -34,7 +33,6 @@ import {
   type Period,
   type ReplayAlbum,
   type ReplayData,
-  type TrackListItem,
 } from "@music-library/core";
 import { EmptyState } from "../../../components/empty-state";
 import {
@@ -95,11 +93,7 @@ export default function ReplayScreen() {
     [data?.available_years],
   );
 
-  const topTracks = useMemo<TrackListItem[]>(
-    () => (data?.top_tracks ?? []) as TrackListItem[],
-    [data?.top_tracks],
-  );
-  const playsById = useMemo(() => playsByIdFor(data?.top_tracks), [data?.top_tracks]);
+  const topTracks = useMemo(() => data?.top_tracks ?? [], [data?.top_tracks]);
   const onTrackPress = usePlayQueue(topTracks);
   const play = usePlayTrack();
   // Their tracks among the top tracks: the artist tile's cover, and what it plays
@@ -224,7 +218,6 @@ export default function ReplayScreen() {
             <Section title="Top tracks">
               <TopTrackList
                 tracks={topTracks.slice(0, 10)}
-                playsById={playsById}
                 onTrackPress={onTrackPress}
                 style={{ marginHorizontal: theme.space.lg }}
               />
@@ -338,6 +331,3 @@ export default function ReplayScreen() {
     </ScrollView>
   );
 }
-
-// The native share sheet rejects with a "dismissed" error when the user
-// simply closes it; that's not a failure worth an alert.

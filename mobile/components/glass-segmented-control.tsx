@@ -1,13 +1,8 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
-import Animated, {
-  useAnimatedStyle,
-  useReducedMotion,
-  useSharedValue,
-  withTiming,
-} from "react-native-reanimated";
+import Animated, { useAnimatedStyle } from "react-native-reanimated";
 import * as Haptics from "expo-haptics";
-import { DOCK_CAPSULE_TIMING, useDockColors } from "./dock/dock-context";
+import { useCapsuleIndex, useDockColors } from "./dock/dock-context";
 import { DockSurface } from "./dock/dock-surface";
 
 interface Option<T extends string> {
@@ -35,19 +30,12 @@ export function GlassSegmentedControl<T extends string>({
   onChange,
 }: Props<T>) {
   const colors = useDockColors();
-  const reducedMotion = useReducedMotion();
   const [width, setWidth] = useState(0);
   const index = Math.max(
     0,
     options.findIndex((o) => o.value === value),
   );
-  const capsuleIndex = useSharedValue(index);
-
-  useEffect(() => {
-    capsuleIndex.value = reducedMotion
-      ? index
-      : withTiming(index, DOCK_CAPSULE_TIMING);
-  }, [capsuleIndex, index, reducedMotion]);
+  const capsuleIndex = useCapsuleIndex(index);
 
   const slot =
     width > 0 ? (width - CAPSULE_INSET * 2) / options.length : 0;

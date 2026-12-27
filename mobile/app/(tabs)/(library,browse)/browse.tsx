@@ -32,6 +32,7 @@ import {
   type Artist,
   type TrackListItem,
 } from "@music-library/core";
+import { useDebouncedValue } from "@music-library/core/use-debounced-value";
 import { EmptyState } from "../../../components/empty-state";
 import { GlassSegmentedControl } from "../../../components/glass-segmented-control";
 import { TRACK_FLASH_LIST_PERFORMANCE_PROPS } from "../../../components/list-performance";
@@ -45,7 +46,6 @@ import {
 import { qk } from "../../../lib/query-keys";
 import { QUERY_STALE_TIME } from "../../../lib/query-policy";
 import { useIsOffline } from "../../../lib/offline-mode";
-import { useDebouncedValue } from "../../../lib/use-debounced-value";
 import { usePlayQueue } from "../../../lib/use-play-queue";
 import { usePullToRefresh } from "../../../lib/use-pull-to-refresh";
 import { useTheme } from "../../../theme/theme";

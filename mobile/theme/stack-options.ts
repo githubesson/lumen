@@ -10,25 +10,7 @@ type StackNavigationOptions = Exclude<
   (...args: never) => unknown
 >;
 
-/**
- * Shared stack `screenOptions` preset — Apple-Music-style:
- *
- *   - Header is transparent with NO blur backdrop at rest, so content looks
- *     like it owns the top of the screen (just status bar, no nav-chrome).
- *   - `headerShadowVisible: true` lets iOS draw its subtle 1px shadow under
- *     the nav bar as soon as content scrolls beneath it — the system handles
- *     the transition automatically based on scroll offset.
- *   - Same behavior on the large-title region via
- *     `headerLargeTitleShadowVisible`.
- *   - Minimal back button — no "Back" text next to the chevron.
- *   - Titles in the text color of the navigation `ThemeProvider`
- *     (`expo-router/react-navigation`). It has to be set here: under a
- *     transparent header expo-router otherwise leaves it to iOS, which uses
- *     plain black or white.
- *
- * Apply via `<Stack screenOptions={stackScreenOptions}>` in each tab's
- * `_layout.tsx`.
- */
+/** Shared transparent stack headers use the navigation ThemeProvider's title color. */
 export const stackScreenOptions = ({
   theme,
 }: {

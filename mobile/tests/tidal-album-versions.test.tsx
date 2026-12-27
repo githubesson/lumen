@@ -279,10 +279,8 @@ beforeEach(() => {
   mock.albumOptions = undefined;
   mock.albumStates = {};
   mock.cache = [];
-  mock.presses = {};
   mock.showActionMenu.mockReset();
   mock.setParams.mockReset();
-  mock.segments = undefined;
   mock.pending = undefined;
   mock.rows = [];
   mock.list = {};
@@ -294,7 +292,11 @@ beforeEach(() => {
   mock.header = {};
   mock.scrim = {};
 });
-const markup = () => renderToStaticMarkup(<TidalAlbumDetailScreen />);
+const markup = () => {
+  mock.presses = {};
+  mock.segments = undefined;
+  return renderToStaticMarkup(<TidalAlbumDetailScreen />);
+};
 
 it("switches between versions listed by the artist it was opened from", () => {
   mock.params = { id: "2", artist: "77" };
@@ -318,12 +320,14 @@ it("shows no switcher for an album without other versions", () => {
   mock.params = { id: "3", artist: "77" };
   markup();
   expect(mock.segments).toBeUndefined();
+  expect(Object.keys(mock.presses)).not.toContainEqual(expect.stringMatching(/^Version:/));
 });
 
 it("shows no switcher without an artist to ask", () => {
   markup();
   expect(mock.artistQueries.at(-1)?.enabled).toBe(false);
   expect(mock.segments).toBeUndefined();
+  expect(Object.keys(mock.presses)).not.toContainEqual(expect.stringMatching(/^Version:/));
 });
 
 it("keeps the previous version up, its rows hidden and buttons waiting, while the picked one loads", () => {

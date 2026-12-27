@@ -17,19 +17,6 @@ function removeIfExists(targetPath) {
   fs.rmSync(targetPath, { recursive: true, force: true });
 }
 
-function copyDir(source, target) {
-  fs.mkdirSync(target, { recursive: true });
-  for (const entry of fs.readdirSync(source, { withFileTypes: true })) {
-    const sourcePath = path.join(source, entry.name);
-    const targetPath = path.join(target, entry.name);
-    if (entry.isDirectory()) {
-      copyDir(sourcePath, targetPath);
-      continue;
-    }
-    fs.copyFileSync(sourcePath, targetPath);
-  }
-}
-
 function listFiles(root) {
   const out = [];
   const walk = (dir, prefix) => {
@@ -82,8 +69,7 @@ function vendoredManifest(siblingPackage) {
 
 if (!fs.existsSync(siblingCoreRoot)) {
   if (checkOnly) {
-    // EAS / standalone builds ship only mobile/, so the sibling is legitimately
-    // absent there; the vendored copy is all we can verify.
+    // Standalone mobile archives can ship only the bundled core.
     if (!fs.existsSync(path.join(bundledCoreRoot, "src", "index.ts"))) {
       console.error(
         "sync:core --check: neither ../core nor a vendored packages/music-library-core/src exists",
@@ -123,7 +109,10 @@ if (checkOnly) {
 
 fs.mkdirSync(bundledCoreRoot, { recursive: true });
 removeIfExists(path.join(bundledCoreRoot, "src"));
-copyDir(path.join(siblingCoreRoot, "src"), path.join(bundledCoreRoot, "src"));
+await fs.promises.cp(path.join(siblingCoreRoot, "src"), path.join(bundledCoreRoot, "src"), {
+  recursive: true,
+  dereference: true,
+});
 
 fs.writeFileSync(path.join(bundledCoreRoot, "package.json"), manifest);
 

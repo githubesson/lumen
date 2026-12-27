@@ -183,12 +183,15 @@ beforeEach(() => {
     isFetching: false,
   });
   mock.query.refetch.mockReset();
-  mock.retry = undefined;
   mock.searchQuery.data = { pages: [{ items: [], warnings: [] }] };
   mock.searchQuery.refetch.mockReset();
   mock.retrySearch = undefined;
 });
-const markup = () => renderToStaticMarkup(<TidalArtistScreen />);
+const markup = () => {
+  mock.retry = undefined;
+  mock.openRelease = undefined;
+  return renderToStaticMarkup(<TidalArtistScreen />);
+};
 
 it("shows a total failure with a working retry control", () => {
   mock.query.isError = true;
@@ -205,11 +208,13 @@ it("keeps available releases visible with partial failure warnings and during a 
     tracks: [],
     warnings: ["Couldn't load singles and EPs."],
   };
-  expect(markup()).toContain("Couldn&#x27;t load singles and EPs.");
-  expect(markup()).toContain("Available album (Album)");
+  const partial = markup();
+  expect(partial).toContain("Couldn&#x27;t load singles and EPs.");
+  expect(partial).toContain("Available album (Album)");
   mock.query.isError = true;
-  expect(markup()).toContain("Couldn&#x27;t load artist");
-  expect(markup()).toContain("Available album");
+  const failed = markup();
+  expect(failed).toContain("Couldn&#x27;t load artist");
+  expect(failed).toContain("Available album");
   expect(mock.retry).toBeDefined();
 });
 
@@ -313,6 +318,7 @@ it("opens a TIDAL release by its TIDAL id", () => {
   };
   mock.push.mockReset();
   markup();
+  expect(mock.openRelease).toBeDefined();
   mock.openRelease?.({ id: "tidal:9", source: "tidal", source_id: "9" });
   mock.openRelease?.({ id: "tidal:10", source: "tidal" });
   expect(mock.push.mock.calls.map(([route]) => route.params)).toEqual([

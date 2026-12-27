@@ -7,12 +7,6 @@ import { SETTINGS_INSET } from "./settings-card";
 import { showActionMenu } from "../../lib/action-menu";
 import { useTheme } from "../../theme/theme";
 
-/**
- * Last.fm scrobbling: connect when it isn't, and when it is, the account it
- * scrobbles as, with Disconnect a confirming tap away in an action sheet.
- * Waiting for approval, a server without Last.fm, and errors read as they
- * did on the old card.
- */
 export function LastFmRow({ border }: { border?: boolean }) {
   const theme = useTheme();
   const { status, busy, error, connect, disconnect } = useLastFMConnection({

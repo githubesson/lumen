@@ -170,9 +170,7 @@ export const QueueSection = memo(function QueueSection({
       currentQueue.queue === queue &&
       currentQueue.positionOffset === positionOffset &&
       currentQueue.startIndex + 1 === startIndex &&
-      currentQueue.startIndex + 1 < currentQueue.queue.length &&
-      currentQueue.queue[currentQueue.startIndex + 1]?.id ===
-        queue[startIndex]?.id;
+      startIndex < queue.length;
 
     if (!canAnimateAdvance) {
       pendingQueueRef.current = null;
@@ -262,7 +260,6 @@ export const QueueSection = memo(function QueueSection({
         </View>
         <View style={styles.pillsRow}>
           <ModePill
-            style={styles.modePill}
             icon="shuffle"
             selected={shuffle}
             accessibilityLabel={
@@ -271,7 +268,6 @@ export const QueueSection = memo(function QueueSection({
             onPress={onToggleShuffle}
           />
           <ModePill
-            style={styles.modePill}
             icon={repeatModeIcon(repeat)}
             selected={repeat !== "off"}
             accessibilityLabel={repeatModeLabel(repeat)}
@@ -331,12 +327,6 @@ const styles = StyleSheet.create({
     fontSize: 20,
     fontWeight: "600",
     letterSpacing: -0.3,
-  },
-  modePill: {
-    flex: 0,
-    width: 44,
-    height: 44,
-    borderRadius: 22,
   },
   pillsRow: {
     flexDirection: "row",

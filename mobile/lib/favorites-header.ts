@@ -65,10 +65,6 @@ export const DEFAULT_HEADER_GEOMETRY: HeaderGeometry = {
 };
 
 /**
- * The count line under the title. Favorites is a collection, so it gets a
- * running time; Recent is a play history, where a total means nothing.
- */
-/**
  * The tracks that count, in order: a favorite removed with Undo still shows
  * (with its Undo strip) but already reads as removed, so the count line and
  * the play queues leave it out. Recent isn't affected.
@@ -82,6 +78,7 @@ export function countedTracks<T extends Pick<TrackListItem, "id">>(
   return tracks.filter((track) => !pendingRemovalIds.has(track.id));
 }
 
+/** Only Favorites has a total duration because Recent is a play history. */
 export function listSummary(
   mode: FavoritesMode,
   tracks: readonly Pick<TrackListItem, "duration_ms">[],

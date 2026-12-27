@@ -179,8 +179,9 @@ describe("useExpoAudioAdapter seek/play ordering", () => {
     adapter.seek(0);
     h.finishSeek();
     await flushMicrotasks();
-    await adapter.play();
+    const play = adapter.play();
     expect(h.calls).toEqual(["seekTo", "play"]);
+    await play;
   });
 
   it.each(["load", "pause", "dispose"] as const)(
@@ -819,15 +820,18 @@ describe("useExpoAudioAdapter smooth mix", () => {
     expect(h.secondPlayer.setActiveForLockScreen).not.toHaveBeenCalled();
   });
 
-  it("changes nothing until the next song is preloaded", () => {
+  it("changes nothing until the requested song is preloaded", async () => {
     const adapter = createTestAdapter();
     adapter.load("https://example.test/one.mp3");
+    h.emitStatus(playing);
     adapter.prepareNext!(next);
     h.calls.length = 0;
     expect(adapter.crossfadeToPrepared!(next, 4)).toBe(false);
+    await flushMicrotasks();
     expect(adapter.crossfadeToPrepared!("https://example.test/other.mp3", 4)).toBe(false);
-    adapter.pause();
-    expect(h.calls).toEqual(["pause"]);
+    expect(h.calls).toEqual([]);
+    expect(adapter.crossfadeToPrepared!(next, 4)).toBe(true);
+    adapter.dispose();
   });
 });
 
@@ -888,6 +892,7 @@ describe("forced offline playback", () => {
     const adapter = createTestAdapter(() => forced);
     adapter.load("file:///download.m4a");
     await adapter.play();
+    h.emitStatus({ playing: true, isLoaded: true, duration: 180 });
     adapter.prepareNext?.("https://lumen.test/stream");
     await flushMicrotasks();
     forced = true;
@@ -895,5 +900,8 @@ describe("forced offline playback", () => {
     expect(adapter.activatePrepared?.("https://lumen.test/stream")).toBe(false);
     expect(adapter.crossfadeToPrepared?.("https://lumen.test/stream", 3)).toBe(false);
     expect(h.calls).toEqual(["replace", "play"]);
+    forced = false;
+    expect(adapter.crossfadeToPrepared?.("https://lumen.test/stream", 3)).toBe(true);
+    adapter.dispose();
   });
 });

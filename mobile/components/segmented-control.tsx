@@ -13,12 +13,7 @@ interface Props<T extends string> {
   disabled?: boolean;
 }
 
-/**
- * Typed wrapper around the native iOS `UISegmentedControl`. The native
- * control brings free haptics, dark-mode adaptation, iOS 15+ styling, and
- * animated selection. Kept the generic string-value API from the old custom
- * version so callers don't have to change.
- */
+/** The native control provides its own selection haptics. */
 export function SegmentedControl<T extends string>({
   options,
   value,

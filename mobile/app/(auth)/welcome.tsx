@@ -1,6 +1,5 @@
 import { useState } from "react";
 import {
-  Pressable,
   ScrollView,
   Text,
   useWindowDimensions,
@@ -13,6 +12,7 @@ import * as Haptics from "expo-haptics";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import Animated, { FadeInDown } from "react-native-reanimated";
 import { getBaseUrl } from "@music-library/core";
+import { InviteButton } from "../../components/auth/invite-button";
 import { WELCOME_RECORD } from "../../components/auth/welcome-art";
 import { WelcomeHero } from "../../components/auth/welcome-hero";
 import { PrimaryButton } from "../../components/buttons";
@@ -116,24 +116,7 @@ export default function WelcomeScreen() {
           />
         </View>
 
-        <Pressable
-          onPress={() => {
-            void Haptics.selectionAsync();
-            router.push("/(auth)/register");
-          }}
-          accessibilityRole="button"
-          accessibilityLabel="Create an account with an invite"
-          style={({ pressed }) => ({
-            alignItems: "center",
-            marginTop: theme.space.xs,
-            paddingVertical: theme.space.md,
-            opacity: pressed ? 0.6 : 1,
-          })}
-        >
-          <Text style={{ color: theme.color.fgSubtle, fontSize: 15 }}>
-            I have an invite
-          </Text>
-        </Pressable>
+        <InviteButton />
       </Animated.View>
     </ScrollView>
   );

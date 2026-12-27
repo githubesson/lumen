@@ -2,6 +2,7 @@ import {
   createContext,
   useCallback,
   useContext,
+  useEffect,
   useMemo,
   useRef,
   useState,
@@ -17,6 +18,7 @@ import {
   useReducedMotion,
   useSharedValue,
   withSpring,
+  withTiming,
   type SharedValue,
 } from "react-native-reanimated";
 import { useFocusEffect } from "expo-router";
@@ -127,6 +129,17 @@ export const DOCK_CAPSULE_TIMING = {
   duration: 180,
   easing: Easing.out(Easing.cubic),
 } as const;
+
+export function useCapsuleIndex(index: number) {
+  const reducedMotion = useReducedMotion();
+  const capsuleIndex = useSharedValue(index);
+  useEffect(() => {
+    capsuleIndex.set(
+      reducedMotion ? index : withTiming(index, DOCK_CAPSULE_TIMING),
+    );
+  }, [capsuleIndex, index, reducedMotion]);
+  return capsuleIndex;
+}
 
 export { isTabletLayout };
 

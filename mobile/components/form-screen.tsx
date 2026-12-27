@@ -14,12 +14,10 @@ import { useTheme } from "../theme/theme";
  */
 export function FormScreen({
   variant = "top",
-  style,
   contentContainerStyle,
   children,
 }: {
   variant?: "centered" | "top";
-  style?: StyleProp<ViewStyle>;
   contentContainerStyle?: StyleProp<ViewStyle>;
   children: ReactNode;
 }) {
@@ -28,7 +26,7 @@ export function FormScreen({
   return (
     <KeyboardAvoidingView
       behavior={process.env.EXPO_OS === "ios" ? "padding" : undefined}
-      style={[{ flex: 1, backgroundColor: theme.color.bg }, style]}
+      style={{ flex: 1, backgroundColor: theme.color.bg }}
     >
       <ScrollView
         style={{ flex: 1 }}

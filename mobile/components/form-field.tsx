@@ -1,13 +1,5 @@
 import { type ReactNode, type Ref } from "react";
-import {
-  Text,
-  TextInput,
-  View,
-  type StyleProp,
-  type TextInputProps,
-  type TextStyle,
-  type ViewStyle,
-} from "react-native";
+import { Text, TextInput, View, type TextInputProps } from "react-native";
 import { SectionLabel } from "./primitives";
 import { useTheme } from "../theme/theme";
 
@@ -20,19 +12,17 @@ export function FormField({
   label,
   optional,
   hint,
-  style,
   children,
 }: {
   label: string;
   /** Renders a muted "Optional" tag beside the label. */
   optional?: boolean;
   hint?: string;
-  style?: StyleProp<ViewStyle>;
   children: ReactNode;
 }) {
   const theme = useTheme();
   return (
-    <View style={[{ gap: 8 }, style]}>
+    <View style={{ gap: 8 }}>
       <View
         style={{
           flexDirection: "row",
@@ -94,18 +84,13 @@ export function FormTextInput(
 /** Selectable danger-colored error line under a form. Renders nothing when there is no message. */
 export function FormError({
   message,
-  style,
 }: {
   message: string | null | undefined;
-  style?: StyleProp<TextStyle>;
 }) {
   const theme = useTheme();
   if (!message) return null;
   return (
-    <Text
-      selectable
-      style={[{ color: theme.color.danger, fontSize: 13 }, style]}
-    >
+    <Text selectable style={{ color: theme.color.danger, fontSize: 13 }}>
       {message}
     </Text>
   );

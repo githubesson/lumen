@@ -10,7 +10,8 @@ vi.mock("@react-native-async-storage/async-storage", () => ({
   default: {
     getItem: (key: string) =>
       new Promise<string | null>((resolve) => {
-        h.release = () => resolve(h.kv.get(key) ?? null);
+        const saved = h.kv.get(key) ?? null;
+        h.release = () => resolve(saved);
       }),
     setItem: async (key: string, value: string) => {
       h.kv.set(key, value);

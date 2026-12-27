@@ -143,7 +143,7 @@ export function FavoritesNavBar({
       />
       {/* The status bar and nav bar take touches like a native bar would, so
           a tap there never lands on a row scrolled underneath. */}
-      <View style={[styles.band, { height: barBottom }]} />
+      <View style={[styles.edge, { height: barBottom }]} />
       <Animated.View
         pointerEvents="none"
         accessibilityElementsHidden
@@ -377,12 +377,6 @@ function BarButtons({
 
 const styles = StyleSheet.create({
   edge: {
-    position: "absolute",
-    top: 0,
-    left: 0,
-    right: 0,
-  },
-  band: {
     position: "absolute",
     top: 0,
     left: 0,

@@ -44,7 +44,6 @@ class AutoDownloadStore {
   private syncing = new Map<string, PlaylistTracks["tracks"] | undefined>();
   private sweep: Promise<void> | null = null;
   private dirty = new Set<string>();
-  private version = 0;
 
   subscribe = (listener: Listener): (() => void) => {
     this.listeners.add(listener);
@@ -53,10 +52,7 @@ class AutoDownloadStore {
     };
   };
 
-  getVersion = (): number => this.version;
-
   private emit(): void {
-    this.version += 1;
     for (const listener of this.listeners) listener();
   }
 
@@ -292,9 +288,6 @@ export function setAutoDownloadAccount(downloads: DownloadStore, queryClient?: Q
 
 /** Whether a playlist is set to auto-download new entries. */
 export function useAutoDownload(playlistId: string): boolean {
-  // The third argument is required: app.json sets web.output "static", so Expo
-  // Router prerenders on the server and React throws "Missing getServerSnapshot"
-  // for two-argument calls, failing `expo export --platform web`.
   const snapshot = () => autoDownloadStore.isEnabled(playlistId);
   return useSyncExternalStore(autoDownloadStore.subscribe, snapshot, snapshot);
 }

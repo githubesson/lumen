@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Stack, useRouter } from "expo-router";
+import { useRouter } from "expo-router";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   api,
@@ -9,14 +9,11 @@ import {
   useAuth,
   type Visibility,
 } from "@music-library/core";
-import {
-  FormError,
-} from "../../../components/form-field";
+import { FormError } from "../../../components/form-field";
 import { FormScreen } from "../../../components/form-screen";
-import { HeaderTextButton } from "../../../components/header-buttons";
+import { FormHeader } from "../../../components/header-buttons";
 import { PlaylistFields } from "../../../components/playlist-fields";
 import { qk } from "../../../lib/query-keys";
-import { useTheme } from "../../../theme/theme";
 
 /**
  * Create a new playlist from the playlists list.
@@ -24,7 +21,6 @@ import { useTheme } from "../../../theme/theme";
  * the list rather than re-presenting this form.
  */
 export default function NewPlaylistScreen() {
-  const theme = useTheme();
   const router = useRouter();
   const queryClient = useQueryClient();
   const { me } = useAuth();
@@ -52,22 +48,10 @@ export default function NewPlaylistScreen() {
 
   return (
     <>
-      <Stack.Screen
-        options={{
-          headerTransparent: false,
-          headerStyle: { backgroundColor: theme.color.bg },
-          contentStyle: { backgroundColor: theme.color.bg },
-          headerLeft: () => (
-            <HeaderTextButton label="Cancel" onPress={() => router.back()} />
-          ),
-          headerRight: () => (
-            <HeaderTextButton
-              label="Create"
-              disabled={!canSubmit}
-              onPress={() => createMutation.mutate()}
-            />
-          ),
-        }}
+      <FormHeader
+        submitLabel="Create"
+        canSubmit={canSubmit}
+        onSubmit={() => createMutation.mutate()}
       />
       <FormScreen>
         <PlaylistFields

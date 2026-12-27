@@ -60,7 +60,7 @@ export function PlaybackDeviceButton() {
       <Host colorScheme={theme.scheme} style={BUTTON_FRAME}>
         <Menu
           label={
-            <RNHostView style={BUTTON_FRAME}>
+            <RNHostView matchContents>
               <AdaptiveGlass interactive style={styles.glass}>
                 <View style={styles.trigger}>{glyph}</View>
               </AdaptiveGlass>
@@ -285,12 +285,12 @@ export function PlaybackDeviceButton() {
 type SymbolName = Parameters<typeof SymbolView>[0]["name"];
 
 /** SF Symbol for each kind of device, matching the web picker's icons. */
-const DEVICE_SYMBOLS: Record<PlaybackDeviceKind, SymbolName> = {
+const DEVICE_SYMBOLS = {
   tablet: "ipad",
   phone: "iphone",
   web: "globe",
   desktop: "desktopcomputer",
-};
+} satisfies Record<PlaybackDeviceKind, SymbolName>;
 
 /** Speaker icon plus the live dot and pending ring, shared by both triggers. */
 function TriggerGlyph({

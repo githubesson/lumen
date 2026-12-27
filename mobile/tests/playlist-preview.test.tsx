@@ -45,6 +45,7 @@ vi.mock("@music-library/core", async (importOriginal) => ({
   },
 }));
 vi.mock("../components/empty-state", () => ({
+  retryAction: vi.fn(),
   EmptyState: ({ loading }: { loading: boolean }) => {
     h.rows = [loading ? "loading" : "error"];
     return null;

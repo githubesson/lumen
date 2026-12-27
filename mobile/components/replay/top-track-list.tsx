@@ -6,7 +6,7 @@ import {
   type ViewStyle,
 } from "react-native";
 import * as Haptics from "expo-haptics";
-import type { TrackListItem } from "@music-library/core";
+import type { ReplayTrack, TrackListItem } from "@music-library/core";
 import { Card } from "../primitives";
 import { CoverArt } from "../cover-art";
 import { useTheme } from "../../theme/theme";
@@ -22,12 +22,10 @@ import { useTrackRowPresentation } from "../../lib/use-track-row-presentation";
  */
 export function TopTrackList({
   tracks,
-  playsById,
   onTrackPress,
   style,
 }: {
-  tracks: TrackListItem[];
-  playsById: Map<string, number>;
+  tracks: ReplayTrack[];
   onTrackPress: (t: TrackListItem) => void;
   style?: StyleProp<ViewStyle>;
 }) {
@@ -36,12 +34,7 @@ export function TopTrackList({
       {tracks.map((t, i) => (
         <View key={t.id}>
           {i > 0 && <HairlineSeparator inset={64} />}
-          <TopTrackRow
-            rank={i + 1}
-            track={t}
-            plays={playsById.get(t.id) ?? 0}
-            onPress={onTrackPress}
-          />
+          <TopTrackRow rank={i + 1} track={t} onPress={onTrackPress} />
         </View>
       ))}
     </Card>
@@ -51,12 +44,10 @@ export function TopTrackList({
 function TopTrackRow({
   rank,
   track,
-  plays,
   onPress,
 }: {
   rank: number;
-  track: TrackListItem;
-  plays: number;
+  track: ReplayTrack;
   onPress: (t: TrackListItem) => void;
 }) {
   const theme = useTheme();
@@ -123,7 +114,7 @@ function TopTrackRow({
                 fontVariant: ["tabular-nums"],
               }}
             >
-              {plays.toLocaleString()}
+              {(track.plays ?? 0).toLocaleString()}
             </Text>
           </View>
         </Pressable>

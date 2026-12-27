@@ -1,22 +1,13 @@
 import { describe, expect, it } from "vitest";
 import type { Playlist } from "@music-library/core";
 import { filterPlaylistPicker, orderPlaylistPicker } from "../lib/playlist-picker";
+import { playlist as makePlaylist } from "./fixtures/playlist";
 
 const playlistPickerRows = (playlists: Playlist[], recent: string[], query: string) =>
   filterPlaylistPicker(orderPlaylistPicker(playlists, recent), query);
 
 function playlist(id: string, name: string, extra: Partial<Playlist> = {}): Playlist {
-  return {
-    id,
-    owner_id: "me",
-    name,
-    visibility: "private",
-    is_smart: false,
-    effective_role: "owner",
-    created_at: "2026-01-01T00:00:00Z",
-    updated_at: "2026-01-01T00:00:00Z",
-    ...extra,
-  };
+  return makePlaylist(id, name, { owner_id: "me", ...extra });
 }
 
 const lateNight = playlist("p1", "late night", { updated_at: "2026-10-20T00:00:00Z" });
@@ -45,7 +36,7 @@ describe("playlistPickerRows", () => {
   });
 
   it("puts the last few used first, then the rest, each once", () => {
-    const rows = playlistPickerRows(all, ["p5", "p6", "missing", "p5", "p3", "p2", "p1"], "");
+    const rows = playlistPickerRows(all, ["p5", "p6", "missing", "p5", "p3", "p2", "p4"], "");
     // The read-only and unknown ids are skipped; three recent ones lead.
     expect(ids(rows)).toEqual(["p5", "p3", "p2", "p1", "p4"]);
   });

@@ -321,18 +321,7 @@ function AddConfirmationHud({
               style={[styles.playlist, { backgroundColor: theme.color.bgElev2 }]}
             >
               {playlistArt ? (
-                <Image
-                  source={{ uri: playlistArt.uri }}
-                  placeholder={
-                    playlistArt.placeholder ? { uri: playlistArt.placeholder } : undefined
-                  }
-                  placeholderContentFit="cover"
-                  style={styles.fillImage}
-                  contentFit="cover"
-                  cachePolicy="memory-disk"
-                  allowDownscaling
-                  decodeFormat="rgb"
-                />
+                <TrackImage art={playlistArt} />
               ) : (
                 <>
                   <SymbolView

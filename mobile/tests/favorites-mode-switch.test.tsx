@@ -31,10 +31,7 @@ vi.mock("react-native", () => ({
 }));
 vi.mock("react-native-reanimated", () => ({
   default: { View: ({ children }: Props) => <div>{children}</div> },
-  useSharedValue: (value: number) => ({ value, get: () => value, set: vi.fn() }),
   useAnimatedStyle: (fn: () => unknown) => fn(),
-  useReducedMotion: () => false,
-  withTiming: (value: number) => value,
 }));
 vi.mock("expo-symbols", () => ({
   SymbolView: (props: { name: unknown; tintColor: unknown }) => {
@@ -44,7 +41,7 @@ vi.mock("expo-symbols", () => ({
 }));
 vi.mock("expo-haptics", () => ({ selectionAsync: vi.fn(async () => undefined) }));
 vi.mock("../components/dock/dock-context", () => ({
-  DOCK_CAPSULE_TIMING: {},
+  useCapsuleIndex: (index: number) => ({ value: index }),
   useDockColors: () => ({
     shadow: "shadow",
     border: "border",

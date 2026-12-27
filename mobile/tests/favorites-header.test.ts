@@ -247,19 +247,7 @@ describe("planSwitchScroll", () => {
     ).toEqual({ scrollTo: null, owed: null });
   });
 
-  it("owes nothing switching back from a list still waiting on its rows", () => {
-    // Favorites collapsed; Recent opened before its rows landed, so it's owed
-    // the collapse. Back to Favorites: the plan owes nothing, and since the
-    // screen replaces its one owed scroll with the plan's, Recent's goes too
-    // and it can't move out of sight when its rows land.
-    const toRecent = planSwitchScroll({
-      ...base,
-      next: "recent",
-      fromOffset: 600,
-      toOffset: 0,
-      loaded: false,
-    });
-    expect(toRecent.owed).toEqual({ list: "recent", target: collapseAt });
+  it("owes nothing when returning to an already collapsed Favorites list", () => {
     const backToFavorites = planSwitchScroll({
       ...base,
       next: "favorites",

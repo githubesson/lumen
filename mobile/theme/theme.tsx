@@ -13,13 +13,7 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 export type ColorScheme = "light" | "dark";
 export type ThemeMode = "light" | "dark" | "system";
 
-/**
- * Small palette per the `building-native-ui` skill — inline/StyleSheet values
- * that mirror iOS HIG neutrals. Consumers prefer `PlatformColor` where a true
- * iOS system color is wanted; the palette here covers app-specific surfaces
- * (separators with custom opacity, accent color, row height) that need to be
- * consistent between themes.
- */
+/** App colors for light and dark appearances. */
 export interface ThemePalette {
   bg: string;
   bgElev1: string;
@@ -139,14 +133,12 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
   // appearance until another explicit theme change.
   const [mode, setModeState] = useState<ThemeMode | null>(null);
 
-  // Restore persisted mode.
   useEffect(() => {
     let cancelled = false;
     void AsyncStorage.getItem(MODE_KEY)
       .then((v) => {
         if (cancelled) return;
-        const restored: ThemeMode =
-          v === "light" || v === "dark" || v === "system" ? v : "system";
+        const restored: ThemeMode = v === "light" || v === "dark" ? v : "system";
         // Set UIKit's appearance before children containing native materials
         // are mounted.
         Appearance.setColorScheme(

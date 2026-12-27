@@ -72,7 +72,6 @@ import {
   carPlayListLimits,
   configureCarPlayNowPlaying,
   finishCarPlaySelection,
-  isCarPlayAvailable,
   isCarPlayConnected,
   isCarPlayProtectedDataAvailable,
   isCarPlayTabsSupported,
@@ -227,25 +226,21 @@ function ConnectedCarPlayBridge({ protectedDataReady }: { protectedDataReady: bo
   const recent = useQuery({
     queryKey: qk.recent(userId),
     queryFn: ({ signal }) => api.listRecent(RECENT_LIMIT, { signal }),
-    staleTime: QUERY_STALE_TIME.default,
     enabled: signedIn,
   });
   const favorites = useQuery({
     ...favoritesQueryOptions(userId),
-    staleTime: QUERY_STALE_TIME.default,
     enabled: signedIn,
   });
   const playlists = useQuery({
     queryKey: qk.playlists(userId),
     queryFn: ({ signal }) => api.listPlaylists({ signal }),
-    staleTime: QUERY_STALE_TIME.default,
     enabled: signedIn,
   });
   const albums = useQuery({
     queryKey: qk.carPlayAlbums(userId),
     queryFn: async ({ signal }) =>
       (await api.listAlbumsPage({ limit: ALBUM_PAGE_LIMIT, signal })).items,
-    staleTime: QUERY_STALE_TIME.default,
     enabled: signedIn,
   });
 
@@ -637,7 +632,6 @@ function ConnectedCarPlayBridge({ protectedDataReady }: { protectedDataReady: bo
   );
 
   useEffect(() => {
-    if (!isCarPlayAvailable()) return;
     const subscription = addCarPlaySelectListener((event) => {
       void handleSelect(event);
     });
@@ -675,8 +669,6 @@ function ConnectedCarPlayBridge({ protectedDataReady }: { protectedDataReady: bo
   });
 
   useEffect(() => {
-    if (!isCarPlayAvailable()) return;
-
     const subscriptions = [
       addCarPlayNowPlayingButtonListener(({ buttonId }) =>
         onNowPlayingButton(buttonId),

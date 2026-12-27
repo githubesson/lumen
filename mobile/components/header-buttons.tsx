@@ -1,4 +1,5 @@
 import { ActivityIndicator, Pressable, Text } from "react-native";
+import { Stack, useRouter } from "expo-router";
 import { SymbolView, type SymbolViewProps } from "expo-symbols";
 import { useTheme } from "../theme/theme";
 
@@ -38,21 +39,47 @@ export function HeaderTextButton({
   );
 }
 
-/**
- * Header "Save" affordance for edit screens. Shows a muted spinner while
- * saving, otherwise an accent text button. Replaces the byte-identical
- * `SaveButton` previously hand-rolled in the track and album edit screens.
- */
+export function FormHeader({
+  submitLabel,
+  canSubmit,
+  onSubmit,
+}: {
+  submitLabel: string;
+  canSubmit: boolean;
+  onSubmit: () => void;
+}) {
+  const theme = useTheme();
+  const router = useRouter();
+  return (
+    <Stack.Screen
+      options={{
+        headerTransparent: false,
+        headerStyle: { backgroundColor: theme.color.bg },
+        contentStyle: { backgroundColor: theme.color.bg },
+        headerLeft: () => (
+          <HeaderTextButton label="Cancel" onPress={() => router.back()} />
+        ),
+        headerRight: () => (
+          <HeaderTextButton
+            label={submitLabel}
+            disabled={!canSubmit}
+            onPress={onSubmit}
+          />
+        ),
+      }}
+    />
+  );
+}
+
 export function HeaderSaveButton({
   saving,
   onPress,
-  label = "Save",
 }: {
   saving: boolean;
   onPress: () => void;
-  label?: string;
 }) {
   const theme = useTheme();
+  const label = "Save";
   if (saving) {
     return <ActivityIndicator color={theme.color.fgMuted} />;
   }

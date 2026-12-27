@@ -64,8 +64,7 @@ interface RowActions {
 
 interface ContextMenuHostOptions extends RowActions {
   presentation: TrackRowPresentation;
-  /** The row's height; the theme's row height by default. */
-  height?: number;
+  height: number;
   /** What the row sits on, behind its press morph; the list background by default. */
   backgroundColor?: string;
 }
@@ -114,7 +113,7 @@ function TrackActionsContextMenuHost({
       // can otherwise keep the navigation inset when its cell is reused.
       ignoreSafeArea="container"
       colorScheme={theme.scheme}
-      style={[styles.contextHost, { height: height ?? theme.row.height }]}
+      style={[styles.contextHost, { height }]}
     >
       <ContextMenu>
         <ContextMenu.Items>
@@ -309,7 +308,7 @@ export function TrackActionsMenuButton({
     >
       <Menu
         label={
-          <RNHostView style={{ width: size, height: size }}>
+          <RNHostView matchContents>
             <CircleMenuLabel
               size={size}
               tintColor={theme.color.fg}

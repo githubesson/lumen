@@ -510,14 +510,6 @@ export function useFavoriteActions() {
   const queryClient = useQueryClient();
   const userId = me?.id;
 
-  const refresh = useCallback(async () => {
-    if (!userId) return;
-    await Promise.all([
-      queryClient.invalidateQueries({ queryKey: qk.favorites(userId), exact: true }),
-      queryClient.invalidateQueries({ queryKey: qk.favoriteSummary(userId), exact: true }),
-    ]);
-  }, [queryClient, userId]);
-
   /**
    * Flips `track`'s favorite, optimistically. Resolves once it's settled,
    * to whether it ran: not without a user, nor while the track's previous
@@ -599,5 +591,5 @@ export function useFavoriteActions() {
     [userId],
   );
 
-  return { refresh, toggle, canToggle, removeWithUndo, undoRemoval };
+  return { toggle, canToggle, removeWithUndo, undoRemoval };
 }

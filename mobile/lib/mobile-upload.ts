@@ -48,7 +48,7 @@ export async function uploadSelection(
       if (results.length !== batch.length) throw new Error("Missing upload results.");
       batch.forEach((file, i) => completed.set(file, results[i]));
     } catch (error) {
-      failure = errorMessage(error, "Couldn't reach the server.") || "Upload failed.";
+      failure = errorMessage(error, "Couldn't reach the server.");
       break;
     }
   }
