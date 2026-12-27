@@ -10,8 +10,7 @@
 ; with its own folder, shortcuts and uninstall entry. Both use the same
 ; settings (%APPDATA%\Lumen), which uninstalling leaves alone.
 ;
-; The in-app updater runs it with `--updated` (no pages, only progress, and it
-; closes itself) and `--force-run` (start Lumen afterwards); on quit it runs
+; The in-app updater runs it with `--updated` (silent) and `--force-run` (start Lumen afterwards); on quit it runs
 ; it with `/S --updated`. It waits for a running Lumen to quit before
 ; replacing it.
 
@@ -50,15 +49,10 @@ VIAddVersionKey "LegalCopyright" ""
 
 Var Updated
 Var ForceRun
+Var NoDesktop
+Var Staged
 
-!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipWhenUpdating
-!insertmacro MUI_PAGE_DIRECTORY
-!insertmacro MUI_PAGE_INSTFILES
-!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipWhenUpdating
-!define MUI_FINISHPAGE_RUN "$INSTDIR\${EXE}"
-!define MUI_FINISHPAGE_RUN_TEXT "Run ${PRODUCT}"
-!insertmacro MUI_PAGE_FINISH
-
+; Only the uninstaller uses wizard pages. Interactive setup runs in Rune.
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 
@@ -70,51 +64,81 @@ Function .onInit
   ${GetOptions} $R0 "--updated" $R1
   ${IfNot} ${Errors}
     StrCpy $Updated "1"
-    SetAutoClose true
+    SetSilent silent
   ${EndIf}
   ClearErrors
   ${GetOptions} $R0 "--force-run" $R1
   ${IfNot} ${Errors}
     StrCpy $ForceRun "1"
   ${EndIf}
-FunctionEnd
-
-Function SkipWhenUpdating
-  ${If} $Updated == "1"
-    Abort
+  ClearErrors
+  ${GetOptions} $R0 "--no-desktop" $R1
+  ${IfNot} ${Errors}
+    StrCpy $NoDesktop "1"
   ${EndIf}
+
+  ; /S (including the worker launched by setup.rs) never opens another UI.
+  IfSilent worker
+  SetSilent silent
+  InitPluginsDir
+  SetOutPath "$PLUGINSDIR"
+  StrCpy $Staged "$PLUGINSDIR\${EXE}"
+  Call ExtractClient
+  ClearErrors
+  ExecWait '"$PLUGINSDIR\${EXE}" --lumen-setup "$EXEPATH" "$INSTDIR"' $0
+  IfErrors 0 +2
+    StrCpy $0 1
+  SetErrorLevel $0
+  Quit
+  worker:
 FunctionEnd
 
-; A running Lumen keeps its executable locked: wait for it to quit (the
-; updater quits it right after starting this), then ask.
-Function WaitForLumen
+; A single compressed payload for the temporary UI and the installed app.
+Function ExtractClient
+  File "/oname=$Staged" "${APP_DIR}\${EXE}"
+FunctionEnd
+
+; Stage on the destination volume so extraction failures leave the existing
+; client intact. Wait for the updater's parent to release its running EXE.
+Function ReplaceClient
   StrCpy $R2 0
   retry:
-    IfFileExists "$INSTDIR\${EXE}" 0 done
-    ClearErrors
-    Delete "$INSTDIR\${EXE}"
-    IfErrors 0 done
+    System::Call 'kernel32::MoveFileExW(w "$Staged", w "$INSTDIR\${EXE}", i 1) i.r0 ?e'
+    Pop $1
+    ${If} $0 != 0
+      Return
+    ${EndIf}
+    ${If} $1 != 32
+    ${AndIf} $1 != 5
+      Delete "$Staged"
+      Abort "Could not replace Lumen."
+    ${EndIf}
     IntOp $R2 $R2 + 1
-    IntCmp $R2 80 0 wait 0
-    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "${PRODUCT} is still running. Close it, then choose Retry." /SD IDCANCEL IDRETRY again
-    Abort "${PRODUCT} is still running."
-  again:
-    StrCpy $R2 0
-    Goto retry
-  wait:
+    ${If} $R2 >= 80
+      Delete "$Staged"
+      SetErrorLevel 10
+      Abort "Close Lumen and try again."
+    ${EndIf}
     Sleep 250
     Goto retry
-  done:
 FunctionEnd
 
 Section "Install"
+  ClearErrors
   SetOutPath "$INSTDIR"
-  Call WaitForLumen
-  File /r "${APP_DIR}\*.*"
+  GetTempFileName $Staged "$INSTDIR"
+  IfErrors 0 +2
+    Abort "Could not write to the install folder."
+  Call ExtractClient
+  Call ReplaceClient
+  ClearErrors
   WriteUninstaller "$INSTDIR\${UNINSTALLER}"
 
+  IfErrors 0 +2
+    Abort "Could not write the uninstaller."
   CreateShortCut "$SMPROGRAMS\${SHORTCUT}.lnk" "$INSTDIR\${EXE}" "" "$INSTDIR\${EXE}" 0
   ${If} $Updated != "1"
+  ${AndIf} $NoDesktop != "1"
     CreateShortCut "$DESKTOP\${SHORTCUT}.lnk" "$INSTDIR\${EXE}" "" "$INSTDIR\${EXE}" 0
   ${EndIf}
 
