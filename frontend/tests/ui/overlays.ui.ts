@@ -43,11 +43,28 @@ test("share controls fit inside the dialog after adjusting the clip", async ({ p
   await menu.getByRole("menuitem", { name: "Share", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Share track" });
   await dialog.getByRole("slider", { name: "Move clip window" }).press("ArrowRight");
-  await expect(dialog.getByRole("button", { name: "Copy share link" })).toBeEnabled();
+  const copy = dialog.getByRole("button", { name: "Copy share link" });
+  await expect(copy).toBeEnabled();
   await expect(dialog.getByRole("group", { name: "Clip window" })).toBeInViewport({ ratio: 1 });
   for (const button of await dialog.getByRole("button").all()) {
     await expect(button).toBeInViewport({ ratio: 1 });
   }
+  let release!: () => void;
+  const wait = new Promise<void>((resolve) => { release = resolve; });
+  await page.route((url) => url.pathname.endsWith("/share"), async (route) => {
+    await wait;
+    await route.fallback();
+  });
+  const buttonColor = await copy.evaluate((el) => getComputedStyle(el).color);
+  await copy.click();
+  const spinner = dialog.getByRole("status", { name: "Generating" });
+  try {
+    await expect(spinner).toHaveCSS("width", "14px");
+    await expect(spinner).toHaveCSS("color", buttonColor);
+  } finally {
+    release();
+  }
+  await expect(spinner).toHaveCount(0);
 });
 
 test("track info dialog", async ({ page }, testInfo) => {
