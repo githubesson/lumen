@@ -168,7 +168,7 @@ func (s *Scanner) scanPin(ctx context.Context, pin Pin, summary *ScanSummary) er
 	if err != nil {
 		return err
 	}
-	retained, err := s.Store.retainedFiles(runCtx, pin.ID)
+	retained, err := s.Store.retainedFiles(runCtx, pin.ID, destBase)
 	if err != nil {
 		return fmt.Errorf("load filen download history: %w", err)
 	}
@@ -304,7 +304,7 @@ func (s *Scanner) readEvents(ctx context.Context, pin Pin, destBase string, r io
 			// file can live outside this pin's destination; never ingest it
 			// again or replace its metadata with this source's metadata.
 			file, ok := retained[sourcePath]
-			if !ok || status != StatusExisting || file.Size != ev.Size {
+			if !ok || file.RetryIngest || status != StatusExisting || file.Size != ev.Size {
 				return fmt.Errorf("invalid retained file event for %q", sourcePath)
 			}
 			if err := validateCompleteFile(file.Path, file.FileSize); err != nil {

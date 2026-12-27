@@ -186,6 +186,10 @@ func TestStreamCacheIsBoundedAndDropsExpiredEntries(t *testing.T) {
 	}
 }
 
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
 func TestHifiResolverExtractsStreamURL(t *testing.T) {
 	wantURL := "https://lgf.audio.tidal.com/mediatracks/test/0.flac?token=abc"
 	manifest := base64.StdEncoding.EncodeToString([]byte(`{"urls":["` + wantURL + `"]}`))
@@ -221,6 +225,47 @@ func TestHifiResolverExtractsStreamURL(t *testing.T) {
 	// The tier TIDAL served is kept with the stream for the track info view.
 	if served := c.streamedQuality("123"); served != "LOSSLESS" {
 		t.Fatalf("streamed quality = %q, want LOSSLESS", served)
+	}
+	// Playback info can point straight to a file. GET streams its bytes,
+	// and HEAD closes it without reading any of them.
+	const audio = "fLaC\x00\xff\nraw audio"
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		input := strings.NewReader(audio)
+		upstream := &segmentTestBody{read: input.Read}
+		c.stream = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.String() != wantURL || r.Header.Get("Range") != "" || r.Header.Get("If-Range") != "" {
+				t.Fatalf("unexpected media request: %s %v", r.URL, r.Header)
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK, Body: upstream, ContentLength: int64(len(audio)),
+				Header: http.Header{"Content-Type": {"audio/flac"}, "Accept-Ranges": {"bytes"}},
+			}, nil
+		})}
+		req := httptest.NewRequest(method, "/", nil)
+		req.Header.Set("Range", "bytes=0-1")
+		req.Header.Set("If-Range", "etag")
+		resp, err := c.FileResponse(context.Background(), "123", req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if input.Len() != len(audio) || upstream.closed != (method == http.MethodHead) {
+			t.Errorf("%s: %d bytes left unread, closed %v", method, input.Len(), upstream.closed)
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if !upstream.closed {
+			t.Error("media response left open")
+		}
+		if resp.Header.Get("Content-Type") != "audio/flac" || resp.Header.Get("Accept-Ranges") != "none" || resp.ContentLength != int64(len(audio)) {
+			t.Errorf("%s: unexpected file headers %v, length %d", method, resp.Header, resp.ContentLength)
+		}
+		want := audio
+		if method == http.MethodHead {
+			want = ""
+		}
+		if err != nil || string(body) != want {
+			t.Errorf("%s: body %q, %v, want %q", method, body, err, want)
+		}
 	}
 }
 
@@ -637,20 +682,57 @@ func TestFullAlbumPagesByRawItems(t *testing.T) {
 			page = append(page, items[i])
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"data":{"id":7,"title":"Record","numberOfTracks":3,"items":[` + strings.Join(page, ",") + `]}}`))
+		total := `"numberOfTracks":3,`
+		if r.URL.Query().Get("id") == "8" {
+			total = ""
+		}
+		_, _ = fmt.Fprintf(w, `{"data":{"id":%s,"title":"Record",%s"items":[%s]}}`, r.URL.Query().Get("id"), total, strings.Join(page, ","))
 	}))
 	defer srv.Close()
 
-	album, err := NewClient(Config{HifiAPIURL: srv.URL}).FullAlbum(context.Background(), "7")
-	if err != nil {
-		t.Fatal(err)
+	for _, id := range []string{"7", "8"} {
+		album, err := NewClient(Config{HifiAPIURL: srv.URL}).FullAlbum(context.Background(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ids []string
+		for _, tr := range album.Tracks {
+			ids = append(ids, tr.ID)
+		}
+		if strings.Join(ids, ",") != "1,2,3" || album.TrackCount != 3 {
+			t.Errorf("album %s: tracks = %v, count = %d, want 1,2,3 and 3", id, ids, album.TrackCount)
+		}
 	}
-	var ids []string
-	for _, tr := range album.Tracks {
-		ids = append(ids, tr.ID)
-	}
-	if strings.Join(ids, ",") != "1,2,3" {
-		t.Fatalf("tracks = %v, want 1,2,3", ids)
+}
+
+func TestFullAlbumUnknownTotalNeedsAnEnd(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		size   int
+		repeat bool
+	}{
+		{"repeated page", 100, true},
+		{"track cap", 100, false},
+		{"page cap", 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+				if tc.repeat {
+					offset = 0
+				}
+				items := make([]string, tc.size)
+				for i := range items {
+					items[i] = fmt.Sprintf(`{"item":{"id":%d,"title":"T"}}`, offset+i+1)
+				}
+				fmt.Fprintf(w, `{"data":{"id":7,"items":[%s]}}`, strings.Join(items, ","))
+			}))
+			defer srv.Close()
+			_, err := NewClient(Config{HifiAPIURL: srv.URL}).FullAlbum(context.Background(), "7")
+			if !errors.Is(err, ErrIncompleteAlbum) {
+				t.Fatalf("err = %v, want ErrIncompleteAlbum", err)
+			}
+		})
 	}
 }
 

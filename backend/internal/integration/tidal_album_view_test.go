@@ -184,6 +184,11 @@ func TestLibraryAlbumShowsFullTIDALRelease(t *testing.T) {
 // When only the first page of a release can be fetched, the album page falls
 // back to the complete stored release instead of showing the partial page.
 func TestTIDALAlbumPageFallsBackToStoredRelease(t *testing.T) {
+	t.Run("known total", func(t *testing.T) { testTIDALAlbumPageFallback(t, `"numberOfTracks":150,`) })
+	t.Run("unknown total", func(t *testing.T) { testTIDALAlbumPageFallback(t, "") })
+}
+
+func testTIDALAlbumPageFallback(t *testing.T, total string) {
 	url := os.Getenv("LUMEN_REVIEW_TEST_DATABASE_URL")
 	if url == "" {
 		t.Skip("set LUMEN_REVIEW_TEST_DATABASE_URL to an isolated PostgreSQL database")
@@ -230,7 +235,7 @@ func TestTIDALAlbumPageFallsBackToStoredRelease(t *testing.T) {
 		for i := range items {
 			items[i] = `{"type":"track","item":{"id":` + strconv.Itoa(1000+i) + `,"title":"T","trackNumber":` + strconv.Itoa(i+1) + `}}`
 		}
-		_, _ = w.Write([]byte(`{"data":{"id":` + rel + `,"title":"Long","numberOfTracks":150,"copyright":"© 2019 Live Label","items":[` + strings.Join(items, ",") + `]}}`))
+		_, _ = w.Write([]byte(`{"data":{"id":` + rel + `,"title":"Long",` + total + `"copyright":"© 2019 Live Label","items":[` + strings.Join(items, ",") + `]}}`))
 	}))
 	defer proxy.Close()
 
@@ -278,6 +283,13 @@ func TestTIDALAlbumPageFallsBackToStoredRelease(t *testing.T) {
 		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &paged) != nil || len(paged.Tracks) != want {
 			t.Fatalf("%s: %d, %d tracks, want %d", path, rec.Code, len(paged.Tracks), want)
 		}
+	}
+	cached, _, err := lib.TIDALAlbum(ctx, rel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cached.Tracks) != 150 || cached.Tracks[149].Removed {
+		t.Fatal("a partial page dropped or marked the last cached track removed")
 	}
 }
 

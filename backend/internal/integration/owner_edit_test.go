@@ -2,11 +2,50 @@ package integration
 
 import (
 	"errors"
+	"slices"
 	"testing"
 
 	"github.com/githubesson/lumen/internal/library"
 	"github.com/google/uuid"
 )
+
+func TestPerformerEditsKeepComposerCredit(t *testing.T) {
+	ctx, pool := openRedteamDB(t)
+	lib := library.NewStore(pool)
+	owner := redteamUser(t, ctx, pool)
+	writer := pageArtist(t, ctx, pool, "Writer")
+	band := pageArtist(t, ctx, pool, "AC,DC")
+	track := redteamTrack(t, ctx, pool, &owner, nil)
+	if _, err := pool.Exec(ctx, `INSERT INTO track_artists(track_id, artist_id, role, position)
+		VALUES ($1, $2, 'composer', 1)`, track, writer); err != nil {
+		t.Fatal(err)
+	}
+
+	composer := library.TrackArtist{ID: writer, Name: artistName(t, ctx, pool, writer), Role: "composer"}
+	primary := library.TrackArtist{ID: band, Name: artistName(t, ctx, pool, band), Role: "primary"}
+	blank := ""
+	for _, step := range []struct {
+		performers []string
+		composer   *string
+		want       []library.TrackArtist
+	}{
+		{[]string{primary.Name}, nil, []library.TrackArtist{primary, composer}},
+		{[]string{}, nil, []library.TrackArtist{composer}},
+		{[]string{}, &blank, nil},
+	} {
+		patch := library.TrackPatch{Artists: &step.performers, Composer: step.composer, Owner: &owner}
+		if err := lib.UpdateTrack(ctx, track, patch); err != nil {
+			t.Fatal(err)
+		}
+		got, err := lib.GetTrack(ctx, track, owner)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(got.Artists, step.want) {
+			t.Fatalf("got credits %+v, want %+v", got.Artists, step.want)
+		}
+	}
+}
 
 // An uploader can fix their own personal tracks' tags and art; nobody else
 // can, and their art stays theirs.

@@ -84,8 +84,13 @@ func TestTIDALArtistFailureResponse(t *testing.T) {
 }
 
 func TestTIDALAlbumPageListsWholeRelease(t *testing.T) {
-	// 150 tracks, served 100 per page.
+	// 150 tracks, served 100 per page. Only album 7 reports the total.
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := r.URL.Query().Get("id")
+		total := ""
+		if id == "7" {
+			total = `"numberOfTracks":150,`
+		}
 		offset := 0
 		fmt.Sscan(r.URL.Query().Get("offset"), &offset)
 		limit := 100
@@ -96,7 +101,7 @@ func TestTIDALAlbumPageListsWholeRelease(t *testing.T) {
 			}
 			items += fmt.Sprintf(`{"type":"track","item":{"id":%d,"title":"Track %d","trackNumber":%d}}`, 1000+i, i+1, i+1)
 		}
-		_, _ = fmt.Fprintf(w, `{"data":{"id":7,"title":"Long","artist":{"id":42,"name":"Band"},"numberOfTracks":150,"items":[%s]}}`, items)
+		_, _ = fmt.Fprintf(w, `{"data":{"id":%s,"title":"Long","artist":{"id":42,"name":"Band"},%s"items":[%s]}}`, id, total, items)
 	}))
 	defer proxy.Close()
 	h := &TIDAL{TIDAL: tidal.NewClient(tidal.Config{HifiAPIURL: proxy.URL})}
@@ -107,6 +112,8 @@ func TestTIDALAlbumPageListsWholeRelease(t *testing.T) {
 	for path, want := range map[string]int{
 		"/api/tidal/albums/7":                    150, // the album page: whole release
 		"/api/tidal/albums/7?limit=100&offset=0": 100, // explicit paging stays paged
+		"/api/tidal/albums/8":                    150,
+		"/api/tidal/albums/8?limit=100&offset=0": 100,
 	} {
 		r := httptest.NewRequest(http.MethodGet, path, nil)
 		r.AddCookie(&http.Cookie{Name: "session", Value: "test"})
@@ -118,6 +125,9 @@ func TestTIDALAlbumPageListsWholeRelease(t *testing.T) {
 		}
 		if len(got.Tracks) != want {
 			t.Fatalf("%s: %d tracks, want %d", path, len(got.Tracks), want)
+		}
+		if want == 150 && got.TrackCount != 150 {
+			t.Errorf("%s: track_count %d, want 150", path, got.TrackCount)
 		}
 		// The album page finds the release's other versions through it.
 		if got.ArtistID != "42" {
@@ -134,5 +144,28 @@ func TestTIDALAlbumRespLeavesOutVariousArtists(t *testing.T) {
 	}
 	if got := makeTIDALAlbumResp(tidal.Album{ID: "7", ArtistID: "42", Artist: "Band"}).ArtistID; got != "42" {
 		t.Fatalf("artist_id %q, want 42", got)
+	}
+}
+
+func TestTIDALAlbumPageCountWithoutTotal(t *testing.T) {
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("offset") == "2" {
+			// Completing the unpaged request fails after the first page.
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		_, _ = fmt.Fprint(w, `{"data":{"id":7,"items":[{"item":{"id":1,"title":"One"}},{"item":{"id":2,"title":"Two"}}]}}`)
+	}))
+	defer proxy.Close()
+	h := &TIDAL{TIDAL: tidal.NewClient(tidal.Config{HifiAPIURL: proxy.URL})}
+	for query, want := range map[string]int{"": 2, "?limit=2": 2, "?limit=2&offset=8": 10} {
+		w := serveAuthenticated(t, "/api/tidal/albums/{id}", h.Album, "/api/tidal/albums/7"+query)
+		var got tidalAlbumResp
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || w.Code != http.StatusOK {
+			t.Fatalf("%q: %d %s", query, w.Code, w.Body)
+		}
+		if len(got.Tracks) != 2 || got.TrackCount != want {
+			t.Errorf("%q: got %d tracks, track_count %d, want 2 and %d", query, len(got.Tracks), got.TrackCount, want)
+		}
 	}
 }

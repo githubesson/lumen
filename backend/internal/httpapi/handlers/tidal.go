@@ -65,7 +65,7 @@ func (h *TIDAL) Album(w http.ResponseWriter, r *http.Request) {
 	var album tidal.Album
 	if h.TIDAL != nil {
 		album, err = h.TIDAL.Album(r.Context(), id, limit, offset)
-		if err == nil && unpaged && len(album.Tracks) < album.TrackCount {
+		if err == nil && unpaged && !album.HasAllTracks() {
 			full, ferr := h.TIDAL.FullAlbum(r.Context(), id)
 			switch {
 			case ferr == nil:
@@ -77,7 +77,7 @@ func (h *TIDAL) Album(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	partial := err == nil && len(album.Tracks) < album.TrackCount
+	partial := err == nil && !album.HasAllTracks()
 	if h.Library != nil {
 		if offset == 0 && err == nil && !partial {
 			// A full fetch updates the stored record, which then also lists
@@ -115,6 +115,11 @@ func (h *TIDAL) Album(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out := makeTIDALAlbumResp(album)
+	// A nonempty page sets a lower bound even when the proxy omits the
+	// total. Keep the client's unknown total intact for paging and caching.
+	if n := len(album.Tracks); n > 0 {
+		out.TrackCount = max(out.TrackCount, n, offset+n)
+	}
 	if h.Library != nil {
 		h.withLibrary(r.Context(), &out, album, u.ID)
 	}

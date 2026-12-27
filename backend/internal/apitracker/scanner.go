@@ -294,10 +294,7 @@ func (s *Scanner) scanPin(ctx context.Context, pin Pin, summary *ScanSummary) er
 			if ingestInserted {
 				summary.Ingested++
 			}
-			if applied, _ := s.applyTrackerMetadataForFile(ctx, trackID, filePath, trackCtx); applied {
-				s.applyEraCover(ctx, &run.covers, trackID, trackCtx.Album)
-			}
-			s.record(ctx, run, DownloadInput{
+			s.recordIngest(ctx, run, trackCtx, DownloadInput{
 				PinID:       pin.ID,
 				EntryID:     entry.ID,
 				SourceURL:   sourceURL,
@@ -321,6 +318,19 @@ func (s *Scanner) scanPin(ctx context.Context, pin Pin, summary *ScanSummary) er
 			"failed", summary.Failed)
 	}
 	return nil
+}
+
+// recordIngest keeps the file and track linked on a tag error so the next
+// scan can retry without downloading or ingesting the file again. A dedup
+// hit owned by a different file intentionally takes no tags.
+func (s *Scanner) recordIngest(ctx context.Context, run *scanRun, tc TrackContext, in DownloadInput) {
+	applied, err := s.applyTrackerMetadataForFile(ctx, in.TrackID, in.FilePath, tc)
+	if err != nil {
+		in.Error = metadataPending
+	} else if applied {
+		s.applyEraCover(ctx, &run.covers, in.TrackID, tc.Album)
+	}
+	s.record(ctx, run, in)
 }
 
 // record stores a download outcome and mirrors it into the scan's history, so
@@ -510,10 +520,7 @@ func (s *Scanner) previousStillPresent(ctx context.Context, run *scanRun, source
 		}
 		if prev.TrackID == nil {
 			trackID, inserted := s.ingestPath(ctx, prev.FilePath, false)
-			if applied, _ := s.applyTrackerMetadataForFile(ctx, trackID, prev.FilePath, trackCtx); applied {
-				s.applyEraCover(ctx, &run.covers, trackID, trackCtx.Album)
-			}
-			s.record(ctx, run, DownloadInput{
+			s.recordIngest(ctx, run, trackCtx, DownloadInput{
 				PinID:       run.pin.ID,
 				EntryID:     prev.EntryID,
 				SourceURL:   sourceURL,
@@ -536,22 +543,22 @@ func (s *Scanner) previousStillPresent(ctx context.Context, run *scanRun, source
 }
 
 // refreshTrackerMetadata re-applies the tracker's tags to a track it
-// downloaded earlier only when they changed since, so edits made in Lumen
-// survive later scans. A track whose album still has no cover gets the era
-// image either way. Only the first entry listing a link in a scan counts
-// (scanRun.settled).
+// downloaded earlier only when they changed or a previous attempt failed,
+// so edits made in Lumen survive later scans. A track whose album still has
+// no cover gets the era image either way. Only the first entry listing a
+// link in a scan counts (scanRun.settled).
 func (s *Scanner) refreshTrackerMetadata(ctx context.Context, run *scanRun, prev Download, metadata json.RawMessage, trackCtx TrackContext) {
 	if run.settled[prev.SourceURL] {
 		return
 	}
 	run.settled[prev.SourceURL] = true
 	tagsChanged, differs := compareEntryMetadata(prev.Metadata, metadata, trackCtx.OneOfMany)
+	pending := prev.Error == metadataPending
 	switch {
-	case tagsChanged:
+	case tagsChanged || pending:
 		applied, err := s.applyTrackerMetadataForFile(ctx, prev.TrackID, prev.FilePath, trackCtx)
 		if err != nil {
-			// Keep the old record, so the next scan sees the change and
-			// tries again.
+			// Keep the old tags or pending marker for the next scan.
 			return
 		}
 		if applied {
@@ -562,7 +569,7 @@ func (s *Scanner) refreshTrackerMetadata(ctx context.Context, run *scanRun, prev
 			s.applyEraCover(ctx, &run.covers, prev.TrackID, trackCtx.Album)
 		}
 	}
-	if !differs {
+	if !differs && !pending {
 		return
 	}
 	if err := s.Store.SetDownloadMetadata(ctx, run.pin.ID, prev.SourceURL, metadata); err != nil {
@@ -572,6 +579,9 @@ func (s *Scanner) refreshTrackerMetadata(ctx context.Context, run *scanRun, prev
 		return
 	}
 	prev.Metadata = metadata
+	if pending {
+		prev.Error = ""
+	}
 	run.history[prev.SourceURL] = prev
 }
 

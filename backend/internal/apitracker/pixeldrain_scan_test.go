@@ -115,8 +115,10 @@ func TestScanPinDownloadsPixeldrainLinks(t *testing.T) {
 		"b2": {"TITLE=Song Two"},
 		"x1": {"TITLE=Solo Tag"},
 	} {
-		name := map[string]string{"a1": "one.flac", "b2": "two.flac", "x1": "solo.flac"}[id]
-		files[id] = filepath.Join(served, name)
+		// Different recordings with the same Content-Disposition filename
+		// and length must keep separate files and tracks on every scan.
+		name := map[string]string{"a1": "one.flac", "b2": "one.flac", "x1": "solo.flac"}[id]
+		files[id] = filepath.Join(served, id, name)
 		writeTestFLAC(t, files[id], "pd-"+id+"-"+sfx, tags...)
 	}
 	// The real file behind "Old Page.mp3" has the name the page was saved
@@ -205,7 +207,7 @@ func TestScanPinDownloadsPixeldrainLinks(t *testing.T) {
 		}
 		want := map[string]string{
 			"one.flac":       "Song One / " + era,
-			"two.flac":       "Song Two / " + era,
+			"one-1.flac":     "Song Two / " + era,
 			"solo.flac":      "Solo Row / " + era,
 			"old.flac":       "Old Song v1.2 / " + era,
 			"Old Page-1.mp3": "Old Page.mp3 / " + era,
@@ -249,6 +251,9 @@ func TestScanPinDownloadsPixeldrainLinks(t *testing.T) {
 	}
 	checkTracks(era2)
 	checkOldLinksFetchedOnce(t, pd, songs)
+	if pd.reads["a1"] != 1 || pd.reads["b2"] != 1 {
+		t.Errorf("same-name downloads fetched again: %v", pd.reads)
+	}
 
 	// One of the list's files moved to another album in Lumen. The row's
 	// title, the only thing renaming it changes, was never applied to the

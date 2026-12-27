@@ -265,13 +265,17 @@ func (s *Store) Adopt(ctx context.Context, in Adoption) error {
 			in.RowID, in.LocalID, in.TIDALID); err != nil {
 			return err
 		}
-		// Stats before history: RecordPlay locks in that order.
+		// Move exactly the stats we delete. A listener's first write after
+		// this statement's snapshot stays on the remote row for sweepRetired.
+		// Keep stats before history to match RecordPlay's lock order.
 		if _, err := tx.Exec(ctx, `
+			WITH moved AS (
+				DELETE FROM user_track_stats WHERE track_id = $1 RETURNING *
+			)
 			INSERT INTO user_track_stats
 				(user_id, track_id, play_count, last_played_at, rating, favorited, favorited_at)
 			SELECT user_id, $2, play_count, last_played_at, rating, favorited, favorited_at
-			FROM user_track_stats WHERE track_id = $1
-			FOR UPDATE
+			FROM moved
 			ON CONFLICT (user_id, track_id) DO UPDATE SET
 				play_count     = user_track_stats.play_count + EXCLUDED.play_count,
 				last_played_at = GREATEST(user_track_stats.last_played_at, EXCLUDED.last_played_at),
@@ -281,9 +285,6 @@ func (s *Store) Adopt(ctx context.Context, in Adoption) error {
 				                      ELSE EXCLUDED.favorited_at END,
 				favorited      = user_track_stats.favorited OR EXCLUDED.favorited`,
 			in.RowID, in.LocalID); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `DELETE FROM user_track_stats WHERE track_id = $1`, in.RowID); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `

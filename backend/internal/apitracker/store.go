@@ -27,6 +27,9 @@ const (
 	StatusExisting   = pinscan.StatusExisting
 	StatusSkipped    = pinscan.StatusSkipped
 	StatusFailed     = pinscan.StatusFailed
+
+	// A successful download can still need its tracker tags applied.
+	metadataPending = "tracker metadata update pending"
 )
 
 type Pin struct {
@@ -353,12 +356,13 @@ func (s *Store) downloadsBySource(ctx context.Context, pinID uuid.UUID) (map[str
 	return out, rows.Err()
 }
 
-// SetDownloadMetadata replaces the tracker metadata recorded for a download,
-// leaving its status and timestamps alone.
+// SetDownloadMetadata records settled tags and clears any pending update
+// without changing the download status or downloaded_at.
 func (s *Store) SetDownloadMetadata(ctx context.Context, pinID uuid.UUID, sourceURL string, metadata json.RawMessage) error {
 	_, err := s.db.Exec(ctx, `
-		UPDATE api_tracker_downloads SET metadata = $3, updated_at = NOW()
-		WHERE pin_id = $1 AND source_url = $2`, pinID, dbtext.Clean(sourceURL), metadata)
+		UPDATE api_tracker_downloads
+		SET metadata = $3, error = CASE WHEN error = $4 THEN '' ELSE error END, updated_at = NOW()
+		WHERE pin_id = $1 AND source_url = $2`, pinID, dbtext.Clean(sourceURL), metadata, metadataPending)
 	return err
 }
 

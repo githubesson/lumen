@@ -15,14 +15,14 @@ import (
 )
 
 func nextAvailablePath(target string) string {
-	if _, err := os.Stat(target); errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Lstat(target); errors.Is(err, os.ErrNotExist) {
 		return target
 	}
 	ext := filepath.Ext(target)
 	base := strings.TrimSuffix(target, ext)
 	for i := 1; i < 10000; i++ {
 		cand := fmt.Sprintf("%s-%d%s", base, i, ext)
-		if _, err := os.Stat(cand); errors.Is(err, os.ErrNotExist) {
+		if _, err := os.Lstat(cand); errors.Is(err, os.ErrNotExist) {
 			return cand
 		}
 	}
@@ -35,7 +35,7 @@ func NonEmpty(p string) bool {
 }
 
 func pathExists(p string) bool {
-	_, err := os.Stat(p)
+	_, err := os.Lstat(p)
 	return err == nil
 }
 
@@ -150,13 +150,10 @@ func SkipFinal(reason string, supported func(name string) bool) bool {
 	return err == nil && ext != "" && !supported(ext)
 }
 
-// Save installs a downloaded body without overwriting another file. An
-// existing non-empty file at target is reused, unless it is a web page, which
-// no download meant to save: a host's page saved under a song's name by an
-// older scan (a pixeldrain link before pixeldrain support) is left alone and
-// the body goes to a "-N" name beside it. Past such a page, a "-N" copy
-// holding exactly the body's bytes is reused, so fetching the name again
-// doesn't pile up copies. Empty targets are preserved under their name.
+// Save installs a downloaded body without overwriting another file. Distinct
+// sources can produce the same name, so it only reuses a nonempty file at
+// target or a "-N" copy beside it after verifying the entire body matches.
+// Web pages saved under a song's name by older scans are never reused.
 // The returned path is also meaningful on failure for download history.
 func Save(body io.Reader, target string) (filePath string, existing bool, err error) {
 	return save(body, target, true)
@@ -171,9 +168,6 @@ func SaveNew(body io.Reader, target string) (string, error) {
 }
 
 func save(body io.Reader, target string, reuse bool) (filePath string, existing bool, err error) {
-	if reuse && reusable(target) {
-		return target, true, nil
-	}
 	name := target
 	if pathExists(target) {
 		target = nextAvailablePath(target)
@@ -199,28 +193,17 @@ func save(body io.Reader, target string, reuse bool) (filePath string, existing 
 	if err := tmp.Close(); err != nil {
 		return target, false, err
 	}
-	byName := reuse
-	if reuse && isPage(name) {
+	if reuse && n > 0 && pathExists(name) && !isPage(tmpPath) {
+		if sameContent(name, tmpPath) {
+			return name, true, nil
+		}
 		if dup, ok := copyBeside(name, tmpPath); ok {
 			return dup, true, nil
 		}
-		// Every "-N" up to the first free one was just compared: one that
-		// appeared at target meanwhile holds something else. The next free
-		// name counts from name, where a later walk looks.
-		byName = false
-	}
-	if byName && reusable(target) {
-		return target, true, nil
 	}
 	// A target taken meanwhile sends the body to the next free name.
 	target, err = installBeside(tmpPath, target, name)
 	return target, false, err
-}
-
-// reusable reports whether the file at path can stand for a download of the
-// same name: it has content, and that content isn't a web page.
-func reusable(path string) bool {
-	return NonEmpty(path) && !isPage(path)
 }
 
 // copyBeside finds the "-N" copy beside name that holds the same bytes as the
@@ -244,7 +227,7 @@ func copyBeside(name, downloaded string) (string, bool) {
 // sameContent reports whether the regular files at a and b hold the same
 // bytes.
 func sameContent(a, b string) bool {
-	ia, err := os.Stat(a)
+	ia, err := os.Lstat(a)
 	if err != nil || !ia.Mode().IsRegular() {
 		return false
 	}
