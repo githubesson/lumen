@@ -101,6 +101,7 @@ export const qk = {
 
   // ---- admin ----
   adminMusicRoots: ["admin", "music-roots"] as const,
+  adminRemoveMusicRoot: (userId: UserId, id: string) => ["admin", "remove-music-root", userId, id] as const,
   adminRescanStatus: ["admin", "rescan-status"] as const,
   adminInvites: ["admin", "invites"] as const,
   adminTidalStatus: ["admin", "tidal-status"] as const,
