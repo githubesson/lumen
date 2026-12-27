@@ -120,9 +120,8 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
-/* A playback failure in place of the artist. Specific enough to beat the
-   mini player's own artist color. The line is a button that shows what
-   happened; it truncates itself, so the line lets its focus ring show. */
+/* A playback failure replaces the artist. The button truncates itself,
+   so the line can leave its focus ring visible. */
 .np-text .np-artist.np-error {
   overflow: visible;
   color: var(--destructive);
@@ -373,15 +372,9 @@ html:not([data-mini-player]) .player-bar .np-text {
   gap: 8px;
   width: 130px;
 }
-.volume .bar { height: 4px; }
-.transport-volume { display: none; }
 
 .device-picker-btn {
   position: relative;
-}
-.device-picker-btn.active {
-  background: var(--muted);
-  color: var(--foreground);
 }
 .device-picker-btn.pending svg {
   animation: device-command-pulse 900ms ease-in-out infinite alternate;
@@ -453,16 +446,11 @@ html[data-mini-player] .player-bar {
   flex: none;
   min-height: 0;
   padding: 12px;
-  display: grid;
   grid-template-columns: var(--mini-art-size) auto minmax(0, 1fr) auto;
   grid-template-rows: 1fr auto;
   grid-template-areas: "art head head util" "art controls progress progress";
   column-gap: 12px;
   row-gap: 6px;
-  align-items: center;
-  border-radius: var(--radius-xl);
-  border: 1px solid var(--border);
-  background: var(--background);
   -webkit-app-region: drag;
 }
 
@@ -491,12 +479,8 @@ html[data-mini-player] .player-bar[data-has-track="false"] .np-art {
 html[data-mini-player] .np-text {
   grid-area: head;
   align-self: center;
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
   gap: 4px;
   height: auto;
-  min-width: 0;
   padding-right: 8px;
 }
 
@@ -519,7 +503,6 @@ html[data-mini-player] .np-artist {
   font-size: 14px;
   line-height: 1.25;
   font-family: var(--font-sans);
-  color: var(--muted-foreground);
 }
 
 html[data-mini-player] .transport {
@@ -528,8 +511,6 @@ html[data-mini-player] .transport {
 
 html[data-mini-player] .transport-row {
   grid-area: controls;
-  display: flex;
-  align-items: center;
   justify-content: flex-start;
   gap: 2px;
   align-self: center;
@@ -539,17 +520,6 @@ html[data-mini-player] .transport-row {
 html[data-mini-player] .transport-row .t-btn {
   width: 30px;
   height: 30px;
-  color: var(--muted-foreground);
-}
-
-html[data-mini-player] .transport-row .t-btn:hover {
-  color: var(--foreground);
-  background: var(--ghost-hover);
-}
-
-html[data-mini-player] .transport-row .t-btn.active {
-  color: var(--foreground);
-  background: var(--muted);
 }
 
 html[data-mini-player] .transport-row .t-btn svg {
@@ -561,13 +531,6 @@ html[data-mini-player] .play-btn {
   width: 40px;
   height: 40px;
   margin: 0 6px;
-  background: var(--primary);
-  color: var(--primary-foreground);
-  border: 0;
-}
-
-html[data-mini-player] .play-btn:hover {
-  background: color-mix(in oklch, var(--primary) 80%, transparent);
 }
 
 html[data-mini-player] .play-btn svg {
@@ -575,25 +538,16 @@ html[data-mini-player] .play-btn svg {
   height: 18px;
 }
 
-html[data-mini-player] .transport-volume {
-  display: none;
-}
-
 html[data-mini-player] .progress {
   grid-area: progress;
   display: flex;
-  align-items: center;
   gap: 10px;
   align-self: center;
   padding-left: 8px;
-  font-size: 12px;
-  color: var(--muted-foreground);
-  font-variant-numeric: tabular-nums;
 }
 
 html[data-mini-player] .progress-time {
   min-width: 36px;
-  font-variant-numeric: tabular-nums;
 }
 
 html[data-mini-player] .progress-time:first-child {
@@ -604,10 +558,6 @@ html[data-mini-player] .progress-time:last-child {
   text-align: right;
 }
 
-html[data-mini-player] .progress .bar {
-  height: 4px;
-}
-
 html[data-mini-player] .player-bar[data-has-track="false"] .progress .bar-thumb {
   opacity: 0;
 }
@@ -616,14 +566,10 @@ html[data-mini-player] .utility {
   grid-area: util;
   align-self: start;
   justify-self: end;
-  display: flex;
-  align-items: center;
   gap: 2px;
 }
 
 html[data-mini-player] .utility > .t-btn {
-  width: 28px;
-  height: 28px;
   color: var(--muted-foreground);
 }
 
@@ -655,7 +601,6 @@ html[data-mini-player] .mini-divider {
 }
 
 html[data-mini-player] .utility > .volume {
-  display: flex;
   width: 108px;
   gap: 6px;
 }
@@ -676,22 +621,9 @@ html[data-mini-player] .utility > .volume .bar {
 }
 
 html[data-mini-player] .mini-mode-toggle {
-  width: 28px;
-  height: 28px;
   margin-left: 4px;
-  border-radius: var(--radius-md);
-  color: var(--foreground);
   background: var(--input-bg);
   border: 1px solid var(--input);
-}
-
-html[data-mini-player] .mini-mode-toggle:hover {
-  background: var(--input-bg-hover);
-}
-
-html[data-mini-player] .mini-mode-toggle svg {
-  width: 13px;
-  height: 13px;
 }
 
 html[data-mini-player] .player-bar button,

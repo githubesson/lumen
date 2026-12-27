@@ -1,10 +1,5 @@
 import type { ReactNode } from "react";
 
-/**
- * Accent-bordered radio card (label + supporting description). Unifies the
- * near-identical VisibilityOption (PlaylistNew) and ScopeOption (UploadDialog)
- * copies; the checked state gets the `surface` elevation both should share.
- */
 export default function RadioCardOption({
   name,
   value,
@@ -12,7 +7,6 @@ export default function RadioCardOption({
   onChange,
   label,
   description,
-  className,
 }: {
   name: string;
   value: string;
@@ -20,11 +14,10 @@ export default function RadioCardOption({
   onChange: () => void;
   label: ReactNode;
   description: ReactNode;
-  className?: string;
 }) {
   return (
     <label
-      className={`${checked ? "surface" : ""} ${className ?? ""}`.trim() || undefined}
+      className={checked ? "surface" : undefined}
       style={{
         display: "flex",
         alignItems: "flex-start",

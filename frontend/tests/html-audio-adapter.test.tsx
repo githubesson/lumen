@@ -1,7 +1,6 @@
-import { useEffect } from "react";
-import { act, cleanup, render } from "@testing-library/react";
+import { act, cleanup } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { useHtmlAudioAdapter } from "../src/adapters/html-audio-adapter";
+import { renderAudioPlayer } from "./audio-player";
 
 type FakeHls = {
   media: HTMLMediaElement | null;
@@ -41,21 +40,10 @@ afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); mock.inst
 
 function setup() {
   // No native HLS, so TIDAL streams go through hls.js.
-  vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
-  vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
-  vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
-  vi.spyOn(HTMLMediaElement.prototype, "canPlayType").mockReturnValue("");
-  let player!: ReturnType<typeof useHtmlAudioAdapter>;
-  function Player() {
-    const value = useHtmlAudioAdapter();
-    useEffect(() => { player = value; });
-    return <><audio ref={value.audioRefs[0]} /><audio ref={value.audioRefs[1]} /></>;
-  }
-  const { container } = render(<Player />);
-  const [active, prepared] = Array.from(container.querySelectorAll("audio"));
+  const player = renderAudioPlayer(false);
   const error = vi.fn();
   player.adapter.on("error", error);
-  return { adapter: player.adapter, active, prepared, error };
+  return { ...player, error };
 }
 
 it("reports the position as the audio starts, but not while it seeks", () => {
@@ -282,7 +270,7 @@ describe("crossfadeToPrepared", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it("keeps the outgoing song's hls.js until its fade ends, then destroys it once", async () => {
+  async function playingWithHlsReady() {
     const { adapter, active, prepared } = setup();
     act(() => adapter.load("/api/tracks/tidal%3Aone/stream"));
     await vi.waitFor(() => expect(mock.instances).toHaveLength(1));
@@ -296,6 +284,11 @@ describe("crossfadeToPrepared", () => {
       configurable: true,
       get: () => HTMLMediaElement.HAVE_ENOUGH_DATA,
     });
+    return { adapter, active, prepared, outgoing, incoming };
+  }
+
+  it("keeps the outgoing song's hls.js until its fade ends, then destroys it once", async () => {
+    const { adapter, outgoing, incoming } = await playingWithHlsReady();
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "performance"] });
 
     expect(adapter.crossfadeToPrepared?.("/api/tracks/tidal%3Atwo/stream", 4)).toBe(true);
@@ -312,19 +305,7 @@ describe("crossfadeToPrepared", () => {
   });
 
   it("ends a fade before preparing the next song on the element it leaves", async () => {
-    const { adapter, active, prepared } = setup();
-    act(() => adapter.load("/api/tracks/tidal%3Aone/stream"));
-    await vi.waitFor(() => expect(mock.instances).toHaveLength(1));
-    act(() => adapter.prepareNext?.("/api/tracks/tidal%3Atwo/stream"));
-    await vi.waitFor(() => expect(mock.instances).toHaveLength(2));
-    await act(async () => {});
-    const outgoing = mock.instances.find((hls) => hls.media === active)!;
-    const incoming = mock.instances.find((hls) => hls.media === prepared)!;
-    playing(active);
-    Object.defineProperty(prepared, "readyState", {
-      configurable: true,
-      get: () => HTMLMediaElement.HAVE_ENOUGH_DATA,
-    });
+    const { adapter, active, prepared, outgoing, incoming } = await playingWithHlsReady();
     expect(adapter.crossfadeToPrepared?.("/api/tracks/tidal%3Atwo/stream", 4)).toBe(true);
 
     act(() => adapter.prepareNext?.("/api/tracks/tidal%3Athree/stream"));

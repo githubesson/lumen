@@ -170,15 +170,11 @@ function TracksTable({
     toExportItems: playlistEntriesToQueue,
   });
 
-  const selectedLocalTracks = useMemo(
-    () => selectedItems.map(toQueueItem).filter(isLocalTrack),
+  const exportDisabled = useMemo(
+    () => !selectedItems.some(isLocalTrack),
     [selectedItems],
   );
 
-  const handleExportSelected = useCallback(() => {
-    void exportSelected();
-  }, [exportSelected]);
-  const exportDisabled = selectedLocalTracks.length === 0;
   const selectedQueueItems = useMemo(
     () => selectedItems.map((entry) => queueById.get(entry.track_id) ?? toQueueItem(entry)),
     [selectedItems, queueById],
@@ -187,7 +183,7 @@ function TracksTable({
     selectionMode,
     selectedIds,
     tracks: selectedQueueItems,
-    onExport: handleExportSelected,
+    onExport: exportSelected,
     exportDisabledReason: exportDisabled ? EXPORT_DISABLED_REASON : undefined,
   });
   // The click that dismisses the menu only dismisses it: it doesn't also
@@ -286,7 +282,7 @@ function TracksTable({
           setSelectionMode(!selectionMode);
         }}
         onSelectAll={selectAll}
-        onExport={handleExportSelected}
+        onExport={exportSelected}
         onClear={() => {
           setSelectionMode(false);
           clearSelection();
@@ -464,7 +460,7 @@ const PlaylistRow = memo(function PlaylistRow({
       )}
       <TrackIndexCell
         index={index}
-        isPlaying={isNow && isPlaying}
+        isPlaying={isPlaying}
         onPlay={() => onPlay(entry)}
         playLabel={`Play ${entry.title}`}
       />

@@ -193,15 +193,22 @@ it("redraws what Discord shows when the card changes, keeping the track's start"
 it("clears the card while paused when it's set to, and restores it on play", async () => {
   const { exports, request, clearActivity } = load(vi.fn().mockResolvedValue(undefined));
   exports.configureDiscordPresence({ clientId: "fixture", card: { ...DEFAULT_CARD, showPaused: false } });
-  await exports.pushDiscordActivity({ trackId: "t1", title: "Song", isPlaying: true });
-  expect(await exports.pushDiscordActivity({ trackId: "t1", title: "Song", isPlaying: false })).toEqual({ ok: true });
+  const push = (isPlaying: boolean) => exports.pushDiscordActivity({ trackId: "t1", title: "Song", isPlaying });
+  await push(true);
+  expect(await push(false)).toEqual({ ok: true });
   expect(clearActivity).toHaveBeenCalledOnce();
   expect(request).toHaveBeenCalledOnce();
+  await push(true);
+  expect(request).toHaveBeenCalledTimes(2);
+  expect(request.mock.lastCall![1].activity.assets.small_image).toBe("play");
+
   // Turning the option back on while paused shows the paused card.
+  await push(false);
+  expect(clearActivity).toHaveBeenCalledTimes(2);
   exports.configureDiscordPresence({ card: DEFAULT_CARD });
   await new Promise((resolve) => setImmediate(resolve));
-  expect(request).toHaveBeenCalledTimes(2);
-  expect(request.mock.calls[1][1].activity.assets.small_image).toBe("pause");
+  expect(request).toHaveBeenCalledTimes(3);
+  expect(request.mock.lastCall![1].activity.assets.small_image).toBe("pause");
 });
 
 it("redraws the newest track when the card changes while that track's push is in flight", async () => {

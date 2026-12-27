@@ -64,12 +64,11 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+  vi.useRealTimers();
 });
 
-// The loading frame holds one button-high row for an admin (see the sleeve's
-// own test), so the loaded row must be exactly one control, in every state.
-
-it("gives an admin one control in the actions row while there's something to download, and the library copy as a link", async () => {
+// The sleeve reserves one row for download actions while loading.
+it("keeps admin download actions in one row with a separate link to the library copy", async () => {
   const unsaved = await show(album([tidal(1), tidal(2), tidal(3)]));
   expect(unsaved.rowButtons).toEqual(["Download album"]);
   expect(unsaved.details.queryByRole("button", { name: "Open in library" })).toBeNull();
@@ -85,6 +84,23 @@ it("gives an admin one control in the actions row while there's something to dow
   const queued = await show(album([saved(1), tidal(2), tidal(3)], { queued_count: 2 }));
   expect(queued.rowButtons).toEqual(["Downloading · 2 left", "Cancel download"]);
   expect(queued.details.getByRole("button", { name: "Open in library" })).toBeTruthy();
+});
+
+it("refreshes queued downloads every 15 seconds and stops when the album is saved", async () => {
+  vi.useFakeTimers();
+  await show(album([tidal(1)], { queued_count: 1 }));
+  mock.album.mockClear();
+  const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+  await advance(14_999);
+  expect(mock.album).not.toHaveBeenCalled();
+  await advance(1);
+  expect(mock.album).toHaveBeenCalledOnce();
+  mock.album.mockResolvedValue(album([saved(1)]));
+  await advance(15_000);
+  expect(screen.queryByRole("button", { name: "Cancel download" })).toBeNull();
+  expect(screen.getByRole("button", { name: "Open in library" })).toBeTruthy();
+  await advance(30_000);
+  expect(mock.album).toHaveBeenCalledTimes(2);
 });
 
 it("puts the library copy in the actions row once the whole release is saved", async () => {

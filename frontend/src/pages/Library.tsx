@@ -14,6 +14,7 @@ import {
 } from "../api";
 import { displayText } from "../lib/format";
 import { withoutLibraryDrill } from "../lib/libraryDrill";
+import { albumSubtitle } from "@music-library/core/entity-labels";
 import type { EntityTarget } from "@music-library/core/entity-target";
 import TrackList from "../components/TrackList";
 import CoverArt from "../components/CoverArt";
@@ -24,6 +25,7 @@ import ListMeta from "../components/list/ListMeta";
 import LoadMoreSentinel from "../components/list/LoadMoreSentinel";
 import PageHeader from "../components/PageHeader";
 import { useTrackContextMenu } from "../lib/useTrackContextMenu";
+import { libraryTab, VIEW_FOR_SEARCH_TYPE, VIEW_LABELS, type SortKey, type View } from "../components/library/view";
 import BrowseToolbar from "../components/library/BrowseToolbar";
 import { UploadDialog, uploadDialogChunk } from "../components/lazyDialogs";
 import { openWhenLoaded } from "../lib/lazyChunk";
@@ -50,34 +52,16 @@ import {
 const POLL_INTERVAL_MS = 15 * 60 * 1000;
 const LIBRARY_SELECTION_CONTROLS_ID = "library-track-selection-controls";
 
-type View = "tracks" | "artists" | "albums";
-type SortKey = "recent" | "title" | "artist" | "album" | "duration";
-
-function isView(v: string | null): v is View {
-  return v === "tracks" || v === "artists" || v === "albums";
-}
-
 const SEARCH_TYPE_FOR_VIEW: Record<View, SearchType> = {
   tracks: "track",
   albums: "album",
   artists: "artist",
 };
-const VIEW_FOR_SEARCH_TYPE: Record<Exclude<SearchType, "all">, View> = {
-  track: "tracks",
-  album: "albums",
-  artist: "artists",
-};
 
 export default function Library() {
   const [params, setParams] = useSearchParams();
   const typeParam = params.get("type");
-  // A link with a search type but no tab (the command palette's "all
-  // results") opens on that type's tab.
-  const view: View = isView(params.get("view"))
-    ? (params.get("view") as View)
-    : isSearchType(typeParam) && typeParam !== "all"
-      ? VIEW_FOR_SEARCH_TYPE[typeParam]
-      : "tracks";
+  const view = libraryTab(params);
   const albumID = params.get("album");
   const tidalAlbumID = params.get("tidalAlbum");
   const artistID = params.get("artist");
@@ -221,7 +205,7 @@ function LibraryBrowse({
 
   return (
     <div className="view">
-      <PageHeader title="Library" count={query.trim() ? "Search results" : labelFor(view)} />
+      <PageHeader title="Library" count={query.trim() ? "Search results" : VIEW_LABELS[view]} />
 
       <BrowseToolbar
         view={view}
@@ -232,7 +216,7 @@ function LibraryBrowse({
         onQueryChange={onQueryChange}
         displayMode={displayMode}
         onDisplayModeChange={setDisplayMode}
-        sort={query.trim() ? undefined : sort}
+        sort={sort}
         onSortChange={setSort}
         selectionControlsHostId={LIBRARY_SELECTION_CONTROLS_ID}
       />
@@ -251,17 +235,6 @@ function LibraryBrowse({
       )}
     </div>
   );
-}
-
-function labelFor(view: View) {
-  switch (view) {
-    case "tracks":
-      return "Tracks";
-    case "albums":
-      return "Albums";
-    case "artists":
-      return "Artists";
-  }
 }
 
 // Browsing only: a search shows SearchResults instead.
@@ -298,7 +271,6 @@ function TracksView({
         {showList && (
           <TrackList
             tracks={sorted}
-            queueSource={sorted}
             selectionControlsHostId={LIBRARY_SELECTION_CONTROLS_ID}
           />
         )}
@@ -308,8 +280,6 @@ function TracksView({
         <LoadMoreSentinel
           innerRef={sentinelRef}
           hasMore={hasMore}
-          items={items}
-          total={total}
           loadingMore={loadingMore}
         />
       </div>
@@ -326,10 +296,9 @@ function AlbumsView({
     <GridView<Album>
       fetcher={api.listAlbumsPage}
       cacheKey="library:albums"
-      pageSize={60}
       unit="album"
       emptyLabel="No albums found."
-      renderCard={(a) => <AlbumCard key={a.id} album={a} onOpen={onOpen} />}
+      renderCard={(a) => <AlbumCard key={a.id} album={a} subtitle={albumSubtitle(a)} onOpen={onOpen} />}
     />
   );
 }
@@ -343,7 +312,6 @@ function ArtistsView({
     <GridView<Artist>
       fetcher={api.listArtistsPage}
       cacheKey="library:artists"
-      pageSize={60}
       unit="artist"
       emptyLabel="No artists found."
       renderCard={(a) => <ArtistCard key={a.id} artist={a} onOpen={onOpen} />}

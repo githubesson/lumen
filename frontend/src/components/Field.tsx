@@ -1,7 +1,6 @@
 import {
   cloneElement,
   forwardRef,
-  isValidElement,
   useId,
   type CSSProperties,
   type InputHTMLAttributes,
@@ -23,8 +22,7 @@ interface FieldProps {
 
 export function Field({ label, hint, error, children }: FieldProps) {
   const autoId = useId();
-  const childId = isValidElement(children) ? children.props.id : undefined;
-  const id = childId ?? autoId;
+  const id = children.props.id ?? autoId;
   const hintId = `${id}-hint`;
   const errorId = `${id}-error`;
   const describedBy = error
@@ -33,13 +31,11 @@ export function Field({ label, hint, error, children }: FieldProps) {
       ? hintId
       : undefined;
 
-  const control = isValidElement(children)
-    ? cloneElement(children, {
-        id,
-        "aria-describedby": children.props["aria-describedby"] ?? describedBy,
-        "aria-invalid": error ? true : children.props["aria-invalid"],
-      })
-    : children;
+  const control = cloneElement(children, {
+    id,
+    "aria-describedby": children.props["aria-describedby"] ?? describedBy,
+    "aria-invalid": error ? true : children.props["aria-invalid"],
+  });
 
   return (
     <div style={{ display: "grid", gap: 6 }}>

@@ -1,5 +1,6 @@
-import { test, expect } from "playwright/test";
+import { expect } from "playwright/test";
 import { checkUI, go, ready, signedIn, loadedTrack } from "./helpers";
+import { test } from "./mock-api";
 
 test.beforeEach(async ({ page }) => {
   await signedIn(page);

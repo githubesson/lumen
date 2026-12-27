@@ -21,10 +21,8 @@ export function useTrackDetail(
   useEffect(() => {
     if (!open || !trackId) return;
     let cancelled = false;
-    let settled = false;
     const controller = new AbortController();
     const timeout = window.setTimeout(() => {
-      if (cancelled || settled) return;
       controller.abort();
       setError({
         trackId,
@@ -38,12 +36,10 @@ export function useTrackDetail(
     api
       .getTrack(trackId, { signal: controller.signal })
       .then((t) => {
-        settled = true;
         window.clearTimeout(timeout);
         if (!cancelled) setTrack(t);
       })
       .catch((err) => {
-        settled = true;
         window.clearTimeout(timeout);
         if (!cancelled && !controller.signal.aborted) {
           setError({

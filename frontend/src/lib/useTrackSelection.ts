@@ -13,7 +13,7 @@ interface UseTrackSelectionOptions<T> {
   items: T[];
   getId: (item: T) => string;
   /** Convert selected items into the queue/track shape needed for export. */
-  toExportItems?: (items: T[]) => TrackListItem[];
+  toExportItems: (items: T[]) => TrackListItem[];
   /** Disable keyboard shortcuts (e.g. when a modal is open). */
   disabled?: boolean;
   /** Fetches the complete list while `items` is only the start of it, for Select all. */
@@ -67,7 +67,7 @@ export function useTrackSelection<T>({
   );
 
   const exportableItems = useMemo(
-    () => (toExportItems ? toExportItems(selectedItems) : (selectedItems as unknown as TrackListItem[])),
+    () => toExportItems(selectedItems),
     [selectedItems, toExportItems],
   );
 
@@ -123,10 +123,9 @@ export function useTrackSelection<T>({
   );
 
   const selectEvery = useCallback(async () => {
-    setSelectionMode(true);
     setExportNotice(null);
     if (!loadAll) {
-      setSelectedIds(new Set(items.map(getId)));
+      setSelectedIds(itemIds);
       return;
     }
     const request = (selectingAllRef.current = {});
@@ -139,7 +138,7 @@ export function useTrackSelection<T>({
     } catch {
       if (selectingAllRef.current === request) setExportNotice("Could not load every track.");
     }
-  }, [items, getId, loadAll]);
+  }, [itemIds, getId, loadAll]);
 
   useKey(
     "mod+a",
@@ -182,6 +181,7 @@ export function useTrackSelection<T>({
 
   const selectAll = useCallback(() => {
     if (!allSelected) {
+      setSelectionMode(true);
       void selectEvery();
       return;
     }

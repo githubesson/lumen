@@ -31,7 +31,7 @@ export default function Favorites() {
     void refresh();
   }, [refresh]);
 
-  const hero = useMemo(() => tracks?.[0] ?? null, [tracks]);
+  const hero = tracks?.[0] ?? null;
 
   return (
     <div className="view" style={{ display: "grid", gap: 18 }}>

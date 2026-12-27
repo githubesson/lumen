@@ -41,6 +41,7 @@ import CoverArt from "./CoverArt";
 import { libraryChanged } from "../lib/events";
 import { triggerDownload } from "../lib/download";
 import { displayText } from "../lib/format";
+import { albumHref } from "../lib/libraryDrill";
 import { useModalKeyScope } from "../lib/keybindings";
 import { focusReturnTarget, menuItems, menuKeyTarget } from "../lib/menuKeyboard";
 import { playableTracks } from "../lib/track";
@@ -360,8 +361,8 @@ export default function TrackContextMenu({
     setDownloading(true);
     setError(null);
     try {
-      const { detail, ext } = await prepareTrackDownload(track);
-      triggerDownload(track, detail, ext);
+      const { filename } = await prepareTrackDownload(track);
+      triggerDownload(track, filename);
       onClose();
     } catch (err) {
       setError(errorMessage(err, "Download failed."));
@@ -369,18 +370,8 @@ export default function TrackContextMenu({
     }
   };
 
-  const runEdit = () => {
-    onEdit?.();
-    onClose();
-  };
-
-  const runMoveToAlbum = () => {
-    onMoveToAlbum?.();
-    onClose();
-  };
-
-  const runInfo = () => {
-    onInfo?.();
+  const openDialog = (open?: () => void) => () => {
+    open?.();
     onClose();
   };
 
@@ -391,8 +382,7 @@ export default function TrackContextMenu({
     try {
       const target = await resolveTrackAlbumTarget(track);
       if (target) {
-        const param = target.kind === "tidal" ? "tidalAlbum" : "album";
-        navigate(`/library?view=albums&${param}=${encodeURIComponent(target.id)}`);
+        navigate(albumHref(target));
         onClose();
         return;
       }
@@ -402,11 +392,6 @@ export default function TrackContextMenu({
       setError(errorMessage(err, "Album lookup failed."));
       setViewingAlbum(false);
     }
-  };
-
-  const runShare = () => {
-    onShare?.();
-    onClose();
   };
 
   // Shared confirm + hard-delete flow. Both deletes are irreversible (server
@@ -533,7 +518,7 @@ export default function TrackContextMenu({
             type="button"
             role="menuitem"
             className="ctx-item ctx-tile"
-            onClick={runShare}
+            onClick={openDialog(onShare)}
           >
             <ShareIcon className="size-4" />
             <span>Share</span>
@@ -601,7 +586,7 @@ export default function TrackContextMenu({
               type="button"
               role="menuitem"
               className="ctx-item"
-              onClick={runInfo}
+              onClick={openDialog(onInfo)}
             >
               <InformationCircleIcon className="size-3.5" />
               <span>Song info</span>
@@ -656,7 +641,7 @@ export default function TrackContextMenu({
                 role="menuitem"
                 className="ctx-item"
                 aria-label="Edit metadata"
-                onClick={runEdit}
+                onClick={openDialog(onEdit)}
               >
                 <PencilSquareIcon className="size-3.5" />
                 <span>Edit</span>
@@ -668,7 +653,7 @@ export default function TrackContextMenu({
                 role="menuitem"
                 className="ctx-item"
                 aria-label="Move to album…"
-                onClick={runMoveToAlbum}
+                onClick={openDialog(onMoveToAlbum)}
               >
                 <FolderInputIcon className="size-3.5" />
                 <span>Move</span>
@@ -880,5 +865,3 @@ function SelectionHeader({ tracks, titleId }: { tracks: TrackListItem[]; titleId
     </div>
   );
 }
-
-export { useTrackContextMenu, useContextMenuClickGuard } from "../lib/useTrackContextMenu";

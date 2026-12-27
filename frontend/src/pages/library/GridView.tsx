@@ -20,7 +20,6 @@ const POLL_INTERVAL_MS = 15 * 60 * 1000;
  */
 export default function GridView<T>({
   fetcher,
-  pageSize,
   unit,
   emptyLabel,
   renderCard,
@@ -29,15 +28,14 @@ export default function GridView<T>({
   fetcher: (params: PageRequest) => Promise<Page<T>>;
   /** Shows the last first page at once on a revisit (see usePaginatedList). */
   cacheKey?: string;
-  pageSize: number;
   unit: string;
   emptyLabel: string;
   renderCard: (item: T) => React.ReactNode;
 }) {
-  const { items, total, loadingMore, error, sentinelRef } = usePaginatedList(
+  const { items, total, hasMore, loadingMore, error, sentinelRef } = usePaginatedList(
     fetcher,
     "",
-    { pageSize, pollIntervalMs: POLL_INTERVAL_MS, cacheKey },
+    { pageSize: 60, pollIntervalMs: POLL_INTERVAL_MS, cacheKey },
   );
 
   return (
@@ -54,8 +52,7 @@ export default function GridView<T>({
         )}
         <LoadMoreSentinel
           innerRef={sentinelRef}
-          items={items}
-          total={total}
+          hasMore={hasMore}
           loadingMore={loadingMore}
         />
       </div>

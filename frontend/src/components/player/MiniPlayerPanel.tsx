@@ -1,8 +1,7 @@
-import { usePlayer, usePlayerTime, useRemotePlayback } from "../../context/Player";
-import { lyricsDurationSeconds, useTrackLyrics } from "../../lib/useTrackLyrics";
+import { usePlayer, useRemotePlayback } from "../../context/Player";
 import { DeviceConnectionStatus, DeviceList } from "../PlaybackDevicePopover";
 import { PlaybackErrorDetails } from "./PlaybackErrorPopover";
-import PlayerLyricsLine from "../PlayerLyricsLine";
+import LyricsContent from "../LyricsContent";
 import { QueueList, useQueuePosition } from "../QueuePopover";
 import {
   useContextMenuClickGuard,
@@ -98,9 +97,6 @@ function MiniQueue() {
 
 function MiniLyrics() {
   const { current } = usePlayer();
-  const clock = usePlayerTime();
-  const { lyrics, loading, error } = useTrackLyrics(current, true);
-
   if (!current) {
     return (
       <p className="player-lyric-status player-lyric-sidebar">
@@ -108,13 +104,5 @@ function MiniLyrics() {
       </p>
     );
   }
-  return (
-    <PlayerLyricsLine
-      lyrics={lyrics}
-      loading={loading}
-      error={error}
-      clock={clock}
-      durationSeconds={lyricsDurationSeconds(current, clock.duration)}
-    />
-  );
+  return <LyricsContent track={current} />;
 }

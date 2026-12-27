@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "playwright/test";
+import { expect, type Page } from "playwright/test";
 import {
   albums,
   artists,
@@ -12,6 +12,7 @@ import {
   tidalArtistId,
 } from "./fixtures";
 import { checkUI, go, ready, signedIn } from "./helpers";
+import { fixReplayDate, test } from "./mock-api";
 
 // Every signed-in screen, reached in-app so the player bar keeps its track.
 test.beforeEach(async ({ page }) => {
@@ -28,13 +29,13 @@ test("home", async ({ page }, testInfo) => {
   await go(page, "/");
   await ready(page, page.locator(".hero-title"));
   // The whole board, down to Top artists (from the Replay fixture).
-  await ready(page, page.locator('[data-panel="artists"] .board-artist'));
+  await ready(page, page.locator('[data-panel="artists"] .board-artist').getByText("The Velvet Meridian"));
   await checkUI(page, testInfo);
 });
 
 test("home, customizing", async ({ page }, testInfo) => {
   await go(page, "/?customize");
-  await ready(page, page.locator('[data-panel="artists"] .board-artist'));
+  await ready(page, page.locator('[data-panel="artists"] .board-artist').getByText("The Velvet Meridian"));
   // One panel picked with Move, so both tile states are checked.
   await press(page, "button", "Move Albums");
   await ready(page, page.getByRole("button", { name: "Swap here" }));
@@ -45,7 +46,7 @@ test("home, panels in roomier slots", async ({ page }, testInfo) => {
   // Jump back in swapped into On repeat's tall slot, where the album's
   // tracks fill the room under its cover; On repeat takes the wide one.
   await go(page, "/?customize");
-  await ready(page, page.locator('[data-panel="artists"] .board-artist'));
+  await ready(page, page.locator('[data-panel="artists"] .board-artist').getByText("The Velvet Meridian"));
   await press(page, "button", "Move Jump back in");
   await press(page, "button", "Swap here with On repeat (Last 30 days)");
   // Leaving by link rather than Done, which hands focus (and its tooltip)
@@ -159,16 +160,20 @@ test("recent", async ({ page }, testInfo) => {
   await checkUI(page, testInfo);
 });
 
-test("replay", async ({ page }, testInfo) => {
+async function openReplay(page: Page) {
+  await fixReplayDate(page);
   await go(page, "/replay");
-  await ready(page, page.getByText("Also on repeat", { exact: true }));
+  await ready(page, page.getByRole("heading", { name: "Also on repeat" }));
+}
+
+test("replay", async ({ page }, testInfo) => {
+  await openReplay(page);
   await checkUI(page, testInfo);
 });
 
 // "Show all" brings back the full table of top tracks across the panel.
 test("replay all top tracks", async ({ page }, testInfo) => {
-  await go(page, "/replay");
-  await ready(page, page.getByText("Also on repeat", { exact: true }));
+  await openReplay(page);
   await press(page, "button", /^Show all \d+$/);
   await ready(page, page.getByRole("button", { name: "Show fewer" }));
   await ready(page, rows(page));
@@ -177,10 +182,9 @@ test("replay all top tracks", async ({ page }, testInfo) => {
 
 // A month: one bar and one strip cell per day, rather than months and a bar.
 test("replay this month", async ({ page }, testInfo) => {
-  await go(page, "/replay");
-  await ready(page, page.getByText("Also on repeat", { exact: true }));
+  await openReplay(page);
   await press(page, "tab", "This month");
-  await ready(page, page.getByText("Every day", { exact: true }));
+  await ready(page, page.getByRole("heading", { name: "Every day" }));
   await checkUI(page, testInfo);
 });
 

@@ -1,7 +1,7 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { deflateSync } from "node:zlib";
+import { crc32, deflateSync } from "node:zlib";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const outputDir = path.resolve(__dirname, "..", "electron", "assets");
@@ -11,7 +11,6 @@ const outputDir = path.resolve(__dirname, "..", "electron", "assets");
 const layout = {
   width: 540,
   height: 380,
-  iconSize: 80,
   frameSize: 100,
   frameRadius: 23,
   centers: [
@@ -179,22 +178,6 @@ function pngChunk(type, data) {
   body.copy(chunk, 4);
   chunk.writeUInt32BE(crc32(body), data.length + 8);
   return chunk;
-}
-
-const crcTable = Array.from({ length: 256 }, (_, index) => {
-  let value = index;
-  for (let bit = 0; bit < 8; bit++) {
-    value = value & 1 ? 0xedb88320 ^ (value >>> 1) : value >>> 1;
-  }
-  return value >>> 0;
-});
-
-function crc32(data) {
-  let crc = 0xffffffff;
-  for (const byteValue of data) {
-    crc = crcTable[(crc ^ byteValue) & 0xff] ^ (crc >>> 8);
-  }
-  return (crc ^ 0xffffffff) >>> 0;
 }
 
 function lerp(from, to, amount) {

@@ -4,7 +4,9 @@ import { ChevronRight as ChevronRightIcon } from "lucide-react";
 import type { Playlist } from "../../api";
 import { hasLibraryDrill, withoutLibraryDrill } from "../../lib/libraryDrill";
 
-type Crumb = { label: string; to?: string; replace?: boolean; current?: boolean };
+type Crumb =
+  | { label: string; current: true }
+  | { label: string; to: string; replace?: boolean };
 
 export default function Breadcrumbs({ playlists }: { playlists: Playlist[] }) {
   const location = useLocation();
@@ -19,19 +21,21 @@ export default function Breadcrumbs({ playlists }: { playlists: Playlist[] }) {
       {crumbs.map((c, i) => (
         <span key={i} className="crumb">
           {i > 0 && <ChevronRightIcon className="size-3" aria-hidden="true" />}
-          {c.current ? (
+          {"current" in c ? (
             <b aria-current="page">{c.label}</b>
-          ) : c.to ? (
+          ) : (
             <Link to={c.to} replace={c.replace}>
               {c.label}
             </Link>
-          ) : (
-            <span>{c.label}</span>
           )}
         </span>
       ))}
     </nav>
   );
+}
+
+function libraryCrumbs(label: string): Crumb[] {
+  return [{ label: "Library", to: "/library" }, { label, current: true }];
 }
 
 function buildCrumbs(
@@ -61,24 +65,9 @@ function buildCrumbs(
     }
     return [{ label: "Discover", current: true }];
   }
-  if (pathname.startsWith("/favorites")) {
-    return [
-      { label: "Library", to: "/library" },
-      { label: "Favorites", current: true },
-    ];
-  }
-  if (pathname.startsWith("/recent")) {
-    return [
-      { label: "Library", to: "/library" },
-      { label: "Recent", current: true },
-    ];
-  }
-  if (pathname.startsWith("/replay")) {
-    return [
-      { label: "Library", to: "/library" },
-      { label: "Replay", current: true },
-    ];
-  }
+  if (pathname.startsWith("/favorites")) return libraryCrumbs("Favorites");
+  if (pathname.startsWith("/recent")) return libraryCrumbs("Recent");
+  if (pathname.startsWith("/replay")) return libraryCrumbs("Replay");
   if (pathname === "/playlists") {
     return [{ label: "Playlists", current: true }];
   }

@@ -45,9 +45,6 @@
      so artwork never punches a transparent hole into the layout. */
   background: var(--muted);
 }
-.cover-art-placeholder {
-  background: var(--muted);
-}
 .card-art-icon {
   display: grid;
   place-items: center;
@@ -200,20 +197,15 @@ button.card-link {
 }
 
 /* A card with nothing to open or play: no pointer, no hover. */
-.card-inert {
-  cursor: default;
-}
-.card-inert:hover {
-  background: transparent;
-}
-
-/* Loading stand-ins (MediaCardPlaceholders). Not interactive. */
+.card-inert,
 .card-placeholder {
   cursor: default;
 }
+.card-inert:hover,
 .card-placeholder:hover {
   background: transparent;
 }
+
 /* A bar in place of a line of text. Inline so the line keeps its height. */
 .skeleton-text {
   display: inline-block;

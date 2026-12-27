@@ -1,12 +1,10 @@
 import { useEffect, useRef, type MouseEvent as ReactMouseEvent } from "react";
-import clsx from "clsx";
 
 interface TrackCheckboxProps {
   checked: boolean;
   indeterminate?: boolean;
   ariaLabel: string;
   onChange: (e: ReactMouseEvent<HTMLInputElement>) => void;
-  className?: string;
   /** Set to -1 to keep the input out of the tab order (collapsed columns). */
   tabIndex?: number;
 }
@@ -21,7 +19,6 @@ export default function TrackCheckbox({
   indeterminate = false,
   ariaLabel,
   onChange,
-  className,
   tabIndex,
 }: TrackCheckboxProps) {
   const ref = useRef<HTMLInputElement>(null);
@@ -34,7 +31,7 @@ export default function TrackCheckbox({
     <input
       ref={ref}
       type="checkbox"
-      className={clsx("track-check", className)}
+      className="track-check"
       checked={checked}
       tabIndex={tabIndex}
       aria-label={ariaLabel}

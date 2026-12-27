@@ -1,20 +1,6 @@
 /* ============================================================
    Playlist / Album detail
    ============================================================ */
-/* Matches the Home hero card so detail pages share one surface recipe. */
-.detail-header {
-  position: relative;
-  border-radius: var(--radius-xl);
-  padding: 24px;
-  background: var(--card);
-  color: var(--card-foreground);
-  border: 1px solid var(--border);
-  overflow: hidden;
-  min-height: 200px;
-  display: flex;
-  align-items: flex-end;
-  gap: 24px;
-}
 .detail-art {
   width: 200px;
   height: 200px;
@@ -60,12 +46,6 @@
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
-}
-.detail-meta .dot {
-  width: 3px;
-  height: 3px;
-  background: currentColor;
-  border-radius: 99px;
 }
 .detail-actions {
   margin-top: 16px;
@@ -285,18 +265,6 @@
 }
 .btn.album-sleeve-shuffle.active {
   background: var(--muted);
-}
-/* Active-state dot, so "on" doesn't rely on the fill alone. */
-.album-sleeve-shuffle.active::after {
-  content: "";
-  position: absolute;
-  left: 50%;
-  bottom: 3px;
-  width: 4px;
-  height: 4px;
-  margin-left: -2px;
-  border-radius: 99px;
-  background: currentColor;
 }
 .album-sleeve-details {
   grid-area: details;

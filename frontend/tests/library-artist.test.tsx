@@ -1,6 +1,7 @@
 import { act, cleanup, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { ArtistDetailView } from "../src/pages/library/ArtistDetail";
+import { deferred } from "./deferred";
 
 const mock = vi.hoisted(() => ({ getArtist: vi.fn(), listArtistTracks: vi.fn() }));
 vi.mock("../../core/src/api", async (original) => ({
@@ -16,10 +17,12 @@ vi.mock("../src/context/Player", () => ({
 afterEach(cleanup);
 
 it("shows a failed load instead of loading forever", async () => {
-  mock.getArtist.mockRejectedValueOnce(new Error("upstream"));
+  const request = deferred<never>();
+  mock.getArtist.mockReturnValueOnce(request.promise);
   mock.listArtistTracks.mockResolvedValueOnce([]);
   render(<ArtistDetailView id="artist-1" onBack={() => {}} onOpenAlbum={() => {}} />);
-  await act(async () => {});
+  expect(screen.getByText("Loading artist…")).toBeTruthy();
+  await act(async () => request.reject(new Error("upstream")));
   expect(screen.getByRole("alert")).toBeTruthy();
-  expect(screen.queryByText("Loading library…")).toBeNull();
+  expect(screen.queryByText("Loading artist…")).toBeNull();
 });

@@ -22,7 +22,7 @@ import {
 } from "./now-playing";
 import { readBakedBuildEnv } from "./build-env";
 import { createWindowManager } from "./windows";
-import { registerIpcHandlers } from "./ipc";
+import { normalizeBackendUrl, registerIpcHandlers } from "./ipc";
 import { installMediaPermissionHandlers } from "./permissions";
 
 const DIST_DIR = path.join(__dirname, "..", "..", "dist");
@@ -84,11 +84,8 @@ if (!gotLock) {
   void app.whenReady().then(async () => {
     installMediaPermissionHandlers(localProxy);
     const cfg = await loadConfig();
-    backendUrl = cfg.backendUrl ?? "";
-    try {
-      const configured = new URL(backendUrl);
-      if (!["http:", "https:"].includes(configured.protocol) || configured.pathname !== "/" || configured.search || configured.hash || configured.username || configured.password) backendUrl = "";
-    } catch { backendUrl = ""; }
+    const savedUrl = cfg.backendUrl ?? "";
+    backendUrl = normalizeBackendUrl(savedUrl).ok ? savedUrl : "";
     configureDiscordPresence({
       clientId: (cfg.discordClientId ?? "").trim() || DEFAULT_DISCORD_CLIENT_ID,
       enabled: cfg.discordEnabled ?? true,

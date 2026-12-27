@@ -1,15 +1,12 @@
-import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { MemoryRouter } from "react-router-dom";
 import type { Playlist, ReplayData, TrackListItem } from "../src/api";
-import type { HomeBoardTweak } from "../src/contracts/desktop";
-import Home from "../src/pages/Home";
-import { ThemeProvider } from "../src/context/Theme";
 import { clearResourceCache } from "../src/lib/resourceCache";
 import { stubBoardLayout } from "./board-fill-layout";
-import { replayQueries } from "@music-library/core/replay/replay";
+import { january } from "./replay-fixtures";
 import { useRoutedPlayerControls } from "@music-library/core/player/use-routed-player-controls";
 import type { PlayerControls } from "@music-library/core/player/player-core";
+import { arrange, order, panel, renderHome, savedBoard, shapeOf, tile, track } from "./home-board-helpers";
 
 const mock = vi.hoisted(() => ({
   recent: vi.fn(), tracks: vi.fn(), replay: vi.fn(), getAlbum: vi.fn(), albumTracks: vi.fn(),
@@ -42,12 +39,9 @@ vi.mock("../src/context/Playlists", () => ({
 }));
 vi.mock("../src/lib/useTrackContextMenu", () => ({ useTrackContextMenu: () => ({ bind: mock.bind, menu: null, close: mock.close }) }));
 
-const track = (id: string, artist: string, extra: Partial<TrackListItem> = {}): TrackListItem => ({
-  id, title: `Track ${id}`, artist, duration_ms: 180_000, source: "local", ...extra,
+const playlist = (id: string, name: string): Playlist => ({
+  id, name, owner_id: "user", visibility: "private", is_smart: false, created_at: "", updated_at: "",
 });
-
-const playlist = (id: string, name: string): Playlist =>
-  ({ id, name, track_count: 2, owner_id: "user", visibility: "private" }) as unknown as Playlist;
 
 /** A period's numbers: the tracks and their plays, and whatever else a test needs. */
 function replay(top: { id: string; plays: number }[], extra: Partial<ReplayData> = {}): ReplayData {
@@ -65,15 +59,8 @@ function replay(top: { id: string; plays: number }[], extra: Partial<ReplayData>
   };
 }
 
-/** The period a Replay request asked for, by its range's first day. */
-const askedFor = () =>
-  mock.replay.mock.calls.map(([params]: { from?: string }[]) => {
-    for (const kind of ["last-30", "this-month", "this-year", "all"] as const) {
-      const from = replayQueries({ kind }).daily.params.from;
-      if (from?.slice(0, 10) === params.from?.slice(0, 10)) return kind;
-    }
-    return params.from ? params.from.slice(0, 10) : "all";
-  });
+const thisYear = { from: "2027-01-01T00:00:00.000Z", to: "2028-01-01T00:00:00.000Z", bucket: "day" };
+const replayRequests = () => mock.replay.mock.calls.map(([params]) => params);
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -90,23 +77,7 @@ beforeEach(() => {
   mock.getAlbum.mockResolvedValue(null);
   mock.replay.mockResolvedValue(replay([{ id: "a", plays: 9 }, { id: "b", plays: 5 }]));
 });
-afterEach(cleanup);
-
-const arrange = (homeBoard: HomeBoardTweak) => localStorage.setItem("lumen.tweaks", JSON.stringify({ homeBoard }));
-const savedBoard = (): HomeBoardTweak | undefined => JSON.parse(localStorage.getItem("lumen.tweaks") ?? "{}").homeBoard;
-const panel = (id: string) => document.querySelector<HTMLElement>(`[data-panel="${id}"]`);
-const order = () => [...document.querySelectorAll<HTMLElement>(".board-slot")].map((el) => el.dataset.panel);
-const shapeOf = (id: string) => {
-  const style = panel(id)!.style;
-  return `${style.getPropertyValue("--board-span")}x${style.getPropertyValue("--board-rows")}`;
-};
-const tile = (name: string) => within(screen.getByRole("group", { name }));
-
-async function renderHome(url = "/") {
-  const view = render(<MemoryRouter initialEntries={[url]}><ThemeProvider><Home /></ThemeProvider></MemoryRouter>);
-  await act(async () => {});
-  return view;
-}
+afterEach(() => { cleanup(); vi.useRealTimers(); });
 
 /** Picks `option` from the dropdown named `name`. */
 async function pick(scope: ReturnType<typeof within>, name: string, option: string) {
@@ -118,6 +89,7 @@ async function pick(scope: ReturnType<typeof within>, name: string, option: stri
 }
 
 it("shows the new kinds of panel, each from the period it was given", async () => {
+  vi.useFakeTimers({ toFake: ["Date"], now: january });
   mock.playlists = [playlist("pl-1", "Late drives")];
   const entry = (id: string, artist: string, position: number) => ({ ...track(id, artist), track_id: id, position });
   mock.playlistTracks.mockResolvedValue({ tracks: [entry("p1", "Kestrel Bay", 0), entry("p2", "Hana Okoro", 1)] });
@@ -141,7 +113,7 @@ it("shows the new kinds of panel, each from the period it was given", async () =
   await renderHome();
 
   // Four panels on one period make one request for it.
-  expect(askedFor()).toEqual(["this-year"]);
+  expect(replayRequests()).toEqual([thisYear]);
   const stats = within(panel("stats")!);
   expect(stats.getByText("This year")).toBeTruthy();
   expect(stats.getByText("Your listening")).toBeTruthy();
@@ -382,7 +354,7 @@ it("discards local preview actions and pending menus across target changes", asy
   const view = await renderHome();
   const switchTo = (id: string | null) => {
     mock.targetDeviceId = id;
-    view.rerender(<MemoryRouter><ThemeProvider><Home /></ThemeProvider></MemoryRouter>);
+    view.rerender();
   };
   const menu = () => mock.bind.mock.calls.findLast(([t]) => t.id === "p3")![1];
   const localMenu = menu();
@@ -446,6 +418,7 @@ it("leaves off a playlist panel whose playlist is gone, without asking for it", 
 });
 
 it("adds a panel for a period picked in Add a panel, at the end of the board", async () => {
+  vi.useFakeTimers({ toFake: ["Date"], now: january });
   await renderHome("/?customize");
   const bar = within(screen.getByRole("region", { name: "Customize Home" }));
   await act(async () => fireEvent.click(bar.getByRole("button", { name: "Add panel" })));
@@ -463,7 +436,10 @@ it("adds a panel for a period picked in Add a panel, at the end of the board", a
   // Its tile and its panel say which period it shows.
   expect(panel("repeat-2")!.querySelector(".board-slot-note")!.textContent).toBe("This year");
   expect(panel("repeat-2")!.querySelector(".section-sub")!.textContent).toBe("This year");
-  expect(askedFor()).toEqual(["last-30", "this-year"]);
+  expect(replayRequests()).toEqual([
+    { from: "2026-12-16T12:00:00.000Z", to: "2027-01-15T12:00:00.000Z", bucket: "day" },
+    thisYear,
+  ]);
   expect(savedBoard()!.panels!.at(-1)).toEqual({ id: "repeat-2", kind: "repeat", w: 2, h: 2, period: "this-year" });
   // Named with its period, as is its tile, beside the other On repeat.
   expect(bar.getByRole("status").textContent).toBe("On repeat (This year) added.");
@@ -476,9 +452,13 @@ it("adds a panel for a period picked in Add a panel, at the end of the board", a
 it("shows a hidden panel from Add a panel rather than adding a second one", async () => {
   arrange({ panels: [{ id: "recent", kind: "recent", w: 2, h: 1, hidden: true }, { id: "albums", kind: "albums", w: 4, h: 1 }] });
   await renderHome("/?customize");
+  expect(mock.recent).not.toHaveBeenCalled();
+  expect(mock.tracks).toHaveBeenCalledOnce();
   await act(async () => fireEvent.click(screen.getByRole("button", { name: "Add panel" })));
   const row = within(within(await screen.findByRole("dialog", { name: "Add a panel" })).getByText("Recently played").closest("li")!);
   await act(async () => fireEvent.click(row.getByRole("button", { name: "Show Recently played" })));
+  expect(mock.recent).toHaveBeenCalledOnce();
+  expect(within(panel("recent")!).getByRole("button", { name: "Play Track r1" })).toBeTruthy();
   expect(order()).toEqual(["recent", "albums"]);
   expect(savedBoard()!.panels!.map((p) => p.id)).toEqual(["recent", "albums"]);
 });
@@ -492,7 +472,7 @@ it("changes a panel's period, name and size from its settings", async () => {
 
   await pick(dialog, "Shows", "All time");
   expect(panel("repeat")!.querySelector(".section-sub")!.textContent).toBe("All time");
-  expect(askedFor()).toContain("all");
+  expect(replayRequests()).toContainEqual({ from: undefined, to: undefined, bucket: "day" });
   await pick(dialog, "Width", "Full");
   await pick(dialog, "Height", "Regular");
   expect(shapeOf("repeat")).toBe("6x1");
@@ -648,7 +628,7 @@ it("waits for the user's playlists before asking for a pinned one's tracks", asy
 
   // The list lands without the deleted one: only the other is asked for.
   mock.playlists = [playlist("pl-1", "Late drives")];
-  view.rerender(<MemoryRouter><ThemeProvider><Home /></ThemeProvider></MemoryRouter>);
+  view.rerender();
   await act(async () => {});
   expect(mock.playlistTracks.mock.calls.map(([id]) => id)).toEqual(["pl-1"]);
   expect(order()).toEqual(["playlist"]);
@@ -675,7 +655,7 @@ it("asks for a pinned playlist anyway when the playlists list can't be had", asy
 
   // Retrying the list doesn't empty the panel or ask for its tracks again.
   mock.playlistsFailed = false;
-  view.rerender(<MemoryRouter><ThemeProvider><Home /></ThemeProvider></MemoryRouter>);
+  view.rerender();
   await act(async () => {});
   expect(within(panel("playlist")!).getByRole("button", { name: "Play Track p1" })).toBeTruthy();
   expect(mock.playlistTracks).toHaveBeenCalledTimes(1);
@@ -701,7 +681,7 @@ it("picks a playlist for a new Playlist panel once the list comes, even after Ad
   expect(row().getByText("Playlists aren't available right now")).toBeTruthy();
 
   mock.playlists = [playlist("pl-1", "Late drives"), playlist("pl-2", "Morning")];
-  view.rerender(<MemoryRouter initialEntries={["/?customize"]}><ThemeProvider><Home /></ThemeProvider></MemoryRouter>);
+  view.rerender();
   await act(async () => {});
   expect(row().getByRole("combobox", { name: "Playlist for the new Playlist panel" }).textContent).toContain("Late drives");
   await act(async () => fireEvent.click(row().getByRole("button", { name: "Add Playlist" })));

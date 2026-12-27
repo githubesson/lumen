@@ -17,12 +17,6 @@ interface Props {
   content: ReactNode;
   /** The trigger element. Wrapped in a span that listens for hover/focus. */
   children: ReactNode;
-  /** Delay before showing, in ms. Defaults to the shared OPEN_DELAY. Pass 0 for instant. */
-  delay?: number;
-  /** Preferred placement — flips automatically when it would clip off-screen. */
-  placement?: "top" | "bottom";
-  /** Optional class on the wrapping trigger span, e.g. to control display. */
-  className?: string;
 }
 
 /**
@@ -33,9 +27,6 @@ interface Props {
 export default function Tooltip({
   content,
   children,
-  delay = OPEN_DELAY,
-  placement = "top",
-  className,
 }: Props) {
   // Held in state, not a ref: the bubble reads the anchor during render.
   const [anchor, setAnchor] = useState<HTMLSpanElement | null>(null);
@@ -78,7 +69,7 @@ export default function Tooltip({
       return;
     }
     setInstant(false);
-    timer.current = window.setTimeout(reveal, delay);
+    timer.current = window.setTimeout(reveal, OPEN_DELAY);
   };
 
   const hide = () => {
@@ -117,7 +108,6 @@ export default function Tooltip({
     <>
       <span
         ref={setAnchor}
-        className={className}
         data-tooltip-trigger=""
         onMouseEnter={show}
         onMouseLeave={hide}
@@ -131,7 +121,7 @@ export default function Tooltip({
         createPortal(
           <TooltipBubble
             anchor={anchor}
-            side={placement}
+            side="top"
             visible={visible}
             instant={instant}
           >

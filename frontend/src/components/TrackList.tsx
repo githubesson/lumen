@@ -127,8 +127,8 @@ export default function TrackList({
     loadAll: partial?.loadAll,
   });
 
-  const selectedLocalTracks = useMemo(
-    () => selectedTracks.filter(isLocalTrack),
+  const exportDisabled = useMemo(
+    () => !selectedTracks.some(isLocalTrack),
     [selectedTracks],
   );
 
@@ -141,19 +141,11 @@ export default function TrackList({
     queueSource ?? tracks,
     partial?.loadAll,
   );
-  const handleToggleFav = useCallback(
-    (id: string) => void toggle(id),
-    [toggle],
-  );
-  const handleExportSelected = useCallback(() => {
-    void exportSelected();
-  }, [exportSelected]);
-  const exportDisabled = selectedLocalTracks.length === 0;
   const menuSelection = useMenuSelection({
     selectionMode,
     selectedIds,
     tracks: selectedTracks,
-    onExport: handleExportSelected,
+    onExport: exportSelected,
     exportDisabledReason: exportDisabled ? EXPORT_DISABLED_REASON : undefined,
   });
   const handleContextMenu = useCallback(
@@ -162,8 +154,6 @@ export default function TrackList({
       e: ContextMenuEvent,
     ) => {
       const actions = trackActions(t, { isAdmin });
-      // onInfo is wired by default via TrackInfoProvider; the bind() helper
-      // falls back to the app-wide dialog when we don't override it here.
       bind(t, {
         queue: getQueue(),
         onPlay: () => (onPlayTrack ?? handlePlay)(t),
@@ -222,7 +212,7 @@ export default function TrackList({
             setSelectionMode(!selectionMode);
           }}
           onSelectAll={selectAll}
-          onExport={handleExportSelected}
+          onExport={exportSelected}
           onClear={() => {
             setSelectionMode(false);
             clearSelection();
@@ -285,13 +275,12 @@ export default function TrackList({
                   isNow={current?.id === t.id}
                   isPlaying={isPlaying && current?.id === t.id}
                   fav={isFavorite(t.id)}
-                  canEdit={trackActions(t, { isAdmin }).editMetadata}
                   selectionMode={selectionMode}
                   selected={selectedIds.has(t.id)}
                   onPlay={onPlayTrack ?? handlePlay}
                   onToggleSelect={toggleSelection}
-                  onToggleFav={handleToggleFav}
-                  onEdit={setEditId}
+                  onToggleFav={toggle}
+                  onEdit={trackActions(t, { isAdmin }).editMetadata ? setEditId : undefined}
                   onContextMenu={handleContextMenu}
                 />
               ))}
@@ -334,7 +323,6 @@ interface TrackRowProps {
   isNow: boolean;
   isPlaying: boolean;
   fav: boolean;
-  canEdit?: boolean;
   selectionMode: boolean;
   selected: boolean;
   onPlay: (t: TrackListItem) => void;
@@ -360,7 +348,6 @@ export const TrackRow = memo(function TrackRow({
   isNow,
   isPlaying,
   fav,
-  canEdit,
   selectionMode,
   selected,
   onPlay,
@@ -400,7 +387,7 @@ export const TrackRow = memo(function TrackRow({
         label={displayText(track.title, "track")}
         onToggle={(range) => onToggleSelect(track, index, range)}
       />
-      <TrackIndexCell index={index} isPlaying={isNow && isPlaying} onPlay={() => onPlay(track)} playLabel={`Play ${track.title}`} />
+      <TrackIndexCell index={index} isPlaying={isPlaying} onPlay={() => onPlay(track)} playLabel={`Play ${track.title}`} />
       {showCover && (
         <td className="col-art">
           <CoverArt
@@ -474,7 +461,7 @@ export const TrackRow = memo(function TrackRow({
       <td className="col-dur">{fmtDurationMs(track.duration_ms)}</td>
       <td className="col-acts">
         <div className="row-actions">
-          {canEdit && onEdit && (
+          {onEdit && (
             <button
               type="button"
               aria-label="Edit metadata"

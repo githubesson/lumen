@@ -5,7 +5,6 @@ import {
   Play as PlayIcon,
 } from "lucide-react";
 import {
-  albumArtUrl,
   api,
   ApiError,
   artistImageUrl,
@@ -27,7 +26,7 @@ import {
   type ReleaseFilter,
 } from "@music-library/core/artist-releases";
 import { artistMetaParts, tidalArtistMetaParts } from "@music-library/core/entity-labels";
-import { searchEntityTarget, type EntityTarget } from "@music-library/core/entity-target";
+import type { EntityTarget } from "@music-library/core/entity-target";
 import { displayText } from "../../lib/format";
 import { useEntityDetail } from "../../lib/useEntityDetail";
 import { dropCache, readCache, writeCache } from "../../lib/resourceCache";
@@ -41,6 +40,7 @@ import LoadingState from "../../components/LoadingState";
 import Section from "../../components/Section";
 import ShelfScroller from "../../components/ShelfScroller";
 import TrackList from "../../components/TrackList";
+import { AlbumCard } from "./EntityCards";
 import {
   DetailTrackSearchBar,
   NotFound,
@@ -265,7 +265,6 @@ function ArtistHero({
             src={imageUrl}
             label={name}
             radius={999}
-            forcePlaceholder={!imageUrl}
           />
         )}
         <div className="artist-hero-body">
@@ -381,6 +380,9 @@ function Discography({
   const [filter, setFilter] = useState<ReleaseFilter>("all");
   const [showAll, setShowAll] = useState(false);
   const shown = filterReleases(releases, filter);
+  const cards = shown.map((release) => (
+    <AlbumCard key={release.id} album={release} subtitle={releaseSubtitle(release)} onOpen={onOpen} />
+  ));
   return (
     <Section
       className="artist-section"
@@ -414,42 +416,10 @@ function Discography({
         </div>
       )}
       {showAll ? (
-        <div className="grid-cards">
-          {shown.map((release) => (
-            <ReleaseCard key={release.id} release={release} onOpen={onOpen} />
-          ))}
-        </div>
+        <div className="grid-cards">{cards}</div>
       ) : (
-        <ShelfScroller label="Discography">
-          {shown.map((release) => (
-            <ReleaseCard key={release.id} release={release} onOpen={onOpen} />
-          ))}
-        </ShelfScroller>
+        <ShelfScroller label="Discography">{cards}</ShelfScroller>
       )}
     </Section>
-  );
-}
-
-function ReleaseCard({
-  release,
-  onOpen,
-}: {
-  release: ArtistRelease;
-  onOpen: (target: EntityTarget) => void;
-}) {
-  const src = albumArtUrl(release, 384);
-  return (
-    <button type="button" className="card" onClick={() => onOpen(searchEntityTarget(release))}>
-      <CoverArt
-        className="card-art"
-        src={src}
-        label={release.title}
-        forcePlaceholder={!src}
-      />
-      <div>
-        <div className="card-title">{displayText(release.title)}</div>
-        <div className="card-sub">{releaseSubtitle(release)}</div>
-      </div>
-    </button>
   );
 }

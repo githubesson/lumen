@@ -1,10 +1,8 @@
 import type { CSSProperties, ReactNode } from "react";
-import clsx from "clsx";
 
 interface FieldsetProps {
   legend: ReactNode;
   children: ReactNode;
-  className?: string;
   style?: CSSProperties;
 }
 
@@ -15,12 +13,10 @@ interface FieldsetProps {
 export default function Fieldset({
   legend,
   children,
-  className,
   style,
 }: FieldsetProps) {
   return (
     <fieldset
-      className={clsx(className)}
       style={{
         border: 0,
         padding: 0,

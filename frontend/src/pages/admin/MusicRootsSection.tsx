@@ -316,7 +316,7 @@ export function MusicRootsSection({
             </button>
           </p>
         )}
-        {(ingestErrors?.total ?? 0) > 0 && (
+        {ingestErrors && ingestErrors.total > 0 && (
           <div style={{ marginTop: 12 }}>
             <IngestErrorsList
               data={ingestErrors}

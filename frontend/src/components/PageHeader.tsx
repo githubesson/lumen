@@ -1,10 +1,5 @@
 import type { ReactNode } from "react";
 
-/**
- * Top-level page header: big title + optional mono count + right-aligned
- * actions. Replaces the inline-styled `<h1>` header chrome duplicated across
- * Playlists / PendingInvites / PlaylistNew / Admin.
- */
 export default function PageHeader({
   title,
   count,

@@ -65,10 +65,6 @@ export function useTrackContextMenu() {
     byKeyboard?: boolean;
   } | null>(null);
 
-  // Default onInfo wiring: every right-click menu gets "Song info" as long
-  // as a TrackInfoProvider is mounted (it is in main.tsx). Callers can still
-  // override per-call via opts.onInfo — useful if a specific surface wants
-  // a different dialog or a no-op.
   const trackInfo = useTrackInfo();
   const share = useShare();
 
@@ -101,8 +97,6 @@ export function useTrackContextMenu() {
         onPlay?: () => void;
         onEdit?: () => void;
         onMoveToAlbum?: () => void;
-        onInfo?: () => void;
-        onShare?: () => void;
         selection?: TrackMenuSelection;
       } = {},
     ) =>
@@ -119,12 +113,8 @@ export function useTrackContextMenu() {
           onPlay: opts.onPlay,
           onEdit: opts.onEdit,
           onMoveToAlbum: opts.onMoveToAlbum,
-          onInfo:
-            opts.onInfo ??
-            (trackInfo ? () => trackInfo.open(track.id) : undefined),
-          onShare:
-            opts.onShare ??
-            (share && canShareTrack(track) ? () => share.open(track.id) : undefined),
+          onInfo: trackInfo ? () => trackInfo.open(track.id) : undefined,
+          onShare: share && canShareTrack(track) ? () => share.open(track.id) : undefined,
           selection: opts.selection,
         });
       },

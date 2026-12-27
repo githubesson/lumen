@@ -7,18 +7,12 @@ import {
   readCache,
   writeCache,
 } from "../src/lib/resourceCache";
+import { deferred } from "./deferred";
 
 afterEach(() => {
   cleanup();
   clearResourceCache();
 });
-
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (err: unknown) => void;
-  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
-  return { promise, resolve, reject };
-}
 
 it("resolves reload() only after the refreshed data has arrived", async () => {
   const loads = [deferred<string>(), deferred<string>()];
@@ -92,9 +86,20 @@ it("drops the cache when another account claims it, and keeps it for the same on
 
 it("drops a read that started before update() and still settles its reload", async () => {
   const pending = deferred<string[]>();
-  const { result } = renderHook(() => useApiResource(() => pending.promise));
+  let calls = 0;
+  const { result } = renderHook(() =>
+    useApiResource(() => ++calls === 1 ? Promise.resolve(["initial"]) : pending.promise),
+  );
+  await act(async () => {});
+  expect(result.current.data).toEqual(["initial"]);
+  let settled = false;
+  act(() => { void result.current.reload().then(() => { settled = true; }); });
+  expect(calls).toBe(2);
   act(() => { result.current.update(() => ["kept"]); });
+  await act(async () => {});
+  expect(settled).toBe(false);
   await act(async () => { pending.resolve(["stale"]); });
+  expect(settled).toBe(true);
   expect(result.current.data).toEqual(["kept"]);
   expect(result.current.loading).toBe(false);
 });

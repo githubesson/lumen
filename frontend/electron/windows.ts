@@ -63,9 +63,7 @@ export function createWindowManager(options: {
     };
     win.webContents.on("will-navigate", (event, url) => block(event, url));
     win.webContents.on("will-redirect", (event, url) => block(event, url));
-    // Never open a child BrowserWindow. External links go through the
-    // `external:open` IPC, which validates the protocol and hands off to the
-    // system browser.
+    // Send web links to the system browser and deny all child windows.
     win.webContents.setWindowOpenHandler(({ url }) => {
       if (/^https?:\/\//i.test(url)) void shell.openExternal(url);
       return { action: "deny" };

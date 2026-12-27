@@ -11,7 +11,6 @@
 
 [data-density="dense"] .card { gap: 8px; padding: 6px; }
 [data-density="dense"] .card-title { font-size: 12px; }
-[data-density="dense"] .card-sub { font-size: 12px; }
 
 /* The windowed grid holds its own scroll position. Exclude its loading
    hint and sentinel too, or appending a page can jump straight to its end. */
@@ -69,7 +68,6 @@
   color: var(--muted-foreground);
   font-variant-numeric: tabular-nums;
   font-size: 12px;
-  font-variant-numeric: tabular-nums;
   overflow: hidden;
 }
 .track-selectbar-status span {
@@ -132,13 +130,7 @@
   background: var(--muted);
   color: var(--foreground);
 }
-.table tbody tr.selected:hover td {
-  background: var(--muted);
-}
 .table tbody tr.playing td { color: var(--foreground); }
-.table tbody tr.playing td:first-child {
-  color: var(--foreground);
-}
 .table tbody td {
   height: var(--row-h);
   padding: 0 8px;
@@ -361,12 +353,8 @@
   50% { transform: scaleY(0.9); }
 }
 
-/* This animation is decorative and runs for as long as music plays, so it
-   needs an explicit opt-out (the other infinite animations in this file —
-   device-command-pulse and ios-spinner-fade — have their own). The per-child
-   scaleY values above stay visible with the animation off, leaving a static
-   staggered glyph: the now-playing indicator must not disappear, since it is
-   what distinguishes the playing row. */
+/* Keep the staggered bars visible without motion so the playing row
+   remains identifiable. */
 @media (prefers-reduced-motion: reduce) {
   .playing-bars span {
     animation: none;

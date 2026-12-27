@@ -70,39 +70,28 @@ function AlbumEditor({
 
   const coverPreviewSrc = hasCover ? albumCoverUrl(album.id, undefined, coverNonce) : null;
 
-  const onPickCover = async (e: ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = ""; // let the user re-pick the same file later
-    if (!file) return;
+  const changeCover = async (file?: File) => {
     setCoverBusy(true);
     setError(null);
     try {
-      const updated = await api.setAlbumCover(album.id, file);
+      const updated = file
+        ? await api.setAlbumCover(album.id, file)
+        : await api.removeAlbumCover(album.id);
       setHasCover(updated.has_cover);
       setCoverNonce(Date.now());
       libraryChanged.emit();
       onSaved?.(updated);
     } catch (err) {
-      setError(errorMessage(err, "Cover upload failed."));
+      setError(errorMessage(err, file ? "Cover upload failed." : "Couldn't remove the cover."));
     } finally {
       setCoverBusy(false);
     }
   };
 
-  const onRemoveCover = async () => {
-    setCoverBusy(true);
-    setError(null);
-    try {
-      const updated = await api.removeAlbumCover(album.id);
-      setHasCover(updated.has_cover);
-      setCoverNonce(Date.now());
-      libraryChanged.emit();
-      onSaved?.(updated);
-    } catch (err) {
-      setError(errorMessage(err, "Couldn't remove the cover."));
-    } finally {
-      setCoverBusy(false);
-    }
+  const onPickCover = (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = ""; // let the user re-pick the same file later
+    if (file) void changeCover(file);
   };
 
   const submit = async (e: FormEvent) => {
@@ -135,7 +124,6 @@ function AlbumEditor({
             label={draft.title || album.title}
             size={72}
             radius={8}
-            forcePlaceholder={!coverPreviewSrc}
           />
           <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
             <Button
@@ -149,7 +137,7 @@ function AlbumEditor({
             {hasCover && (
               <Button
                 variant="ghost"
-                onClick={() => void onRemoveCover()}
+                onClick={() => void changeCover()}
                 disabled={coverBusy}
               >
                 <TrashIcon className="size-3.5" />
@@ -162,7 +150,7 @@ function AlbumEditor({
             type="file"
             accept="image/jpeg,image/png,image/webp"
             hidden
-            onChange={(e) => void onPickCover(e)}
+            onChange={onPickCover}
           />
         </div>
       </Field>

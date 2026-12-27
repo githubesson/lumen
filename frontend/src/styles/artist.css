@@ -154,7 +154,8 @@
   color: var(--foreground);
 }
 /* Active-state dot, so "on" doesn't rely on colour alone. */
-.artist-shuffle.active::after {
+.artist-shuffle.active::after,
+.album-sleeve-shuffle.active::after {
   content: "";
   position: absolute;
   left: 50%;

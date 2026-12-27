@@ -1,8 +1,14 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { useTrackContextMenu } from "../src/lib/useTrackContextMenu";
+import { deferred } from "./deferred";
 
-vi.mock("../src/components/TrackContextMenu", () => ({ default: () => <div role="menu">Track menu</div> }));
+const chunk = deferred<void>();
+vi.mock("../src/components/TrackContextMenu", async () => {
+  await chunk.promise;
+  return { default: ({ onClose }: { onClose: () => void }) =>
+    <div role="menu"><button onClick={onClose}>Close</button></div> };
+});
 afterEach(cleanup);
 
 const track = { id: "track", title: "Song", duration_ms: 1000 };
@@ -16,18 +22,21 @@ function Row() {
   );
 }
 
-// Runs first: the menu chunk hasn't loaded yet in this module instance.
-it("drops a first open that was dismissed while the menu chunk loaded", async () => {
+it("cancels a pending menu on Escape and reopens it synchronously after its first render", async () => {
   render(<Row />);
-  fireEvent.contextMenu(screen.getByText("Song row"));
+  const row = screen.getByText("Song row");
+  fireEvent.contextMenu(row);
   fireEvent.keyDown(window, { key: "Escape" });
-  await act(async () => {});
+  await act(async () => {
+    chunk.resolve();
+    await vi.dynamicImportSettled();
+  });
   expect(screen.queryByRole("menu")).toBeNull();
-});
 
-it("opens once loaded, and immediately after that", async () => {
-  render(<Row />);
-  fireEvent.contextMenu(screen.getByText("Song row"));
-  await act(async () => {});
+  // React.lazy may suspend on its first render even with the chunk loaded.
+  fireEvent.contextMenu(row);
+  fireEvent.click(await screen.findByRole("button", { name: "Close" }));
+  expect(screen.queryByRole("menu")).toBeNull();
+  fireEvent.contextMenu(row);
   expect(screen.getByRole("menu")).toBeTruthy();
 });

@@ -116,22 +116,31 @@ it("renders the error as the artist line and announces it", () => {
   expect(screen.getByRole("status").textContent).toBe(message);
 });
 
-it("shows what happened when the error is clicked, and copies it", async () => {
-  const message = "Couldn't play this track.";
+const message = "Couldn't play this track.";
+
+function renderFailedTrack() {
   mock.player = { ...mock.player, current: track, playbackError: { trackId: "t1", message, details } };
+  const view = render(<NowPlaying track={track} title="Song" artist="Artist · Album" error={message} />);
+  return { ...view, line: screen.getByRole("button", { name: message }) };
+}
+
+async function openDetails(line: HTMLElement) {
+  fireEvent.click(line);
+  const dialog = await screen.findByRole("dialog", { name: "Playback error" });
+  return { dialog, copy: within(dialog).getByRole("button", { name: "Copy details" }) };
+}
+
+it("shows what happened when the error is clicked, and copies it", async () => {
   const writeText = vi.fn(async () => {});
   Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
-  render(<NowPlaying track={track} title="Song" artist="Artist · Album" error={message} />);
-
-  const line = screen.getByRole("button", { name: message });
+  const { line } = renderFailedTrack();
   expect(line.getAttribute("aria-expanded")).toBe("false");
-  fireEvent.click(line);
+  const { dialog, copy } = await openDetails(line);
   expect(line.getAttribute("aria-expanded")).toBe("true");
-  const dialog = await screen.findByRole("dialog", { name: "Playback error" });
   expect(dialog.textContent).toContain("DEMUXER_ERROR_COULD_NOT_OPEN");
   expect(dialog.textContent).toContain("HTTP 200 · audio/flac");
 
-  fireEvent.click(within(dialog).getByRole("button", { name: "Copy details" }));
+  fireEvent.click(copy);
   await waitFor(() => expect(writeText).toHaveBeenCalledOnce());
   expect(writeText.mock.calls[0]).toEqual([
     [
@@ -148,13 +157,8 @@ it("shows what happened when the error is clicked, and copies it", async () => {
 });
 
 it("closes the details on Escape or a click outside", async () => {
-  const message = "Couldn't play this track.";
-  mock.player = { ...mock.player, current: track, playbackError: { trackId: "t1", message, details } };
-  render(<NowPlaying track={track} title="Song" artist="Artist · Album" error={message} />);
-  const line = screen.getByRole("button", { name: message });
-
-  fireEvent.click(line);
-  await screen.findByRole("dialog", { name: "Playback error" });
+  const { line } = renderFailedTrack();
+  await openDetails(line);
   fireEvent.keyDown(window, { key: "Escape" });
   expect(line.getAttribute("aria-expanded")).toBe("false");
 
@@ -165,13 +169,8 @@ it("closes the details on Escape or a click outside", async () => {
 });
 
 it("shuts the details when the failure clears, and doesn't reopen them for the next", async () => {
-  const message = "Couldn't play this track.";
-  mock.player = { ...mock.player, current: track, playbackError: { trackId: "t1", message, details } };
-  const { rerender } = render(
-    <NowPlaying track={track} title="Song" artist="Artist · Album" error={message} />,
-  );
-  fireEvent.click(screen.getByRole("button", { name: message }));
-  await screen.findByRole("dialog", { name: "Playback error" });
+  const { rerender, line } = renderFailedTrack();
+  await openDetails(line);
 
   // Played again: the failure is gone, and so are its details.
   mock.player = { ...mock.player, playbackError: null };
@@ -186,7 +185,6 @@ it("shuts the details when the failure clears, and doesn't reopen them for the n
 });
 
 it("keeps the failed track in the details while they close over the next one", () => {
-  const message = "Couldn't play this track.";
   const next: TrackListItem = { ...track, id: "t2", title: "Next song" };
   mock.player = { ...mock.player, current: track, playbackError: { trackId: "t1", message, details } };
   const { container, rerender } = render(<PlaybackErrorDetails />);
@@ -199,8 +197,8 @@ it("keeps the failed track in the details while they close over the next one", (
 });
 
 it("keeps the closing details on the failure they opened for", () => {
-  const first = { trackId: "t1", message: "Couldn't play this track.", details };
-  const second = { trackId: "t2", message: "Couldn't play this track.", details: { ...details, server: "HTTP 404 · not found" } };
+  const first = { trackId: "t1", message, details };
+  const second = { trackId: "t2", message, details: { ...details, server: "HTTP 404 · not found" } };
   mock.player = { ...mock.player, current: track, playbackError: first };
   const { container, rerender } = render(<PlaybackErrorDetails />);
 
@@ -212,12 +210,8 @@ it("keeps the closing details on the failure they opened for", () => {
 });
 
 it("moves focus to the details' action as they open", async () => {
-  const message = "Couldn't play this track.";
-  mock.player = { ...mock.player, current: track, playbackError: { trackId: "t1", message, details } };
-  render(<NowPlaying track={track} title="Song" artist="Artist · Album" error={message} />);
-  fireEvent.click(screen.getByRole("button", { name: message }));
-  const dialog = await screen.findByRole("dialog", { name: "Playback error" });
-  const copy = within(dialog).getByRole("button", { name: "Copy details" });
+  const { line } = renderFailedTrack();
+  const { copy, dialog } = await openDetails(line);
   await waitFor(() => expect(document.activeElement).toBe(copy));
   // Focus skips the lines, so they describe the dialog for screen readers.
   const lines = document.getElementById(dialog.getAttribute("aria-describedby") ?? "");
@@ -226,13 +220,8 @@ it("moves focus to the details' action as they open", async () => {
 });
 
 it("sends focus back to the error line when the line closes the details", async () => {
-  const message = "Couldn't play this track.";
-  mock.player = { ...mock.player, current: track, playbackError: { trackId: "t1", message, details } };
-  render(<NowPlaying track={track} title="Song" artist="Artist · Album" error={message} />);
-  const line = screen.getByRole("button", { name: message });
-  fireEvent.click(line);
-  const dialog = await screen.findByRole("dialog", { name: "Playback error" });
-  const copy = within(dialog).getByRole("button", { name: "Copy details" });
+  const { line } = renderFailedTrack();
+  const { copy } = await openDetails(line);
   await waitFor(() => expect(document.activeElement).toBe(copy));
 
   // As in Safari, the click itself doesn't move focus to the line.
@@ -242,13 +231,8 @@ it("sends focus back to the error line when the line closes the details", async 
 });
 
 it.each(["its button", "Escape"])("sends focus back to the error line when closed with %s", async (how) => {
-  const message = "Couldn't play this track.";
-  mock.player = { ...mock.player, current: track, playbackError: { trackId: "t1", message, details } };
-  render(<NowPlaying track={track} title="Song" artist="Artist · Album" error={message} />);
-  const line = screen.getByRole("button", { name: message });
-  fireEvent.click(line);
-  const dialog = await screen.findByRole("dialog", { name: "Playback error" });
-  const copy = within(dialog).getByRole("button", { name: "Copy details" });
+  const { line } = renderFailedTrack();
+  const { copy, dialog } = await openDetails(line);
   copy.focus();
 
   if (how === "Escape") fireEvent.keyDown(copy, { key: "Escape" });
@@ -258,29 +242,25 @@ it.each(["its button", "Escape"])("sends focus back to the error line when close
 });
 
 it("leaves focus alone when the details close from outside", async () => {
-  const message = "Couldn't play this track.";
-  mock.player = { ...mock.player, current: track, playbackError: { trackId: "t1", message, details } };
-  render(
-    <>
-      <input aria-label="Search" />
-      <NowPlaying track={track} title="Song" artist="Artist · Album" error={message} />
-    </>,
-  );
-  fireEvent.click(screen.getByRole("button", { name: message }));
-  const dialog = await screen.findByRole("dialog", { name: "Playback error" });
-  const copy = within(dialog).getByRole("button", { name: "Copy details" });
+  render(<input aria-label="Search" />);
+  const { line } = renderFailedTrack();
+  const { copy } = await openDetails(line);
   await waitFor(() => expect(document.activeElement).toBe(copy));
   const search = screen.getByRole("textbox", { name: "Search" });
   search.focus();
 
   fireEvent.keyDown(search, { key: "Escape" });
+  expect(line.getAttribute("aria-expanded")).toBe("false");
   expect(document.activeElement).toBe(search);
 });
 
-it("shows the details in the mini player's error panel", () => {
-  const message = "Couldn't play this track.";
+function failLocalTrack() {
   mock.remote = { targetDevice: null, commandPending: false };
   mock.player = { ...mock.player, current: track, playbackError: { trackId: "t1", message, details } };
+}
+
+it("shows the details in the mini player's error panel", () => {
+  failLocalTrack();
   render(<MiniPlayerPanel panel="error" />);
   expect(screen.getByText("Playback error", { selector: ".mini-panel-title" })).toBeTruthy();
   const region = screen.getByRole("region", { name: "Playback error" });
@@ -289,18 +269,14 @@ it("shows the details in the mini player's error panel", () => {
 });
 
 it("shows the failure in a mini panel that opens already on its way out", () => {
-  const message = "Couldn't play this track.";
-  mock.remote = { targetDevice: null, commandPending: false };
-  mock.player = { ...mock.player, current: track, playbackError: { trackId: "t1", message, details } };
+  failLocalTrack();
   render(<MiniPlayerPanel panel="error" closing />);
   const region = screen.getByRole("region", { name: "Playback error" });
   expect(region.textContent).toContain("HTTP 200 · audio/flac");
 });
 
 it("keeps the mini player's error panel on its failure while it closes", () => {
-  const message = "Couldn't play this track.";
-  mock.remote = { targetDevice: null, commandPending: false };
-  mock.player = { ...mock.player, current: track, playbackError: { trackId: "t1", message, details } };
+  failLocalTrack();
   const { rerender } = render(<MiniPlayerPanel panel="error" />);
 
   mock.player = {
@@ -315,7 +291,6 @@ it("keeps the mini player's error panel on its failure while it closes", () => {
 });
 
 it("asks the mini player for its error panel instead of opening a popover", () => {
-  const message = "Couldn't play this track.";
   const onToggle = vi.fn();
   render(
     <NowPlaying
@@ -334,14 +309,11 @@ it("asks the mini player for its error panel instead of opening a popover", () =
 });
 
 it("places the details again when the window is resized", async () => {
-  const message = "Couldn't play this track.";
-  mock.player = { ...mock.player, current: track, playbackError: { trackId: "t1", message, details } };
-  const { container } = render(<NowPlaying track={track} title="Song" artist="Artist · Album" error={message} />);
+  const { container, line } = renderFailedTrack();
   const block = container.querySelector<HTMLElement>(".np")!;
   let top = 700;
   vi.spyOn(block, "getBoundingClientRect").mockImplementation(() => ({ top, left: 20 }) as DOMRect);
-  fireEvent.click(screen.getByRole("button", { name: message }));
-  const dialog = await screen.findByRole("dialog", { name: "Playback error" });
+  const { dialog } = await openDetails(line);
   const bottom = () => dialog.style.bottom;
   const before = bottom();
 
@@ -353,7 +325,6 @@ it("places the details again when the window is resized", async () => {
 });
 
 it("shuts the mini player's error panel when the failure clears", () => {
-  const message = "Couldn't play this track.";
   const close = vi.fn();
   const panel = (open: boolean) => ({ open, controls: "mini-player-panel", onToggle: vi.fn(), close });
   const { rerender } = render(

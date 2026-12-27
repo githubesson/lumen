@@ -229,7 +229,7 @@ export function useBoardEditor({
     const panel = findPanel(next, id)!;
     const shownAgain = !!findPanel(latest.current, id);
     change(
-      (current) => addPanel(current, kind, options).arrangement,
+      () => next,
       `${labelOf(panel)} ${shownAgain ? "shown" : "added"}.`,
       id,
       { reveal: true, instant: true },

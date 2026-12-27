@@ -3,15 +3,9 @@ import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { api, type InviteCheck } from "../src/api";
 import Register from "../src/pages/Register";
+import { deferred } from "./deferred";
 
 vi.mock("../src/context/Auth", () => ({ useAuth: () => ({ setMe: vi.fn() }) }));
-
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (err: unknown) => void;
-  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
-  return { promise, resolve, reject };
-}
 
 function renderAt(url: string) {
   return render(

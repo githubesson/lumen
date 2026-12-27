@@ -6,16 +6,19 @@ import {
   type SearchAlbum,
   type SearchArtist,
 } from "../../api";
-import { albumSubtitle, artistSubtitle } from "@music-library/core/entity-labels";
+import type { ArtistRelease } from "@music-library/core/artist-releases";
+import { artistSubtitle } from "@music-library/core/entity-labels";
 import { searchEntityTarget, type EntityTarget } from "@music-library/core/entity-target";
 import CoverArt from "../../components/CoverArt";
 import { displayText } from "../../lib/format";
 
 export function AlbumCard({
   album: a,
+  subtitle,
   onOpen,
 }: {
-  album: Album | SearchAlbum;
+  album: Album | SearchAlbum | ArtistRelease;
+  subtitle: string;
   onOpen: (target: EntityTarget) => void;
 }) {
   const src = albumArtUrl(a, 384);
@@ -25,11 +28,10 @@ export function AlbumCard({
         className="card-art"
         src={src}
         label={a.title}
-        forcePlaceholder={!src}
       />
       <div>
         <div className="card-title">{displayText(a.title)}</div>
-        <div className="card-sub">{albumSubtitle(a)}</div>
+        <div className="card-sub">{subtitle}</div>
       </div>
     </button>
   );
@@ -50,7 +52,6 @@ export function ArtistCard({
         src={src}
         label={a.name}
         radius={999}
-        forcePlaceholder={!src}
       />
       <div style={{ textAlign: "center" }}>
         <div className="card-title">{displayText(a.name)}</div>

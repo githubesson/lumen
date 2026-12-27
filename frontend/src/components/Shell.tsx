@@ -88,10 +88,7 @@ export default function Shell() {
         }
       })
       .catch(() => {});
-    // must_reset_password is a dep: ForceReset lives inside this persistent
-    // Shell, so the false→true→false flip with the same user id must re-run
-    // this, otherwise the sidebar stays empty after a forced reset.
-  }, [me?.id, me?.must_reset_password, me]);
+  }, [me]);
 
   // Dialogs load on first open. One pending open per dialog: a newer
   // request replaces it, and a dismissal while its chunk loads cancels it.
@@ -250,14 +247,8 @@ export default function Shell() {
             onOpenChange={setPaletteOpen}
             playlists={playlists}
             pendingInvites={pendingCount}
-            onOpenTweaks={() => {
-              setPaletteOpen(false);
-              openSettings();
-            }}
-            onOpenUpload={() => {
-              setPaletteOpen(false);
-              openUpload();
-            }}
+            onOpenTweaks={openSettings}
+            onOpenUpload={openUpload}
           />
         </Suspense>
       )}

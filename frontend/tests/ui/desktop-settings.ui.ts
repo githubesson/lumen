@@ -1,6 +1,7 @@
-import { expect, test, type Page } from "playwright/test";
-import type { DesktopConfig, DesktopConfigPatch } from "../../src/contracts/desktop";
-import { checkUI, ready, settle, signedIn } from "./helpers";
+import { expect, type Page } from "playwright/test";
+import type { DesktopConfig, DesktopConfigPatch, RendererElectronApi } from "../../src/contracts/desktop";
+import { checkUI, clickSettings, ready, settle, signedIn } from "./helpers";
+import { test } from "./mock-api";
 
 // Settings sections only the desktop app has. A stand-in for the Electron
 // bridge serves the desktop config and records what Settings saves.
@@ -28,8 +29,7 @@ async function desktopBridge(page: Page) {
     const saves: DesktopConfigPatch[] = [];
     const damaged = sessionStorage.getItem("damaged-config");
     if (damaged) config.backendUrl = "";
-    Object.assign(window, { desktopSaves: saves, desktopConfig: config });
-    const bridge: Record<string, unknown> = {
+    const bridge: Partial<RendererElectronApi> = {
       isElectron: true,
       platform: "win32",
       getConfig: async () => config,
@@ -47,30 +47,21 @@ async function desktopBridge(page: Page) {
         return { ok: true, config: { ...config }, changed: false };
       },
       getSignOutIntent: async () => false,
+      setSignOutIntent: async () => {},
       newNowPlayingApiToken: async () => ({ ...Object.assign(config, { nowPlayingApiToken: "second-token-0123456789" }) }),
       setDiscordActivity: async () => ({ ok: true }),
       clearDiscordActivity: async () => ({ ok: true }),
-      // Optional methods an older desktop build lacks: absent, so the app
-      // keeps tweaks in localStorage and skips the updater.
-      getTweaks: undefined,
-      saveTweaks: undefined,
-      getUpdateStatus: undefined,
-      onUpdateStatus: undefined,
+      setTitleBarTheme: async () => ({ ok: true }),
+      minimizeWindow: async () => ({ ok: true }),
+      toggleMaximizeWindow: async () => ({ ok: true }),
+      closeWindow: async () => ({ ok: true }),
     };
-    // Window chrome and the rest of the bridge answer with a plain success.
-    window.electron = new Proxy(bridge, {
-      get: (target, key: string) => (key in target ? target[key] : async () => ({ ok: true })),
-    }) as unknown as typeof window.electron;
+    Object.assign(window, { electron: bridge, desktopSaves: saves, desktopConfig: config });
   }, config);
 }
 
 async function openSection(page: Page, name: string) {
-  // Below 760px Settings lives in the navigation drawer.
-  const topbar = page.locator(".topbar").getByRole("button", { name: "Settings", exact: true });
-  if (!(await topbar.isVisible())) {
-    await page.getByRole("button", { name: "Open navigation" }).dispatchEvent("click");
-  }
-  await page.getByRole("button", { name: "Settings", exact: true }).first().dispatchEvent("click");
+  await clickSettings(page);
   await page.locator(".settings-nav-item", { hasText: name }).click();
 }
 
@@ -110,13 +101,14 @@ test("discord settings", async ({ page }, testInfo) => {
   await expect(toggle).toHaveCount(side ? 1 : 0);
   if (side) {
     await expect(page.locator(".settings[data-side]")).toHaveCount(0);
-    await checkUI(page, testInfo, { exceptions: desktopExceptions });
+    await checkUI(page, testInfo, { state: "closed", exceptions: desktopExceptions });
     await toggle.click();
     await expect(page.getByRole("button", { name: "Hide preview" })).toBeVisible();
   }
   await expect(page.locator(side ? ".settings-side .discord-popout" : ".settings-pane .discord-popout")).toBeVisible();
   await expect(page.locator(".settings[data-side]")).toHaveCount(side ? 1 : 0);
   await checkUI(page, testInfo, {
+    state: "open",
     exceptions: [
       ...desktopExceptions,
       {
@@ -127,8 +119,7 @@ test("discord settings", async ({ page }, testInfo) => {
     ],
   });
   await page.locator(".settings-pane").evaluate((pane) => pane.scrollTo(0, pane.scrollHeight));
-  await settle(page);
-  await checkUI(page, testInfo, { exceptions: desktopExceptions });
+  await checkUI(page, testInfo, { state: "scrolled", exceptions: desktopExceptions });
 });
 
 test("discord card preview follows its lines", async ({ page }) => {
@@ -188,7 +179,6 @@ test("now playing api settings", async ({ page }, testInfo) => {
   await expect(address).toHaveValue("http://127.0.0.1:48638/now-playing?token=first-token-0123456789");
   await page.getByRole("button", { name: "New token" }).click();
   await expect(address).toHaveValue("http://127.0.0.1:48638/now-playing?token=second-token-0123456789");
-  await settle(page);
   await checkUI(page, testInfo, {
     exceptions: [
       ...desktopExceptions,

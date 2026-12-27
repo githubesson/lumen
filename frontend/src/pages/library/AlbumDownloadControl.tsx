@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
 import { Download as DownloadIcon, X as XIcon } from "lucide-react";
-import { api, errorMessage, type TrackListItem } from "../../api";
+import { api, errorMessage } from "../../api";
 import { Button } from "../../components/Button";
-import { ALBUM_DOWNLOAD_REFRESH_MS, albumDownloadState } from "@music-library/core/track";
+import { ALBUM_DOWNLOAD_REFRESH_MS, type AlbumDownloadState } from "@music-library/core/track";
 
 /**
  * Admin control that saves a TIDAL release into the library: the whole album
@@ -11,27 +11,24 @@ import { ALBUM_DOWNLOAD_REFRESH_MS, albumDownloadState } from "@music-library/co
  */
 export function AlbumDownloadControl({
   tidalAlbumId,
-  tracks,
-  queuedCount,
+  state,
   onChanged,
   onError,
 }: {
   tidalAlbumId: string;
-  tracks: TrackListItem[];
-  queuedCount: number;
+  state: AlbumDownloadState;
   onChanged: () => void;
   onError: (message: string) => void;
 }) {
   const [busy, setBusy] = useState(false);
 
+  const queuedCount = state.kind === "queued" ? state.queued : 0;
   // While tracks are queued, refresh so rows flip to their library copies.
   useEffect(() => {
     if (queuedCount === 0) return;
     const timer = window.setInterval(onChanged, ALBUM_DOWNLOAD_REFRESH_MS);
     return () => window.clearInterval(timer);
   }, [queuedCount, onChanged]);
-
-  const state = albumDownloadState(tracks, queuedCount);
 
   const run = async (action: () => Promise<unknown>, failure: string) => {
     setBusy(true);

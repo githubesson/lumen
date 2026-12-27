@@ -5,13 +5,11 @@ import {
 import SeekBar from "./SeekBar";
 
 export default function VolumeControl({
-  className,
   muted,
   volume,
   onToggleMute,
   onSeek,
 }: {
-  className?: string;
   muted: boolean;
   volume: number;
   onToggleMute: () => void;
@@ -19,7 +17,7 @@ export default function VolumeControl({
 }) {
   const off = muted || volume === 0;
   return (
-    <div className={className}>
+    <div className="volume">
       <button
         type="button"
         className="t-btn"

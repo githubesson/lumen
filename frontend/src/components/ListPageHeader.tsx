@@ -1,26 +1,18 @@
 import type { ReactNode } from "react";
 import { trackCoverUrl, type TrackListItem } from "../api";
 
-const DEFAULT_FALLBACK_BACKGROUND = "var(--muted)";
 // The art is 200px wide; enough for a 2x screen.
 const ART_SIZE = 400;
 
-/**
- * The `.detail-header` hero used by the list pages (Recent / Favorites, and
- * with a custom `art` slot, Replay / PlaylistDetail). Collapses the near-verbatim
- * header markup those pages duplicated.
- */
 export default function ListPageHeader({
   kind,
   title,
   description,
   heroTrack,
   fallbackIcon,
-  fallbackBackground,
   art,
   meta,
   actions,
-  className,
 }: {
   kind: ReactNode;
   title: ReactNode;
@@ -28,24 +20,21 @@ export default function ListPageHeader({
   description?: ReactNode;
   heroTrack?: TrackListItem | null;
   fallbackIcon?: ReactNode;
-  fallbackBackground?: string;
   /** Custom art node; overrides the heroTrack/fallback art when provided. */
   art?: ReactNode;
   meta?: ReactNode;
   actions?: ReactNode;
-  className?: string;
 }) {
   const cover = heroTrack ? trackCoverUrl(heroTrack, ART_SIZE) : null;
-  const headerClassName = ["detail-header", className ?? ""].filter(Boolean).join(" ");
   return (
-    <header className={headerClassName}>
+    <header className="detail-header">
       {art ?? (
         <div
           className="detail-art"
           style={
             cover
               ? { backgroundImage: `url(${cover})` }
-              : { background: fallbackBackground ?? DEFAULT_FALLBACK_BACKGROUND }
+              : { background: "var(--muted)" }
           }
         >
           {!cover && fallbackIcon}

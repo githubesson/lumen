@@ -1,17 +1,10 @@
-/* ---------- Motion tokens ----------
-   Shared easing curves and durations. The CSS built-in easings are too weak
-   for deliberate UI motion; these are the strong variants. Entrances and
-   exits use --ease-out, on-screen movement uses --ease-in-out, the mobile
-   sidebar drawer uses --ease-drawer. */
+/* Entrances and exits use --ease-out. On-screen movement uses --ease-in-out. */
 :root {
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
   --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
-  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
 
   --dur-press: 160ms;   /* button / press feedback */
-  --dur-tooltip: 150ms; /* tooltips, small popovers */
   --dur-menu: 180ms;    /* dropdowns, selects, context menus, popovers */
-  --dur-modal: 200ms;   /* modals, drawers */
 }
 
 /* ============================================================

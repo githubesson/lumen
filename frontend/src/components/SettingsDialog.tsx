@@ -85,12 +85,6 @@ const SMOOTH_MIX: SelectOption[] = [
   ...SMOOTH_MIX_SECONDS.map((s) => ({ value: String(s), label: `${s} seconds` })),
 ];
 
-/**
- * App settings as a modal with a searchable section list on the left and
- * label / control rows on the right. Replaces the old floating Tweaks panel,
- * which had outgrown a popover once audio output, Last.fm and desktop updates
- * moved in. The desktop app's server and window options live here too.
- */
 export default function SettingsDialog({ open, onClose }: Props) {
   const { mounted, visible } = useTransitionMount(open, 200);
   const titleId = useId();
@@ -216,6 +210,8 @@ export default function SettingsDialog({ open, onClose }: Props) {
     // eslint-disable-next-line react-hooks/set-state-in-effect
     setQuery("");
   }, [open]);
+
+  if (!mounted) return null;
 
   const lastFMState = lastFMConnectionState(lastFM, lastFMError);
 
@@ -462,8 +458,6 @@ export default function SettingsDialog({ open, onClose }: Props) {
         }))
         .filter((s) => s.settings.length > 0)
     : null;
-
-  if (!mounted) return null;
 
   const current = sections.find((s) => s.id === active) ?? sections[0];
   const navSections = matches ?? sections;

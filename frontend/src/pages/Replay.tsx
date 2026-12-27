@@ -41,11 +41,9 @@ import {
 } from "@music-library/core/replay/use-local-day";
 import { usePlaylists } from "../context/Playlists";
 
-// The period model (type, cache key, labels, date ranges, picker options) and
-// the listening-time formatter live in `core/src/replay/period.ts`; the mobile
-// Replay screen had an identical copy of the date arithmetic. `PeriodOption`
-// stays here because this page renders pills rather than the phone's chips.
+const EMPTY_QUEUE: TrackListItem[] = [];
 
+/** An option in the web period picker. */
 interface PeriodOption {
   key: string;
   label: string;
@@ -132,12 +130,7 @@ export default function Replay() {
   const [downloadingImage, setDownloadingImage] = useState(false);
   const [imageError, setImageError] = useState<string | null>(null);
 
-  // Memoize the request range on the selected period so the fetch effect can
-  // depend on a stable value. `period` only changes identity when the URL's
-  // period does (a pill, or a link in), so depending on it directly is both
-  // correct and exhaustive-deps clean (the old code keyed on a fresh
-  // periodKey string).
-  //
+  // Keep the fetch request stable until the period or the local day changes.
   // The cache keys carry the concrete days a rolling period covers (see
   // `replayQueries`). A page left open past midnight recomputes the range
   // (and refetches), so rolling periods don't keep acting on old dates.
@@ -185,10 +178,7 @@ export default function Replay() {
 
   const options = useMemo(() => buildOptions(years ?? []), [years]);
 
-  const queue = useMemo<TrackListItem[]>(
-    () => (data?.top_tracks ?? []) as TrackListItem[],
-    [data?.top_tracks],
-  );
+  const queue = data?.top_tracks ?? EMPTY_QUEUE;
 
   // Recomputed with the request, which moves at midnight, so "today" in
   // here stays current.

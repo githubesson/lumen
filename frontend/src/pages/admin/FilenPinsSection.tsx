@@ -3,11 +3,7 @@ import { Cloud as CloudIcon } from "lucide-react";
 import { api, type FilenDownload, type FilenPin } from "../../api";
 import { Field, TextInput } from "../../components/Field";
 import { AdminSectionIntro } from "./AdminSectionTitle";
-import {
-  DownloadHistoryTable,
-  PinTable,
-  PinDestinationCell,
-} from "./PinComponents";
+import { DownloadHistoryTable, PinTable } from "./PinComponents";
 import { usePinManager } from "./usePinManager";
 import { PinCreateForm, usePinForm, type RootOption } from "./PinCreateForm";
 
@@ -62,13 +58,6 @@ export function FilenPinsSection({
     failureMessage: "Failed to pin Filen share.",
   });
 
-  const historyPin = manager.historyPinID
-    ? manager.pins?.find((pin) => pin.id === manager.historyPinID)
-    : undefined;
-  const historyRows = manager.historyPinID
-    ? manager.downloadsByPin[manager.historyPinID]
-    : undefined;
-
   return (
     <section aria-labelledby="filen-pins" style={{ display: "grid", gap: 14 }}>
       <AdminSectionIntro
@@ -113,38 +102,27 @@ export function FilenPinsSection({
           (pin.id?.trim() ?? "") || `${pin.share_url}:${pin.destination_path}`
         }
         rowName={pinActionName}
-        renderLead={(pin) => (
+        renderName={(pin) => (
           <>
-            <td>
-              <div className="track-title">{pinName(pin)}</div>
-              <div
-                className="track-sub mono"
-                style={{ wordBreak: "break-all" }}
-              >
-                {pin.share_url}
-              </div>
-              {pin.password_set && (
-                <div className="track-sub">password set</div>
-              )}
-            </td>
-            <PinDestinationCell
-              path={pin.destination_path}
-              rootExists={pin.root_exists}
-            />
+            <div className="track-title">{pinName(pin)}</div>
+            <div
+              className="track-sub mono"
+              style={{ wordBreak: "break-all" }}
+            >
+              {pin.share_url}
+            </div>
+            {pin.password_set && (
+              <div className="track-sub">password set</div>
+            )}
           </>
         )}
       />
 
-      {manager.historyPinID && (
-        <DownloadHistoryTable
-          title={historyPin?.label || "Filen share"}
-          rows={historyRows}
-          sourceField="source_path"
-          onRefresh={() =>
-            manager.historyPinID && manager.loadDownloads(manager.historyPinID)
-          }
-        />
-      )}
+      <DownloadHistoryTable
+        manager={manager}
+        title={(pin) => pin?.label || "Filen share"}
+        sourceField="source_path"
+      />
     </section>
   );
 }

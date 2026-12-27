@@ -71,8 +71,9 @@ export default function SeekBar({
     }
     pointer.current = e.pointerId;
     setDragging(true);
-    setPreview(fromEvent(e.clientX));
-    if (!commitOnRelease) onSeek(fromEvent(e.clientX));
+    const next = fromEvent(e.clientX);
+    setPreview(next);
+    if (!commitOnRelease) onSeek(next);
   };
 
   const onKeyDown: React.KeyboardEventHandler<HTMLDivElement> = (e) => {

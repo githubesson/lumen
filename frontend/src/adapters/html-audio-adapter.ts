@@ -132,17 +132,6 @@ export function useHtmlAudioAdapter(): {
     };
   }, [listeners]);
 
-  // Teardown goes through the adapter's own dispose(). The hand-rolled version
-  // that used to live here was a partial copy: it omitted the element reset and
-  // listener clear, so listener sets survived a provider remount.
-  const disposeRef = useRef<(() => void) | null>(null);
-  useEffect(
-    () => () => {
-      disposeRef.current?.();
-    },
-    [],
-  );
-
   const adapter = useMemo<AudioAdapter>(() => {
     // The user's volume on each element, times its share of a crossfade.
     // Equal-power curves, so the mix doesn't dip halfway through.
@@ -178,6 +167,15 @@ export function useHtmlAudioAdapter(): {
       if (!fade) return;
       if (performance.now() - fade.startedAt >= fade.seconds * 1000) finishFade();
       else applyVolume();
+    };
+
+    const discardPrepared = () => {
+      preparedGenerationRef.current += 1;
+      preparedPendingRef.current = null;
+      preparedHlsRef.current?.destroy();
+      preparedHlsRef.current = null;
+      preparedAudioRef.current = null;
+      preparedUrlRef.current = null;
     };
 
     // Make the prepared element the active one and start it: at once, or
@@ -218,7 +216,6 @@ export function useHtmlAudioAdapter(): {
         applyVolume();
       } else {
         previousHls?.destroy();
-        old.pause();
         resetAudio(old);
       }
       listeners.emit("loadedmetadata");
@@ -236,12 +233,7 @@ export function useHtmlAudioAdapter(): {
         if (!a) return;
         finishFade();
         const prepared = preparedAudioRef.current;
-        preparedGenerationRef.current += 1;
-        preparedPendingRef.current = null;
-        preparedHlsRef.current?.destroy();
-        preparedHlsRef.current = null;
-        preparedAudioRef.current = null;
-        preparedUrlRef.current = null;
+        discardPrepared();
         if (prepared && prepared !== a) resetAudio(prepared);
         const generation = ++loadGenerationRef.current;
         playIntentRef.current += 1;
@@ -310,13 +302,7 @@ export function useHtmlAudioAdapter(): {
         // The element to prepare may still be fading out.
         finishFade();
 
-        const previous = preparedAudioRef.current;
-        preparedGenerationRef.current += 1;
-        preparedPendingRef.current = null;
-        preparedHlsRef.current?.destroy();
-        preparedHlsRef.current = null;
-        if (previous && previous !== active) resetAudio(previous);
-
+        discardPrepared();
         const generation = preparedGenerationRef.current;
         preparedAudioRef.current = next;
         preparedUrlRef.current = url;
@@ -396,12 +382,7 @@ export function useHtmlAudioAdapter(): {
       },
       clearPrepared() {
         const prepared = preparedAudioRef.current;
-        preparedGenerationRef.current += 1;
-        preparedPendingRef.current = null;
-        preparedHlsRef.current?.destroy();
-        preparedHlsRef.current = null;
-        preparedAudioRef.current = null;
-        preparedUrlRef.current = null;
+        discardPrepared();
         if (prepared && prepared !== activeAudioRef.current) resetAudio(prepared);
       },
       play() {
@@ -452,21 +433,15 @@ export function useHtmlAudioAdapter(): {
         pendingLoadRef.current = null;
         hlsRef.current?.destroy();
         hlsRef.current = null;
-        preparedGenerationRef.current += 1;
-        preparedPendingRef.current = null;
-        preparedHlsRef.current?.destroy();
-        preparedHlsRef.current = null;
-        preparedAudioRef.current = null;
-        preparedUrlRef.current = null;
+        discardPrepared();
         if (audioRef.current) resetAudio(audioRef.current);
         if (preloadAudioRef.current) resetAudio(preloadAudioRef.current);
         listeners.clear();
       },
     };
   }, [listeners]);
-  useEffect(() => {
-    disposeRef.current = () => adapter.dispose?.();
-  }, [adapter]);
+
+  useEffect(() => () => adapter.dispose(), [adapter]);
 
   const audioRefs = useMemo(
     () => [audioRef, preloadAudioRef] as const,

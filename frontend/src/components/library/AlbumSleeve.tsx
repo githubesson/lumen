@@ -36,8 +36,6 @@ const LOADING_FACTS: readonly string[] = ["Released", "Length"];
 export interface AlbumSleeveAlbum {
   title: string;
   coverSrc?: string | null;
-  /** No cover to try: show the placeholder straight away. */
-  coverMissing?: boolean;
   credits: AlbumCredit[];
   facts: AlbumFact[];
   /** What a fact means on this kind of album page, shown on hover. */
@@ -130,7 +128,6 @@ export function AlbumSleeve({
             className="album-sleeve-art"
             src={album.coverSrc}
             label={album.title}
-            forcePlaceholder={album.coverMissing}
           />
         ) : (
           <div className="album-sleeve-art cover-art" aria-hidden="true" />

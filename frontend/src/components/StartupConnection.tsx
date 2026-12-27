@@ -9,9 +9,10 @@ export default function StartupConnection({ onChangeServer }: { onChangeServer?:
   const connecting = status === "loading";
 
   useEffect(() => {
+    if (!connecting) return;
     const timer = setTimeout(() => setSlow(true), 3000);
     return () => clearTimeout(timer);
-  }, []);
+  }, [connecting]);
 
   return (
     <CenteredCard title={connecting ? "Connecting to your library" : "Your server is unavailable"}>
@@ -21,7 +22,7 @@ export default function StartupConnection({ onChangeServer }: { onChangeServer?:
           : refreshError}
       </p>
       <div className="flex gap-3 mt-5">
-        {!connecting && <Button variant="primary" onClick={() => { setSlow(false); void refresh(); }}>Try again</Button>}
+        {!connecting && <Button variant="primary" onClick={() => void refresh()}>Try again</Button>}
         {onChangeServer && <Button onClick={onChangeServer}>Change server</Button>}
       </div>
     </CenteredCard>

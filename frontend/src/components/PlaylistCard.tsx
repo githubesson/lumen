@@ -11,10 +11,6 @@ import CoverArt from "./CoverArt";
 // Cards are at most 168px wide; enough for a 2x screen.
 const CARD_ART_SIZE = 384;
 
-/**
- * One canonical playlist tile so a playlist looks identical on Home and the
- * Playlists page (previously each rendered its own slightly different card).
- */
 export default function PlaylistCard({ playlist }: { playlist: Playlist }) {
   const isCollab = playlist.visibility === "collaborative";
   const art = playlistArtUrl(playlist, CARD_ART_SIZE);

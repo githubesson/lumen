@@ -11,7 +11,7 @@ const api: ElectronApi = {
   updateConfig: (patch) => ipcRenderer.invoke("config:update", patch),
   testServer: (url) => ipcRenderer.invoke("config:test-server", url),
   newNowPlayingApiToken: () => ipcRenderer.invoke("now-playing:new-token"),
-  setTitleBarTheme: (opts) => ipcRenderer.invoke("titlebar:theme", opts),
+  setTitleBarTheme: () => ipcRenderer.invoke("titlebar:theme"),
   setMiniPlayerMode: (enabled) =>
     ipcRenderer.invoke("window:mini-player:set", enabled),
   getMiniPlayerPanelAnchor: () =>

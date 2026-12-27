@@ -87,8 +87,6 @@ export default function MiniPlayer() {
           shuffle={shownShuffle}
           repeat={shownRepeat}
           playing={displayPlaying}
-          muted={shownMuted}
-          volume={shownVolume}
           commandPending={commandPending}
           transportDisabled={transportDisabled}
           miniPlayerMode={miniPlayerMode}
@@ -128,7 +126,6 @@ export default function MiniPlayer() {
           />
           <div className="mini-divider" aria-hidden="true" />
           <VolumeControl
-            className="volume"
             muted={shownMuted}
             volume={shownVolume}
             onToggleMute={toggleMute}

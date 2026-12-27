@@ -1,11 +1,6 @@
 import type { ReactNode } from "react";
 
-/**
- * The single red `role="alert"` error box. Replaces ~12 inline copies and the
- * 3-4 divergent local ErrorBanner/ErrorLine re-extractions. Styling lives in
- * the `.error-banner` class (driven by the --danger-* theme tokens), so it
- * themes correctly in light mode unlike the old hardcoded literals.
- */
+/** The error banner uses the --destructive and related theme tokens. */
 export default function ErrorBanner({
   message,
   children,

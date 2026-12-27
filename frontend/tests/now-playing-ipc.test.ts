@@ -4,6 +4,8 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { Config } from "../electron/config";
 import { createNowPlayingServer, type NowPlayingServer } from "../electron/now-playing";
 import type { DesktopConfig, DesktopConfigUpdateResult } from "../src/contracts/desktop";
+import { freePort } from "./free-port";
+import { deferred } from "./deferred";
 
 // The real IPC handlers over an in-memory config.json whose write queue
 // behaves like saveConfigPatch's, and can be held or made to fail.
@@ -12,7 +14,7 @@ const { handlers, store } = vi.hoisted(() => ({
   store: {
     disk: {} as Record<string, unknown>,
     writes: Promise.resolve() as Promise<unknown>,
-    hold: null as Promise<void> | null,
+    hold: null as (() => Promise<void>) | null,
     fail: false,
   },
 }));
@@ -31,7 +33,7 @@ vi.mock("../electron/config", () => ({
   loadConfig: async () => ({ ...store.disk }),
   saveConfigPatch: (patch: Config | ((current: Config) => Config)) => {
     const write = store.writes.then(async () => {
-      if (store.hold) await store.hold;
+      if (store.hold) await store.hold();
       if (store.fail) throw new Error("EACCES: config.json");
       store.disk = { ...store.disk, ...(typeof patch === "function" ? patch(store.disk as Config) : patch) };
       return { ...store.disk };
@@ -45,14 +47,6 @@ const { registerIpcHandlers } = await import("../electron/ipc");
 
 let nowPlaying: NowPlayingServer;
 let port: number;
-
-async function freePort(): Promise<number> {
-  const probe = net.createServer();
-  await new Promise<void>((resolve) => probe.listen(0, "127.0.0.1", resolve));
-  const { port } = probe.address() as net.AddressInfo;
-  await new Promise((resolve) => probe.close(resolve));
-  return port;
-}
 
 beforeEach(async () => {
   Object.assign(store, { disk: {}, writes: Promise.resolve(), hold: null, fail: false });
@@ -114,12 +108,21 @@ it("stays off when its port is taken or the save fails", async () => {
 
 it("follows the newest save when an off is still queued as it's turned on", async () => {
   await setEnabled(true);
-  let release!: () => void;
-  store.hold = new Promise((resolve) => (release = resolve));
+  const entered = deferred<void>();
+  const release = deferred<void>();
+  store.hold = () => {
+    entered.resolve();
+    return release.promise;
+  };
   const off = setEnabled(false);
-  const on = setEnabled(true);
+  await entered.promise;
   store.hold = null;
-  release();
+  const offWrite = store.writes;
+  const on = setEnabled(true);
+  await vi.waitFor(() => expect(store.writes).not.toBe(offWrite));
+  expect(store.disk.nowPlayingApiEnabled).toBe(true);
+  expect(nowPlaying.url).toBe(`http://127.0.0.1:${port}`);
+  release.resolve();
   await off;
   expect(await on).toMatchObject({ ok: true, config: { nowPlayingApiEnabled: true, nowPlayingApiUrl: `http://127.0.0.1:${port}` } });
   expect(nowPlaying.url).toBe(`http://127.0.0.1:${port}`);

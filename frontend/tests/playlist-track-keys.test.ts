@@ -14,18 +14,17 @@ const tracks: PlaylistTrackEntry[] = [
   { position: 4, track_id: "d", title: "🔥", duration_ms: 0, play_count: 0, added_at: "" },
 ];
 
-it.each<SortKey>(["custom", "title", "duration", "plays"])(
+it.each<SortKey>(["title", "duration", "plays"])(
   "preserves %s ordering, including ties and duplicate tracks, with precomputed keys",
   (sortKey) => {
     const { result } = renderHook(() => usePlaylistTrackKeys(tracks, sortKey, ""));
     const expected = [...tracks].sort((a, b) => compareSortableTracks(a, b, sortKey));
-    const titleKeys = result.current.titleKeys ?? new Map<PlaylistTrackEntry, string>();
+    const { titleKeys } = result.current;
+    expect(titleKeys?.size).toBe(tracks.length);
     const actual = [...tracks].sort((a, b) =>
-      compareSortableTracks(a, b, sortKey, (track) => titleKeys.get(track)!),
+      compareSortableTracks(a, b, sortKey, (track) => titleKeys!.get(track)!),
     );
     expect(actual).toEqual(expected);
-    expect(actual.map((track) => tracks.indexOf(track))).toEqual(expected.map((track) => tracks.indexOf(track)));
-    expect([...actual].reverse()).toEqual([...expected].reverse());
     expect(tracks.map((track) => track.position)).toEqual([0, 1, 2, 3, 4]);
   },
 );

@@ -20,11 +20,6 @@ export function PlayingBars({ className }: { className?: string }) {
   );
 }
 
-/**
- * `.col-idx` cell: playing bars while the row's track is playing, otherwise
- * the zero-padded row number. Pass `onPlay` to also render the hover play
- * button that replaces the number or playing bars.
- */
 export function TrackIndexCell({
   index,
   isPlaying,
@@ -33,30 +28,28 @@ export function TrackIndexCell({
 }: {
   index: number;
   isPlaying: boolean;
-  onPlay?: () => void;
-  playLabel?: string;
+  onPlay: () => void;
+  playLabel: string;
 }) {
   return (
     <td className="col-idx">
-      <span className={clsx("play-cell", onPlay && "play-cell-interactive")}>
+      <span className="play-cell play-cell-interactive">
         {isPlaying ? (
           <PlayingBars />
         ) : (
           <span className="tabular-nums">{String(index + 1).padStart(2, "0")}</span>
         )}
-        {onPlay && (
-          <button
-            type="button"
-            className="idx-play"
-            onClick={(e) => {
-              e.stopPropagation();
-              onPlay();
-            }}
-            aria-label={playLabel ?? "Play"}
-          >
-            <PlayIcon className="size-3.5" />
-          </button>
-        )}
+        <button
+          type="button"
+          className="idx-play"
+          onClick={(e) => {
+            e.stopPropagation();
+            onPlay();
+          }}
+          aria-label={playLabel}
+        >
+          <PlayIcon className="size-3.5" />
+        </button>
       </span>
     </td>
   );

@@ -2,7 +2,6 @@ import {
   createContext,
   useCallback,
   useContext,
-  useEffect,
   useMemo,
   useState,
   type ReactNode,
@@ -22,13 +21,6 @@ export function LyricsPanelProvider({ children }: { children: ReactNode }) {
   const toggle = useCallback(() => {
     setOpen((value) => !value);
   }, []);
-
-  useEffect(() => {
-    document.documentElement.toggleAttribute("data-lyrics-panel", open);
-    return () => {
-      document.documentElement.removeAttribute("data-lyrics-panel");
-    };
-  }, [open]);
 
   const value = useMemo(
     () => ({ open, setOpen, toggle }),

@@ -17,12 +17,10 @@
         })();
         const prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
         const theme = saved.theme || (prefersDark ? "dark" : "light");
-        const depth = saved.depth ?? 2;
         const radius = saved.radius ?? 10;
         const density = saved.density || "balanced";
         const layout = saved.layout || "sidebar";
         document.documentElement.setAttribute("data-theme", theme);
-        document.documentElement.setAttribute("data-depth", depth);
         document.documentElement.setAttribute("data-radius", radius);
         document.documentElement.setAttribute("data-density", density);
         document.documentElement.setAttribute("data-layout", layout);

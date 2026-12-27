@@ -80,12 +80,15 @@ export function favoriteToggleIds(
 export async function runLimited<T>(
   items: readonly T[],
   limit: number,
-  task: (item: T) => Promise<unknown>,
+  task: (item: T, index: number) => Promise<unknown>,
 ): Promise<void> {
   let cursor = 0;
   await Promise.all(
     Array.from({ length: Math.min(limit, items.length) }, async () => {
-      while (cursor < items.length) await task(items[cursor++]);
+      while (cursor < items.length) {
+        const index = cursor++;
+        await task(items[index], index);
+      }
     }),
   );
 }

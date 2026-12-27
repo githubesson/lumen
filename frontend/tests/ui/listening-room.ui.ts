@@ -1,6 +1,7 @@
-import { expect, test } from "playwright/test";
+import { expect } from "playwright/test";
 import { tracks } from "./fixtures";
 import { checkUI, signedIn } from "./helpers";
+import { test } from "./mock-api";
 
 test("start, end and join a listening room", async ({ page }, testInfo) => {
   await signedIn(page);

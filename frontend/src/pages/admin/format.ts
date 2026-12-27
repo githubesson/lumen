@@ -1,19 +1,17 @@
-function parseDate(value?: string | null): Date | null {
-  if (!value) return null;
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? null : date;
+export function adminDateFormatter() {
+  return new Intl.DateTimeFormat(undefined, {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
 }
 
-/** Short, locale-aware timestamp for admin tables. Guards against bad dates. */
-export function formatDate(value?: string | null): string {
-  return (
-    parseDate(value)?.toLocaleString(undefined, {
-      month: "short",
-      day: "numeric",
-      hour: "2-digit",
-      minute: "2-digit",
-    }) ?? "-"
-  );
+/** Reuse a formatter for long lists. Otherwise pick up the current time zone. */
+export function formatDate(value?: string | null, formatter?: Intl.DateTimeFormat): string {
+  if (!value) return "-";
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? "-" : (formatter ?? adminDateFormatter()).format(date);
 }
 
 /** Human scan cadence (e.g. "60 min", "1.5 hr") from a seconds interval. */

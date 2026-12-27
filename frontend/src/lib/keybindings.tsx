@@ -30,7 +30,7 @@ import { IS_MAC } from "./platform";
 
 interface KeyBinding {
   id: string;
-  keys: string;
+  keys: Parsed;
   allowInInput?: boolean;
   priority?: number;
   /** Still fires while a modal scope is open (see useModalKeyScope). */
@@ -59,7 +59,6 @@ interface Parsed {
 const KEY_ALIASES: Record<string, string> = {
   space: " ",
   esc: "escape",
-  enter: "enter",
   return: "enter",
   up: "arrowup",
   down: "arrowdown",
@@ -161,8 +160,7 @@ export function KeyBindingsProvider({ children }: { children: ReactNode }) {
       for (const b of bindings.current.values()) {
         if (inEditable && !b.allowInInput) continue;
         if (modalDepth.current > 0 && !b.whileModal) continue;
-        const parsed = parse(b.keys);
-        if (!matches(parsed, e)) continue;
+        if (!matches(b.keys, e)) continue;
         const p = b.priority ?? 0;
         if (p > bestPriority) {
           best = b;
@@ -213,7 +211,7 @@ export function useKey(
     const id = `${idPrefix}@${uid}`;
     return reg.register({
       id,
-      keys,
+      keys: parse(keys),
       allowInInput: opts.allowInInput,
       priority: opts.priority,
       whileModal: opts.whileModal,

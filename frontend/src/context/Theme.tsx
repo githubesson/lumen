@@ -92,9 +92,8 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     }
   }, [tweaks]);
 
-  // In Electron the local proxy port changes every launch, so localStorage
-  // from the previous run is on a different origin. Load the canonical copy
-  // from config.json once at startup and merge it on top of defaults.
+  // A fallback proxy port gives Electron a different localStorage origin.
+  // Load the canonical copy from config.json once at startup.
   useEffect(() => {
     if (!isElectron()) return;
     let cancelled = false;
@@ -116,12 +115,7 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     if (!isElectron()) return;
-    const isDark = tweaks.theme === "dark";
-    void setTitleBarTheme({
-      // shadcn neutral --sidebar in each theme.
-      color: isDark ? "#171717" : "#fafafa",
-      symbolColor: isDark ? "#fafafa" : "#0a0a0a",
-    });
+    void setTitleBarTheme();
   }, [tweaks.theme]);
 
   const setTheme = useCallback((t: Theme) => setTweaks((v) => ({ ...v, theme: t })), []);

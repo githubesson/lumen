@@ -1,12 +1,14 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { Link, MemoryRouter, Route, Routes } from "react-router-dom";
-import type { Playlist, ReplayData, TrackListItem } from "../src/api";
+import type { Playlist, TrackListItem } from "../src/api";
 import { FavoritesProvider } from "../src/context/Favorites";
 import { PlaylistsProvider, usePlaylists } from "../src/context/Playlists";
 import { ThemeProvider } from "../src/context/Theme";
 import Home from "../src/pages/Home";
 import { clearResourceCache } from "../src/lib/resourceCache";
+import { deferred } from "./deferred";
+import { emptyReplay } from "./replay-fixtures";
 
 const mock = vi.hoisted(() => ({
   recent: vi.fn(), tracks: vi.fn(), favorites: vi.fn(), favoriteIds: vi.fn(), playlists: vi.fn(), replay: vi.fn(),
@@ -27,18 +29,6 @@ vi.mock("../src/components/MediaCard", () => ({
   MediaCardPlaceholders: () => null,
 }));
 vi.mock("../src/components/PlaylistCard", () => ({ default: ({ playlist }: { playlist: Playlist }) => <div>{playlist.name}</div> }));
-
-const emptyReplay: ReplayData = {
-  summary: { total_plays: 0, total_ms: 0, unique_tracks: 0, unique_artists: 0 },
-  top_tracks: [], top_artists: [], top_albums: [], top_genres: [], activity: [], bucket: "day", available_years: [],
-};
-
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (error: Error) => void;
-  const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; });
-  return { promise, resolve, reject };
-}
 
 function Sidebar() {
   const { data } = usePlaylists();

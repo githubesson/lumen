@@ -33,7 +33,6 @@ import {
   ALBUM_SELECTION_HOST_ID,
   AlbumSleeve,
   type AlbumSleeveAlbum,
-  type AlbumSleeveSearch,
 } from "../../components/library/AlbumSleeve";
 import ReleaseVersionPicker from "../../components/library/ReleaseVersionPicker";
 import SearchInput from "../../components/SearchInput";
@@ -68,8 +67,6 @@ export function AlbumDetailView({
   const { me } = useAuth();
   const isAdmin = me?.role === "admin";
   const search = useDetailTrackSearch("album", tracks);
-  // The refetch carries fresh counts.
-  const onDownloadChanged = useCallback(() => refresh(), [refresh]);
   const album = entity && entity !== "notfound" ? entity : null;
   const sleeve = useMemo<AlbumSleeveAlbum | null>(
     () =>
@@ -97,7 +94,7 @@ export function AlbumDetailView({
         kind="Album"
         album={null}
         loadingLabel="Loading album…"
-        search={sleeveSearch(search, 0)}
+        search={search}
         searchRef={search.inputRef}
       />
     );
@@ -112,14 +109,13 @@ export function AlbumDetailView({
         isAdmin && album.tidal_album_id ? (
           <AlbumDownloadControl
             tidalAlbumId={album.tidal_album_id}
-            tracks={tracks}
-            queuedCount={album.queued_count ?? 0}
-            onChanged={onDownloadChanged}
+            state={albumDownloadState(tracks, album.queued_count ?? 0)}
+            onChanged={refresh}
             onError={setActionError}
           />
         ) : undefined
       }
-      search={sleeveSearch(search, tracks.length)}
+      search={search}
       searchRef={search.inputRef}
     >
       {(error || actionError) && <ErrorBanner message={(error || actionError)!} />}
@@ -204,7 +200,6 @@ export function TidalAlbumDetailView({
         ? {
             title: album.title,
             coverSrc: albumArtUrl({ ...album, source: "tidal" }),
-            coverMissing: !album.cover_url,
             credits: tidalAlbumCredits(album),
             facts: tidalAlbumFacts(album, album.tracks),
             factHints: { saved: TIDAL_SAVED_HINT },
@@ -216,11 +211,6 @@ export function TidalAlbumDetailView({
 
   useEffect(() => {
     const ac = new AbortController();
-    // A changed TIDAL album id invalidates the previous remote snapshot; a
-    // revisit starts from its own last load.
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    setAlbum(readCache<TidalAlbum>(`tidal-album:${id}`) ?? null);
-    setError(null);
     const gen = ++readGenRef.current;
     api
       .getTidalAlbum(id, { signal: ac.signal })
@@ -272,7 +262,7 @@ export function TidalAlbumDetailView({
         // it copies a TIDAL release, which nothing says before it loads.)
         reserveActions={isAdmin}
         loadingFacts={TIDAL_LOADING_FACTS}
-        search={sleeveSearch(search, 0)}
+        search={search}
         searchRef={search.inputRef}
       />
     );
@@ -283,7 +273,8 @@ export function TidalAlbumDetailView({
   // control, or once the whole release is saved, its library copy. Anywhere
   // else the library copy is a quiet link under the details.
   const libraryAlbumId = album.library_album_id;
-  const canDownload = isAdmin && albumDownloadState(album.tracks, album.queued_count ?? 0).kind !== "none";
+  const download = isAdmin ? albumDownloadState(album.tracks, album.queued_count ?? 0) : null;
+  const canDownload = download && download.kind !== "none";
   const openInLibrary = libraryAlbumId ? () => onOpenAlbum({ kind: "local", id: libraryAlbumId }) : null;
   return (
     <AlbumSleeve
@@ -295,8 +286,7 @@ export function TidalAlbumDetailView({
         canDownload ? (
           <AlbumDownloadControl
             tidalAlbumId={album.id}
-            tracks={album.tracks}
-            queuedCount={album.queued_count ?? 0}
+            state={download}
             onChanged={reload}
             onError={setActionError}
           />
@@ -325,7 +315,7 @@ export function TidalAlbumDetailView({
           </button>
         )
       }
-      search={sleeveSearch(search, album.tracks.length)}
+      search={search}
       searchRef={search.inputRef}
     >
       {(error || actionError) && <ErrorBanner message={(error || actionError)!} />}
@@ -371,19 +361,6 @@ function AlbumTrackList({
   );
 }
 
-function sleeveSearch(
-  search: ReturnType<typeof useDetailTrackSearch>,
-  totalCount: number,
-): AlbumSleeveSearch {
-  return {
-    query: search.query,
-    setQuery: search.setQuery,
-    matchCount: search.filteredTracks.length,
-    totalCount,
-    searchActive: search.searchActive,
-  };
-}
-
 export function useDetailTrackSearch(
   kind: "album" | "artist",
   tracks: TrackListItem[] | null,
@@ -425,6 +402,8 @@ export function useDetailTrackSearch(
     setQuery,
     inputRef,
     filteredTracks,
+    matchCount: filteredTracks.length,
+    totalCount: tracks?.length ?? 0,
     searchActive,
   };
 }

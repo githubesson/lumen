@@ -3,9 +3,13 @@ import {
   api,
   mergeSearchWarnings,
   type Page,
+  type SearchAlbum,
+  type SearchArtist,
   type SearchResult,
   type SearchType,
+  type TrackListItem,
 } from "../../api";
+import { albumSubtitle } from "@music-library/core/entity-labels";
 import type { EntityTarget } from "@music-library/core/entity-target";
 import { usePaginatedList, type PageRequest } from "../../lib/usePaginatedList";
 import TrackList from "../../components/TrackList";
@@ -36,7 +40,6 @@ export default function SearchResults({
   });
   const fetcher = useCallback(
     async ({ onPartial, ...params }: PageRequest<SearchResult>): Promise<Page<SearchResult>> => {
-      if (!params.q) return { items: [], total: 0, nextOffsets: {} };
       const result = await api.searchPage({ ...params, type, onLocal: onPartial });
       const search = `${type}\u0000${params.q}`;
       if (!params.signal.aborted)
@@ -55,25 +58,21 @@ export default function SearchResults({
     taggedWarnings.search === `${type}\u0000${query.trim()}`
       ? taggedWarnings.warnings.join(" ") || null
       : null;
-  const { items, total, hasMore, loadingMore, partial, error, stale, sentinelRef, reload } =
+  const { items, hasMore, loadingMore, partial, error, stale, sentinelRef, reload } =
     usePaginatedList(fetcher, query, { pageSize: 25, resourceKey: type, keepPrevious: true });
-  const tracks = useMemo(() =>
-    items?.flatMap((result) =>
-      result.type === "track" ? [result.item] : [],
-    ) ?? [], [items]);
-  const albums = useMemo(() =>
-    items?.flatMap((result) =>
-      result.type === "album" ? [result.item] : [],
-    ) ?? [], [items]);
-  const artists = useMemo(() =>
-    items?.flatMap((result) =>
-      result.type === "artist" ? [result.item] : [],
-    ) ?? [], [items]);
-  // The debounced query is still blank for a beat after the first keystroke,
-  // and a stale empty page (a type with no hits) says nothing about the next
-  // query, so both show as loading rather than "No matching results".
-  const searching =
-    items === null || !query.trim() || (stale && items.length === 0);
+  const { tracks, albums, artists } = useMemo(() => {
+    const tracks: TrackListItem[] = [];
+    const albums: SearchAlbum[] = [];
+    const artists: SearchArtist[] = [];
+    for (const result of items ?? []) {
+      if (result.type === "track") tracks.push(result.item);
+      else if (result.type === "album") albums.push(result.item);
+      else artists.push(result.item);
+    }
+    return { tracks, albums, artists };
+  }, [items]);
+  // An empty page from a previous search says nothing about this query.
+  const searching = items === null || (stale && items.length === 0);
   // TIDAL's results land among the library's. What the pointer has moved to,
   // or has keyboard focus, stays put meanwhile.
   const rootRef = useRef<HTMLDivElement>(null);
@@ -127,7 +126,7 @@ export default function SearchResults({
             <h2>Albums</h2>
             <div className="grid-cards">
               {albums.map((album) => (
-                <AlbumCard key={album.id} album={album} onOpen={onOpenAlbum} />
+                <AlbumCard key={album.id} album={album} subtitle={albumSubtitle(album)} onOpen={onOpenAlbum} />
               ))}
             </div>
           </section>
@@ -135,14 +134,12 @@ export default function SearchResults({
         {tracks.length > 0 && (
           <section aria-label="Songs">
             <h2>Songs</h2>
-            <TrackList tracks={tracks} queueSource={tracks} />
+            <TrackList tracks={tracks} />
           </section>
         )}
         <LoadMoreSentinel
           innerRef={sentinelRef}
           hasMore={hasMore}
-          items={items}
-          total={total}
           loadingMore={loadingMore || partial}
         />
       </div>

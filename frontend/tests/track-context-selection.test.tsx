@@ -85,7 +85,7 @@ it("names the selection and offers only what applies to every track", async () =
   }
 });
 
-it("keeps the one-track card for a right-click outside a selection of two or more", async () => {
+it("keeps the one-track card when only the clicked track is selected", async () => {
   renderMenu({ tracks: [tracks[0]] });
   await act(async () => {});
   expect(screen.getByRole("menu", { name: "First" })).toBeTruthy();

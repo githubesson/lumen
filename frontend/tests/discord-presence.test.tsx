@@ -162,12 +162,16 @@ it("sends a track change once, not again for the metadata and play events that f
   renderHook(() => useDiscordPresence());
   await act(async () => {});
   expect(mock.push).toHaveBeenCalledOnce();
-  await act(async () => mock.events.get("loadedmetadata")?.());
-  await act(async () => mock.events.get("play")?.());
+  await act(async () => mock.events.get("loadedmetadata")!());
+  await act(async () => mock.events.get("play")!());
   expect(mock.push).toHaveBeenCalledOnce();
+  mock.duration.mockReturnValue(503);
+  await act(async () => mock.events.get("loadedmetadata")!());
+  expect(mock.push).toHaveBeenLastCalledWith(expect.objectContaining({ durationSec: 503 }));
   mock.elapsed.mockReturnValue(42);
-  await act(async () => mock.events.get("seeked")?.());
-  expect(mock.push).toHaveBeenCalledTimes(2);
+  await act(async () => mock.events.get("seeked")!());
+  expect(mock.push).toHaveBeenCalledTimes(3);
+  expect(mock.push).toHaveBeenLastCalledWith(expect.objectContaining({ elapsedSec: 42 }));
 });
 
 it("corrects the local clock once when audio moves after a wait", async () => {

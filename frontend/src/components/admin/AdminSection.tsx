@@ -1,13 +1,10 @@
-import type { CSSProperties, ReactNode } from "react";
-import clsx from "clsx";
+import type { ReactNode } from "react";
 import { AdminSectionTitle } from "../../pages/admin/AdminSectionTitle";
 
 interface AdminSectionProps {
-  title?: ReactNode;
+  title: ReactNode;
   titleId?: string;
   children: ReactNode;
-  className?: string;
-  style?: CSSProperties;
   surface?: boolean;
 }
 
@@ -19,25 +16,18 @@ export default function AdminSection({
   title,
   titleId,
   children,
-  className,
-  style,
   surface = false,
 }: AdminSectionProps) {
   return (
     <section
-      className={clsx(surface ? "surface" : undefined, className)}
+      className={surface ? "surface" : undefined}
       style={{
         display: "grid",
         gap: 14,
-        ...(surface ? { padding: 20 } : null),
-        ...style,
+        padding: surface ? 20 : undefined,
       }}
     >
-      {title != null && (
-        <AdminSectionTitle id={titleId} style={{ margin: 0 }}>
-          {title}
-        </AdminSectionTitle>
-      )}
+      <AdminSectionTitle id={titleId}>{title}</AdminSectionTitle>
       {children}
     </section>
   );

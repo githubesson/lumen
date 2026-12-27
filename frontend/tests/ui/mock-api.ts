@@ -1,7 +1,6 @@
 // Serves the Go backend's API from fixtures, so the UI lint run needs no
-// server, database or music. Requests nothing here answers are logged (see
-// `unmocked`) and get an empty response.
-import { expect, type Page, type Route, type TestInfo } from "playwright/test";
+// server, database or music.
+import { expect, test as base, type Page, type Route } from "playwright/test";
 import type { PlaybackActivity, Playlist, ReplayBucket } from "@music-library/core/api";
 import * as data from "./fixtures";
 
@@ -16,8 +15,17 @@ export interface MockOptions {
   signedIn: boolean;
 }
 
-/** Calls the mock had no fixture for, per test. Checked by `expectAllMocked`. */
 const unmockedByPage = new WeakMap<Page, string[]>();
+
+// Check once after every test, including interactions that skip the visual audit.
+export const test = base.extend({
+  page: async ({ page }, runTest, testInfo) => {
+    await runTest(page);
+    const calls = [...new Set(unmockedByPage.get(page) ?? [])];
+    for (const call of calls) testInfo.annotations.push({ type: "unmocked", description: call });
+    expect.soft(calls, "API calls without a fixture in tests/ui/mock-api.ts").toEqual([]);
+  },
+});
 
 export async function mockApi(page: Page, { signedIn }: MockOptions): Promise<void> {
   const unmocked: string[] = [];
@@ -113,16 +121,21 @@ export async function mockApi(page: Page, { signedIn }: MockOptions): Promise<vo
   });
 }
 
-/** Prints and attaches the calls this test made that the mock didn't know. */
-/**
- * Fails the test, softly so lintapple still runs, for API calls no fixture
- * answered: the screen would show an empty or error state instead of the UI
- * under test.
- */
-export function expectAllMocked(page: Page, testInfo: TestInfo): void {
-  const calls = [...new Set(unmockedByPage.get(page) ?? [])];
-  for (const call of calls) testInfo.annotations.push({ type: "unmocked", description: call });
-  expect.soft(calls, "API calls without a fixture in tests/ui/mock-api.ts").toEqual([]);
+function replayFor({ searchParams }: URL, now?: number) {
+  return data.replay(
+    (searchParams.get("bucket") ?? "day") as ReplayBucket,
+    searchParams.get("from"),
+    searchParams.get("to"),
+    now,
+  );
+}
+
+// Exercise a populated month even when the real month starts on a quiet day.
+export async function fixReplayDate(page: Page) {
+  const now = Date.UTC(2026, 9, 15, 12);
+  await page.clock.setFixedTime(now);
+  await page.route((url) => url.pathname === "/api/stats/replay", (route) =>
+    route.fulfill({ json: replayFor(new URL(route.request().url()), now) }));
 }
 
 function fulfill(route: Route, reply: Reply) {
@@ -277,11 +290,7 @@ export function apiRoutes(signedIn: boolean): [string, RegExp, Handler][] {
     ["GET", /^\/api\/favorites$/, (_m, url) => ({ json: Number(url.searchParams.get("offset") ?? 0) > 0 ? [] : data.favorites })],
     ["GET", /^\/api\/recent$/, (_m, url) => ({ json: data.recent.slice(0, Number(url.searchParams.get("limit") ?? 100)) })],
     ["GET", /^\/api\/stats\/replay$/, (_m, url) => ({
-      json: data.replay(
-        (url.searchParams.get("bucket") ?? "day") as ReplayBucket,
-        url.searchParams.get("from"),
-        url.searchParams.get("to"),
-      ),
+      json: replayFor(url),
     })],
     ["GET", /^\/api\/activity\/current$/, () => ({ json: { activity: null } })],
     ["PUT", /^\/api\/activity$/, (_m, _url, route) => ({

@@ -178,10 +178,7 @@ export interface ElectronApi {
   testServer(url: string): Promise<ServerTestResult>;
   /** Replace the now-playing API's token; links with the old one stop working. */
   newNowPlayingApiToken(): Promise<DesktopConfig>;
-  setTitleBarTheme(opts: {
-    color: string;
-    symbolColor: string;
-  }): Promise<{ ok: boolean }>;
+  setTitleBarTheme(): Promise<{ ok: boolean }>;
   setMiniPlayerMode(
     enabled: boolean,
   ): Promise<{ ok: boolean; miniPlayer: boolean }>;

@@ -3,6 +3,9 @@
    ============================================================ */
 .device-pop {
   z-index: 96;
+}
+.device-pop,
+.queue-pop {
   position: fixed;
   overflow: hidden;
   color: var(--popover-foreground);
@@ -58,7 +61,8 @@
     opacity: 0.35;
   }
 }
-.device-pop-close {
+.device-pop-close,
+.queue-pop-close {
   width: 28px;
   height: 28px;
   flex: 0 0 28px;
@@ -217,7 +221,6 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .device-picker-btn.pending svg,
   .device-pop-status-dot {
     animation: none;
   }
@@ -227,19 +230,6 @@
   z-index: 95;
   display: flex;
   flex-direction: column;
-  position: fixed;
-  overflow: hidden;
-  color: var(--popover-foreground);
-  background: var(--popover);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  box-shadow: var(--shadow-md);
-  transform-origin: bottom right;
-  opacity: 1;
-  transform: translateY(0) scale(1);
-  transition:
-    opacity var(--dur-menu) var(--ease-out),
-    transform var(--dur-menu) var(--ease-out);
 }
 .queue-pop > * {
   position: relative;
@@ -308,10 +298,6 @@
   pointer-events: none;
 }
 
-/* .device-pop shares this transition. This block has to sit after both
-   popovers' declarations rather than joining them: the selectors have equal
-   specificity, so the later `transition` would otherwise win and the opt-out
-   would silently do nothing. */
 @media (prefers-reduced-motion: reduce) {
   .queue-pop,
   .device-pop {
@@ -352,12 +338,6 @@
   padding: 0 5px;
   border-radius: var(--radius-sm);
   background: var(--muted);
-}
-.queue-pop-close {
-  width: 28px;
-  height: 28px;
-  flex: 0 0 28px;
-  color: var(--muted-foreground);
 }
 .queue-pop-close:hover {
   color: var(--foreground);

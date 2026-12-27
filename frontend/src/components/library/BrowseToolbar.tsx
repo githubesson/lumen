@@ -4,9 +4,7 @@ import { List as Bars3BottomLeftIcon, LayoutGrid as Squares2X2Icon } from "lucid
 import SearchInput from "../SearchInput";
 import { Select, type SelectOption } from "../Select";
 import SegmentedControl from "../SegmentedControl";
-
-type View = "tracks" | "artists" | "albums";
-type SortKey = "recent" | "title" | "artist" | "album" | "duration";
+import { VIEW_LABELS, type SortKey, type View } from "./view";
 
 // What the search box looks for, from the type the search will use.
 const SEARCH_NOUN: Record<SearchType, string> = {
@@ -24,17 +22,6 @@ const SORT_OPTIONS: SelectOption<SortKey>[] = [
   { value: "duration", label: "Duration" },
 ];
 
-function labelFor(view: View) {
-  switch (view) {
-    case "tracks":
-      return "Tracks";
-    case "albums":
-      return "Albums";
-    case "artists":
-      return "Artists";
-  }
-}
-
 interface BrowseToolbarProps {
   view: View;
   query: string;
@@ -42,17 +29,16 @@ interface BrowseToolbarProps {
   onSearchTypeChange: (type: SearchType) => void;
   onViewChange: (v: View) => void;
   onQueryChange: (q: string) => void;
-  displayMode?: "grid" | "list";
-  onDisplayModeChange?: (m: "grid" | "list") => void;
-  sort?: SortKey;
-  onSortChange?: (s: SortKey) => void;
-  selectionControlsHostId?: string;
-  className?: string;
+  displayMode: "grid" | "list";
+  onDisplayModeChange: (m: "grid" | "list") => void;
+  sort: SortKey;
+  onSortChange: (s: SortKey) => void;
+  selectionControlsHostId: string;
 }
 
 /**
  * Toolbar for the Library browse page: view tabs, search, sort, display mode,
- * and an optional portal host for track selection controls.
+ * and a portal host for track selection controls.
  */
 export default function BrowseToolbar({
   view,
@@ -66,11 +52,9 @@ export default function BrowseToolbar({
   sort,
   onSortChange,
   selectionControlsHostId,
-  className,
 }: BrowseToolbarProps) {
   return (
     <div
-      className={className}
       style={{
         marginTop: 18,
         display: "flex",
@@ -93,7 +77,7 @@ export default function BrowseToolbar({
           onChange={onViewChange}
           options={(["tracks", "albums", "artists"] as View[]).map((v) => ({
             value: v,
-            label: labelFor(v),
+            label: VIEW_LABELS[v],
           }))}
         />
       )}
@@ -104,43 +88,37 @@ export default function BrowseToolbar({
           tabs on the left. Tracks only; a query hides them all. */}
       {!query.trim() && view === "tracks" && (
         <div className="toolbar-group" role="group" aria-label="Track list options">
-          {displayMode === "list" && selectionControlsHostId && (
+          {displayMode === "list" && (
             <>
               <div id={selectionControlsHostId} className="track-selectbar-host" />
               <span className="toolbar-group-sep" aria-hidden="true" />
             </>
           )}
-          {sort != null && onSortChange != null && (
-            <Select
-              variant="toolbar"
-              aria-label="Sort"
-              value={sort}
-              onChange={onSortChange}
-              options={SORT_OPTIONS}
-            />
-          )}
-          {displayMode != null && onDisplayModeChange != null && (
-            <>
-              <span className="toolbar-group-sep" aria-hidden="true" />
-              <SegmentedControl
-                aria-label="Display mode"
-                value={displayMode}
-                onChange={onDisplayModeChange}
-                options={[
-                  {
-                    value: "list",
-                    label: <Bars3BottomLeftIcon className="size-3.5" />,
-                    ariaLabel: "List",
-                  },
-                  {
-                    value: "grid",
-                    label: <Squares2X2Icon className="size-3.5" />,
-                    ariaLabel: "Grid",
-                  },
-                ]}
-              />
-            </>
-          )}
+          <Select
+            variant="toolbar"
+            aria-label="Sort"
+            value={sort}
+            onChange={onSortChange}
+            options={SORT_OPTIONS}
+          />
+          <span className="toolbar-group-sep" aria-hidden="true" />
+          <SegmentedControl
+            aria-label="Display mode"
+            value={displayMode}
+            onChange={onDisplayModeChange}
+            options={[
+              {
+                value: "list",
+                label: <Bars3BottomLeftIcon className="size-3.5" />,
+                ariaLabel: "List",
+              },
+              {
+                value: "grid",
+                label: <Squares2X2Icon className="size-3.5" />,
+                ariaLabel: "Grid",
+              },
+            ]}
+          />
         </div>
       )}
 

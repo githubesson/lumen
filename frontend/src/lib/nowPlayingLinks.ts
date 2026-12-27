@@ -1,12 +1,11 @@
 import { api, isTidalTrack, resolveTrackAlbumTarget, searchEntityID, type TrackListItem } from "@music-library/core";
+import { albumHref } from "./libraryDrill";
 import { artistHref } from "../components/TopArtist";
 
 /** The album page a track opens, or null when it has none. */
 export async function trackAlbumHref(track: TrackListItem): Promise<string | null> {
   const target = await resolveTrackAlbumTarget(track);
-  if (!target) return null;
-  const param = target.kind === "tidal" ? "tidalAlbum" : "album";
-  return `/library?view=albums&${param}=${encodeURIComponent(target.id)}`;
+  return target ? albumHref(target) : null;
 }
 
 /**

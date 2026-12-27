@@ -9,14 +9,11 @@ import {
 import { repeatModeLabel, type RepeatMode } from "@music-library/core";
 import { usePlayer } from "../../context/Player";
 import ProgressBar from "./ProgressBar";
-import VolumeControl from "./VolumeControl";
 
 export default function Transport({
   shuffle,
   repeat,
   playing,
-  muted,
-  volume,
   commandPending,
   transportDisabled,
   miniPlayerMode,
@@ -24,8 +21,6 @@ export default function Transport({
   shuffle: boolean;
   repeat: RepeatMode;
   playing: boolean;
-  muted: boolean;
-  volume: number;
   commandPending: boolean;
   /** Disables previous, play/pause and next. */
   transportDisabled: boolean;
@@ -35,8 +30,6 @@ export default function Transport({
     toggle,
     next,
     prev,
-    setVolume,
-    toggleMute,
     toggleShuffle,
     cycleRepeat,
   } = usePlayer();
@@ -107,13 +100,6 @@ export default function Transport({
             </span>
           )}
         </button>
-        <VolumeControl
-          className="volume transport-volume"
-          muted={muted}
-          volume={volume}
-          onToggleMute={toggleMute}
-          onSeek={setVolume}
-        />
       </div>
       <ProgressBar miniPlayerMode={miniPlayerMode} />
     </div>

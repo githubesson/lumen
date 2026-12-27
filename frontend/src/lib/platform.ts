@@ -74,8 +74,8 @@ export function setMiniPlayerPanel(open: boolean) {
   );
 }
 
-export function setTitleBarTheme(opts: { color: string; symbolColor: string }) {
-  return electron()?.setTitleBarTheme?.(opts) ?? Promise.resolve({ ok: false });
+export function setTitleBarTheme() {
+  return electron()?.setTitleBarTheme?.() ?? Promise.resolve({ ok: false });
 }
 
 export function pushDiscordActivity(payload: DiscordActivityPayload) {

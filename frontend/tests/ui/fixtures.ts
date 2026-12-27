@@ -732,7 +732,7 @@ const dailyRhythm = [4, 9, 0, 13, 7, 21, 16, 5, 11, 2, 18, 8, 0, 6, 12, 3, 15, 9
  * the days with plays from `from` (or 420 days back, for all time) to `to`
  * or now, and every count scaled to the window's plays.
  */
-export function replay(bucket: ReplayBucket = "day", from?: string | null, to?: string | null): ReplayData {
+export function replay(bucket: ReplayBucket = "day", from?: string | null, to?: string | null, now = Date.now()): ReplayData {
   // More than the eight the panel lists, so "Show all" has more to show.
   const top = ["t-al-postcard-3", "t-al-small-hours-3", "t-al-weather-1", streamedTrack.id, "t-al-signal-2", "t-al-lanterns-1", "t-al-nordlys-2", "t-al-weather-4", "t-al-postcard-1", "t-al-signal-4", "t-al-small-hours-1", "t-al-lanterns-3"];
   // As the server sends them: each track's primary artists by id, and
@@ -746,7 +746,6 @@ export function replay(bucket: ReplayBucket = "day", from?: string | null, to?: 
     const credited = [row.artist_id, row.featured_id].filter((a): a is ArtistId => !!a);
     return { ...listItem(row), primary_artists: credited.map((a) => ({ id: a, name: artistName(a), has_page: true })) };
   };
-  const now = Date.now();
   const first = Math.floor((from ? Date.parse(from) : now - 420 * DAY_MS) / DAY_MS) * DAY_MS;
   const end = Math.min(to ? Date.parse(to) : now, now);
   const activity: ReplayData["activity"] = [];

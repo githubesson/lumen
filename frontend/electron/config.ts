@@ -28,16 +28,6 @@ export interface Config {
   updateRepoUrl?: string;
 }
 
-export interface SavePatch {
-  resetInvalidConfig?: true;
-  backendUrl?: string;
-  discordClientId?: string;
-  discordEnabled?: boolean;
-  discordCard?: Partial<DiscordCardOptions>;
-  alwaysOnTop?: boolean;
-  nowPlayingApiEnabled?: boolean;
-}
-
 function configPath(): string {
   return path.join(app.getPath("userData"), "config.json");
 }

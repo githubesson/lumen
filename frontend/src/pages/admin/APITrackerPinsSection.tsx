@@ -3,11 +3,7 @@ import { Server as ServerIcon } from "lucide-react";
 import { api, type APITrackerDownload, type APITrackerPin } from "../../api";
 import { Field, TextInput } from "../../components/Field";
 import { AdminSectionIntro } from "./AdminSectionTitle";
-import {
-  DownloadHistoryTable,
-  PinTable,
-  PinDestinationCell,
-} from "./PinComponents";
+import { DownloadHistoryTable, PinTable } from "./PinComponents";
 import { usePinManager } from "./usePinManager";
 import {
   PinCreateForm,
@@ -67,13 +63,6 @@ export function APITrackerPinsSection({
     failureMessage: "Failed to pin API tracker.",
   });
 
-  const historyPin = manager.historyPinID
-    ? manager.pins?.find((pin) => pin.id === manager.historyPinID)
-    : undefined;
-  const historyRows = manager.historyPinID
-    ? manager.downloadsByPin[manager.historyPinID]
-    : undefined;
-
   return (
     <section
       aria-labelledby="api-tracker-pins"
@@ -130,45 +119,30 @@ export function APITrackerPinsSection({
           `${pin.api_base_url}:${pin.tracker_id}:${pin.destination_path}`
         }
         rowName={pinName}
-        renderLead={(pin) => (
+        renderName={(pin) => (
           <>
-            <td>
-              <div className="track-title">
-                {pinName(pin)}
-              </div>
-              <div
-                className="track-sub mono"
-                style={{ wordBreak: "break-all" }}
-              >
-                {pin.api_base_url}/v1/trackers/{pin.tracker_id}
-              </div>
-              {pin.tab && <div className="track-sub">Tab: {pin.tab}</div>}
-              {pin.primary_artist && (
-                <div className="track-sub">{pin.primary_artist}</div>
-              )}
-            </td>
-            <PinDestinationCell
-              path={pin.destination_path}
-              rootExists={pin.root_exists}
-            />
+            <div className="track-title">
+              {pinName(pin)}
+            </div>
+            <div
+              className="track-sub mono"
+              style={{ wordBreak: "break-all" }}
+            >
+              {pin.api_base_url}/v1/trackers/{pin.tracker_id}
+            </div>
+            {pin.tab && <div className="track-sub">Tab: {pin.tab}</div>}
+            {pin.primary_artist && (
+              <div className="track-sub">{pin.primary_artist}</div>
+            )}
           </>
         )}
       />
 
-      {manager.historyPinID && (
-        <DownloadHistoryTable
-          title={
-            historyPin?.label ||
-            historyPin?.tracker_name ||
-            (historyPin ? `Tracker ${historyPin.tracker_id}` : "API tracker")
-          }
-          rows={historyRows}
-          sourceField="source_url"
-          onRefresh={() =>
-            manager.historyPinID && manager.loadDownloads(manager.historyPinID)
-          }
-        />
-      )}
+      <DownloadHistoryTable
+        manager={manager}
+        title={(pin) => pin ? pinName(pin) : "API tracker"}
+        sourceField="source_url"
+      />
     </section>
   );
 }

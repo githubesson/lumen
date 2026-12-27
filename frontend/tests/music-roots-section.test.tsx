@@ -5,6 +5,7 @@ import { libraryChanged } from "../src/lib/events";
 import { clearResourceCache } from "../src/lib/resourceCache";
 import { useAdminRescan } from "../src/pages/admin/useAdminRescan";
 import { MusicRootsSection } from "../src/pages/admin/MusicRootsSection";
+import { deferred } from "./deferred";
 
 const primary: MusicRoot = {
   id: "",
@@ -23,12 +24,6 @@ const inner: MusicRoot = {
   exists: true,
   covered_by: "/music",
 };
-
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((res) => { resolve = res; });
-  return { promise, resolve };
-}
 
 let changed: ReturnType<typeof vi.fn<() => void>>;
 let stopListening: () => void;

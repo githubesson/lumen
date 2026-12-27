@@ -1,3 +1,8 @@
+import type { EntityTarget } from "@music-library/core/entity-target";
+
+export const albumHref = (target: EntityTarget) =>
+  `/library?view=albums&${target.kind === "tidal" ? "tidalAlbum" : "album"}=${encodeURIComponent(target.id)}`;
+
 /** The search params that open an album or artist page over the library list. */
 const DRILL_PARAMS = ["album", "artist", "tidalAlbum", "tidalArtist"] as const;
 

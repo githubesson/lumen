@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { TrackInfoDialog } from "../src/components/TrackInfoDialog";
 import { ApiError, type TidalTrackInfo, type TrackDetail } from "../src/api";
+import { stubDialogLayout } from "./dialog-layout";
 
 const mock = vi.hoisted(() => ({
   getTrack: vi.fn(),
@@ -12,13 +13,7 @@ const mock = vi.hoisted(() => ({
 }));
 vi.mock("../../core/src/api", async (original) => ({
   ...await original<typeof import("../../core/src/api")>(),
-  api: {
-    getTrack: mock.getTrack,
-    getTidalTrack: mock.getTidalTrack,
-    searchTracks: mock.searchTracks,
-    linkTrack: mock.linkTrack,
-    unlinkTrack: mock.unlinkTrack,
-  },
+  api: mock,
 }));
 
 const track = (id: string, aliases: TrackDetail["aliases"]): TrackDetail => ({
@@ -46,13 +41,8 @@ const sanfran = track("t1", [
   { file_name: "SANFRAN.mp3", title: "SANFRAN", artist_names: "OKI", album_title: "PUSTO (Deluxe)" },
 ]);
 
-// jsdom lays nothing out, so every element reports no client rects and the
-// dialog's Tab trap would treat all controls as hidden.
 beforeEach(() => {
-  Element.prototype.scrollIntoView = vi.fn();
-  vi.spyOn(HTMLElement.prototype, "getClientRects").mockReturnValue([
-    {} as DOMRect,
-  ] as unknown as DOMRectList);
+  stubDialogLayout();
   mock.getTidalTrack.mockReset();
   mock.searchTracks.mockReset();
   mock.getTrack.mockImplementation((id: string) =>
