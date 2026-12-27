@@ -963,6 +963,41 @@ describe("pending ownership after restart", () => {
 });
 
 describe("journal and transfer scheduling", () => {
+  it("rechecks native transfers before a manual download and reuses a surviving task", async () => {
+    const store = await freshStore();
+    await store.downloadTrack(t("a"), "playlist:p");
+    const lookup = vi.mocked(getExistingDownloadTasks).mockClear()
+      .mockRejectedValueOnce(new Error("not ready"))
+      .mockResolvedValueOnce([h.tasks[0]] as never);
+    const restored = await freshStore();
+    await restored.hydrate();
+    expect(lookup).toHaveBeenCalledOnce();
+    await restored.downloadTrack(t("a"), "track");
+    expect(lookup).toHaveBeenCalledTimes(2);
+    expect(createDownloadTask).toHaveBeenCalledOnce();
+    await finishTask(restored, "a", MP3_HEAD);
+    expect(restored.hasOwner("playlist:p")).toBe(true);
+    expect(restored.hasOwner("track")).toBe(true);
+  });
+
+  it("keeps the existing observer when a later lookup returns a manually started transfer", async () => {
+    const lookup = vi.mocked(getExistingDownloadTasks)
+      .mockRejectedValueOnce(new Error("not ready"))
+      .mockRejectedValueOnce(new Error("still unavailable"));
+    const store = await freshStore();
+    await store.hydrate();
+    await store.downloadTrack(t("a"), "track");
+    const [running] = h.tasks;
+    const onDone = running.cbs.done;
+    lookup.mockResolvedValueOnce([running] as never);
+    await store.resumePending();
+    expect(lookup).toHaveBeenCalledTimes(3);
+    expect(running.cbs.done).toBe(onDone);
+    expect(createDownloadTask).toHaveBeenCalledOnce();
+    await finishTask(store, "a", MP3_HEAD);
+    expect(store.isDownloaded("a")).toBe(true);
+  });
+
   it("retries a failed task lookup once on reconnect before submitting missing work", async () => {
     const store = await freshStore();
     await store.downloadPlaylist("p", [t("running"), t("waiting"), t("cancelled")]);

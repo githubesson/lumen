@@ -34,14 +34,14 @@ describe("download activity", () => {
     expect(mock.end).toHaveBeenCalledWith(expect.any(Date), expect.objectContaining({ completedTracks: 1000, phase: "done" }));
   });
 
-  it("waits for a retried track without resetting a shared transfer in progress", () => {
+  it.each(["noteFailed", "noteDone"] as const)("waits for a new download after %s and keeps shared progress", (settle) => {
     const [a, b] = tracks;
     for (const track of tracks.slice(2)) activity.noteDropped(track.id);
-    activity.noteFailed(a.id);
+    activity[settle](a.id);
     activity.noteProgress(b.id, 5, 10);
     activity.begin("More", [a, b]);
     expect(mock.update).toHaveBeenLastCalledWith(expect.objectContaining({
-      failedTracks: 0, totalTracks: 2, progress: 0.25,
+      completedTracks: 0, failedTracks: 0, totalTracks: 2, progress: 0.25,
     }));
     activity.noteDone(b.id);
     expect(mock.end).not.toHaveBeenCalled();

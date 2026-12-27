@@ -1,9 +1,10 @@
-import { type ReactNode } from "react";
+import { act, useState, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { replayRequest, type Period } from "@music-library/core";
 import { qk } from "../lib/query-keys";
 import ReplayScreen from "../app/(tabs)/(settings)/replay";
+import { mountHeadless } from "./fixtures/headless-root";
 
 interface Tile {
   title: string;
@@ -18,7 +19,9 @@ const mock = vi.hoisted(() => ({
   tiles: [] as Tile[],
   data: undefined as unknown,
   period: undefined as string | undefined,
+  setParams: vi.fn(),
   selected: undefined as Period | undefined,
+  select: (_period: Period) => {},
   query: undefined as { queryKey: unknown[]; queryFn: (context: { signal: AbortSignal }) => Promise<unknown> } | undefined,
   fetch: vi.fn(),
   generate: vi.fn(),
@@ -31,7 +34,7 @@ vi.mock("react-native", () => ({
   Alert: { alert: vi.fn() },
   Platform: { OS: "android" },
   RefreshControl: () => null,
-  ScrollView: ({ children }: { children: ReactNode }) => <main>{children}</main>,
+  ScrollView: ({ children }: { children: ReactNode }) => children,
   Share: { share: vi.fn() },
   View: ({ children }: { children: ReactNode }) => <div>{children}</div>,
 }));
@@ -54,8 +57,12 @@ vi.mock("expo-file-system", () => ({
 }));
 vi.mock("react-native-share", () => ({ default: { open: mock.open } }));
 vi.mock("expo-router", () => ({
-  useRouter: () => ({ push: mock.push }),
-  useLocalSearchParams: () => ({ period: mock.period }),
+  useRouter: () => ({ push: mock.push, setParams: mock.setParams }),
+  useLocalSearchParams() {
+    const [params, setParams] = useState({ period: mock.period });
+    mock.setParams.mockImplementation(setParams);
+    return params;
+  },
 }));
 vi.mock("expo-haptics", () => ({
   selectionAsync: vi.fn(),
@@ -101,7 +108,11 @@ vi.mock("../components/section", () => ({
 vi.mock("../components/replay/activity-chart", () => ({ ActivityChart: () => null }));
 vi.mock("../components/replay/genre-list", () => ({ GenreList: () => null }));
 vi.mock("../components/replay/period-picker", () => ({
-  PeriodPicker: ({ selected }: { selected: Period }) => { mock.selected = selected; return null; },
+  PeriodPicker: ({ selected, onSelect }: { selected: Period; onSelect: (period: Period) => void }) => {
+    mock.selected = selected;
+    mock.select = onSelect;
+    return null;
+  },
 }));
 vi.mock("../components/replay/replay-action-button", () => ({
   ReplayActionButton: ({ label, onPress }: { label: string; onPress: () => void }) => {
@@ -153,7 +164,7 @@ beforeEach(() => {
   mock.push.mockClear();
   mock.play.mockClear();
 });
-afterEach(() => { vi.useRealTimers(); });
+afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 it("opens Replay on the Home shelf's period and defaults Settings to this year", () => {
   render([]);
@@ -162,6 +173,26 @@ it("opens Replay on the Home shelf's period and defaults Settings to this year",
   render([]);
   expect(mock.selected).toEqual({ kind: "last-30" });
   expect(mock.query!.queryKey).toEqual(qk.replay(replayRequest({ kind: "last-30" }).cacheKey));
+});
+
+it("follows Home links on a mounted Replay screen even after changing the picker", async () => {
+  mock.data = undefined;
+  const unmount = await mountHeadless(<ReplayScreen />);
+  try {
+    expect(mock.selected).toEqual({ kind: "this-year" });
+    const openFromHome = async () => {
+      await act(async () => mock.setParams({ period: "last-30" }));
+      expect(mock.selected).toEqual({ kind: "last-30" });
+      expect(mock.query!.queryKey).toEqual(qk.replay(replayRequest({ kind: "last-30" }).cacheKey));
+    };
+    await openFromHome();
+    await act(async () => mock.select({ kind: "year", year: 2024 }));
+    expect(mock.setParams).toHaveBeenLastCalledWith({ period: "year:2024" });
+    expect(mock.selected).toEqual({ kind: "year", year: 2024 });
+    await openFromHome();
+  } finally {
+    await unmount();
+  }
 });
 
 it("moves the rolling window on refetch and shares and generates from the fetched range", async () => {

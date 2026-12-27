@@ -13,7 +13,7 @@ import { Directory, File, Paths } from "expo-file-system";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import * as Haptics from "expo-haptics";
 import { startListPlayback } from "@music-library/core/player/play-list";
-import { parsePeriodKey } from "@music-library/core/replay/period";
+import { parsePeriodKey, periodKey } from "@music-library/core/replay/period";
 import {
   api,
   artistImageUrl,
@@ -66,9 +66,14 @@ export default function ReplayScreen() {
   const router = useRouter();
   const queryClient = useQueryClient();
   const userId = useAuth().me?.id;
-  const { period: initialPeriod } = useLocalSearchParams<{ period?: string }>();
-  const [period, setPeriod] = useState<Period>(
-    () => parsePeriodKey(initialPeriod) ?? { kind: "this-year" },
+  const { period: periodParam } = useLocalSearchParams<{ period?: string }>();
+  const period = useMemo<Period>(
+    () => parsePeriodKey(periodParam) ?? { kind: "this-year" },
+    [periodParam],
+  );
+  const setPeriod = useCallback(
+    (next: Period) => router.setParams({ period: periodKey(next) }),
+    [router],
   );
   const [generating, setGenerating] = useState(false);
   const [sharingImage, setSharingImage] = useState(false);

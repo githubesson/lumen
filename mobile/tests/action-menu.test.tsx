@@ -81,21 +81,23 @@ it("skips the SwiftUI probe on Android even when ExpoUI is installed", () => {
   expect(h.probe).not.toHaveBeenCalled();
 });
 
-it("shows every enabled Android version and ignores Cancel and dismissal", () => {
+it.each([3, 4])("shows all %i enabled Android versions and ignores Cancel and dismissal", (count) => {
   const picked = vi.fn();
-  const items = ["a", "b", "c", "d", "e"].map((label) => ({
+  const items = ["a", "b", "c", "d", "e"].slice(0, count + 1).map((label) => ({
     label, disabled: label === "b", onPress: () => picked(label),
   }));
   showActionMenu({ title: "Version", message: "Mix", items });
+  expect(h.alert).not.toHaveBeenCalled();
   const [dialog, , select] = h.dialog.mock.lastCall!;
-  expect(dialog).toMatchObject({ items: ["a", "c", "d", "e"], buttonNegative: "Cancel" });
+  const enabled = ["a", "c", "d", "e"].slice(0, count);
+  expect(dialog).toMatchObject({ items: enabled, buttonNegative: "Cancel" });
   expect(dialog).not.toHaveProperty("message");
   expect(dialog.title).toContain("Mix");
   select("dismissed");
   select("buttonClicked", -2);
   expect(picked).not.toHaveBeenCalled();
-  choose("e");
-  expect(picked).toHaveBeenCalledWith("e");
+  choose(enabled[count - 1]);
+  expect(picked).toHaveBeenCalledWith(enabled[count - 1]);
 });
 
 it("keeps a short alert when the enabled Android choices fit with Cancel", () => {
