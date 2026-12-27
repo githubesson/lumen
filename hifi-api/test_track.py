@@ -1,40 +1,26 @@
 """Exercise the track details route with the pinned hifi dependency stubbed."""
 
 import asyncio
-import importlib
-import sys
-import types
+import gc
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock
 
 import httpx
-from fastapi import FastAPI, HTTPException
+from fastapi import HTTPException
 
+from hifi_fixture import load_extension
 
 TRACK_URL = "https://api.tidal.com/v1/tracks/123"
 CREDITS_URL = TRACK_URL + "/credits"
 ALBUM_URL = "https://api.tidal.com/v1/albums/77"
 
-hifi = types.ModuleType("main")
-hifi.app = FastAPI()
-hifi.TOKEN_FILE = "/nonexistent/lumen-test-token.json"
-hifi._creds = []
-hifi._catalog_cred = None
-hifi._refresh_locks = {}
-hifi.COUNTRY_CODE = "US"
-hifi.make_request = AsyncMock()
-hifi.authed_get_json = AsyncMock()
-auth = types.ModuleType("tidal_auth")
-auth.tidal_auth = types.SimpleNamespace()
-with patch.dict(sys.modules, {"main": hifi, "tidal_auth": auth}):
-    extension = importlib.import_module("lumen_hifi")
+hifi, extension = load_extension()
 
 
 class TrackTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         hifi.get_catalog_token_for_cred = AsyncMock(return_value=("token", {"test": True}))
         self.calls = []
-        self.delays = {}
         self.responses = {
             TRACK_URL: {"id": 123, "title": "Song", "copyright": "(P) 2023 Label", "album": {"id": 77, "title": "Album"}},
             CREDITS_URL: [
@@ -49,8 +35,6 @@ class TrackTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(cred, {"test": True})
             self.assertEqual(params, {"countryCode": "US"})
             self.calls.append(url)
-            if url in self.delays:
-                await asyncio.sleep(self.delays[url])
             result = self.responses[url]
             if isinstance(result, BaseException):
                 raise result
@@ -90,7 +74,6 @@ class TrackTests(unittest.IsolatedAsyncioTestCase):
     async def test_failed_sections_keep_the_track(self):
         for broken in ("album", "credits", "both"):
             with self.subTest(broken=broken):
-                self.calls.clear()
                 responses = self.responses.copy()
                 if broken in ("album", "both"):
                     self.responses[ALBUM_URL] = RuntimeError("upstream secret must not leak")
@@ -212,29 +195,27 @@ class TrackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.json(), {"detail": "Not available in your region"})
 
     async def test_credits_failure_before_a_track_failure_is_not_left_unread(self):
-        self.responses[CREDITS_URL] = RuntimeError("upstream secret must not leak")
-        self.responses[TRACK_URL] = RuntimeError("track failed")
-        # The credits task has failed by the time the track lookup does.
-        self.delays[TRACK_URL] = 0.05
-        started = []
-        ensure_future = asyncio.ensure_future
+        credits_failed = asyncio.Event()
 
-        def record(coro, **kwargs):
-            task = ensure_future(coro, **kwargs)
-            started.append(task)
-            return task
+        async def fail(url, **kwargs):
+            if url == CREDITS_URL:
+                credits_failed.set()
+                raise RuntimeError("credits failed")
+            await asyncio.wait_for(credits_failed.wait(), timeout=1)
+            raise RuntimeError("track failed")
 
-        with patch.object(asyncio, "ensure_future", side_effect=record):
-            response = await self.client.get("/lumen/track?id=123")
+        hifi.authed_get_json.side_effect = fail
+        loop = asyncio.get_running_loop()
+        self.addCleanup(loop.set_exception_handler, loop.get_exception_handler())
+        errors = []
+        loop.set_exception_handler(lambda _, context: errors.append(context["message"]))
+
+        response = await self.client.get("/lumen/track?id=123")
         self.assertEqual(response.status_code, 502)
-        await asyncio.sleep(0)
-        credits = [t for t in started if t.get_coro().__name__ == "fetch_credits"]
-        self.assertEqual(len(credits), 1)
-        self.assertTrue(credits[0].done() and not credits[0].cancelled())
-        # asyncio logs an exception it finds unread when the task is freed.
-        # Cancelling a finished task marks it read (Future.cancel clears the
-        # flag before checking the state), so the error never reaches the log.
-        self.assertFalse(credits[0]._log_traceback)
+        self.assertTrue(credits_failed.is_set())
+        # asyncio reports an unobserved exception when the task is collected.
+        gc.collect()
+        self.assertEqual(errors, [])
 
     async def test_token_failure_is_gateway_error(self):
         hifi.get_catalog_token_for_cred.side_effect = RuntimeError("private auth error")

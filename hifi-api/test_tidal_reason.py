@@ -1,28 +1,13 @@
 """TIDAL's own error explanations replace upstream's fixed detail."""
 
-import importlib
-import sys
-import types
 import unittest
-from unittest.mock import AsyncMock, patch
 
 import httpx
-from fastapi import FastAPI, HTTPException
+from fastapi import HTTPException
 
+from hifi_fixture import load_extension
 
-hifi = types.ModuleType("main")
-hifi.app = FastAPI()
-hifi.TOKEN_FILE = "/nonexistent/lumen-test-token.json"
-hifi._creds = []
-hifi._catalog_cred = None
-hifi._refresh_locks = {}
-hifi.COUNTRY_CODE = "US"
-hifi.make_request = AsyncMock()
-hifi.authed_get_json = AsyncMock()
-auth = types.ModuleType("tidal_auth")
-auth.tidal_auth = types.SimpleNamespace()
-with patch.dict(sys.modules, {"main": hifi, "tidal_auth": auth}):
-    extension = importlib.import_module("lumen_hifi")
+hifi, extension = load_extension()
 
 
 def upstream_failure(status, **body):

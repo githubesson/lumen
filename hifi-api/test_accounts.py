@@ -122,6 +122,43 @@ class PlaybackPoolTests(unittest.IsolatedAsyncioTestCase):
         pool.release(leased)
         self.assertEqual(pool.available, 2)
 
+    async def test_released_account_wakes_waiting_leases(self):
+        account = credential("1", "a")
+        pool = extension.PlaybackPool([account])
+        leased = pool.try_acquire()
+
+        async def wait_for_slot():
+            async with pool.lease() as cred:
+                return cred
+
+        waiters = [asyncio.create_task(wait_for_slot()) for _ in range(2)]
+        await asyncio.sleep(0)
+        self.assertTrue(all(not waiter.done() for waiter in waiters))
+        pool.release(leased)
+        self.assertEqual(await asyncio.wait_for(asyncio.gather(*waiters), 1), [account, account])
+        self.assertEqual(pool.available, 1)
+
+    async def test_removing_last_account_wakes_every_waiter(self):
+        account = credential("1", "a")
+        pool = extension.PlaybackPool([account])
+        leased = pool.try_acquire()
+
+        async def wait_for_slot():
+            with self.assertRaises(HTTPException):
+                async with pool.lease():
+                    self.fail("leased a removed account")
+
+        waiters = [asyncio.create_task(wait_for_slot()) for _ in range(2)]
+        await asyncio.sleep(0)
+        self.assertTrue(all(not waiter.done() for waiter in waiters))
+        pool.replace([])
+        await asyncio.wait_for(asyncio.gather(*waiters), 1)
+        pool.release(leased)
+        self.assertEqual(pool.available, 0)
+        pool.replace([account])
+        async with pool.lease() as restored:
+            self.assertIs(restored, account)
+
     async def test_empty_pool_is_an_error(self):
         pool = extension.PlaybackPool([])
         with self.assertRaises(HTTPException):
@@ -187,23 +224,19 @@ class ReloadTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.status_code, 409)
 
     async def test_relinking_the_catalog_account_keeps_its_role(self):
-        extension._flows["flow"] = extension.DeviceFlow(
-            device_code="device",
-            verification_url="https://link.tidal.com/ABCDE",
-            user_code="ABCDE",
-            expires_at=float("inf"),
-            interval=5,
+        start = httpx.Response(
+            200,
+            request=httpx.Request("POST", extension._DEVICE_AUTH_URL),
+            json={"deviceCode": "device", "verificationUriComplete": "link.tidal.com/ABCDE", "userCode": "ABCDE"},
         )
-        tidal = types.SimpleNamespace(
-            post=AsyncMock(
-                return_value=httpx.Response(
-                    200,
-                    json={"refresh_token": "catalog-9-new", "user": {"userId": 9}},
-                )
-            )
-        )
+        linked = httpx.Response(200, json={"refresh_token": "catalog-9-new", "user": {"userId": 9}})
+        tidal = types.SimpleNamespace(post=AsyncMock(side_effect=[start, linked]))
         with patch.object(hifi, "get_http_client", AsyncMock(return_value=tidal), create=True):
-            response = await self.client.get("/lumen/auth/device/flow")
+            flow = (await self.client.post("/lumen/auth/device")).json()
+            self.assertEqual(flow["verification_url"], "https://link.tidal.com/ABCDE")
+            self.assertEqual(flow["user_code"], "ABCDE")
+            response = await self.client.get(f"/lumen/auth/device/{flow['flow_id']}")
+        self.assertEqual(tidal.post.call_args.kwargs["data"]["device_code"], "device")
         self.assertEqual(response.json()["state"], "linked")
         saved = json.loads(TOKEN_FILE.read_text())
         self.assertEqual([(e["userID"], e.get("role")) for e in saved], [("1", None), ("9", "catalog")])

@@ -18,6 +18,7 @@ import os
 import secrets
 import tempfile
 import time
+from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -46,8 +47,6 @@ _credentials_lock = asyncio.Lock()
 @dataclass
 class DeviceFlow:
     device_code: str
-    verification_url: str
-    user_code: str
     expires_at: float
     interval: float
     next_poll_at: float = 0
@@ -131,7 +130,8 @@ class PlaybackPool:
     def __init__(self, credentials: list[dict[str, Any]]):
         self._active: dict[str, dict[str, Any]] = {}
         self._leased: set[str] = set()
-        self._available: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        self._available: deque[dict[str, Any]] = deque()
+        self._changed = asyncio.Event()
         self.replace(credentials)
 
     @property
@@ -140,15 +140,15 @@ class PlaybackPool:
 
     @property
     def available(self) -> int:
-        return self._available.qsize()
+        return len(self._available)
 
     def replace(self, credentials: list[dict[str, Any]]) -> None:
         self._active = {_account_id(credential): credential for credential in credentials}
-        while not self._available.empty():
-            self._available.get_nowait()
-        for account_id, credential in self._active.items():
-            if account_id not in self._leased:
-                self._available.put_nowait(credential)
+        self._available = deque(
+            credential for key, credential in self._active.items() if key not in self._leased
+        )
+        # Waiters also have to wake when the last account disappears.
+        self._changed.set()
 
     def _require_accounts(self) -> None:
         if not self._active:
@@ -159,25 +159,27 @@ class PlaybackPool:
 
     def try_acquire(self) -> dict[str, Any] | None:
         self._require_accounts()
-        try:
-            credential = self._available.get_nowait()
-        except asyncio.QueueEmpty:
+        if not self._available:
             return None
+        credential = self._available.popleft()
         self._leased.add(_account_id(credential))
         return credential
 
     def release(self, credential: dict[str, Any]) -> None:
         account_id = _account_id(credential)
-        self._leased.discard(account_id)
+        if account_id not in self._leased:
+            return
+        self._leased.remove(account_id)
         current = self._active.get(account_id)
         if current is not None:
-            self._available.put_nowait(current)
+            self._available.append(current)
+            self._changed.set()
 
     @asynccontextmanager
     async def lease(self) -> AsyncIterator[dict[str, Any]]:
-        self._require_accounts()
-        credential = await self._available.get()
-        self._leased.add(_account_id(credential))
+        while (credential := self.try_acquire()) is None:
+            self._changed.clear()
+            await self._changed.wait()
         try:
             yield credential
         finally:
@@ -291,7 +293,7 @@ app.add_middleware(StopAbandonedSearches)
 # the token file changes.  File-backed credentials are rebuilt on every write.
 try:
     _initial_entries = _read_token_entries()
-except (OSError, ValueError, json.JSONDecodeError):
+except (OSError, ValueError):
     _initial_entries = []
 _initial_file_ids = _file_account_ids(_initial_entries)
 _environment_credentials = [
@@ -403,11 +405,7 @@ def _auth_headers() -> dict[str, str]:
     }
 
 
-async def _tidal_client() -> httpx.AsyncClient:
-    return await hifi.get_http_client()
-
-
-async def _cleanup_flows(now: float) -> None:
+def _cleanup_flows(now: float) -> None:
     expired = [flow_id for flow_id, flow in _flows.items() if flow.expires_at <= now]
     for flow_id in expired:
         _flows.pop(flow_id, None)
@@ -431,7 +429,7 @@ def _normalize_verification_url(value: Any) -> str:
 async def list_lumen_accounts() -> dict[str, Any]:
     try:
         entries = _read_token_entries()
-    except (OSError, ValueError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError) as exc:
         logger.exception(
             "Lumen TIDAL account list failed token_file=%s",
             _token_path(),
@@ -453,12 +451,12 @@ async def list_lumen_accounts() -> dict[str, Any]:
 async def start_lumen_device_auth() -> dict[str, Any]:
     now = time.time()
     async with _flows_lock:
-        await _cleanup_flows(now)
+        _cleanup_flows(now)
         if len(_flows) >= _MAX_PENDING_FLOWS:
             raise HTTPException(status_code=429, detail="Too many pending TIDAL sign-ins")
 
     try:
-        client = await _tidal_client()
+        client = await hifi.get_http_client()
         response = await client.post(
             _DEVICE_AUTH_URL,
             data={"client_id": tidal_auth.AUTH_CLIENT_ID, "scope": _SCOPE},
@@ -491,13 +489,11 @@ async def start_lumen_device_auth() -> dict[str, Any]:
     flow_id = secrets.token_urlsafe(24)
     flow = DeviceFlow(
         device_code=device_code,
-        verification_url=verification_url,
-        user_code=user_code,
         expires_at=now + expires_in,
         interval=interval,
     )
     async with _flows_lock:
-        await _cleanup_flows(time.time())
+        _cleanup_flows(time.time())
         if len(_flows) >= _MAX_PENDING_FLOWS:
             raise HTTPException(status_code=429, detail="Too many pending TIDAL sign-ins")
         _flows[flow_id] = flow
@@ -540,7 +536,7 @@ async def poll_lumen_device_auth(flow_id: str) -> dict[str, Any]:
         flow.next_poll_at = now + flow.interval
 
     try:
-        client = await _tidal_client()
+        client = await hifi.get_http_client()
         response = await client.post(
             _TOKEN_URL,
             data={
@@ -687,7 +683,7 @@ async def remove_lumen_account(account_id: str) -> dict[str, Any]:
             _reload_runtime_credentials(kept)
         except HTTPException:
             raise
-        except (OSError, ValueError, json.JSONDecodeError) as exc:
+        except (OSError, ValueError) as exc:
             logger.exception(
                 "Lumen TIDAL account removal failed account_id=%s token_file=%s",
                 account_id,
@@ -709,6 +705,22 @@ async def search_lumen_catalog(kind: str, q: str, limit: int = 25, offset: int =
         f"https://api.tidal.com/v1/search/{kind}",
         params={"query": q, "limit": limit, "offset": offset, "countryCode": hifi.COUNTRY_CODE},
     )
+
+
+def _section_results(kind: str, entity_id: int, results: dict[str, Any]):
+    """Keep partial results and TIDAL's refusal reasons in request order."""
+    available, failed, refused = {}, [], {}
+    for section, result in results.items():
+        if isinstance(result, asyncio.CancelledError):
+            raise result
+        if isinstance(result, BaseException):
+            logger.warning("Lumen TIDAL %s section unavailable %s=%s section=%s", kind, kind, entity_id, section)
+            failed.append(section)
+            if isinstance(result, HTTPException) and result.status_code == 403:
+                refused[section] = str(result.detail)
+        else:
+            available[section] = result
+    return available, failed, refused
 
 
 @app.get("/lumen/artist")
@@ -777,38 +789,27 @@ async def get_lumen_artist(id: int, releases: bool = False):
             raise profile
         logger.warning("Lumen TIDAL artist profile unavailable artist=%s", id)
         profile = None
-    failed_sections = []
-    # TIDAL's reason for each section it refused, so Lumen can say why.
-    refused_sections = {}
-    release_items = []
-    tracks = []
-    seen_ids = set()
-    for section, result in zip(sections, results):
-        if isinstance(result, BaseException):
-            if isinstance(result, asyncio.CancelledError):
-                raise result
-            logger.warning("Lumen TIDAL artist section unavailable artist=%s section=%s", id, section)
-            failed_sections.append(section)
-            if isinstance(result, HTTPException) and result.status_code == 403:
-                refused_sections[section] = str(result.detail)
-            continue
-        if section == "tracks":
-            tracks = result
-        else:
-            for item in result:
-                release_id = str(item["id"])
-                if release_id not in seen_ids:
-                    release_items.append(item)
-                    seen_ids.add(release_id)
-    if len(failed_sections) == len(sections):
+    available, failed_sections, refused_sections = _section_results(
+        "artist", id, dict(zip(sections, results, strict=True))
+    )
+    if not available:
         # Pass a refusal on as one.
         for reason in refused_sections.values():
             raise HTTPException(status_code=403, detail=reason)
         raise HTTPException(status_code=502, detail="TIDAL artist unavailable")
+
+    release_items = []
+    seen_ids = set()
+    for section in ("albums", "singles"):
+        for item in available.get(section, []):
+            release_id = str(item["id"])
+            if release_id not in seen_ids:
+                release_items.append(item)
+                seen_ids.add(release_id)
     return {
         "artist": profile,
         "albums": {"items": release_items},
-        "tracks": tracks,
+        "tracks": available.get("tracks", []),
         "failed_sections": failed_sections,
         "refused_sections": refused_sections,
     }
@@ -863,23 +864,25 @@ async def get_lumen_track(id: int):
             role, contributors = credit.get("type"), credit.get("contributors")
             if not isinstance(role, str) or not isinstance(contributors, list):
                 raise ValueError("Invalid TIDAL track credits")
-            names = [c.get("name") if isinstance(c, dict) else None for c in contributors]
-            if not all(isinstance(name, str) for name in names):
-                raise ValueError("Invalid TIDAL track credits")
+            role = role.strip()
             # A contributor who is a TIDAL artist carries their artist id, so
             # Lumen can link the name. `names` stays for older backends.
             people = []
-            for contributor, name in zip(contributors, names):
-                if not name.strip():
+            for contributor in contributors:
+                name = contributor.get("name") if isinstance(contributor, dict) else None
+                if not isinstance(name, str):
+                    raise ValueError("Invalid TIDAL track credits")
+                name = name.strip()
+                if not name:
                     continue
-                person = {"name": name.strip()}
+                person = {"name": name}
                 artist_id = _tidal_artist_id(contributor.get("id"))
                 if artist_id:
                     person["id"] = artist_id
                 people.append(person)
-            if role.strip() and people:
+            if role and people:
                 credits.append(
-                    {"type": role.strip(), "names": [p["name"] for p in people], "contributors": people}
+                    {"type": role, "names": [p["name"] for p in people], "contributors": people}
                 )
         return credits
 
@@ -918,21 +921,13 @@ async def get_lumen_track(id: int):
         credits_task,
         return_exceptions=True,
     )
-    failed_sections = []
-    # TIDAL's reason for each section it refused, so Lumen can say why.
-    refused_sections = {}
-    for section, result in (("album", album), ("credits", credits)):
-        if isinstance(result, BaseException):
-            if isinstance(result, asyncio.CancelledError):
-                raise result
-            logger.warning("Lumen TIDAL track section unavailable track=%s section=%s", id, section)
-            failed_sections.append(section)
-            if isinstance(result, HTTPException) and result.status_code == 403:
-                refused_sections[section] = str(result.detail)
+    available, failed_sections, refused_sections = _section_results(
+        "track", id, {"album": album, "credits": credits}
+    )
     return {
         "track": track,
-        "album": None if isinstance(album, BaseException) else album,
-        "credits": [] if isinstance(credits, BaseException) else credits,
+        "album": available.get("album"),
+        "credits": available.get("credits", []),
         "failed_sections": failed_sections,
         "refused_sections": refused_sections,
     }
