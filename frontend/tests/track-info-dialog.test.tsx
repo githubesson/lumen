@@ -489,3 +489,24 @@ it("cancels the file search on Escape from its buttons too", async () => {
   }
   expect(onClose).not.toHaveBeenCalled();
 });
+
+it("resets the comparison when unlinking the sole selected file keeps the shown track", async () => {
+  const linked = calmDown.linked!;
+  mock.getTrack.mockResolvedValueOnce({
+    ...calmDown,
+    linked: [...linked, { ...linked[1], id: "alt", file_name: "alt.wav", plays: false }],
+  });
+  mock.unlinkTrack.mockResolvedValueOnce(calmDown);
+  render(<TrackInfoDialog open trackId="mp3" canManage onClose={() => {}} />);
+  const list = await openPicker();
+  fireEvent.click(option(/alt\.wav/));
+  fireEvent.click(option(/Calm Down\.mp3/));
+  fireEvent.click(option(/calm down gz\.wav/));
+  fireEvent.keyDown(list, { key: "Escape" });
+  expect(picker().textContent).toBe("Comparing 1 of 3");
+
+  fireEvent.click(screen.getByRole("button", { name: "Unlink alt.wav" }));
+  await screen.findByText("Versions (2)");
+  expect(picker().textContent).toBe("Comparing 2 of 2");
+  expect(columns()).toEqual(["1Version 1: Calm Down.mp3Shown", "2Version 2: calm down gz.wavPlaysUnlink"]);
+});

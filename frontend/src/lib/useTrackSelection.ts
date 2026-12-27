@@ -6,6 +6,7 @@ import {
   useState,
 } from "react";
 import { exportTracksAsFiles } from "./download";
+import { isLocalTrack } from "./track";
 import { useKey } from "./keybindings";
 import type { TrackListItem } from "../api";
 
@@ -28,6 +29,8 @@ interface UseTrackSelectionResult<T> {
   allSelected: boolean;
   someSelected: boolean;
   exporting: boolean;
+  exportDisabledReason?: string;
+  exportLabel?: string;
   exportNotice: string | null;
   toggleSelection: (item: T, index: number, range: boolean) => void;
   selectAll: () => void;
@@ -67,11 +70,15 @@ export function useTrackSelection<T>({
   );
 
   const exportableItems = useMemo(
-    () => toExportItems(selectedItems),
+    () => toExportItems(selectedItems).filter(isLocalTrack),
     [selectedItems, toExportItems],
   );
 
-  const allSelected = items.length > 0 && selectedIds.size === items.length && !loadAll;
+  const exportCount = exportableItems.length;
+  const exportLabel = exportCount > 0 && exportCount < selectedItems.length
+    ? `Export ${exportCount} local file${exportCount === 1 ? "" : "s"}`
+    : undefined;
+  const allSelected = itemIds.size > 0 && selectedIds.size === itemIds.size && !loadAll;
   const someSelected = selectedIds.size > 0;
 
   // Drop selections that no longer exist in the current item list.
@@ -157,12 +164,13 @@ export function useTrackSelection<T>({
       selectingAllRef.current = null;
       setSelectionMode(true);
       setExportNotice(null);
+      const anchor = lastSelectedIndexRef.current;
       setSelectedIds((prev) => {
         const next = new Set(prev);
         const id = getId(item);
-        if (range && lastSelectedIndexRef.current !== null) {
-          const from = Math.min(lastSelectedIndexRef.current, index);
-          const to = Math.max(lastSelectedIndexRef.current, index);
+        if (range && anchor !== null) {
+          const from = Math.min(anchor, index);
+          const to = Math.max(anchor, index);
           for (let pos = from; pos <= to; pos += 1) {
             const rangeItem = items[pos];
             if (rangeItem) next.add(getId(rangeItem));
@@ -205,12 +213,15 @@ export function useTrackSelection<T>({
         setExportNotice("Export canceled.");
         return;
       }
-      const suffix = result.failed > 0 ? `, ${result.failed} failed` : "";
-      setExportNotice(
-        result.usedFolderPicker
-          ? `Exported ${result.exported} file${result.exported === 1 ? "" : "s"}${suffix}.`
-          : `Export started for ${result.exported} file${result.exported === 1 ? "" : "s"}${suffix}.`,
-      );
+      const reason = result.errors[0] ? ` ${result.errors[0]}` : "";
+      if (result.failed && !result.exported) {
+        setExportNotice(`Export failed.${reason}`);
+        return;
+      }
+      const action = result.usedFolderPicker ? "Exported" : "Export started for";
+      const count = `${result.exported} file${result.exported === 1 ? "" : "s"}`;
+      const suffix = result.failed ? `, ${result.failed} failed.${reason}` : ".";
+      setExportNotice(`${action} ${count}${suffix}`);
     } catch (e) {
       setExportNotice((e as Error).message || "Export failed.");
     } finally {
@@ -226,6 +237,8 @@ export function useTrackSelection<T>({
     allSelected,
     someSelected,
     exporting,
+    exportLabel,
+    exportDisabledReason: exportCount ? undefined : "Selected streaming tracks cannot be exported as files.",
     exportNotice,
     toggleSelection,
     selectAll,

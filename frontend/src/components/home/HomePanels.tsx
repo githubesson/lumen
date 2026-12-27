@@ -32,7 +32,7 @@ import type { useTrackContextMenu } from "../../lib/useTrackContextMenu";
 import { useAuth } from "../../context/Auth";
 import { ArtistLinks, PageLink } from "../EntityLinks";
 import { trackAlbumHref } from "../../lib/nowPlayingLinks";
-import { usePlayerControls } from "../../context/Player";
+import type { usePlayerControls } from "../../context/Player";
 import type { FavoritesState } from "../../context/Favorites";
 import { useApiResource, type ApiResource } from "../../lib/useApiResource";
 import { albumHref } from "../../lib/libraryDrill";
@@ -47,7 +47,7 @@ import {
   playsById,
   replayAlbumSubtitle,
   replayCalendar,
-  replayQueries,
+  type ReplayRange,
   topArtistAction,
   topArtistTracks,
 } from "@music-library/core/replay/replay";
@@ -90,8 +90,12 @@ export interface PlaylistPreview {
   remote?: boolean;
 }
 
+export type HomeReplay = ReplayData & { range: ReplayRange };
+
 export interface PanelContext {
   play: Play;
+  beginPlay: () => AbortController;
+  retryResume?: () => void;
   bindCtx: BindTrackMenu;
   /** Plays a list fetched on demand, saying in `failure` why one didn't. */
   playFetched: (panel: HomePanelId, label: string, load: (signal: AbortSignal) => Promise<TrackListItem[]>) => void;
@@ -107,7 +111,7 @@ export interface PanelContext {
   albums: HomeAlbum[];
   favorites: FavoritesState;
   playlists: ApiResource<Playlist[]>;
-  replay: (period: Period | undefined) => SourceState<ReplayData>;
+  replay: (period: Period | undefined) => SourceState<HomeReplay>;
   playlistTracks: (id: string | undefined) => SourceState<PlaylistPreview> & { targetDeviceId?: string | null };
   /** Jump back in's track, or null while recently played loads. */
   hero: TrackListItem | null;
@@ -141,11 +145,6 @@ function periodPhrase(period: Period): string {
 /** What a period's source says when it can't load. */
 export function replayError(period: Period) {
   return `Could not load what you've played${periodPhrase(period)}.`;
-}
-
-/** The Replay request a period panel's numbers come from. */
-export function replayRequest(period: Period | undefined) {
-  return replayQueries(period ?? DEFAULT_PERIOD);
 }
 
 /** Tells Home how many items the panel's room asks for, while it's on the board. */
@@ -235,7 +234,7 @@ function RepeatPanel({ panel, ctx }: PanelProps) {
               </>
             )}
             onPlay={player.playTrack}
-            onContextMenu={(t) => ctx.bindCtx(t, { queue: onRepeat })}
+            onContextMenu={(t) => ctx.bindCtx(t, { queue: onRepeat, onPlay: () => player.playTrack(t) })}
           />
         )}
       </div>
@@ -424,11 +423,10 @@ function GenresPanel({ panel, ctx }: PanelProps) {
 function ActivityPanel({ panel, ctx }: PanelProps) {
   const source = ctx.replay(panel.period);
   const replay = source.data;
-  const { range } = replayRequest(panel.period);
-  const calendar = replay ? replayCalendar(replay, range) : null;
+  const calendar = replay ? replayCalendar(replay, replay.range) : null;
   // As Replay charts it: by day for a month, by month for longer.
   const series = calendar
-    ? activitySeries(calendar, range.bucket ?? "month")
+    ? activitySeries(calendar, replay?.range.bucket ?? "month")
     : replay && { bucket: replay.bucket, buckets: replay.activity };
   const title = panelTitle(panel);
   const loading = ctx.pending(replay?.summary.total_plays ?? 0, source.loading, source.error);
@@ -698,7 +696,7 @@ function ResumePanel({ ctx, title }: { ctx: PanelContext; /** The user's name fo
         track={hero}
         fromRecent={recent.length > 0}
         fallbackQueue={recent.length ? recent : tracks}
-        bindCtx={ctx.bindCtx}
+        ctx={ctx}
         title={title}
       />
     );
@@ -735,7 +733,12 @@ function ResumePanel({ ctx, title }: { ctx: PanelContext; /** The user's name fo
       <div className="hero board-resume">
         <div className="hero-body">
           <h1 className="hero-title">Your library</h1>
-          <p>Some music could not be loaded. Retry the sections below.</p>
+          <p>Some music could not be loaded.</p>
+          {ctx.retryResume && (
+            <div className="hero-actions">
+              <Button onClick={ctx.retryResume}>Retry</Button>
+            </div>
+          )}
         </div>
       </div>
     );
@@ -768,17 +771,17 @@ function HeroAlbum({
   track,
   fromRecent,
   fallbackQueue,
-  bindCtx,
+  ctx,
   title,
 }: {
   track: TrackListItem;
   fromRecent: boolean;
   /** Queue for a track with no local album to play through. */
   fallbackQueue: TrackListItem[];
-  bindCtx: BindTrackMenu;
+  ctx: PanelContext;
   title?: string;
 }) {
-  const { play } = usePlayerControls();
+  const { play } = ctx;
   // None in its usual slot, where the hero is as tall as its row.
   const fill = useBoardFill(0, BOARD_ROW_HEIGHT);
   const target = trackAlbumTarget(track);
@@ -810,10 +813,10 @@ function HeroAlbum({
       play(track, fallbackQueue);
       return;
     }
-    playRequest.current?.abort();
-    const request = new AbortController();
+    const request = ctx.beginPlay();
     playRequest.current = request;
     setStarting(true);
+    request.signal.addEventListener("abort", () => setStarting(false), { once: true });
     try {
       const albumTracks = await api.listAlbumTracks(albumID, { signal: request.signal });
       if (request.signal.aborted) return;
@@ -872,7 +875,7 @@ function HeroAlbum({
       </div>
       <div {...fill.area} data-tracks={showTracks || undefined}>
         {showTracks ? (
-          <HeroTracks albumID={albumID} track={track} rows={fill.count} trackCount={trackCount} bindCtx={bindCtx} />
+          <HeroTracks albumID={albumID} track={track} rows={fill.count} trackCount={trackCount} ctx={ctx} />
         ) : (
           // Empty, but spaced like the list, so the room measures the same
           // with or without it.
@@ -894,16 +897,16 @@ function HeroTracks({
   track,
   rows,
   trackCount,
-  bindCtx,
+  ctx,
 }: {
   albumID: string;
   track: TrackListItem;
   rows: number;
   /** The album's length, when known, for the placeholders. */
   trackCount: number | undefined;
-  bindCtx: BindTrackMenu;
+  ctx: PanelContext;
 }) {
-  const { play } = usePlayerControls();
+  const { play, bindCtx } = ctx;
   const album = useApiResource(
     (signal) => api.listAlbumTracks(albumID, { signal }),
     "Could not load the album's tracks.",
@@ -939,7 +942,7 @@ function HeroTracks({
       current={track.id}
       meta={(t) => fmtDurationMs(t.duration_ms)}
       onPlay={(t) => play(t, queue)}
-      onContextMenu={(t) => bindCtx(t, { queue })}
+      onContextMenu={(t) => bindCtx(t, { queue, onPlay: () => play(t, queue) })}
     />
   );
 }

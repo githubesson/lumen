@@ -9,6 +9,12 @@ import TrackCheckbox from "./TrackCheckbox";
  * TrackList's TrackRow and PlaylistDetail's PlaylistRow.
  */
 
+/** A double click only starts playback on otherwise passive parts of a row. */
+export function isRowPlaybackTarget(target: EventTarget): boolean {
+  return target instanceof Element &&
+    !target.closest('button, a, input, select, textarea, [role="button"], [data-play-on-click]');
+}
+
 /** The three animated "now playing" bars. */
 export function PlayingBars({ className }: { className?: string }) {
   return (
@@ -44,7 +50,7 @@ export function TrackIndexCell({
           className="idx-play"
           onClick={(e) => {
             e.stopPropagation();
-            onPlay();
+            if (e.detail < 2) onPlay();
           }}
           aria-label={playLabel}
         >

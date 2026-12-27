@@ -1,37 +1,43 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { useOutletContext } from "react-router-dom";
 import { api, errorMessage, type PendingInvite } from "../api";
 import { Button } from "../components/Button";
 import DataState from "../components/DataState";
 import PageHeader from "../components/PageHeader";
-import { useApiResource } from "../lib/useApiResource";
+import type { ApiResource } from "../lib/useApiResource";
 import { fmtDate } from "../lib/format";
 import { usePlaylists } from "../context/Playlists";
 
 export default function PendingInvites() {
   const { reload: reloadPlaylists } = usePlaylists();
-  const { data: rows, error: loadError, reload } = useApiResource<PendingInvite[]>(
-    async () => (await api.listPendingInvites()) ?? [],
-    "Failed to load invites.",
-    { cacheKey: "invites:pending" },
-  );
+  const {
+    data: rows,
+    error: loadError,
+    loading,
+    reload,
+    update,
+  } = useOutletContext<ApiResource<PendingInvite[]>>();
+  // Revalidate on visits, sharing any request already in flight in Shell.
+  const [refreshOnMount] = useState(!loading);
+  useEffect(() => {
+    if (refreshOnMount) void reload();
+  }, [refreshOnMount, reload]);
   const [actionError, setActionError] = useState<string | null>(null);
   const error = actionError ?? loadError;
 
-  const accept = async (id: string) => {
+  const respond = async (id: string, action: "accept" | "decline") => {
+    setActionError(null);
     try {
-      await api.acceptInvite(id);
-      void reloadPlaylists();
+      if (action === "accept") {
+        await api.acceptInvite(id);
+        void reloadPlaylists();
+      } else {
+        await api.declineInvite(id);
+      }
+      update((current) => current?.filter((row) => row.playlist_id !== id) ?? null);
       await reload();
     } catch (err) {
-      setActionError(errorMessage(err, "Failed to accept."));
-    }
-  };
-  const decline = async (id: string) => {
-    try {
-      await api.declineInvite(id);
-      await reload();
-    } catch (err) {
-      setActionError(errorMessage(err, "Failed to decline."));
+      setActionError(errorMessage(err, `Failed to ${action}.`));
     }
   };
 
@@ -64,8 +70,8 @@ export default function PendingInvites() {
               <PendingInviteRow
                 key={inv.playlist_id}
                 invite={inv}
-                onAccept={accept}
-                onDecline={decline}
+                onAccept={(id) => void respond(id, "accept")}
+                onDecline={(id) => void respond(id, "decline")}
               />
             ))}
           </div>

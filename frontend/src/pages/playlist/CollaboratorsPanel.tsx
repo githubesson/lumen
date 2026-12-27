@@ -25,6 +25,7 @@ import {
 export default function CollaboratorsPanel({
   playlistId,
   collaborators,
+  loadError,
   permissions,
   me,
   onChanged,
@@ -33,6 +34,7 @@ export default function CollaboratorsPanel({
 }: {
   playlistId: string;
   collaborators: Collaborator[];
+  loadError?: string | null;
   permissions: PlaylistPermissions;
   me: PlaylistViewer;
   onChanged: () => Promise<void>;
@@ -88,6 +90,7 @@ export default function CollaboratorsPanel({
           },
     );
     if (!confirmed) return;
+    setError(null);
     try {
       await api.removeCollaborator(playlistId, c.user_id);
       if (isSelf) onLeft();
@@ -98,6 +101,7 @@ export default function CollaboratorsPanel({
   };
 
   const setRoleFor = async (userId: string, r: CollaboratorRole) => {
+    setError(null);
     try {
       await api.setCollaboratorRole(playlistId, userId, r);
       await onChanged();
@@ -150,9 +154,10 @@ export default function CollaboratorsPanel({
       )}
 
       {error && <ErrorBanner message={error} />}
+      {loadError && <ErrorBanner message={loadError} onRetry={onChanged} />}
 
       {collaborators.length === 0 ? (
-        <EmptyState title="No collaborators yet." />
+        !loadError && <EmptyState title="No collaborators yet." />
       ) : (
         <div className="surface">
           {collaborators.map((c, i) => {

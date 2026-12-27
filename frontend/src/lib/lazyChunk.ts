@@ -35,7 +35,11 @@ export function lazyChunk<T>(importer: () => Promise<T>): LazyChunk<T> {
  * instead of letting it appear later. Returns a function that cancels it and
  * reports whether an open was still pending.
  */
-export function openWhenLoaded(chunk: LazyChunk<unknown>, commit: () => void): () => boolean {
+export function openWhenLoaded(
+  chunk: LazyChunk<unknown>,
+  commit: () => void,
+  onFailure?: () => void,
+): () => boolean {
   if (chunk.loaded) {
     commit();
     return () => false;
@@ -59,17 +63,8 @@ export function openWhenLoaded(chunk: LazyChunk<unknown>, commit: () => void): (
   window.addEventListener("keydown", onKeyDown, true);
   window.addEventListener("blur", cancel);
   chunk.load().then(
-    () => {
-      stopWatching();
-      if (active) {
-        active = false;
-        commit();
-      }
-    },
-    () => {
-      active = false;
-      stopWatching();
-    },
+    () => { if (cancel()) commit(); },
+    () => { if (cancel()) onFailure?.(); },
   );
   return cancel;
 }

@@ -438,3 +438,33 @@ it("asks for a full panel again after a failed request is retried", async () => 
     vi.mocked(console.warn).mockRestore();
   }
 });
+
+it.each(["albums", "resume"])("a newer Play all supersedes a pending %s request", async (panelId) => {
+  withAlbum();
+  mock.recent.mockResolvedValue([track("recent", "Hana Okoro", { album_id: "hero", album_title: "Hero" })]);
+  mock.replay.mockResolvedValue(replay([{ ...track("repeat", "Kestrel Bay"), plays: 4 }]));
+  const late = deferred<TrackListItem[]>();
+  mock.albumTracks.mockReturnValueOnce(late.promise);
+  await renderHome();
+  const button = within(panel(panelId)!).getByRole("button", { name: panelId === "resume" ? "Play" : "Play Weather" });
+  fireEvent.click(button);
+  const signal = mock.albumTracks.mock.lastCall![1].signal;
+  fireEvent.click(within(panel("repeat")!).getByRole("button", { name: "Play all 1" }));
+  expect(signal.aborted).toBe(true);
+  expect(button).toHaveProperty("disabled", false);
+  await act(async () => late.resolve([track("delayed", "Artist")]));
+  expect(mock.play).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: "repeat" }), expect.any(Array));
+});
+
+it("cancels a pending album when a hero starts and falls back to the recent list on error", async () => {
+  withAlbum();
+  const featured = track("recent", "Hana Okoro", { album_id: "hero", album_title: "Hero" });
+  mock.recent.mockResolvedValue([featured]);
+  const late = deferred<TrackListItem[]>();
+  mock.albumTracks.mockReturnValueOnce(late.promise).mockRejectedValueOnce(new Error("offline"));
+  await renderHome();
+  fireEvent.click(within(panel("albums")!).getByRole("button", { name: "Play Weather" }));
+  await act(async () => fireEvent.click(within(panel("resume")!).getByRole("button", { name: "Play" })));
+  await act(async () => late.resolve([track("delayed", "Artist")]));
+  expect(mock.play).toHaveBeenCalledExactlyOnceWith(featured, [featured]);
+});

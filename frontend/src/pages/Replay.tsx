@@ -12,7 +12,7 @@ import {
   type TrackListItem,
 } from "../api";
 import { readCache } from "../lib/resourceCache";
-import { REPLAY_YEARS_KEY, fetchReplay, readReplayCache, storeReplay } from "../lib/replayData";
+import { REPLAY_YEARS_KEY, fetchReplay, readReplayCache, storeReplay, useReplayDay } from "../lib/replayData";
 import ErrorBanner from "../components/ErrorBanner";
 import EmptyState from "../components/EmptyState";
 import ReplayBento, { ReplayBentoPlaceholder } from "../components/replay/ReplayBento";
@@ -35,10 +35,6 @@ import {
   replayPlaylistRequest,
   replayQueries,
 } from "@music-library/core/replay/replay";
-import {
-  useLocalDay,
-  type ResumeSubscriber,
-} from "@music-library/core/replay/use-local-day";
 import { usePlaylists } from "../context/Playlists";
 
 const EMPTY_QUEUE: TrackListItem[] = [];
@@ -49,13 +45,6 @@ interface PeriodOption {
   label: string;
   period: Period;
 }
-
-// Timers stall while a laptop sleeps, so the day is rechecked when the tab
-// is shown again.
-const subscribeTabShown: ResumeSubscriber = (onResume) => {
-  document.addEventListener("visibilitychange", onResume);
-  return () => document.removeEventListener("visibilitychange", onResume);
-};
 
 // The days a period covers, in the API's UTC days: "Sep 14 – Oct 13, 2026",
 // or its months when only months are known: "Mar 2013 – Oct 2026".
@@ -137,7 +126,7 @@ export default function Replay() {
   //
   // The daily key is the one Home's board uses for the last 30 days, so
   // either page warms the other; a monthly fallback has a key of its own.
-  const today = useLocalDay(subscribeTabShown);
+  const today = useReplayDay();
   const request = useMemo(() => ({ ...replayQueries(period), asOf: today }), [period, today]);
   const range = request.range;
   const chartBucket = range.bucket ?? "month";

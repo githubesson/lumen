@@ -51,6 +51,10 @@ export async function exportTracksAsFiles(
   });
   const prepared = results.filter(Boolean);
 
+  if (!prepared.length) {
+    return { canceled: false, exported: 0, failed, errors, usedFolderPicker: false };
+  }
+
   if (canExportTrackFiles()) {
     const res = await exportTrackFiles(
       prepared.map(({ track, filename }) => ({
@@ -80,9 +84,9 @@ export async function exportTracksAsFiles(
     return {
       canceled: false,
       exported: res.saved ?? 0,
-      failed: failed + (res.failed ?? 0),
+      failed: failed + (res.failed ?? (res.ok ? 0 : prepared.length - (res.saved ?? 0))),
       folder: res.folder,
-      errors: [...errors, ...(res.errors ?? []), ...(res.error ? [res.error] : [])],
+      errors: [...(res.error ? [res.error] : []), ...errors, ...(res.errors ?? [])],
       usedFolderPicker: true,
     };
   }

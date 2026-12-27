@@ -196,6 +196,7 @@ function PlaylistDetailView({ id }: { id: string }) {
   });
   const { tracks, download } = trackState;
   const [collabs, setCollabs] = useState<Collaborator[]>(cached?.collabs ?? []);
+  const [collabError, setCollabError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [tab, setTab] = useState<Tab>("tracks");
   const [showAddDialog, setShowAddDialog] = useState(false);
@@ -277,22 +278,20 @@ function PlaylistDetailView({ id }: { id: string }) {
     try {
       // Fetch collaborators alongside when the row we already have says the
       // tab exists, so its count lands with everything else.
+      const readCollaborators = () => api.listCollaborators(id).then(
+        (rows) => ({ rows, error: null }),
+        (err) => ({ rows: null, error: errorMessage(err, "Couldn't load collaborators.") }),
+      );
       const known = listedRef.current;
       const [p, t, early] = await Promise.all([
         api.getPlaylist(id),
         readTracks(id, seed),
-        known && showsCollaborators(known)
-          ? api.listCollaborators(id).catch(() => undefined)
-          : null,
+        known && showsCollaborators(known) ? readCollaborators() : null,
       ]);
       if (superseded()) return;
-      // undefined: that request failed, so keep what's shown (a cached
-      // list) rather than committing an empty one over it.
       const c = routeIdRef.current === id && showsCollaborators(p)
-        ? early !== null
-          ? early
-          : await api.listCollaborators(id).catch(() => undefined)
-        : [];
+        ? early ?? await readCollaborators()
+        : { rows: [], error: null };
       if (superseded()) return;
       fullLoadDoneRef.current = true;
       detailsRead.current = order;
@@ -300,7 +299,9 @@ function PlaylistDetailView({ id }: { id: string }) {
       if (pendingTrackMutationsRef.current === 0) {
         setTrackState((previous) => applyRead(previous, t));
       }
-      if (c) setCollabs(c);
+      // Keep cached collaborators visible if only this optional read failed.
+      if (c.rows) setCollabs(c.rows);
+      setCollabError(c.error);
       setError(null);
       // Keep the sidebar's row (name, cover) in step without refetching the
       // list. Only when it's out of date: update() drops list reads in flight.
@@ -940,6 +941,7 @@ function PlaylistDetailView({ id }: { id: string }) {
         <CollaboratorsPanel
           playlistId={id}
           collaborators={collabs}
+          loadError={collabError}
           permissions={permissions}
           me={me}
           onChanged={load}

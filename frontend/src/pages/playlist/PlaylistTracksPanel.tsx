@@ -16,6 +16,7 @@ import {
 } from "../../lib/useTrackContextMenu";
 import {
   FavoriteButton,
+  isRowPlaybackTarget,
   SelectAllHeaderCell,
   TrackIndexCell,
   TrackSelectCell,
@@ -23,7 +24,6 @@ import {
 import TrackSelectionToolbar from "../../components/TrackSelectionToolbar";
 import CoverArt from "../../components/CoverArt";
 import { displayText, fmtDate, fmtDurationMs } from "../../lib/format";
-import { isLocalTrack } from "../../lib/track";
 import { useTrackSelection } from "../../lib/useTrackSelection";
 import { useWindowedSlice } from "../../lib/useWindowedSlice";
 import { useDragReorder } from "./useDragReorder";
@@ -31,7 +31,6 @@ import { useDragReorder } from "./useDragReorder";
 const playlistEntryId = (entry: PlaylistTrackEntry) => entry.track_id;
 const playlistEntriesToQueue = (items: PlaylistTrackEntry[]) =>
   items.map(toQueueItem);
-const EXPORT_DISABLED_REASON = "Selected streaming tracks cannot be exported as files.";
 
 /**
  * The Tracks tab of the playlist page: search-result count, selection
@@ -159,6 +158,8 @@ function TracksTable({
     allSelected,
     someSelected,
     exporting,
+    exportDisabledReason,
+    exportLabel,
     exportNotice,
     toggleSelection,
     selectAll,
@@ -170,11 +171,6 @@ function TracksTable({
     toExportItems: playlistEntriesToQueue,
   });
 
-  const exportDisabled = useMemo(
-    () => !selectedItems.some(isLocalTrack),
-    [selectedItems],
-  );
-
   const selectedQueueItems = useMemo(
     () => selectedItems.map((entry) => queueById.get(entry.track_id) ?? toQueueItem(entry)),
     [selectedItems, queueById],
@@ -184,7 +180,8 @@ function TracksTable({
     selectedIds,
     tracks: selectedQueueItems,
     onExport: exportSelected,
-    exportDisabledReason: exportDisabled ? EXPORT_DISABLED_REASON : undefined,
+    exportDisabledReason,
+    exportLabel,
   });
   // The click that dismisses the menu only dismisses it: it doesn't also
   // play a row or change the selection.
@@ -270,14 +267,14 @@ function TracksTable({
       {menu}
       <TrackSelectionToolbar
         selectionMode={selectionMode}
-        selectedCount={selectedIds.size}
+        selectedCount={selectedItems.length}
         totalCount={tracks.length}
         exportNotice={exportNotice}
         allSelected={allSelected}
         someSelected={someSelected}
         exporting={exporting}
-        exportDisabled={exportDisabled}
-        exportDisabledReason={EXPORT_DISABLED_REASON}
+        exportLabel={exportLabel}
+        exportDisabledReason={exportDisabledReason}
         onToggleMode={() => {
           setSelectionMode(!selectionMode);
         }}
@@ -446,8 +443,8 @@ const PlaylistRow = memo(function PlaylistRow({
       onClick={(e) => {
         if (selectionMode) onToggleSelect(entry, index, e.shiftKey);
       }}
-      onDoubleClick={() => {
-        if (!selectionMode) onPlay(entry);
+      onDoubleClick={(e) => {
+        if (!selectionMode && isRowPlaybackTarget(e.target)) onPlay(entry);
       }}
       onContextMenu={(event) => onContextMenu(entry, event)}
     >
@@ -476,8 +473,9 @@ const PlaylistRow = memo(function PlaylistRow({
         />
       </td>
       <td
-        onClick={() => {
-          if (!selectionMode) onPlay(entry);
+        data-play-on-click=""
+        onClick={(e) => {
+          if (!selectionMode && e.detail < 2) onPlay(entry);
         }}
       >
         <div className="track-title" title={displayText(entry.title)}>{displayText(entry.title)}</div>

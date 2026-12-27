@@ -198,6 +198,9 @@ const shared = playlists.find((p) => p.id === "pl-sunday-coffee")!;
 
 test("playlist tracks", async ({ page }, testInfo) => {
   await go(page, `/playlists/${shared.id}`);
+  // The library table can still be mounted while this route loads. Wait for
+  // the playlist's own columns before measuring the sticky header.
+  await ready(page, page.getByRole("columnheader", { name: "Added", exact: true }));
   await ready(page, rows(page));
   await checkUI(page, testInfo);
 });

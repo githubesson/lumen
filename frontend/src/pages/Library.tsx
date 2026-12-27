@@ -28,7 +28,7 @@ import { useTrackContextMenu } from "../lib/useTrackContextMenu";
 import { libraryTab, VIEW_FOR_SEARCH_TYPE, VIEW_LABELS, type SortKey, type View } from "../components/library/view";
 import BrowseToolbar from "../components/library/BrowseToolbar";
 import { UploadDialog, uploadDialogChunk } from "../components/lazyDialogs";
-import { openWhenLoaded } from "../lib/lazyChunk";
+import { useLazyOpen } from "../lib/useLazyOpen";
 import { TrackSelectionToolbarPlaceholder } from "../components/TrackSelectionToolbar";
 import { usePlayerControls } from "../context/Player";
 import {
@@ -404,6 +404,7 @@ const TrackCard = memo(function TrackCard({ tracks, index, skipped, bind, hold }
 });
 
 function LibraryEmptyState() {
+  const { open, errorDialog } = useLazyOpen();
   const [uploadOpen, setUploadOpen] = useState(false);
   const [uploadLoaded, setUploadLoaded] = useState(false);
   const { me } = useAuth();
@@ -412,11 +413,12 @@ function LibraryEmptyState() {
       <EmptyState title="Your library is empty." hint={
         <>
           Drop audio files into a watched folder on the server, or{" "}
-          <button type="button" className="section-link" style={{ color: "var(--primary)" }} onClick={() => openWhenLoaded(uploadDialogChunk, () => { setUploadLoaded(true); setUploadOpen(true); })}>
+          <button type="button" className="section-link" style={{ color: "var(--primary)" }} onClick={() => open(uploadDialogChunk, () => { setUploadLoaded(true); setUploadOpen(true); })}>
             upload them
           </button>. New files are ingested automatically.
         </>
       } />
+      {errorDialog}
       {uploadLoaded && <Suspense fallback={null}><UploadDialog open={uploadOpen} isAdmin={me?.role === "admin"} onClose={() => setUploadOpen(false)} /></Suspense>}
     </>
   );

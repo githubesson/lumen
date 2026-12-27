@@ -106,22 +106,22 @@ export function Select<V extends string = string>({
     (t: Node) => buttonRef.current?.contains(t) ?? false,
     [],
   );
-  const dismiss = useCallback(() => setOpen(false), []);
-  useDismiss(listRef, { onDismiss: dismiss, enabled: open, ignore: ignoreTrigger });
+  // Dialog layers stop mousedown propagation before the window bubble phase.
+  useDismiss(listRef, { onDismiss: close, enabled: open, ignore: ignoreTrigger, capture: true });
 
   useEffect(() => {
-    if (!mounted) return;
+    if (!open || !mounted) return;
     // eslint-disable-next-line react-hooks/set-state-in-effect
     setActive(selectedIndex >= 0 ? selectedIndex : firstEnabled(options));
     listRef.current?.focus();
-  }, [mounted, selectedIndex, options]);
+  }, [open, mounted, selectedIndex, options]);
 
   useEffect(() => {
-    if (!mounted || active < 0) return;
+    if (!open || !mounted || active < 0) return;
     listRef.current
       ?.querySelector<HTMLElement>(`[data-index="${active}"]`)
       ?.scrollIntoView({ block: "nearest" });
-  }, [active, mounted]);
+  }, [active, open, mounted]);
 
   const commit = (index: number) => {
     const o = options[index];
@@ -245,6 +245,7 @@ export function Select<V extends string = string>({
           ref={listRef}
           id={listId}
           role="listbox"
+          inert={open ? undefined : ""}
           tabIndex={-1}
           aria-activedescendant={
             active >= 0 ? `${buttonId}-opt-${active}` : undefined

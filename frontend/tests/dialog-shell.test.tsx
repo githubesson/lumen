@@ -130,3 +130,41 @@ it("reports whether a dialog is open", async () => {
   fireEvent.keyDown(window, { key: "Escape" });
   await waitFor(() => expect(isDialogShellOpen()).toBe(false));
 });
+
+it("closes Width on a mousedown in Height in the same dialog", async () => {
+  const options = [{ value: "1", label: "One" }];
+  render(
+    <DialogShell open title="Size" onClose={() => {}}>
+      {["Width", "Height"].map((name) => (
+        <Select key={name} aria-label={name} value="1" options={options} onChange={() => {}} />
+      ))}
+    </DialogShell>,
+  );
+  const width = await screen.findByRole("combobox", { name: "Width" });
+  const height = screen.getByRole("combobox", { name: "Height" });
+  fireEvent.click(width);
+  const old = await screen.findByRole("listbox");
+  fireEvent.mouseDown(height);
+  fireEvent.click(height);
+  expect(width.getAttribute("aria-expanded")).toBe("false");
+  expect(old.hasAttribute("inert")).toBe(true);
+  expect(height.getAttribute("aria-expanded")).toBe("true");
+});
+
+it("keeps focus on the trigger after a selection and restores it on rapid reopen", async () => {
+  const options = [{ value: "a", label: "A" }, { value: "b", label: "B" }];
+  function Pick() {
+    const [value, setValue] = useState("a");
+    return <Select aria-label="Pick" value={value} onChange={setValue} options={options} />;
+  }
+  render(<Pick />);
+  const trigger = screen.getByRole("combobox");
+  fireEvent.click(trigger);
+  const list = await screen.findByRole("listbox");
+  fireEvent.click(screen.getByRole("option", { name: "B" }));
+  expect(document.activeElement).toBe(trigger);
+  expect(list.hasAttribute("inert")).toBe(true);
+  fireEvent.click(trigger);
+  expect(document.activeElement).toBe(list);
+  expect(list.hasAttribute("inert")).toBe(false);
+});

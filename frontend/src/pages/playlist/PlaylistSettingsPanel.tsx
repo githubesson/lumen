@@ -108,7 +108,7 @@ export default function PlaylistSettingsPanel({
               description={
                 playlist.custom_cover
                   ? "Your image. JPEG, PNG or WebP."
-                  : "The first track's art, until you choose an image."
+                  : "Uses art from the first track with an album in saved order, or from the first track if none have albums."
               }
             >
               <div className="playlist-settings-buttons">

@@ -170,7 +170,7 @@ function Details({
 
       {(hasVersions || canLink) && (
         <Versions
-          key={track.id}
+          key={`${track.id}:${relinks}`}
           track={track}
           canLink={canLink}
           relinks={relinks}

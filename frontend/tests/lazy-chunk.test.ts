@@ -66,3 +66,19 @@ it("reports whether cancelling stopped a pending open", async () => {
   await chunk.load();
   expect(openWhenLoaded(chunk, vi.fn())()).toBe(false);
 });
+
+it("reports only active interactive failures and lets the next open retry", async () => {
+  const failed = vi.fn();
+  const commit = vi.fn();
+  const importer = vi.fn().mockRejectedValueOnce(new Error("offline")).mockResolvedValue({});
+  const chunk = lazyChunk(importer);
+  openWhenLoaded(chunk, commit, failed)();
+  openWhenLoaded(chunk, commit, failed);
+  await expect(chunk.load()).rejects.toThrow("offline");
+  expect(failed).toHaveBeenCalledOnce();
+  expect(commit).not.toHaveBeenCalled();
+  openWhenLoaded(chunk, commit, failed);
+  await chunk.load();
+  expect(commit).toHaveBeenCalledOnce();
+  expect(failed).toHaveBeenCalledOnce();
+});

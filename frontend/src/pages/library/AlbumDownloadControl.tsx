@@ -18,7 +18,7 @@ export function AlbumDownloadControl({
   tidalAlbumId: string;
   state: AlbumDownloadState;
   onChanged: () => void;
-  onError: (message: string) => void;
+  onError: (message: string | null) => void;
 }) {
   const [busy, setBusy] = useState(false);
 
@@ -32,6 +32,7 @@ export function AlbumDownloadControl({
 
   const run = async (action: () => Promise<unknown>, failure: string) => {
     setBusy(true);
+    onError(null);
     try {
       await action();
       onChanged();

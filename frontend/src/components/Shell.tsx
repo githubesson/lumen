@@ -14,7 +14,8 @@ import Topbar from "./shell/Topbar";
 import { useMobileNav } from "./shell/useMobileNav";
 import { useSidebarToggle } from "./shell/useSidebarToggle";
 import { claimResourceCache, clearResourceCache } from "../lib/resourceCache";
-import { openWhenLoaded, type LazyChunk } from "../lib/lazyChunk";
+import { useApiResource } from "../lib/useApiResource";
+import { useLazyOpen } from "../lib/useLazyOpen";
 import {
   CommandPalette,
   commandPaletteChunk,
@@ -47,7 +48,22 @@ export default function Shell() {
   const { open: lyricsOpen } = useLyricsPanel();
   const { data: playlistRows } = usePlaylists();
   const playlists = playlistRows ?? EMPTY_PLAYLISTS;
-  const [pendingCount, setPendingCount] = useState(() => readPendingCount(me?.id));
+  // The invites page edits this same list, so the sidebar and command
+  // palette reflect a response even if the subsequent refresh fails.
+  const pendingInvites = useApiResource(
+    async (signal) => (await api.listPendingInvites({ signal })) ?? [],
+    "Failed to load invites.",
+    { enabled: !!me && !me.must_reset_password },
+  );
+  const [cachedPendingCount] = useState(() => readPendingCount(me?.id));
+  const pendingCount = pendingInvites.data?.length ?? cachedPendingCount;
+  const { reload: reloadInvites } = pendingInvites;
+  const lastMe = useRef(me);
+  useEffect(() => {
+    if (lastMe.current === me) return;
+    lastMe.current = me;
+    void reloadInvites();
+  }, [me, reloadInvites]);
   const [uploadOpen, setUploadOpen] = useState(false);
   const [tweaksOpen, setTweaksOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -74,33 +90,15 @@ export default function Shell() {
   useEffect(() => () => clearResourceCache(), []);
 
   useEffect(() => {
-    if (!me || me.must_reset_password) return;
-    const userId = me.id;
-    void api
-      .listPendingInvites()
-      .then((p) => {
-        const count = p?.length ?? 0;
-        setPendingCount(count);
-        try {
-          localStorage.setItem(pendingKey(userId), String(count));
-        } catch {
-          // Only costs the head start on the next launch.
-        }
-      })
-      .catch(() => {});
-  }, [me]);
+    if (!me || !pendingInvites.data) return;
+    try {
+      localStorage.setItem(pendingKey(me.id), String(pendingInvites.data.length));
+    } catch {
+      // Only costs the head start on the next launch.
+    }
+  }, [me, pendingInvites.data]);
 
-  // Dialogs load on first open. One pending open per dialog: a newer
-  // request replaces it, and a dismissal while its chunk loads cancels it.
-  const pendingOpens = useRef<Record<string, () => boolean>>({});
-  const openLazy = useCallback((key: string, chunk: LazyChunk<unknown>, commit: () => void) => {
-    pendingOpens.current[key]?.();
-    pendingOpens.current[key] = openWhenLoaded(chunk, commit);
-  }, []);
-  useEffect(() => {
-    const pending = pendingOpens.current;
-    return () => Object.values(pending).forEach((cancel) => cancel());
-  }, []);
+  const { open: openLazy, cancel, errorDialog } = useLazyOpen();
   // Settings and Upload are small: fetch them once the page is idle so a
   // first open is instant.
   useEffect(() => {
@@ -117,19 +115,19 @@ export default function Shell() {
   }, []);
 
   const openSettings = useCallback(() => {
-    openLazy("settings", settingsDialogChunk, () => {
+    openLazy(settingsDialogChunk, () => {
       setSettingsLoaded(true);
       setTweaksOpen(true);
     });
   }, [openLazy]);
   const openUpload = useCallback(() => {
-    openLazy("upload", uploadDialogChunk, () => {
+    openLazy(uploadDialogChunk, () => {
       setUploadLoaded(true);
       setUploadOpen(true);
     });
   }, [openLazy]);
   const openPalette = useCallback(() => {
-    openLazy("palette", commandPaletteChunk, () => setPaletteOpen(true));
+    openLazy(commandPaletteChunk, () => setPaletteOpen(true));
   }, [openLazy]);
 
   const toggleSidebar = useSidebarToggle();
@@ -140,11 +138,11 @@ export default function Shell() {
       e.preventDefault();
       // The palette layers below Settings; hand over instead of hiding behind
       // it, including a Settings open still waiting on its chunk.
-      pendingOpens.current.settings?.();
+      cancel(settingsDialogChunk);
       setTweaksOpen(false);
       if (paletteOpen) {
         setPaletteOpen(false);
-      } else if (pendingOpens.current.palette?.()) {
+      } else if (cancel(commandPaletteChunk)) {
         // A second press while the palette chunk loads toggles it back off.
       } else {
         openPalette();
@@ -174,6 +172,7 @@ export default function Shell() {
       // rest; inert also takes it out of the tab order and pointer reach.
       inert={paletteOpen ? "" : undefined}
     >
+      {errorDialog}
       {/* Sidebar */}
       <Sidebar
         mobileOpen={mobileNavOpen}
@@ -214,7 +213,7 @@ export default function Shell() {
         />
 
         <div className="content">
-          <Outlet />
+          <Outlet context={pendingInvites} />
         </div>
 
         {/* Update prompts only exist in the desktop app. */}
