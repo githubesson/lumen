@@ -419,8 +419,8 @@ export async function downloadFolderLink(cloud, linkUuid, linkKey, password, out
   if (failed > 0) throw new Error(`${failed} file(s) failed`)
 }
 
-// The backend supplies this manifest from successful downloads joined to live
-// canonical tracks. Recheck the file immediately before skipping the transfer.
+// The manifest also includes downloads that still need a track. Return their
+// local path as an ordinary existing file, so the backend retries ingest.
 async function reuseRetained(retained, relPath, size) {
   const sourcePath = relPath.trim()
   if (!Object.hasOwn(retained, sourcePath)) return false
@@ -431,7 +431,8 @@ async function reuseRetained(retained, relPath, size) {
   } catch {
     return false
   }
-  emit({ event: "file", status: "existing", retained: true, relPath, size })
+  const location = file.retryIngest ? { path: file.path } : { retained: true }
+  emit({ event: "file", status: "existing", ...location, relPath, size })
   return true
 }
 

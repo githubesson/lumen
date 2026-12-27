@@ -235,18 +235,21 @@ func (s *Store) MarkScanFinished(ctx context.Context, id uuid.UUID, scanErr erro
 // retainedFile distinguishes the remote file's size from the canonical file's
 // size: audio deduplication can match files with different tags and byte sizes.
 type retainedFile struct {
-	Path     string `json:"path"`
-	Size     int64  `json:"size"`
-	FileSize int64  `json:"fileSize"`
+	Path        string `json:"path"`
+	Size        int64  `json:"size"`
+	FileSize    int64  `json:"fileSize"`
+	RetryIngest bool   `json:"retryIngest,omitempty"`
 }
 
-func (s *Store) retainedFiles(ctx context.Context, pinID uuid.UUID) (map[string]retainedFile, error) {
+func (s *Store) retainedFiles(ctx context.Context, pinID uuid.UUID, destBase string) (map[string]retainedFile, error) {
 	rows, err := s.db.Query(ctx, `
-		SELECT d.source_path, t.file_path, d.size_bytes, t.file_size
+		SELECT d.source_path, COALESCE(t.file_path, d.file_path), d.size_bytes,
+		       COALESCE(t.file_size, d.size_bytes), d.track_id IS NULL
 		FROM filen_downloads d
-		JOIN tracks t ON t.id = d.track_id
+		LEFT JOIN tracks t ON t.id = d.track_id
 		WHERE d.pin_id = $1 AND d.status IN ('downloaded', 'existing')
-		  AND t.deleted_at IS NULL AND t.source = 'local'`, pinID)
+		  AND ((t.deleted_at IS NULL AND t.source = 'local')
+		       OR (d.track_id IS NULL AND d.size_bytes > 0 AND d.file_path <> ''))`, pinID)
 	if err != nil {
 		return nil, err
 	}
@@ -255,8 +258,17 @@ func (s *Store) retainedFiles(ctx context.Context, pinID uuid.UUID) (map[string]
 	for rows.Next() {
 		var source string
 		var file retainedFile
-		if err := rows.Scan(&source, &file.Path, &file.Size, &file.FileSize); err != nil {
+		if err := rows.Scan(&source, &file.Path, &file.Size, &file.FileSize, &file.RetryIngest); err != nil {
 			return nil, err
+		}
+		// An unlinked download will be ingested again. Its path must still
+		// belong to this pin, even if its destination has since changed.
+		if file.RetryIngest {
+			path, ok := helperPathInDestination(destBase, file.Path)
+			if !ok {
+				continue
+			}
+			file.Path = path
 		}
 		if validateCompleteFile(file.Path, file.FileSize) == nil {
 			out[source] = file
@@ -292,7 +304,12 @@ func (s *Store) RecordDownload(ctx context.Context, in DownloadInput) error {
 			END,
 			status = EXCLUDED.status,
 			error = EXCLUDED.error,
-			track_id = COALESCE(EXCLUDED.track_id, filen_downloads.track_id),
+			-- A new download which failed ingest must not inherit the
+			-- track of an earlier version of this source.
+			track_id = CASE
+				WHEN EXCLUDED.status IN ('downloaded', 'existing') THEN EXCLUDED.track_id
+				ELSE COALESCE(EXCLUDED.track_id, filen_downloads.track_id)
+			END,
 			metadata = EXCLUDED.metadata,
 			downloaded_at = COALESCE(EXCLUDED.downloaded_at, filen_downloads.downloaded_at),
 			updated_at = NOW()`,
