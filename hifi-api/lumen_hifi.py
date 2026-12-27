@@ -18,6 +18,7 @@ import os
 import secrets
 import tempfile
 import time
+from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -129,7 +130,8 @@ class PlaybackPool:
     def __init__(self, credentials: list[dict[str, Any]]):
         self._active: dict[str, dict[str, Any]] = {}
         self._leased: set[str] = set()
-        self._available: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        self._available: deque[dict[str, Any]] = deque()
+        self._changed = asyncio.Event()
         self.replace(credentials)
 
     @property
@@ -138,15 +140,15 @@ class PlaybackPool:
 
     @property
     def available(self) -> int:
-        return self._available.qsize()
+        return len(self._available)
 
     def replace(self, credentials: list[dict[str, Any]]) -> None:
         self._active = {_account_id(credential): credential for credential in credentials}
-        while not self._available.empty():
-            self._available.get_nowait()
-        for account_id, credential in self._active.items():
-            if account_id not in self._leased:
-                self._available.put_nowait(credential)
+        self._available = deque(
+            credential for key, credential in self._active.items() if key not in self._leased
+        )
+        # Waiters also have to wake when the last account disappears.
+        self._changed.set()
 
     def _require_accounts(self) -> None:
         if not self._active:
@@ -157,25 +159,27 @@ class PlaybackPool:
 
     def try_acquire(self) -> dict[str, Any] | None:
         self._require_accounts()
-        try:
-            credential = self._available.get_nowait()
-        except asyncio.QueueEmpty:
+        if not self._available:
             return None
+        credential = self._available.popleft()
         self._leased.add(_account_id(credential))
         return credential
 
     def release(self, credential: dict[str, Any]) -> None:
         account_id = _account_id(credential)
-        self._leased.discard(account_id)
+        if account_id not in self._leased:
+            return
+        self._leased.remove(account_id)
         current = self._active.get(account_id)
         if current is not None:
-            self._available.put_nowait(current)
+            self._available.append(current)
+            self._changed.set()
 
     @asynccontextmanager
     async def lease(self) -> AsyncIterator[dict[str, Any]]:
-        self._require_accounts()
-        credential = await self._available.get()
-        self._leased.add(_account_id(credential))
+        while (credential := self.try_acquire()) is None:
+            self._changed.clear()
+            await self._changed.wait()
         try:
             yield credential
         finally:

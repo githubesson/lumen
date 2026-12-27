@@ -122,6 +122,27 @@ class PlaybackPoolTests(unittest.IsolatedAsyncioTestCase):
         pool.release(leased)
         self.assertEqual(pool.available, 2)
 
+    async def test_removing_last_account_wakes_every_waiter(self):
+        account = credential("1", "a")
+        pool = extension.PlaybackPool([account])
+        leased = pool.try_acquire()
+
+        async def wait_for_slot():
+            with self.assertRaises(HTTPException):
+                async with pool.lease():
+                    self.fail("leased a removed account")
+
+        waiters = [asyncio.create_task(wait_for_slot()) for _ in range(2)]
+        await asyncio.sleep(0)
+        self.assertTrue(all(not waiter.done() for waiter in waiters))
+        pool.replace([])
+        await asyncio.wait_for(asyncio.gather(*waiters), 1)
+        pool.release(leased)
+        self.assertEqual(pool.available, 0)
+        pool.replace([account])
+        async with pool.lease() as restored:
+            self.assertIs(restored, account)
+
     async def test_empty_pool_is_an_error(self):
         pool = extension.PlaybackPool([])
         with self.assertRaises(HTTPException):
