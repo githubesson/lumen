@@ -1,6 +1,6 @@
 import { expect, test, type Page } from "playwright/test";
 import { linkedTrackId, tracks } from "./fixtures";
-import { checkUI, loadedTrack, ready, settle, signedIn } from "./helpers";
+import { checkUI, clickSettings, loadedTrack, ready, settle, signedIn } from "./helpers";
 
 // Overlays open over the library's track list (where `signedIn` leaves the
 // app), so their reports also include that page's findings.
@@ -118,12 +118,7 @@ test("confirm dialog over the command palette", async ({ page }) => {
 });
 
 async function openSettings(page: Page) {
-  // Below 760px Settings lives in the navigation drawer.
-  const topbar = page.locator(".topbar").getByRole("button", { name: "Settings", exact: true });
-  if (!(await topbar.isVisible())) {
-    await page.getByRole("button", { name: "Open navigation" }).dispatchEvent("click");
-  }
-  await page.getByRole("button", { name: "Settings", exact: true }).first().dispatchEvent("click");
+  await clickSettings(page);
   await ready(page, page.getByRole("dialog").getByText("Appearance").first());
   return page.getByRole("dialog");
 }

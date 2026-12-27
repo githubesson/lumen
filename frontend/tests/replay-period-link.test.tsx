@@ -1,9 +1,9 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { MemoryRouter, useLocation } from "react-router-dom";
-import type { ReplayData } from "../src/api";
 import Replay from "../src/pages/Replay";
 import { clearResourceCache, writeCache } from "../src/lib/resourceCache";
+import { emptyReplay } from "./replay-fixtures";
 
 const mock = vi.hoisted(() => ({ replay: vi.fn() }));
 vi.mock("../../core/src/api", async (original) => ({
@@ -12,11 +12,6 @@ vi.mock("../../core/src/api", async (original) => ({
 }));
 vi.mock("../src/context/Player", () => ({ usePlayer: () => ({ play: vi.fn(), shuffle: false }) }));
 vi.mock("../src/context/Playlists", () => ({ usePlaylists: () => ({ reload: vi.fn() }) }));
-
-const empty: ReplayData = {
-  summary: { total_plays: 0, total_ms: 0, unique_tracks: 0, unique_artists: 0 },
-  top_tracks: [], top_artists: [], top_albums: [], top_genres: [], activity: [], bucket: "day", available_years: [],
-};
 
 function Location() {
   return <output data-testid="location">{useLocation().search}</output>;
@@ -30,7 +25,7 @@ async function renderAt(url: string) {
 beforeEach(() => {
   vi.clearAllMocks();
   clearResourceCache();
-  mock.replay.mockResolvedValue(empty);
+  mock.replay.mockResolvedValue(emptyReplay);
 });
 afterEach(cleanup);
 
@@ -69,7 +64,7 @@ it("rewrites a value that isn't a period, or names this year, to the default", a
 
 it("keeps a year with plays and selects its pill", async () => {
   writeCache("replay:years", [2025]);
-  mock.replay.mockResolvedValue({ ...empty, available_years: [2025] });
+  mock.replay.mockResolvedValue({ ...emptyReplay, available_years: [2025] });
   await renderAt("/replay?period=year:2025");
   expect(screen.getByTestId("location").textContent).toBe("?period=year:2025");
   expect(screen.getByRole("tab", { name: "2025" }).getAttribute("aria-selected")).toBe("true");
@@ -83,7 +78,7 @@ it("opens this year for a year without plays, without asking for it once the yea
 });
 
 it("drops a year without plays when the first answer says which years exist", async () => {
-  mock.replay.mockResolvedValue({ ...empty, available_years: [2025] });
+  mock.replay.mockResolvedValue({ ...emptyReplay, available_years: [2025] });
   await renderAt("/replay?period=year:1999");
   await act(async () => {});
   expect(screen.getByTestId("location").textContent).toBe("");

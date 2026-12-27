@@ -1,13 +1,11 @@
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { MemoryRouter } from "react-router-dom";
 import type { ReplayData, TrackListItem } from "../src/api";
-import type { HomeBoardTweak } from "../src/contracts/desktop";
-import Home from "../src/pages/Home";
-import { ThemeProvider } from "../src/context/Theme";
 import { clearResourceCache, readCache } from "../src/lib/resourceCache";
 import { replayQueries } from "@music-library/core/replay/replay";
 import { stubBoardLayout } from "./board-fill-layout";
+import { deferred } from "./deferred";
+import { arrange, order, panel, renderHome, savedBoard, shapeOf, tile, track } from "./home-board-helpers";
 
 const mock = vi.hoisted(() => ({
   recent: vi.fn(), tracks: vi.fn(), replay: vi.fn(), getAlbum: vi.fn(),
@@ -30,10 +28,6 @@ vi.mock("../src/context/Playlists", () => ({
 }));
 vi.mock("../src/lib/useTrackContextMenu", () => ({ useTrackContextMenu: () => ({ bind: mock.bind, menu: null }) }));
 
-const track = (id: string, artist: string, extra: Partial<TrackListItem> = {}): TrackListItem => ({
-  id, title: `Track ${id}`, artist, duration_ms: 180_000, source: "local", ...extra,
-});
-
 function replay(top: (TrackListItem & { plays: number })[], artists: ReplayData["top_artists"] = []): ReplayData {
   return {
     summary: { total_plays: top.reduce((sum, t) => sum + t.plays, 0), total_ms: 0, unique_tracks: top.length, unique_artists: artists.length },
@@ -51,14 +45,6 @@ beforeEach(() => {
   mock.replay.mockResolvedValue(replay([]));
 });
 afterEach(cleanup);
-
-async function renderHome(url = "/") {
-  const view = render(<MemoryRouter initialEntries={[url]}><ThemeProvider><Home /></ThemeProvider></MemoryRouter>);
-  await act(async () => {});
-  return view;
-}
-
-const panel = (id: string) => document.querySelector<HTMLElement>(`[data-panel="${id}"]`);
 
 it("ranks what's on repeat with its plays, and plays a row or the whole list", async () => {
   const top = [track("a", "Kestrel Bay"), track("b", "Hana Okoro"), track("c", "Kestrel Bay")];
@@ -232,13 +218,6 @@ it("opens an album from its card and plays it from the card's button", async () 
   expect(mock.play).toHaveBeenLastCalledWith(albumTracks[0], albumTracks);
 });
 
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (reason: unknown) => void;
-  const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail; });
-  return { promise, resolve, reject };
-}
-
 /** Each panel and the columns it spans on the wide board, in order. */
 const boardShape = () =>
   [...document.querySelectorAll<HTMLElement>(".board > *")]
@@ -293,17 +272,7 @@ it("says why an album didn't play, in its panel", async () => {
   expect(mock.play).toHaveBeenCalled();
 });
 
-/** Saves an arrangement the way the Theme context does. */
-const arrange = (homeBoard: HomeBoardTweak) => localStorage.setItem("lumen.tweaks", JSON.stringify({ homeBoard }));
-const savedBoard = (): HomeBoardTweak => JSON.parse(localStorage.getItem("lumen.tweaks") ?? "{}").homeBoard;
-const savedIds = () => savedBoard().panels!.map((p) => p.id);
-const order = () => [...document.querySelectorAll<HTMLElement>(".board-slot")].map((el) => el.dataset.panel);
-/** The columns and rows a panel spans on the wide board. */
-const shapeOf = (id: string) => {
-  const style = panel(id)!.style;
-  return `${style.getPropertyValue("--board-span")}x${style.getPropertyValue("--board-rows")}`;
-};
-
+const savedIds = () => savedBoard()!.panels!.map((p) => p.id);
 const withAlbum = () =>
   mock.tracks.mockResolvedValue([track("1", "Halden Marsh", { album_id: "al-1", album_title: "Weather" })]);
 
@@ -330,7 +299,6 @@ it("swaps and hides panels while customizing, and saves the arrangement", async 
   withAlbum();
   await renderHome("/?customize");
   const bar = within(screen.getByRole("region", { name: "Customize Home" }));
-  const tile = (name: string) => within(screen.getByRole("group", { name }));
   // The panels underneath are inert while they're arranged.
   expect(panel("recent")!.querySelector(".board-slot-body")!.hasAttribute("inert")).toBe(true);
   // Empty lists are on the board too, so they can be moved or hidden.
@@ -349,7 +317,7 @@ it("swaps and hides panels while customizing, and saves the arrangement", async 
 
   fireEvent.click(tile("Albums").getByRole("button", { name: /^Hide\s*Albums$/ }));
   expect(panel("albums")).toBeNull();
-  expect(savedBoard().panels!.filter((p) => p.hidden).map((p) => p.id)).toEqual(["albums"]);
+  expect(savedBoard()!.panels!.filter((p) => p.hidden).map((p) => p.id)).toEqual(["albums"]);
   // Showing it again while another panel is picked ends that Move, and
   // focus lands on the shown panel's Move button.
   fireEvent.click(tile("Playlists").getByRole("button", { name: /^Move\s*Playlists$/ }));
@@ -401,13 +369,12 @@ it("keeps both of two changes made before the first one's transition runs", asyn
   try {
     withAlbum();
     await renderHome("/?customize");
-    const tile = (name: string) => within(screen.getByRole("group", { name }));
     fireEvent.click(tile("Albums").getByRole("button", { name: /^Hide\s*Albums$/ }));
     fireEvent.click(tile("Playlists").getByRole("button", { name: /^Hide\s*Playlists$/ }));
     act(() => updates.splice(0).forEach((update) => update()));
     expect(panel("albums")).toBeNull();
     expect(panel("playlists")).toBeNull();
-    expect(savedBoard().panels!.filter((p) => p.hidden).map((p) => p.id)).toEqual(["albums", "playlists"]);
+    expect(savedBoard()!.panels!.filter((p) => p.hidden).map((p) => p.id)).toEqual(["albums", "playlists"]);
   } finally {
     delete (document as { startViewTransition?: unknown }).startViewTransition;
     vi.unstubAllGlobals();

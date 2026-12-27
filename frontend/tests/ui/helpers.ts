@@ -35,6 +35,15 @@ export async function signedIn(page: Page): Promise<void> {
   await expect(bar.locator(".np-error")).toHaveCount(0);
 }
 
+export async function clickSettings(page: Page) {
+  // Below 760px Settings lives in the navigation drawer.
+  const topbar = page.locator(".topbar").getByRole("button", { name: "Settings", exact: true });
+  if (!(await topbar.isVisible())) {
+    await page.getByRole("button", { name: "Open navigation" }).dispatchEvent("click");
+  }
+  await page.getByRole("button", { name: "Settings", exact: true }).first().dispatchEvent("click");
+}
+
 /** In-app navigation that keeps the player's state, like following a link. */
 export async function go(page: Page, path: string): Promise<void> {
   await page.evaluate((to) => {
@@ -105,14 +114,19 @@ const offscreenTableHeaders: PolicyException = {
  * any `exceptions` this one check needs. API calls without a fixture fail
  * the test too.
  */
-export async function checkUI(page: Page, testInfo: TestInfo, { exceptions = [] }: { exceptions?: PolicyException[] } = {}): Promise<void> {
+export async function checkUI(
+  page: Page,
+  testInfo: TestInfo,
+  { exceptions = [], state }: { exceptions?: PolicyException[]; state?: string } = {},
+): Promise<void> {
   await settle(page);
   expectAllMocked(page, testInfo);
   const shots = process.env.LINT_UI_SHOTS;
   if (shots && page.viewportSize()?.width === 1440) {
     mkdirSync(shots, { recursive: true });
     const scheme = testInfo.project.name.split(" ").pop();
-    const name = `${testInfo.title.replace(/[^a-z0-9]+/gi, "-").toLowerCase()}-${scheme}.png`;
+    const title = state ? `${testInfo.title}-${state}` : testInfo.title;
+    const name = `${title.replace(/[^a-z0-9]+/gi, "-").toLowerCase()}-${scheme}.png`;
     await page.screenshot({ path: join(shots, name) });
   }
   const phone = (page.viewportSize()?.width ?? Infinity) <= 760;

@@ -11,6 +11,7 @@ import {
   type NowPlayingServer,
   type NowPlayingSnapshot,
 } from "../electron/now-playing";
+import { freePort } from "./free-port";
 
 const APP_ORIGIN = "http://127.0.0.1:48637";
 const SIGNED_COVER = `${APP_ORIGIN}/api/public/covers/album/a1?exp=1&sig=s`;
@@ -21,14 +22,6 @@ const servers: NowPlayingServer[] = [];
 afterEach(() => {
   for (const server of servers.splice(0)) server.close();
 });
-
-async function freePort(): Promise<number> {
-  const probe = net.createServer();
-  await new Promise<void>((resolve) => probe.listen(0, "127.0.0.1", resolve));
-  const { port } = probe.address() as net.AddressInfo;
-  await new Promise((resolve) => probe.close(resolve));
-  return port;
-}
 
 async function serve(fetchCover = vi.fn<(url: string, init: RequestInit) => Promise<Response>>()) {
   const server = createNowPlayingServer({ fetch: fetchCover, appOrigin: () => APP_ORIGIN });

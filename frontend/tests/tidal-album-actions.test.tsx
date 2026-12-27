@@ -66,10 +66,8 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-// The loading frame holds one button-high row for an admin (see the sleeve's
-// own test), so the loaded row must be exactly one control, in every state.
-
-it("gives an admin one control in the actions row while there's something to download, and the library copy as a link", async () => {
+// The sleeve reserves one row for download actions while loading.
+it("keeps admin download actions in one row with a separate link to the library copy", async () => {
   const unsaved = await show(album([tidal(1), tidal(2), tidal(3)]));
   expect(unsaved.rowButtons).toEqual(["Download album"]);
   expect(unsaved.details.queryByRole("button", { name: "Open in library" })).toBeNull();

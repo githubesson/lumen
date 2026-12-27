@@ -1,11 +1,10 @@
-import { act, cleanup, render } from "@testing-library/react";
+import { act, cleanup } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { MemoryRouter } from "react-router-dom";
-import type { ReplayData, TrackListItem } from "../src/api";
-import Home from "../src/pages/Home";
-import { ThemeProvider } from "../src/context/Theme";
+import type { TrackListItem } from "../src/api";
 import { clearResourceCache } from "../src/lib/resourceCache";
-import { replayQueries } from "@music-library/core/replay/replay";
+import { deferred } from "./deferred";
+import { renderHome } from "./home-board-helpers";
+import { emptyReplay, january } from "./replay-fixtures";
 
 const mock = vi.hoisted(() => ({
   recent: vi.fn(), tracks: vi.fn(), replay: vi.fn(), getAlbum: vi.fn(), getTweaks: vi.fn(),
@@ -33,11 +32,6 @@ vi.mock("../src/context/Playlists", () => ({
 vi.mock("../src/lib/useTrackContextMenu", () => ({ useTrackContextMenu: () => ({ bind: vi.fn(), menu: null }) }));
 
 const track = (id: string): TrackListItem => ({ id, title: `Track ${id}`, artist: "Kestrel Bay", duration_ms: 1, source: "local" });
-const empty: ReplayData = {
-  summary: { total_plays: 0, total_ms: 0, unique_tracks: 0, unique_artists: 0 },
-  top_tracks: [], top_artists: [], top_albums: [], top_genres: [], activity: [], bucket: "day", available_years: [],
-};
-
 beforeEach(() => {
   vi.clearAllMocks();
   clearResourceCache();
@@ -45,22 +39,23 @@ beforeEach(() => {
   mock.recent.mockResolvedValue([track("r1")]);
   mock.tracks.mockResolvedValue([]);
   mock.getAlbum.mockResolvedValue(null);
-  mock.replay.mockResolvedValue(empty);
+  mock.replay.mockResolvedValue(emptyReplay);
 });
-afterEach(cleanup);
+afterEach(() => { cleanup(); vi.useRealTimers(); });
 
 it("asks for the periods of the board it read, not the default board's first", async () => {
-  let read!: (value: unknown) => void;
-  mock.getTweaks.mockReturnValue(new Promise((done) => { read = done; }));
-  render(<MemoryRouter><ThemeProvider><Home /></ThemeProvider></MemoryRouter>);
-  await act(async () => {});
+  vi.useFakeTimers({ toFake: ["Date"], now: january });
+  const settings = deferred<unknown>();
+  mock.getTweaks.mockReturnValue(settings.promise);
+  await renderHome();
   // The default board would show the last 30 days; nothing asks yet.
   expect(mock.replay).not.toHaveBeenCalled();
 
   await act(async () =>
-    read({ tweaks: { homeBoard: { panels: [{ id: "stats", kind: "stats", w: 6, h: 1, period: "this-month" }] } } }),
+    settings.resolve({ tweaks: { homeBoard: { panels: [{ id: "stats", kind: "stats", w: 6, h: 1, period: "this-month" }] } } }),
   );
   expect(mock.replay).toHaveBeenCalledTimes(1);
-  const from = mock.replay.mock.calls[0][0].from as string;
-  expect(from.slice(0, 10)).toBe(replayQueries({ kind: "this-month" }).daily.params.from!.slice(0, 10));
+  expect(mock.replay.mock.calls[0][0]).toEqual({
+    from: "2027-01-01T00:00:00.000Z", to: "2027-02-01T00:00:00.000Z", bucket: "day",
+  });
 });

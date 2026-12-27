@@ -1,6 +1,7 @@
 import { test, type Page } from "playwright/test";
 import type { HomeBoardTweak } from "../../src/contracts/desktop";
 import { playlists } from "./fixtures";
+import { fixReplayDate } from "./mock-api";
 import { checkUI, go, ready, signedIn } from "./helpers";
 
 // A customized Home with every kind of panel, in sizes the default board
@@ -35,6 +36,7 @@ test.beforeEach(async ({ page }) => {
     localStorage.setItem("lumen.tweaks", JSON.stringify({ theme, ...saved, homeBoard }));
   }, board);
   await signedIn(page);
+  await fixReplayDate(page);
 });
 
 /** Clicks without moving the mouse, so no hover state or tooltip is left behind. */
@@ -42,7 +44,7 @@ const press = (page: Page, name: string | RegExp) => page.getByRole("button", { 
 
 /** The board with every panel's list in. */
 async function boardReady(page: Page) {
-  await ready(page, page.locator('[data-panel="artists"] .board-artist'));
+  await ready(page, page.locator('[data-panel="artists"] .board-artist').getByText("The Velvet Meridian"));
   await ready(page, page.locator('[data-panel="playlist"] .board-row:not(.board-placeholder)'));
   await ready(page, page.locator('[data-panel="activity"] .activity-chart'));
 }

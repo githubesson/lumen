@@ -10,6 +10,7 @@ import { MemoryRouter } from "react-router-dom";
 import type { Page, SearchResult } from "../src/api";
 import Breadcrumbs from "../src/components/shell/Breadcrumbs";
 import Library from "../src/pages/Library";
+import { deferred } from "./deferred";
 
 const mock = vi.hoisted(() => ({
   search: vi.fn(),
@@ -81,22 +82,19 @@ const page = (items: SearchResult[], nextOffsets = {}): Page<SearchResult> => ({
   nextOffsets,
 });
 
+async function renderLibrary(url: string) {
+  const view = render(<MemoryRouter initialEntries={[url]}><Library /></MemoryRouter>);
+  await act(async () => {});
+  return view;
+}
+
 it("switches types without accepting stale results or carrying previous cursors", async () => {
-  let finish!: (page: Page<SearchResult>) => void;
+  const first = deferred<Page<SearchResult>>();
   mock.search
-    .mockReturnValueOnce(
-      new Promise<Page<SearchResult>>((resolve) => {
-        finish = resolve;
-      }),
-    )
+    .mockReturnValueOnce(first.promise)
     .mockResolvedValueOnce(page([album], { tidal_album: 25 }))
     .mockResolvedValueOnce(page([]));
-  render(
-    <MemoryRouter initialEntries={["/library?q=hello"]}>
-      <Library />
-    </MemoryRouter>,
-  );
-  await act(async () => {});
+  await renderLibrary("/library?q=hello");
   const firstSignal = mock.search.mock.calls[0][0].signal as AbortSignal;
   await act(async () => {
     fireEvent.click(screen.getByRole("tab", { name: "Albums" }));
@@ -109,7 +107,7 @@ it("switches types without accepting stale results or carrying previous cursors"
   });
   expect(mock.search.mock.calls[1][0].searchOffsets).toBeUndefined();
   await act(async () => {
-    finish(
+    first.resolve(
       page([
         {
           type: "track",
@@ -173,12 +171,7 @@ it("uses explicit remote artwork even when the local cover flag is false", async
       },
     ]),
   );
-  const { container } = render(
-    <MemoryRouter initialEntries={["/library?q=hello&type=album"]}>
-      <Library />
-    </MemoryRouter>,
-  );
-  await act(async () => {});
+  const { container } = await renderLibrary("/library?q=hello&type=album");
   expect(container.querySelector(".card-art img")?.getAttribute("src")).toBe(
     "/api/tidal/cover?url=fixture&size=384",
   );
@@ -191,12 +184,7 @@ it("does not confirm an empty search while a stream failed, and retries", async 
       warnings: ["TIDAL album search is unavailable."],
     })
     .mockResolvedValueOnce(page([]));
-  render(
-    <MemoryRouter initialEntries={["/library?q=hello"]}>
-      <Library />
-    </MemoryRouter>,
-  );
-  await act(async () => {});
+  await renderLibrary("/library?q=hello");
   expect(screen.getByRole("alert").textContent).toBe(
     "TIDAL album search is unavailable.",
   );
@@ -215,12 +203,7 @@ it("keeps earlier pages' warnings once each as more results load", async () => {
       ...page([{ ...album, item: { ...album.item, id: "tidal:43", source_id: "43" } }]),
       warnings: ["TIDAL is slow.", "Local search is rebuilding."],
     });
-  render(
-    <MemoryRouter initialEntries={["/library?q=hello&type=album"]}>
-      <Library />
-    </MemoryRouter>,
-  );
-  await act(async () => {});
+  await renderLibrary("/library?q=hello&type=album");
   expect(screen.getByRole("alert").textContent).toBe("TIDAL is slow.");
   await act(async () => {
     mock.more?.();

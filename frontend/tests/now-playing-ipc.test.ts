@@ -4,6 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { Config } from "../electron/config";
 import { createNowPlayingServer, type NowPlayingServer } from "../electron/now-playing";
 import type { DesktopConfig, DesktopConfigUpdateResult } from "../src/contracts/desktop";
+import { freePort } from "./free-port";
 
 // The real IPC handlers over an in-memory config.json whose write queue
 // behaves like saveConfigPatch's, and can be held or made to fail.
@@ -45,14 +46,6 @@ const { registerIpcHandlers } = await import("../electron/ipc");
 
 let nowPlaying: NowPlayingServer;
 let port: number;
-
-async function freePort(): Promise<number> {
-  const probe = net.createServer();
-  await new Promise<void>((resolve) => probe.listen(0, "127.0.0.1", resolve));
-  const { port } = probe.address() as net.AddressInfo;
-  await new Promise((resolve) => probe.close(resolve));
-  return port;
-}
 
 beforeEach(async () => {
   Object.assign(store, { disk: {}, writes: Promise.resolve(), hold: null, fail: false });

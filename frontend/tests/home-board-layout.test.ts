@@ -12,7 +12,6 @@ import {
 import { homeAlbums } from "../src/components/home/homeAlbums";
 import {
   DEFAULT_ARRANGEMENT,
-  DEFAULT_PANEL_IDS,
   MAX_PANELS,
   addPanel,
   arrangementTweak,
@@ -312,7 +311,7 @@ describe("home arrangement", () => {
     expect(readArrangement({ panels: [] }).panels).toEqual([]);
     expect(readArrangement(undefined)).toBe(DEFAULT_ARRANGEMENT);
     expect(readArrangement({ slots: "nope", hidden: null } as never)).toEqual(DEFAULT_ARRANGEMENT);
-    expect(DEFAULT_ARRANGEMENT.panels.map((p) => p.id)).toEqual([...DEFAULT_PANEL_IDS]);
+    expect(DEFAULT_ARRANGEMENT.panels.map((p) => p.id)).toEqual(ALL);
   });
 });
 

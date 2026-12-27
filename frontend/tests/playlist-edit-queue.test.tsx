@@ -4,6 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ApiError, type PlaylistTrackEntry } from "../src/api";
 import PlaylistDetail from "../src/pages/PlaylistDetail";
 import { ConfirmProvider } from "../src/context/Confirm";
+import { deferred } from "./deferred";
 import { claimResourceCache, clearResourceCache, readCache, writeCache } from "../src/lib/resourceCache";
 
 const mock = vi.hoisted(() => ({
@@ -191,21 +192,23 @@ it("reloads when a concurrent details load supersedes a confirmed removal", asyn
   expect(screen.getByRole("button", { name: "Remove New" })).toBeTruthy();
 });
 
-it("queues a second remove behind a confirmed one and rereads only after both", async () => {
-  let finishFirst!: () => void;
-  mock.removePlaylistTrack
-    .mockImplementationOnce(() => new Promise((resolve) => { finishFirst = () => resolve({ etag: "v2" }); }))
-    .mockResolvedValueOnce(undefined);
+async function queueTwoRemovals() {
+  const first = deferred<{ etag: string } | void>();
+  mock.removePlaylistTrack.mockReturnValueOnce(first.promise);
   await renderPage();
-
   fireEvent.click(screen.getByRole("button", { name: "Remove A" }));
-  // Optimistic: B moved up to position 0, so its remove targets 0 after A's.
   fireEvent.click(screen.getByRole("button", { name: "Remove B" }));
   await act(async () => {});
   expect(mock.removePlaylistTrack).toHaveBeenCalledTimes(1);
+  return first;
+}
 
+it("queues a second remove behind a confirmed one and rereads only after both", async () => {
+  const first = await queueTwoRemovals();
+  mock.removePlaylistTrack.mockResolvedValueOnce(undefined);
   mock.listPlaylistTracksIfChanged.mockResolvedValue({ etag: "v3", data: { tracks: rows(["C"]) } });
-  await act(async () => { finishFirst(); });
+  await act(async () => { first.resolve({ etag: "v2" }); });
+  // B moved up to position 0 after the optimistic removal of A.
   expect(mock.removePlaylistTrack.mock.calls).toEqual([["p1", 0, { base: "v1", track: "db-A" }], ["p1", 0, { track: "db-B" }]]);
   expect(mock.listPlaylistTracksIfChanged).toHaveBeenCalledTimes(2);
   expect(screen.queryByRole("button", { name: "Remove B" })).toBeNull();
@@ -226,30 +229,15 @@ it("addresses a queued remove by the position the server will have given the row
       ] as PlaylistTrackEntry[],
     },
   });
-  let finishFirst!: () => void;
-  mock.removePlaylistTrack
-    .mockImplementationOnce(() => new Promise<void>((resolve) => { finishFirst = resolve; }))
-    .mockResolvedValueOnce(undefined);
-  await renderPage();
-
-  fireEvent.click(screen.getByRole("button", { name: "Remove A" }));
-  fireEvent.click(screen.getByRole("button", { name: "Remove B" }));
-  await act(async () => {});
-  await act(async () => { finishFirst(); });
+  const first = await queueTwoRemovals();
+  mock.removePlaylistTrack.mockResolvedValueOnce(undefined);
+  await act(async () => { first.resolve(); });
   expect(mock.removePlaylistTrack.mock.calls).toEqual([["p1", 0, { base: "v1", track: "db-A" }], ["p1", 1, { track: "db-B" }]]);
 });
 
 it("discards edits queued behind a failed one and reloads the server's rows", async () => {
-  let failFirst!: (error: Error) => void;
-  mock.removePlaylistTrack.mockImplementationOnce(
-    () => new Promise<void>((_, reject) => { failFirst = reject; }),
-  );
-  await renderPage();
-
-  fireEvent.click(screen.getByRole("button", { name: "Remove A" }));
-  fireEvent.click(screen.getByRole("button", { name: "Remove B" }));
-  await act(async () => {});
-  await act(async () => { failFirst(new Error("nope")); });
+  const first = await queueTwoRemovals();
+  await act(async () => { first.reject(new Error("nope")); });
 
   expect(mock.removePlaylistTrack).toHaveBeenCalledTimes(1);
   expect(screen.getByRole("button", { name: "Remove A" })).toBeTruthy();

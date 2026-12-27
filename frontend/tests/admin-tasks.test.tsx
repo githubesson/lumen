@@ -7,6 +7,7 @@ import { libraryChanged } from "../src/lib/events";
 import { clearResourceCache } from "../src/lib/resourceCache";
 import Admin from "../src/pages/Admin";
 import { useTidalAccounts } from "../src/pages/admin/TidalSection";
+import { deferred } from "./deferred";
 
 vi.mock("../src/pages/admin/TidalAutoDownloadCard", () => ({ TidalAutoDownloadCard: () => null }));
 vi.mock("../src/lib/platform", async (importOriginal) => ({
@@ -14,12 +15,6 @@ vi.mock("../src/lib/platform", async (importOriginal) => ({
   reserveExternalWindow: () => null,
   openExternal: async () => ({ ok: true }),
 }));
-
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((res) => { resolve = res; });
-  return { promise, resolve };
-}
 
 function openAdmin(path = "/admin") {
   return render(

@@ -7,18 +7,12 @@ import {
   readCache,
   writeCache,
 } from "../src/lib/resourceCache";
+import { deferred } from "./deferred";
 
 afterEach(() => {
   cleanup();
   clearResourceCache();
 });
-
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (err: unknown) => void;
-  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
-  return { promise, resolve, reject };
-}
 
 it("resolves reload() only after the refreshed data has arrived", async () => {
   const loads = [deferred<string>(), deferred<string>()];

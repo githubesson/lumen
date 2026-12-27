@@ -3,15 +3,9 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { DialogShell, isDialogShellOpen } from "../src/components/DialogShell";
 import { Select } from "../src/components/Select";
+import { stubDialogLayout } from "./dialog-layout";
 
-// jsdom lays nothing out, so every element reports no client rects and the
-// Tab trap would treat all controls as hidden.
-beforeEach(() => {
-  Element.prototype.scrollIntoView = vi.fn();
-  vi.spyOn(HTMLElement.prototype, "getClientRects").mockReturnValue([
-    {} as DOMRect,
-  ] as unknown as DOMRectList);
-});
+beforeEach(stubDialogLayout);
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
