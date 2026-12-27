@@ -70,6 +70,33 @@ it("loads the track into the form and sends only the edited fields", async () =>
   expect(onSaved).toHaveBeenCalledWith({ ...track, genre: "Jazz" });
 });
 
+it.each([
+  { artists: "AC,DC, Guest", expected: { album_artist: "AC,DC" } },
+  { artists: "New, Guest", expected: { artists: ["New", "Guest"], album_artist: "New" } },
+  { artists: "", expected: { artists: [], album_artist: undefined } },
+])("credits the single correctly when adding cover art with artists '$artists'", async ({ artists, expected }) => {
+  const track: TrackDetail = {
+    id: "t1", source: "local", title: "Song", duration_ms: 1, owned: true,
+    format: "flac", file_size: 1, has_cover: false, favorited: false,
+    artists: [
+      { id: "c", name: "Writer", role: "composer" },
+      { id: "ar1", name: "AC,DC", role: "primary" },
+      { id: "ar2", name: "Guest", role: "featured" },
+    ],
+  };
+  mock.getTrack.mockResolvedValue(track);
+  mock.updateTrack.mockResolvedValue(track);
+  mock.setTrackCover.mockResolvedValue(track);
+  render(<EditTrackDialog open trackId="t1" onClose={() => {}} />);
+  const input = await screen.findByDisplayValue("AC,DC, Guest");
+  fireEvent.change(input, { target: { value: artists } });
+  fireEvent.change(screen.getByLabelText("Cover art"), { target: { files: [new File(["x"], "cover.png")] } });
+  await act(async () => {
+    fireEvent.submit(input.closest("form")!);
+  });
+  expect(mock.updateTrack).toHaveBeenCalledWith("t1", { album_title: "Song", ...expected });
+});
+
 it("keeps a retry honest when the details saved but the cover didn't", async () => {
   const track: TrackDetail = {
     id: "t1", source: "local", title: "A", album_title: "LP", duration_ms: 1, owned: true,
