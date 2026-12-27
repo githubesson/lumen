@@ -1,18 +1,4 @@
-/**
- * Display-only sorting for playlist track lists. Never touches the saved
- * playlist order on the server.
- *
- * The web and mobile playlist screens carried identical copies of the emoji
- * regex, the title key, the collator and the comparator — differing only in
- * how each reached the track fields (`entry.title` vs `row.entry.title`).
- * Taking a structural parameter rather than a whole row type is what lets one
- * comparator serve both.
- *
- * Sort option *labels* deliberately stay in the platform modules: they are UI
- * copy in different shapes (a `<Select>` option list on web, a context menu on
- * mobile) and the two legitimately word "Custom" differently.
- */
-
+/** Sorts the display only. Each client chooses its own labels for the sort options. */
 export type SortKey = "custom" | "title" | "duration" | "plays";
 
 /**

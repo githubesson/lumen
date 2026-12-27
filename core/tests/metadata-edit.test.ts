@@ -58,6 +58,22 @@ describe("metadata patches", () => {
     expect(buildTrackPatch(track, form)).toEqual({});
     expect(buildAlbumPatch(album, albumForm)).toEqual({});
   });
+  it.each(["Earth, Wind & Fire", "AC,DC"])("keeps an untouched %s credit intact", (name) => {
+    const credited = {
+      ...track,
+      artists: [
+        { id: "a", name, role: "primary" },
+        { id: "b", name: "Guest", role: "featured" },
+        { id: "c", name: "Writer", role: "composer" },
+      ],
+    };
+    const draft = trackEditForm(credited);
+    expect(buildTrackPatch(credited, draft)).toEqual({});
+    expect(buildTrackPatch(credited, { ...draft, title: "New" })).toEqual({ title: "New" });
+    expect(buildTrackPatch(credited, { ...draft, artists: "New, Guest" })).toEqual({
+      artists: ["New", "Guest"],
+    });
+  });
   it("compares artists individually, including order and empty credits", () => {
     expect(buildTrackPatch(track, { ...form, artists: "A, B" })).toEqual({
       artists: ["A", "B"],

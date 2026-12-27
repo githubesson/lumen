@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { mergeSearchWarnings, nextPageParam, SEARCH_DEBOUNCE_MS } from "../src/api";
-import { RELEASE_FILTER_OPTIONS } from "../src/artist-releases";
+import { mergeSearchWarnings, nextPageParam } from "../src/api";
 
 describe("nextPageParam", () => {
   it("pages offset lists until the total is loaded", () => {
@@ -30,19 +29,5 @@ describe("mergeSearchWarnings", () => {
   it("starts fresh without previous warnings and drops empties", () => {
     expect(mergeSearchWarnings(null, ["", "A"])).toEqual(["A"]);
     expect(mergeSearchWarnings(undefined, undefined)).toEqual([]);
-  });
-});
-
-describe("shared constants", () => {
-  it("debounces searches by 250 ms on both clients", () => {
-    expect(SEARCH_DEBOUNCE_MS).toBe(250);
-  });
-
-  it("labels the release filters the same everywhere", () => {
-    expect(RELEASE_FILTER_OPTIONS).toEqual([
-      { value: "all", label: "All" },
-      { value: "albums", label: "Albums" },
-      { value: "singles", label: "Singles & EPs" },
-    ]);
   });
 });

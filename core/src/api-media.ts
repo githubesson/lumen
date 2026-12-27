@@ -1,4 +1,5 @@
-import { apiUrl, rawFetch, request } from "./api-transport";
+import { trackCreditGroups } from "./track-credits";
+import { apiUrl, pathID, rawFetch, request } from "./api-transport";
 import type {
   StoryBackgroundCrop,
   StoryBackgroundUploadFile,
@@ -6,8 +7,6 @@ import type {
   TrackListItem,
   TrackSource,
 } from "./api";
-
-const pathID = (value: string | number) => encodeURIComponent(String(value));
 
 export function streamUrl(id: string): string {
   return apiUrl(`/api/tracks/${pathID(id)}/stream`);
@@ -470,13 +469,6 @@ export function displayArtists(track: { artists?: TrackArtist[] }): string {
     .join(", ");
 }
 
-function creditNames(track: { artists?: TrackArtist[] }, role: string): string {
-  return (track.artists ?? [])
-    .filter((artist) => artist.role === role)
-    .map((artist) => artist.name)
-    .join(", ");
-}
-
 /**
  * The credit rows of a track's info view, "—" when empty. Producers come from
  * the composer tag, else composer-role credits (the server stores the tag as
@@ -486,11 +478,11 @@ export function trackCredits(track: {
   artists?: TrackArtist[];
   composer?: string;
 }): { label: string; value: string }[] {
-  return [
-    { label: "Primary artist", value: creditNames(track, "primary") || "—" },
-    { label: "Featured", value: creditNames(track, "featured") || "—" },
-    { label: "Producers", value: track.composer?.trim() || creditNames(track, "composer") || "—" },
-  ];
+  const { primary, featured, producers } = trackCreditGroups(track);
+  const plain = ({ label, artists }: typeof primary) => ({
+    label, value: artists.map((artist) => artist.name).join(", ") || "—",
+  });
+  return [plain(primary), plain(featured), producers];
 }
 
 /**

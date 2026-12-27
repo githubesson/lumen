@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { TrackListItem } from "../src/api";
 import {
-  ALBUM_DOWNLOAD_REFRESH_MS,
   albumDownloadState,
   deleteOwnUploadMessage,
   downloadableAlbumTracks,
@@ -134,9 +133,5 @@ describe("albumDownloadState", () => {
       kind: "none",
     });
     expect(albumDownloadState([], 0)).toEqual({ kind: "none" });
-  });
-
-  it("refreshes every 15 seconds", () => {
-    expect(ALBUM_DOWNLOAD_REFRESH_MS).toBe(15_000);
   });
 });

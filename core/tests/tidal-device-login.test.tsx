@@ -3,16 +3,7 @@ import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api, ApiError, type TidalAuthPoll, type TidalAuthStart } from "../src/api";
 import { useTidalDeviceLogin } from "../src/tidal/use-tidal-device-login";
-
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (reason: unknown) => void;
-  const promise = new Promise<T>((done, fail) => {
-    resolve = done;
-    reject = fail;
-  });
-  return { promise, resolve, reject };
-}
+import { deferred } from "./deferred";
 
 const ACCOUNT = { id: "acc-1", user_id: "1234", removable: true };
 

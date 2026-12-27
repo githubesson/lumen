@@ -1,18 +1,9 @@
 /**
- * Controlling *another* device's playback ("cast" mode).
- *
- * The web and mobile `PlayerProvider`s each grew a full copy of this: the same
- * optimistic-state reducer, the same 50-track queue window, the same field
- * pick, the same device filter, the same pending-command counter. They were
- * identical character-for-character, and the two places they had already
- * drifted were both in playback state — a web-local `nextRepeat` shadowing
- * core's `nextRepeatMode`, and two spellings of the position extrapolation.
- *
- * Target selection and offline fallback are shared here too. Platform providers
- * handle how commands are triggered (keyboard shortcuts vs. lock-screen controls).
+ * Remote playback, target selection and offline fallback. Each client handles
+ * its own command triggers, such as keyboard shortcuts or lock-screen controls.
  */
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { PlaybackQueueSnapshot } from "./queue-sync";
 import type { PlaybackActivity, TrackListItem } from "../api";
 import { displayText } from "../format";
@@ -380,6 +371,17 @@ export function useRemotePlaybackCommands({
   const [lastCommandResult, setLastCommandResult] =
     useState<RemotePlaybackCommandResult | null>(null);
 
+  // A queued volume change may still be sent to the old device on cleanup.
+  // Its reply must not apply to a later selection, even of the same device.
+  const selection = useMemo(() => ({ sourceDeviceId, targetDeviceId }), [sourceDeviceId, targetDeviceId]);
+  const active = useRef(selection);
+  useLayoutEffect(() => {
+    if (active.current === selection) return;
+    active.current = selection;
+    setPendingCommandCount(0);
+    setLastCommandResult(null);
+  }, [selection]);
+
   const activityVolume = targetActivity?.volume;
   const activityMuted = targetActivity?.muted;
   const queueShuffle = targetQueue?.shuffle;
@@ -415,6 +417,7 @@ export function useRemotePlaybackCommands({
     UseRemotePlaybackCommandsReturn["sendCommand"]
   >(
     async (action, args = {}) => {
+      const { sourceDeviceId, targetDeviceId } = selection;
       if (!targetDeviceId) {
         const result: RemotePlaybackCommandResult = {
           commandId: "",
@@ -423,16 +426,17 @@ export function useRemotePlaybackCommands({
           status: "disconnected",
           error: "no remote playback device selected",
         };
-        setLastCommandResult(result);
+        if (active.current === selection) setLastCommandResult(result);
         return result;
       }
-      setPendingCommandCount((count) => count + 1);
+      if (active.current === selection) setPendingCommandCount((count) => count + 1);
       try {
         const result = await sendRemotePlaybackCommand(
           targetDeviceId,
           action,
           args,
         );
+        if (active.current !== selection) return result;
         if (result.status === "applied") {
           setControlled((current) =>
             optimisticControlledState(current, action, args),
@@ -441,10 +445,10 @@ export function useRemotePlaybackCommands({
         setLastCommandResult(result);
         return result;
       } finally {
-        setPendingCommandCount((count) => Math.max(0, count - 1));
+        if (active.current === selection) setPendingCommandCount((count) => count - 1);
       }
     },
-    [sourceDeviceId, targetDeviceId],
+    [selection],
   );
 
   return {

@@ -15,6 +15,11 @@ export function useLastFMConnection({
   pendingBeforeOpen = false,
 }: Options) {
   const [status, setStatus] = useState<LastFMStatus | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  const retry = () => {
+    setError(null);
+    setAttempt((n) => n + 1);
+  };
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -23,23 +28,26 @@ export function useLastFMConnection({
     let cancelled = false;
     void api.getLastFMStatus().then(
       (next) => {
-        if (!cancelled) setStatus(next);
+        if (cancelled) return;
+        setStatus(next);
+        setError(null);
       },
-      () => {
-        if (!cancelled) setStatus(null);
+      (err) => {
+        if (cancelled) return;
+        setStatus(null);
+        setError(errorMessage(err, "Could not load Last.fm status."));
       },
     );
     return () => {
       cancelled = true;
     };
-  }, [enabled]);
+  }, [attempt, enabled]);
 
   useEffect(() => {
     if (!enabled || !status?.configured || status.connected || !status.pending)
       return;
     const controller = new AbortController();
     // Each new authorization wait owns a fresh error state.
-    // eslint-disable-next-line react-hooks/set-state-in-effect
     setError(null);
     void api.waitForLastFMAuthorization({ signal: controller.signal }).then(
       ({ username }) => {
@@ -105,10 +113,11 @@ export function useLastFMConnection({
     }
   };
 
-  return { status, busy, error, connect, disconnect };
+  return { status, busy, error, connect, disconnect, retry };
 }
 
 export type LastFMConnectionKind =
+  | "failed"
   | "checking"
   | "unavailable"
   | "connected"
@@ -125,6 +134,7 @@ export function lastFMConnectionState(
 ): { kind: LastFMConnectionKind; description: string; error: string | null } {
   const shownError = error || status?.last_error || null;
   if (!status) {
+    if (shownError) return { kind: "failed", description: "Status unavailable.", error: shownError };
     return { kind: "checking", description: "Checking…", error: shownError };
   }
   if (!status.configured) {

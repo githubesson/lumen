@@ -1,12 +1,5 @@
 import type { PlaylistTrackEntry, TrackListItem } from "./api";
 
-/**
- * Predicates over a track's `source`. Shared so the two clients cannot answer
- * "can this be edited / shared?" differently: the web had these as named
- * helpers while the mobile app open-coded `track.source === "tidal"` at six
- * call sites, which is how a rule drifts without anyone noticing.
- */
-
 const BARE_ID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
 /**
@@ -92,11 +85,7 @@ export function playlistEntryToTrack(entry: PlaylistTrackEntry): TrackListItem {
   };
 }
 
-/**
- * A track stored in this library (as opposed to a streaming source like
- * TIDAL). Only local tracks can be edited, moved between albums, or exported
- * as files.
- */
+/** Only local tracks can be edited or moved between albums. */
 export function isLocalTrack(track: Pick<TrackListItem, "source">): boolean {
   return !track.source || track.source === "local";
 }

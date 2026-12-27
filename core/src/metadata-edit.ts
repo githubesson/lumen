@@ -59,18 +59,22 @@ export function buildTrackPatch(track: TrackDetail, form: TrackEditForm): TrackP
   const title = form.title.trim();
   if (title && title !== track.title) patch.title = title;
 
-  const parsedArtists = form.artists
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
-  const currentArtists = track.artists
-    .filter((a) => a.role !== "composer")
-    .map((a) => a.name);
-  if (
-    parsedArtists.length !== currentArtists.length ||
-    parsedArtists.some((artist, index) => artist !== currentArtists[index])
-  ) {
-    patch.artists = parsedArtists;
+  // An existing name can itself contain commas. Only parse the list when
+  // the user changed the text the form was filled with.
+  if (form.artists.trim() !== displayArtists(track).trim()) {
+    const parsedArtists = form.artists
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const currentArtists = track.artists
+      .filter((a) => a.role !== "composer")
+      .map((a) => a.name);
+    if (
+      parsedArtists.length !== currentArtists.length ||
+      parsedArtists.some((artist, index) => artist !== currentArtists[index])
+    ) {
+      patch.artists = parsedArtists;
+    }
   }
 
   const albumTitle = form.albumTitle.trim();

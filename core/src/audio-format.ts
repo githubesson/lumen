@@ -1,34 +1,22 @@
-/**
- * Audio container/extension detection and download filenames.
- *
- * These previously existed as two copies — `frontend/src/lib/download.ts` and
- * `mobile/lib/track-download.ts` — whose overlapping halves were identical
- * character-for-character. Nothing here touches the DOM or a native module:
- * the only I/O is `fetch` through the API transport, which both runtimes
- * provide. The platform modules keep the parts that genuinely differ (an
- * `<a download>` click on web, an `expo-file-system` write on mobile) and
- * re-export these.
- */
-
 import { api, probeStreamUrl } from "./api";
 import type { TrackDetail, TrackListItem } from "./api";
+import { utf8ByteLength } from "./utf8";
 import { rawFetch } from "./api-transport";
 
-/**
- * Strip characters that are illegal in a filename on Windows, macOS, or iOS,
- * collapse whitespace, and cap the length well under the 255-byte limit that
- * every target filesystem shares.
- */
+/** Keep room for the audio extension and numbered copies on byte-limited volumes. */
 export function sanitizeFilename(name: string): string {
-  return (
-    name
-      // Control characters are exactly what we want to strip from a filename.
-      // eslint-disable-next-line no-control-regex
-      .replace(/[<>:"/\\|?*\u0000-\u001F]/g, "_")
-      .replace(/\s+/g, " ")
-      .replace(/[. ]+$/g, "")
-      .slice(0, 180)
-  );
+  const clean = name
+    // eslint-disable-next-line no-control-regex
+    .replace(/[<>:"/\\|?*\u0000-\u001F]/g, "_")
+    .replace(/\s+/g, " ");
+  let stem = "";
+  let bytes = 0;
+  for (const char of clean) {
+    bytes += utf8ByteLength(char);
+    if (bytes > 220 || stem.length + char.length > 180) break;
+    stem += char;
+  }
+  return stem.replace(/[. ]+$/g, "");
 }
 
 /**
@@ -44,7 +32,7 @@ export function downloadFilename(
   const artists = detail?.artists?.map((artist) => artist.name).filter(Boolean);
   const artist = artists?.length ? artists.join(", ") : track.artist;
   const base = [artist, detail?.title || track.title].filter(Boolean).join(" - ");
-  const name = sanitizeFilename(base || "track");
+  const name = sanitizeFilename(base) || "track";
   return ext && !name.toLowerCase().endsWith(`.${ext}`) ? `${name}.${ext}` : name;
 }
 
@@ -68,7 +56,7 @@ export function extensionForFormat(format?: string): string | undefined {
   if (["m4a", "mp4", "mp4a", "aac", "alac"].includes(normalized)) return "m4a";
   if (normalized.includes("ogg")) return "ogg";
   if (normalized.includes("opus")) return "opus";
-  if (normalized.includes("wav") || normalized.includes("wave")) return "wav";
+  if (normalized.includes("wav")) return "wav";
   if (normalized.includes("webm")) return "webm";
   if (normalized.includes("quicktime") || normalized === "mov") return "mov";
   return undefined;

@@ -512,7 +512,6 @@ describe("request deadlines", () => {
     vi.unstubAllGlobals();
   });
 
-  // Resolves with a body, or rejects once the request's signal aborts.
   const hangingFetch = () =>
     vi.fn(
       (_url: string, init: RequestInit) =>
@@ -521,27 +520,32 @@ describe("request deadlines", () => {
         }),
     );
 
-  it("gives folder usage longer than the default 30s", async () => {
-    vi.useFakeTimers();
-    const fetchMock = hangingFetch();
-    vi.stubGlobal("fetch", fetchMock);
-    const aborted = vi.fn();
-    api.musicRootUsage().catch(aborted);
+  async function expectAbortAfter(request: Promise<unknown>, deadlineMs: number) {
+    const rejected = vi.fn();
+    request.catch(rejected);
+    await vi.advanceTimersByTimeAsync(deadlineMs - 1);
+    expect(rejected).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(rejected).toHaveBeenCalledWith(expect.objectContaining({ name: "AbortError" }));
+  }
 
-    await vi.advanceTimersByTimeAsync(60_000);
-    expect(aborted).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(5 * 60_000);
-    expect(aborted).toHaveBeenCalled();
+  it("allows 15s beyond the server's five-minute folder walk", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("fetch", hangingFetch());
+    await expectAbortAfter(api.musicRootUsage(), 315_000);
+  });
+
+  it("allows time to verify copies only when removing a folder with its tracks", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("fetch", hangingFetch());
+    await expectAbortAfter(api.deleteMusicRoot("root"), 2 * 60 * 60_000 + 15_000);
+    await expectAbortAfter(api.deleteMusicRoot("root", { purge: false }), 30_000);
   });
 
   it("still aborts ordinary requests at 30s", async () => {
     vi.useFakeTimers();
     vi.stubGlobal("fetch", hangingFetch());
-    const aborted = vi.fn();
-    api.listMusicRoots().catch(aborted);
-
-    await vi.advanceTimersByTimeAsync(30_000);
-    expect(aborted).toHaveBeenCalled();
+    await expectAbortAfter(api.listMusicRoots(), 30_000);
   });
 
   // Headers arrive at once; the body never does, and a manually built
@@ -552,13 +556,7 @@ describe("request deadlines", () => {
   it("keeps the deadline while a JSON body is read", async () => {
     vi.useFakeTimers();
     vi.stubGlobal("fetch", stalledBody());
-    const rejected = vi.fn();
-    api.listMusicRoots().catch(rejected);
-
-    await vi.advanceTimersByTimeAsync(29_999);
-    expect(rejected).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(1);
-    expect(rejected).toHaveBeenCalledWith(expect.objectContaining({ name: "AbortError" }));
+    await expectAbortAfter(api.listMusicRoots(), 30_000);
   });
 
   it("aborts a stalled body when the caller cancels", async () => {
@@ -577,11 +575,7 @@ describe("request deadlines", () => {
   it("reads the Replay image under the deadline", async () => {
     vi.useFakeTimers();
     vi.stubGlobal("fetch", stalledBody({ "Content-Type": "image/png" }));
-    const rejected = vi.fn();
-    api.getReplayImage().catch(rejected);
-
-    await vi.advanceTimersByTimeAsync(60_000);
-    expect(rejected).toHaveBeenCalledWith(expect.objectContaining({ name: "AbortError" }));
+    await expectAbortAfter(api.getReplayImage(), 60_000);
   });
 
   it("returns the Replay image bytes", async () => {
@@ -756,16 +750,25 @@ describe("search continuation and library sort", () => {
   afterEach(() => { vi.unstubAllGlobals(); });
   it("continues only the nonexhausted source using its own offset", async () => {
     const fetchMock = vi.fn()
-      .mockResolvedValueOnce(Response.json({ tracks: [{ id: "local-1" }, { id: "tidal:1" }], next_offsets: { tidal: 50 } }))
+      .mockResolvedValueOnce(Response.json({ tracks: [{ id: "local-1" }, { id: "tidal:1" }], next_offsets: { tidal: 50, local_album: 3 } }))
       .mockResolvedValueOnce(Response.json({ tracks: [{ id: "tidal:2" }], next_offsets: {} }));
     vi.stubGlobal("fetch", fetchMock);
     const first = await api.searchTracks({ q: "song", limit: 50 });
     const second = await api.searchTracks({ q: "song", limit: 50, offset: first.tracks?.length, searchOffsets: first.next_offsets });
     const url = new URL(fetchMock.mock.calls[1][0], "https://test.invalid");
     expect(url.searchParams.get("sources")).toBe("tidal");
+    expect(url.searchParams.get("streams")).toBe("tidal");
+    expect(url.searchParams.has("local_album_offset")).toBe(false);
     expect(url.searchParams.get("tidal_offset")).toBe("50");
     expect(url.searchParams.has("local_offset")).toBe(false);
     expect(second.next_offsets).toEqual({});
+  });
+  it("keeps an explicit empty stream list when only non-song cursors remain", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(Response.json({ tracks: [] }));
+    vi.stubGlobal("fetch", fetchMock);
+    await api.searchTracks({ searchOffsets: { tidal_artist: 2 } });
+    const url = new URL(fetchMock.mock.calls[0][0], "https://test.invalid");
+    expect(url.searchParams.get("streams")).toBe("");
   });
   it("sends the sort choice with every page request", async () => {
     const fetchMock = vi.fn(async () => Response.json([], { headers: { "X-Total-Count": "101" } }));

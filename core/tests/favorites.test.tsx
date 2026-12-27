@@ -5,19 +5,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api, ApiError, type TrackListItem } from "../src/api";
 import { createToggleGuard } from "../src/favorites/favorite-toggle";
 import { FavoritesProvider, useFavorites } from "../src/favorites/favorites-core";
+import { deferred } from "./deferred";
 
 const auth = vi.hoisted(() => ({ status: "authed" }));
 vi.mock("../src/auth/auth-core", () => ({ useAuth: () => auth }));
-
-function deferred<T = void>() {
-  let resolve!: (value: T) => void;
-  let reject!: (error: unknown) => void;
-  const promise = new Promise<T>((done, fail) => {
-    resolve = done;
-    reject = fail;
-  });
-  return { promise, resolve, reject };
-}
 
 const row = (id: string): TrackListItem => ({ id, title: id, duration_ms: 1 });
 const many = (count: number) => Array.from({ length: count }, (_, i) => `f${i}`);

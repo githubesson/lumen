@@ -1,11 +1,13 @@
 // @vitest-environment jsdom
 import { act, cleanup, renderHook } from "@testing-library/react";
-import { afterEach, expect, it, vi } from "vitest";
-import { api, setBaseUrl, type TrackListItem } from "../src/api";
-import { usePlaybackActivityPublisher, usePlaybackRemoteSession } from "../src/player/activity-sync";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { api, setBaseUrl } from "../src/api";
+import { sendRemotePlaybackCommand, usePlaybackActivityPublisher, usePlaybackRemoteSession } from "../src/player/activity-sync";
 import { remotePlayerState, useRemotePlaybackCommands } from "../src/player/remote-control";
-import type { PlayerControls, PlayerState } from "../src/player/player-core";
+import type { PlayerState } from "../src/player/player-core";
 import type { AudioAdapter, AudioAdapterEvent } from "../src/player/audio-adapter";
+import type { PlaybackQueueSnapshot } from "../src/player/queue-sync";
+import { createPlayerControls } from "./player-controls";
 
 class Socket {
   static OPEN = 1;
@@ -14,7 +16,7 @@ class Socket {
   onopen = () => {};
   onclose = () => {};
   onmessage = (_event: { data: string }) => {};
-  sent: Array<Record<string, unknown>> = [];
+  sent: Array<Record<string, unknown> & { queue?: PlaybackQueueSnapshot }> = [];
   constructor(readonly url: string) { Socket.instances.push(this); }
   send(data: string) { this.sent.push(JSON.parse(data)); }
   close() { this.readyState = 3; this.onclose(); }
@@ -22,7 +24,8 @@ class Socket {
   receive(message: object) { this.onmessage({ data: JSON.stringify({ protocol: 1, ...message }) }); }
   queue() {
     const update = this.sent.findLast((message) => message.type === "activity.update");
-    return update?.queue as { revision: string; tracks: TrackListItem[]; index: number; offset: number; total: number; shuffle: boolean; repeat: "all" };
+    if (!update?.queue) throw new Error("Expected a queue on the latest activity update");
+    return update.queue;
   }
 }
 const tracks = Array.from({ length: 120 }, (_, i) => ({ id: `t${i}`, title: `Track ${i}`, duration_ms: 1000 }));
@@ -32,6 +35,15 @@ const state: PlayerState = {
 };
 const storage = { getItem: vi.fn().mockResolvedValue("local"), setItem: vi.fn(), removeItem: vi.fn() };
 const time = { currentTime: 0, duration: 1 };
+
+beforeEach(() => {
+  vi.stubGlobal("WebSocket", Socket);
+  setBaseUrl("https://lumen.test");
+  vi.spyOn(api, "upsertPlaybackActivity").mockImplementation(async (activity) => ({
+    ...activity, updated_at: new Date().toISOString(),
+  }));
+  vi.spyOn(api, "clearPlaybackActivity").mockResolvedValue(undefined);
+});
 
 afterEach(() => {
   cleanup();
@@ -43,14 +55,7 @@ afterEach(() => {
 });
 
 async function setup(adapter?: Pick<AudioAdapter, "on" | "currentTime" | "duration">) {
-  vi.stubGlobal("WebSocket", Socket);
-  setBaseUrl("https://lumen.test");
-  vi.spyOn(api, "upsertPlaybackActivity").mockResolvedValue(undefined as never);
-  vi.spyOn(api, "clearPlaybackActivity").mockResolvedValue(undefined as never);
-  const controls = Object.fromEntries([
-    "play", "resume", "pause", "toggle", "next", "prev", "jumpTo", "seek",
-    "setVolume", "setMuted", "toggleMute", "setShuffle", "toggleShuffle", "setRepeat", "cycleRepeat",
-  ].map((key) => [key, vi.fn()])) as unknown as PlayerControls;
+  const controls = createPlayerControls();
   const hook = renderHook((s: PlayerState) => {
     usePlaybackActivityPublisher({ state: s, time, storage, deviceName: "Test", controls, adapter });
     return usePlaybackRemoteSession();
@@ -59,6 +64,16 @@ async function setup(adapter?: Pick<AudioAdapter, "on" | "currentTime" | "durati
   const socket = Socket.instances[0];
   act(() => socket.open());
   return { ...hook, socket, controls };
+}
+
+function reconnect(socket: Socket, whileDisconnected?: () => void) {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  act(() => socket.close());
+  whileDisconnected?.();
+  act(() => vi.advanceTimersByTime(1000));
+  const reconnected = Socket.instances[1];
+  act(() => reconnected.open());
+  return reconnected;
 }
 
 function liveClock() {
@@ -92,7 +107,6 @@ it("coalesces a volume drag while publishing track changes immediately", async (
 });
 
 it("does not connect until playback activity is enabled", async () => {
-  vi.stubGlobal("WebSocket", Socket);
   const { rerender } = renderHook((enabled: boolean) => usePlaybackActivityPublisher({ state, time, storage, deviceName: "Test", enabled }), { initialProps: false });
   await act(async () => {});
   expect(Socket.instances).toHaveLength(0);
@@ -107,12 +121,7 @@ it("publishes live audio time while the source UI clock is frozen, including rec
   const { adapter, clock } = liveClock();
   const { socket } = await setup(adapter);
   expect(socket.sent.at(-1)).toMatchObject({ activity: { position_sec: 45, duration_sec: 300 } });
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-  act(() => socket.close());
-  clock.currentTime = 65;
-  act(() => vi.advanceTimersByTime(1000));
-  const reconnected = Socket.instances[1];
-  act(() => reconnected.open());
+  const reconnected = reconnect(socket, () => { clock.currentTime = 65; });
   expect(reconnected.sent.at(-1)).toMatchObject({ activity: { position_sec: 65 }, queue: socket.queue() });
 });
 
@@ -186,17 +195,19 @@ it("reports rejected remote plays and preserves the result on duplicate delivery
   };
   await act(async () => socket.receive(command));
   expect(controls.play).toHaveBeenCalledExactlyOnceWith(tracks[0], tracks.slice(0, 2));
-  expect(socket.sent.at(-1)).toMatchObject({
+  const rejection = {
     type: "playback.command_result", command_id: "offline-play",
     status: "rejected", error: "track is not available for local playback",
-  });
+  };
+  expect(socket.sent.at(-1)).toMatchObject(rejection);
+  const sent = socket.sent.length;
   await act(async () => socket.receive(command));
   expect(controls.play).toHaveBeenCalledOnce();
-  expect(socket.sent.at(-1)).toMatchObject({ status: "rejected" });
+  expect(socket.sent.slice(sent)).toMatchObject([rejection]);
 
   vi.mocked(controls.play).mockReturnValue(undefined);
   await act(async () => socket.receive({ ...command, command_id: "online-play" }));
-  expect(socket.sent.at(-1)).toMatchObject({ status: "applied" });
+  expect(socket.sent.at(-1)).toMatchObject({ command_id: "online-play", status: "applied" });
 });
 
 it("applies queue jumps by absolute index and rejects stale queue revisions", async () => {
@@ -212,9 +223,16 @@ it("applies queue jumps by absolute index and rejects stale queue revisions", as
   expect(socket.sent.at(-1)).toMatchObject({ type: "playback.command_result", status: "applied" });
   await act(async () => socket.receive(command));
   expect(controls.jumpTo).toHaveBeenCalledOnce();
-  rerender({ ...state, queue: [...tracks].reverse(), index: 49 });
+  await act(async () => socket.receive({
+    ...command, command_id: "wrong-track", args: { ...command.args, track_id: "t72" },
+  }));
+  expect(socket.sent.at(-1)).toMatchObject({ command_id: "wrong-track", status: "rejected" });
+
+  // The target is still t71 at index 71. Only the revision is stale.
+  rerender({ ...state, queue: tracks.slice(0, -1) });
+  expect(socket.queue().revision).not.toBe(revision);
   await act(async () => socket.receive({ ...command, command_id: "jump-2" }));
-  expect(socket.sent.at(-1)).toMatchObject({ status: "rejected" });
+  expect(socket.sent.at(-1)).toMatchObject({ command_id: "jump-2", status: "rejected" });
   expect(controls.jumpTo).toHaveBeenCalledOnce();
   expect(controls.play).not.toHaveBeenCalled();
 });
@@ -264,36 +282,28 @@ it("keeps unchanged devices identical across repeated snapshots", async () => {
 });
 
 it("takes its activity down over the socket when publishing is disabled", async () => {
-  vi.stubGlobal("WebSocket", Socket);
-  setBaseUrl("https://lumen.test");
-  vi.spyOn(api, "upsertPlaybackActivity").mockResolvedValue(undefined as never);
-  const clearRest = vi.spyOn(api, "clearPlaybackActivity").mockResolvedValue(undefined as never);
-  const controls = Object.fromEntries([
-    "play", "resume", "pause", "toggle", "next", "prev", "jumpTo", "seek",
-    "setVolume", "setMuted", "toggleMute", "setShuffle", "toggleShuffle", "setRepeat", "cycleRepeat",
-  ].map((key) => [key, vi.fn()])) as unknown as PlayerControls;
+  const controls = createPlayerControls();
   const { rerender } = renderHook((enabled: boolean) => {
     usePlaybackActivityPublisher({ state, time, storage, deviceName: "Test", controls, enabled });
   }, { initialProps: true });
   await act(async () => {});
   const socket = Socket.instances[0];
   act(() => socket.open());
-  act(() => rerender(true));
   expect(socket.sent.some((message) => message.type === "activity.update")).toBe(true);
   act(() => rerender(false));
   expect(socket.sent.at(-1)).toMatchObject({ type: "activity.clear" });
-  expect(clearRest).not.toHaveBeenCalled();
+  expect(api.clearPlaybackActivity).not.toHaveBeenCalled();
 });
 
-it("republishes its queue after a socket reconnect", async () => {
-  const { socket } = await setup();
+it("republishes its unchanged queue only once after a socket reconnect", async () => {
+  const { socket, rerender } = await setup();
   const queue = socket.queue();
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-  act(() => socket.close());
-  act(() => vi.advanceTimersByTime(1000));
-  const reconnected = Socket.instances[1];
-  act(() => reconnected.open());
+  const reconnected = reconnect(socket);
   expect(reconnected.queue()).toEqual(queue);
+  rerender({ ...state, isPlaying: false });
+  expect(reconnected.sent.at(-1)).toMatchObject({ activity: { is_playing: false } });
+  expect(reconnected.sent.at(-1)).not.toHaveProperty("queue");
+  expect(reconnected.sent.filter((frame) => frame.queue)).toHaveLength(1);
 });
 
 it.each([0, 60, 119])("bounds UTF-8 activity frames while retaining queue position %i, including reconnect", async (index) => {
@@ -316,11 +326,7 @@ it.each([0, 60, 119])("bounds UTF-8 activity frames while retaining queue positi
   expect(queue.tracks.map((track) => track.id)).toEqual(
     largeTracks.slice(queue.offset, queue.offset + queue.tracks.length).map((track) => track.id),
   );
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-  act(() => socket.close());
-  act(() => vi.advanceTimersByTime(1000));
-  const reconnected = Socket.instances[1];
-  act(() => reconnected.open());
+  const reconnected = reconnect(socket);
   expect(reconnected.queue()).toEqual(queue);
   for (const frame of reconnected.sent) expect(bytes(frame)).toBeLessThanOrEqual(65_536);
 });
@@ -333,35 +339,71 @@ it("keeps a minimal current track when its optional metadata alone exceeds the b
   expect(new Blob([JSON.stringify(socket.sent.at(-1))]).size).toBeLessThanOrEqual(65_536);
 });
 
+it.each([0, 21, 49])("fits remote play in one frame around selection %i", async (index) => {
+  const { socket } = await setup();
+  const queue = tracks.slice(0, 50).map((t) => ({ ...t, title: "音".repeat(300), artist: "A".repeat(480) }));
+  const track = queue[index];
+  const result = sendRemotePlaybackCommand("other", "play_track", { track, queue });
+  const frame = socket.sent.at(-1)!;
+  expect(frame.type).toBe("playback.command");
+  expect(new TextEncoder().encode(JSON.stringify(frame)).length).toBeLessThanOrEqual(65536);
+  const sent = (frame.args as { queue: typeof queue }).queue;
+  expect(sent).toContainEqual(track);
+  expect(sent.length).toBeLessThan(50);
+  expect(sent.length).toBeGreaterThan(35);
+  expect(queue).toHaveLength(50);
+  socket.receive({ type: "playback.command_result", command_id: frame.command_id,
+    source_device_id: "local", target_device_id: "other", status: "applied" });
+  await expect(result).resolves.toMatchObject({ status: "applied" });
+});
+
+it("rejects a single oversized track without reporting an open socket as disconnected", async () => {
+  const { socket } = await setup();
+  const track = { ...tracks[0], title: "音".repeat(30000) };
+  const sent = socket.sent.length;
+  await expect(sendRemotePlaybackCommand("other", "play_track", { track, queue: [track] }))
+    .resolves.toMatchObject({ status: "rejected" });
+  expect(socket.sent).toHaveLength(sent);
+});
+
 it("does not send an oversized frame even when the activity envelope itself is too large", async () => {
   const { socket, rerender } = await setup();
+  vi.mocked(api.upsertPlaybackActivity).mockClear();
   socket.sent = [];
   const largeTracks = tracks.map((track) => ({ ...track, artist: "x".repeat(70_000) }));
   rerender({ ...state, queue: largeTracks, current: largeTracks[70] });
   expect(socket.sent).toEqual([]);
-  expect(api.upsertPlaybackActivity).toHaveBeenLastCalledWith(expect.objectContaining({ track_id: "t70" }));
+  expect(api.upsertPlaybackActivity).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ track_id: "t70", artist: largeTracks[70].artist }),
+  );
 });
 
 it("sends a queue for mode changes but omits it on pause, seek and paused heartbeat", async () => {
   vi.useFakeTimers();
-  const { adapter, emit } = liveClock();
+  const { adapter, clock, emit } = liveClock();
   const { socket, rerender } = await setup(adapter);
   const original = socket.queue();
+  // Let the initial volume debounce finish before measuring paused updates.
+  act(() => vi.advanceTimersByTime(200));
+  const expectPaused = (position: number) => {
+    expect(socket.sent.at(-1)).toMatchObject({ activity: { position_sec: position, is_playing: false } });
+    expect(socket.sent.at(-1)).not.toHaveProperty("queue");
+  };
   rerender({ ...state, isPlaying: false });
-  expect(socket.sent.at(-1)).not.toHaveProperty("queue");
+  expectPaused(45);
+  clock.currentTime = 90;
   act(() => emit("seeked"));
-  expect(socket.sent.at(-1)).not.toHaveProperty("queue");
-  act(() => vi.advanceTimersByTime(30_000));
-  expect(socket.sent.at(-1)).not.toHaveProperty("queue");
+  expectPaused(90);
+  clock.currentTime = 91;
+  act(() => vi.advanceTimersByTime(29_999));
+  expectPaused(90);
+  act(() => vi.advanceTimersByTime(1));
+  expectPaused(91);
   rerender({ ...state, isPlaying: false, repeat: "all" });
   expect(socket.queue()).toMatchObject({ revision: original.revision, repeat: "all" });
 });
 
 it("uses the live offline flag for queued work and avoids REST or socket teardown writes", async () => {
-  vi.stubGlobal("WebSocket", Socket);
-  setBaseUrl("https://lumen.test");
-  const save = vi.spyOn(api, "upsertPlaybackActivity").mockResolvedValue(undefined as never);
-  const clear = vi.spyOn(api, "clearPlaybackActivity").mockResolvedValue(undefined as never);
   const { adapter, emit } = liveClock();
   let offline = false;
   const isOffline = () => offline;
@@ -371,15 +413,15 @@ it("uses the live offline flag for queued work and avoids REST or socket teardow
   await act(async () => {});
   const socket = Socket.instances[0];
   act(() => socket.open());
-  save.mockClear();
+  vi.mocked(api.upsertPlaybackActivity).mockClear();
   socket.sent = [];
   offline = true;
   act(() => emit("seeked"));
   rerender();
   expect(socket.readyState).toBe(3);
   expect(socket.sent).toEqual([]);
-  expect(save).not.toHaveBeenCalled();
-  expect(clear).not.toHaveBeenCalled();
+  expect(api.upsertPlaybackActivity).not.toHaveBeenCalled();
+  expect(api.clearPlaybackActivity).not.toHaveBeenCalled();
 });
 
 it("retains remote queue and track references across position updates and replaces changed metadata", async () => {

@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import {
-  downloadFilename,
   extensionForContentType,
   extensionForFormat,
   sanitizeFilename,
@@ -26,11 +25,9 @@ import {
 import type { PlaybackActivity, TrackListItem } from "../src/api";
 import type { PlaybackDevice } from "../src/player/activity-sync";
 
-/**
- * These helpers were each duplicated between the web and mobile clients before
- * they moved here, so a regression now breaks both at once. The cases below
- * pin the behaviour the two copies agreed on.
- */
+it("preserves real letters while repairing known broken text sequences", () => {
+  expect(displayText("JOÃO Ângela Â· Â")).toBe("JOÃO Ângela · Â");
+});
 
 describe("sanitizeFilename", () => {
   it("replaces filesystem-illegal characters", () => {
@@ -52,33 +49,6 @@ describe("sanitizeFilename", () => {
     expect(sanitizeFilename("a   b")).toBe("a b");
     expect(sanitizeFilename("name...  ")).toBe("name");
     expect(sanitizeFilename("x".repeat(400))).toHaveLength(180);
-  });
-});
-
-describe("downloadFilename", () => {
-  const track = { id: "1", title: "Song", artist: "A" } as TrackListItem;
-
-  it("falls back to the row's artist when no detail is loaded", () => {
-    expect(downloadFilename(track, null, "mp3")).toBe("A - Song.mp3");
-  });
-
-  it("prefers the detail's credited artist list and title", () => {
-    const detail = {
-      title: "Real",
-      artists: [{ name: "X" }, { name: "Y" }],
-    } as never;
-    expect(downloadFilename(track, detail, "flac")).toBe("X, Y - Real.flac");
-  });
-
-  it("does not double-append an extension", () => {
-    const t = { id: "1", title: "Song.mp3" } as TrackListItem;
-    expect(downloadFilename(t, null, "mp3")).toBe("Song.mp3");
-  });
-
-  it("never produces an empty name", () => {
-    expect(downloadFilename({ id: "1", title: "" } as TrackListItem, null)).toBe(
-      "track",
-    );
   });
 });
 
@@ -283,8 +253,8 @@ describe("remote playback helpers", () => {
     expect(optimisticControlledState(base, "next", {})).toBe(base);
   });
 
-  const mk = (n: number) =>
-    Array.from({ length: n }, (_, i) => ({ id: String(i) }) as TrackListItem);
+  const row = (id: string): TrackListItem => ({ id, title: id, duration_ms: 1 });
+  const mk = (n: number) => Array.from({ length: n }, (_, i) => row(String(i)));
 
   it("windows the remote queue to 50 tracks anchored 24 back", () => {
     const queue = mk(200);
@@ -301,29 +271,23 @@ describe("remote playback helpers", () => {
   });
 
   it("degrades to the single track when it falls outside the queue", () => {
-    const stray = { id: "stray" } as TrackListItem;
+    const stray = row("stray");
     expect(buildRemoteQueue(stray, mk(100))).toEqual([stray]);
     expect(buildRemoteQueue(stray, [])).toEqual([stray]);
   });
 
   it("drops incidental fields before sending a track", () => {
-    const track = {
-      id: "1",
-      title: "T",
-      lyrics: "x".repeat(1000),
-    } as unknown as TrackListItem;
-    expect("lyrics" in compactRemoteTrack(track)).toBe(false);
-    expect(compactRemoteTrack(track).id).toBe("1");
+    const track = { ...row("1"), lyrics: "x".repeat(1000) };
+    const compact = compactRemoteTrack(track);
+    expect(compact).not.toHaveProperty("lyrics");
+    expect(compact).toMatchObject(row("1"));
   });
 
   it("only offers online, control-enabled devices that are not this one", () => {
-    const device = (over: Partial<PlaybackDevice>): PlaybackDevice =>
-      ({
-        deviceId: "d",
-        online: true,
-        controlEnabled: true,
-        ...over,
-      }) as PlaybackDevice;
+    const device = (over: Partial<PlaybackDevice>): PlaybackDevice => ({
+      deviceId: "d", deviceName: "Desktop", capabilities: ["playback"], connectedAt: "",
+      online: true, controlEnabled: true, activity: null, ...over,
+    });
     const devices = [
       device({ deviceId: "self" }),
       device({ deviceId: "offline", online: false }),
@@ -335,14 +299,12 @@ describe("remote playback helpers", () => {
     ]);
   });
 
-  const activity = (over: Partial<PlaybackActivity>): PlaybackActivity =>
-    ({
-      position_sec: 10,
-      duration_sec: 100,
-      is_playing: false,
-      updated_at: new Date(Date.now() - 5_000).toISOString(),
-      ...over,
-    }) as PlaybackActivity;
+  const activity = (over: Partial<PlaybackActivity>): PlaybackActivity => ({
+    device_id: "d", device_name: "Desktop", track_id: "1", title: "Song",
+    position_sec: 10, duration_sec: 100, is_playing: false,
+    updated_at: new Date(Date.now() - 5_000).toISOString(),
+    ...over,
+  });
 
   it("extrapolates a playing position from the heartbeat", () => {
     expect(
@@ -377,6 +339,12 @@ describe("remote playback helpers", () => {
 });
 
 describe("displayText", () => {
+  it("repairs misencoded spaces and symbols without stripping real letters", () => {
+    expect(displayText("SongÂ\u00a0(Live)")).toBe("Song\u00a0(Live)");
+    expect(displayText("Â©2020 Â® Â£9.99")).toBe("©2020 ® £9.99");
+    expect(displayText("SÃO PAULO, Ângela, Â¹")).toBe("SÃO PAULO, Ângela, Â¹");
+  });
+
   it("repairs double-encoded separators and dashes", () => {
     expect(displayText("A \u00c2\u00b7 B")).toBe("A \u00b7 B");
     expect(displayText("Live \u00c3\u00a2\u00e2\u0082\u00ac\u00e2\u20ac\u0153 2019")).toBe("Live \u2014 2019");

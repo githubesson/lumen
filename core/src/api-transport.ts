@@ -47,6 +47,10 @@ export function getBaseUrl(): string {
   return baseUrl;
 }
 
+export function pathID(value: string | number): string {
+  return encodeURIComponent(String(value));
+}
+
 export function apiUrl(path: string): string {
   if (/^https?:\/\//i.test(path)) return path;
   return `${baseUrl}${path}`;

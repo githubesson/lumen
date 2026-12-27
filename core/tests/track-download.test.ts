@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { api, setUnauthorizedHandler, type TrackDetail, type TrackListItem } from "../src/api";
-import { extensionFromStream, prepareTrackDownload } from "../src/audio-format";
+import { downloadFilename, extensionFromStream, prepareTrackDownload } from "../src/audio-format";
 
 afterEach(() => {
   vi.useRealTimers();
@@ -28,6 +28,36 @@ function detail(overrides: Partial<TrackDetail> = {}): TrackDetail {
     ...overrides,
   };
 }
+
+it("preserves complete Unicode characters and space for the file extension", () => {
+  for (const title of ["音".repeat(90), "a" + "🎵".repeat(99)]) {
+    const name = downloadFilename({ ...track, artist: undefined, title }, null, "mp3");
+    expect(new TextEncoder().encode(name).length).toBeLessThanOrEqual(255);
+    expect(name.endsWith(".mp3")).toBe(true);
+    expect(title.startsWith(name.slice(0, -4))).toBe(true);
+    expect(name).not.toMatch(/[\uD800-\uDFFF]/u);
+  }
+  expect(downloadFilename({ ...track, artist: undefined, title: "... " }, null, "mp3")).toBe("track.mp3");
+});
+
+describe("downloadFilename", () => {
+  it("falls back to the row's artist when no detail is loaded", () => {
+    expect(downloadFilename(track, null, "mp3")).toBe("Row Artist - Row Title.mp3");
+  });
+
+  it("prefers the detail's credited artist list and title", () => {
+    expect(downloadFilename(track, detail(), "flac")).toBe("A, B - Song.flac");
+  });
+
+  it("does not double-append an extension", () => {
+    const row = { ...track, artist: undefined, title: "Song.mp3" };
+    expect(downloadFilename(row, null, "mp3")).toBe("Song.mp3");
+  });
+
+  it("never produces an empty name", () => {
+    expect(downloadFilename({ ...track, artist: undefined, title: "" }, null)).toBe("track");
+  });
+});
 
 describe("prepareTrackDownload", () => {
   it("names the file from the detail and its stored format", async () => {
@@ -76,7 +106,16 @@ describe("extensionFromStream", () => {
     );
     vi.stubGlobal("fetch", fetchMock);
     const ext = extensionFromStream("t1");
-    await vi.advanceTimersByTimeAsync(30_000);
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(fetchMock).toHaveBeenCalledExactlyOnceWith(
+      "/api/tracks/t1/stream",
+      expect.objectContaining({ method: "HEAD", credentials: "include" }),
+    );
+    const head = fetchMock.mock.calls[0][1].signal;
+    expect(head?.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(head?.aborted).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
     await expect(ext).resolves.toBe("flac");
     expect(fetchMock).toHaveBeenLastCalledWith(
       "/api/tracks/t1/stream",
