@@ -1,9 +1,4 @@
-import {
-  Text,
-  View,
-  type StyleProp,
-  type ViewStyle,
-} from "react-native";
+import { Text, View } from "react-native";
 import * as Haptics from "expo-haptics";
 import { CachedArtwork as Image } from "../cached-artwork";
 import { SymbolView } from "expo-symbols";
@@ -34,7 +29,6 @@ export function RankedShelfTile({
   accessibilityLabel,
   art,
   onPress,
-  style,
 }: {
   rank: number;
   title: string;
@@ -45,7 +39,6 @@ export function RankedShelfTile({
   art: ShelfTileArt;
   /** Omitted when the tile has nothing to open or play. */
   onPress?: () => void;
-  style?: StyleProp<ViewStyle>;
 }) {
   return (
     <ShelfTile
@@ -69,7 +62,6 @@ export function RankedShelfTile({
             }
           : undefined
       }
-      style={style}
     />
   );
 }

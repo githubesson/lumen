@@ -1,13 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import {
-  Pressable,
-  ScrollView,
-  StyleSheet,
-  Text,
-  View,
-  type StyleProp,
-  type ViewStyle,
-} from "react-native";
+import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import Animated, {
   useAnimatedStyle,
   useReducedMotion,
@@ -15,9 +7,9 @@ import Animated, {
   withTiming,
 } from "react-native-reanimated";
 import * as Haptics from "expo-haptics";
+import { periodKey, periodLabel, type Period } from "@music-library/core/replay/period";
 import { DOCK_CAPSULE_TIMING } from "../dock/dock-context";
 import { useTheme } from "../../theme/theme";
-import { periodKey, periodLabel, type Period } from "./period";
 
 const TRACK_INSET = 4;
 
@@ -33,12 +25,10 @@ export function PeriodPicker({
   options,
   selected,
   onSelect,
-  style,
 }: {
   options: Period[];
   selected: Period;
   onSelect: (p: Period) => void;
-  style?: StyleProp<ViewStyle>;
 }) {
   const theme = useTheme();
   const reducedMotion = useReducedMotion();
@@ -73,7 +63,6 @@ export function PeriodPicker({
     <ScrollView
       horizontal
       showsHorizontalScrollIndicator={false}
-      style={style}
       contentContainerStyle={{ paddingHorizontal: theme.space.lg }}
     >
       <View style={[styles.track, { backgroundColor: theme.color.bgElev1 }]}>

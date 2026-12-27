@@ -15,8 +15,6 @@ import {
   VirtualizedList,
   type ListRenderItemInfo,
   type ViewToken,
-  type StyleProp,
-  type ViewStyle,
 } from "react-native";
 import {
   Easing,
@@ -72,7 +70,6 @@ export const QueueSection = memo(function QueueSection({
   onJumpToPosition,
   onToggleShuffle,
   onCycleRepeat,
-  style,
 }: {
   queueOpen: boolean;
   /** The queue as displayed: a remote device sends a window of a longer one. */
@@ -87,7 +84,6 @@ export const QueueSection = memo(function QueueSection({
   onJumpToPosition: (position: number) => void;
   onToggleShuffle: () => void;
   onCycleRepeat: () => void;
-  style?: StyleProp<ViewStyle>;
 }) {
   const theme = useTheme();
   const upcomingLength = Math.max(0, queue.length - startIndex);
@@ -251,7 +247,7 @@ export const QueueSection = memo(function QueueSection({
   );
 
   return (
-    <View style={[styles.inner, style]}>
+    <View style={styles.inner}>
       <View style={styles.header}>
         <View style={styles.heading}>
           <Text

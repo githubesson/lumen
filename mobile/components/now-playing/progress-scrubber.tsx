@@ -1,11 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import {
-  StyleSheet,
-  Text,
-  View,
-  type StyleProp,
-  type ViewStyle,
-} from "react-native";
+import { StyleSheet, Text, View } from "react-native";
 import Slider from "@react-native-community/slider";
 import type { TimeState } from "@music-library/core";
 import { formatDurationSec } from "../../lib/format";
@@ -15,12 +9,10 @@ import { useTheme } from "../../theme/theme";
 export function ProgressScrubber({
   time,
   onSeek,
-  style,
 }: {
   time: TimeState;
   /** Receives the committed position in seconds after a drag ends. */
   onSeek: (seconds: number) => void;
-  style?: StyleProp<ViewStyle>;
 }) {
   const theme = useTheme();
   const dragging = useRef(false);
@@ -48,7 +40,7 @@ export function ProgressScrubber({
   };
 
   return (
-    <View style={[styles.container, style]}>
+    <View style={styles.container}>
       <Slider
         accessibilityLabel="Playback position"
         accessibilityValue={{ text: `${formatDurationSec(displayTime)} of ${formatDurationSec(time.duration)}` }}

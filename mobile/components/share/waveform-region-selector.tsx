@@ -9,9 +9,7 @@ import {
   StyleSheet,
   View,
   type LayoutChangeEvent,
-  type StyleProp,
   type TextStyle,
-  type ViewStyle,
 } from "react-native";
 import * as Haptics from "expo-haptics";
 import { formatDurationSec } from "../../lib/format";
@@ -45,7 +43,6 @@ export function WaveformRegionSelector({
   minSnippetDurationSec,
   maxSnippetDurationSec,
   onWindowChange,
-  style,
 }: {
   durationSec: number;
   startSec: number;
@@ -55,7 +52,6 @@ export function WaveformRegionSelector({
   minSnippetDurationSec: number;
   maxSnippetDurationSec: number;
   onWindowChange: (startSec: number, durationSec: number) => void;
-  style?: StyleProp<ViewStyle>;
 }) {
   const theme = useTheme();
   const [width, setWidth] = useState(0);
@@ -212,7 +208,6 @@ export function WaveformRegionSelector({
           backgroundColor: theme.color.bg,
           borderColor: theme.color.separator,
         },
-        style,
       ]}
     >
       <View style={styles.waveformBars}>

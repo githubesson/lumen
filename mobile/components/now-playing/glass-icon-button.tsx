@@ -1,4 +1,4 @@
-import { Pressable, type StyleProp, type ViewStyle } from "react-native";
+import { Pressable } from "react-native";
 import { SymbolView, type SymbolViewProps } from "expo-symbols";
 import { AdaptiveGlass } from "../adaptive-glass";
 import { useTheme } from "../../theme/theme";
@@ -17,7 +17,6 @@ export function GlassIconButton({
   weight,
   tintColor,
   hitSlop,
-  style,
 }: {
   icon: SymbolViewProps["name"];
   iconSize: number;
@@ -28,20 +27,16 @@ export function GlassIconButton({
   weight?: SymbolViewProps["weight"];
   tintColor?: string;
   hitSlop?: number;
-  style?: StyleProp<ViewStyle>;
 }) {
   const theme = useTheme();
   return (
     <AdaptiveGlass
-      style={[
-        {
-          width: size,
-          height: size,
-          borderRadius: size / 2,
-          overflow: "hidden",
-        },
-        style,
-      ]}
+      style={{
+        width: size,
+        height: size,
+        borderRadius: size / 2,
+        overflow: "hidden",
+      }}
       interactive
     >
       <Pressable

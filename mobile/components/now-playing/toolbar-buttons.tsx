@@ -1,10 +1,4 @@
-import {
-  Pressable,
-  StyleSheet,
-  View,
-  type StyleProp,
-  type ViewStyle,
-} from "react-native";
+import { Pressable, StyleSheet, View } from "react-native";
 import { SymbolView } from "expo-symbols";
 import * as Haptics from "expo-haptics";
 import { AdaptiveGlass } from "../adaptive-glass";
@@ -20,7 +14,7 @@ import { GlassIconButton } from "./glass-icon-button";
  * picker inside a glass circle when the module is built in, otherwise a
  * plain glass icon button that just warns in dev.
  */
-export function AirPlayButton({ style }: { style?: StyleProp<ViewStyle> }) {
+export function AirPlayButton() {
   const theme = useTheme();
 
   if (!isAirPlayRoutePickerAvailable()) {
@@ -40,13 +34,12 @@ export function AirPlayButton({ style }: { style?: StyleProp<ViewStyle> }) {
             );
           }
         }}
-        style={style}
       />
     );
   }
 
   return (
-    <AdaptiveGlass style={[styles.glass, style]} interactive>
+    <AdaptiveGlass style={styles.glass} interactive>
       <AirPlayRoutePickerView
         accessibilityLabel="AirPlay"
         activeTintColor={theme.color.fg}
@@ -67,12 +60,10 @@ export function QueueToggleButton({
   queueOpen,
   shuffle,
   onPress,
-  style,
 }: {
   queueOpen: boolean;
   shuffle: boolean;
   onPress: () => void;
-  style?: StyleProp<ViewStyle>;
 }) {
   const label = queueOpen
     ? "Hide queue"
@@ -81,7 +72,7 @@ export function QueueToggleButton({
       : "Show queue";
 
   return (
-    <AdaptiveGlass style={[styles.glass, style]} interactive>
+    <AdaptiveGlass style={styles.glass} interactive>
       <Pressable
         onPress={onPress}
         hitSlop={14}
@@ -102,11 +93,9 @@ export function QueueToggleButton({
 export function LyricsToggleButton({
   lyricsOpen,
   onPress,
-  style,
 }: {
   lyricsOpen: boolean;
   onPress: () => void;
-  style?: StyleProp<ViewStyle>;
 }) {
   const theme = useTheme();
   return (
@@ -118,7 +107,6 @@ export function LyricsToggleButton({
       tintColor={lyricsOpen ? theme.color.fg : theme.color.fgMuted}
       accessibilityLabel={lyricsOpen ? "Hide lyrics" : "Show lyrics"}
       onPress={onPress}
-      style={style}
     />
   );
 }

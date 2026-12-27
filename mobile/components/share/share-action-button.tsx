@@ -1,11 +1,4 @@
-import {
-  ActivityIndicator,
-  Pressable,
-  StyleSheet,
-  Text,
-  type StyleProp,
-  type ViewStyle,
-} from "react-native";
+import { ActivityIndicator, Pressable, StyleSheet, Text } from "react-native";
 import { SymbolView } from "expo-symbols";
 import { useTheme } from "../../theme/theme";
 
@@ -21,7 +14,6 @@ export function ShareActionButton({
   disabled = false,
   loading = false,
   onPress,
-  style,
 }: {
   label: string;
   icon: "camera" | "square.and.arrow.up" | "square.and.arrow.down" | "doc.on.doc";
@@ -29,7 +21,6 @@ export function ShareActionButton({
   disabled?: boolean;
   loading?: boolean;
   onPress: () => void;
-  style?: StyleProp<ViewStyle>;
 }) {
   const theme = useTheme();
 
@@ -46,7 +37,6 @@ export function ShareActionButton({
           backgroundColor: primary ? theme.color.accent : theme.color.bgElev1,
           borderColor: primary ? theme.color.accent : theme.color.separator,
         },
-        style,
       ]}
     >
       {loading ? (

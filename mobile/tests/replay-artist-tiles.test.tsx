@@ -72,13 +72,6 @@ vi.mock("../components/section", () => ({
 }));
 vi.mock("../components/replay/activity-chart", () => ({ ActivityChart: () => null }));
 vi.mock("../components/replay/genre-list", () => ({ GenreList: () => null }));
-vi.mock("../components/replay/format", () => ({
-  pluralize: (n: number, noun: string) => `${n} ${noun}s`,
-}));
-vi.mock("../components/replay/period", () => ({
-  buildPeriodOptions: () => [],
-  periodTitle: () => "2026",
-}));
 vi.mock("../components/replay/period-picker", () => ({ PeriodPicker: () => null }));
 vi.mock("../components/replay/replay-action-button", () => ({
   ReplayActionButton: () => null,

@@ -1,11 +1,5 @@
 import { type ReactNode } from "react";
-import {
-  StyleSheet,
-  Text,
-  View,
-  type StyleProp,
-  type ViewStyle,
-} from "react-native";
+import { StyleSheet, Text, View } from "react-native";
 import { useTheme } from "../../theme/theme";
 
 /**
@@ -17,12 +11,10 @@ import { useTheme } from "../../theme/theme";
 export function SharePanel({
   title,
   accessory,
-  style,
   children,
 }: {
   title: string;
   accessory?: ReactNode;
-  style?: StyleProp<ViewStyle>;
   children: ReactNode;
 }) {
   const theme = useTheme();
@@ -37,7 +29,6 @@ export function SharePanel({
           padding: theme.space.lg,
           gap: theme.space.md,
         },
-        style,
       ]}
     >
       <View style={styles.panelHeader}>

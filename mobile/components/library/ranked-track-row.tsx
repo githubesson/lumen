@@ -1,11 +1,5 @@
 import { memo } from "react";
-import {
-  Pressable,
-  Text,
-  View,
-  type StyleProp,
-  type ViewStyle,
-} from "react-native";
+import { Pressable, Text, View } from "react-native";
 import * as Haptics from "expo-haptics";
 import { pluralize, type TrackListItem } from "@music-library/core";
 import { CoverArt } from "../cover-art";
@@ -28,13 +22,11 @@ export const RankedTrackRow = memo(function RankedTrackRow({
   track,
   plays,
   onPress,
-  style,
 }: {
   rank: number;
   track: TrackListItem;
   plays?: number;
   onPress: (t: TrackListItem) => void;
-  style?: StyleProp<ViewStyle>;
 }) {
   const theme = useTheme();
   const presentation = useTrackRowPresentation(track);
@@ -58,17 +50,14 @@ export const RankedTrackRow = memo(function RankedTrackRow({
           accessibilityActions={swipe.accessibilityActions}
           onAccessibilityAction={swipe.onAccessibilityAction}
           accessibilityState={presentation.removed ? { disabled: true } : undefined}
-          style={({ pressed }) => [
-            {
-              flexDirection: "row",
-              alignItems: "center",
-              height: RANKED_ROW_HEIGHT,
-              paddingHorizontal: theme.space.lg,
-              gap: theme.space.md,
-              opacity: (presentation.dimmed ? 0.4 : 1) * (pressed ? 0.6 : 1),
-            },
-            style,
-          ]}
+          style={({ pressed }) => ({
+            flexDirection: "row",
+            alignItems: "center",
+            height: RANKED_ROW_HEIGHT,
+            paddingHorizontal: theme.space.lg,
+            gap: theme.space.md,
+            opacity: (presentation.dimmed ? 0.4 : 1) * (pressed ? 0.6 : 1),
+          })}
         >
           <Text
             style={{

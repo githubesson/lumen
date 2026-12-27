@@ -15,9 +15,12 @@ import {
   ApiError,
   api,
   artistImageUrl,
+  buildPeriodOptions,
   displayText,
   errorMessage,
+  periodTitle,
   playsById as playsByIdFor,
+  pluralize,
   replayAlbumSubtitle,
   replayAlbumTarget,
   replayImageFilename,
@@ -28,6 +31,7 @@ import {
   topArtistTracks,
   useAuth,
   useLocalDay,
+  type Period,
   type ReplayAlbum,
   type ReplayData,
   type TrackListItem,
@@ -38,15 +42,9 @@ import {
   useDockScrollHandler,
 } from "../../../components/dock/dock-context";
 import { ActivityChart } from "../../../components/replay/activity-chart";
-import { pluralize } from "../../../components/replay/format";
 import { GenreList } from "../../../components/replay/genre-list";
 import { HorizontalShelf } from "../../../components/horizontal-shelf";
 import { Section } from "../../../components/section";
-import {
-  buildPeriodOptions,
-  periodTitle,
-  type Period,
-} from "../../../components/replay/period";
 import { PeriodPicker } from "../../../components/replay/period-picker";
 import { ReplayActionButton } from "../../../components/replay/replay-action-button";
 import { ReplayEmptyState } from "../../../components/replay/replay-empty-state";

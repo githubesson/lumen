@@ -1,10 +1,4 @@
-import {
-  StyleSheet,
-  Text,
-  View,
-  type StyleProp,
-  type ViewStyle,
-} from "react-native";
+import { StyleSheet, Text, View } from "react-native";
 import Animated, { FadeInDown, FadeOutUp } from "react-native-reanimated";
 import { displayText, type TrackListItem } from "@music-library/core";
 import { usePlaybackErrorMessage } from "../../context/player";
@@ -17,18 +11,12 @@ export const HERO_META_STAGE_HEIGHT = 48;
  * The parent owns absolute positioning and the open/close scale; this only
  * renders the fixed-height swap stage so the layers can overlap mid-swap.
  */
-export function HeroMeta({
-  track,
-  style,
-}: {
-  track: TrackListItem;
-  style?: StyleProp<ViewStyle>;
-}) {
+export function HeroMeta({ track }: { track: TrackListItem }) {
   const theme = useTheme();
   const artist = displayText(track.artist);
   const error = usePlaybackErrorMessage(track);
   return (
-    <View style={[styles.stage, style]}>
+    <View style={styles.stage}>
       <Animated.View
         key={track.id}
         entering={FadeInDown.duration(240)}

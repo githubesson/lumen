@@ -1,4 +1,4 @@
-import { Text, View, type StyleProp, type ViewStyle } from "react-native";
+import { Text, View } from "react-native";
 import { SymbolView } from "expo-symbols";
 import { useTheme } from "../../theme/theme";
 
@@ -6,23 +6,16 @@ import { useTheme } from "../../theme/theme";
  * Zero-plays placeholder for a Replay period: waveform glyph, headline, and a
  * nudge toward the Library tab.
  */
-export function ReplayEmptyState({
-  style,
-}: {
-  style?: StyleProp<ViewStyle>;
-}) {
+export function ReplayEmptyState() {
   const theme = useTheme();
   return (
     <View
-      style={[
-        {
-          paddingHorizontal: theme.space.lg,
-          paddingVertical: theme.space.xl * 2,
-          alignItems: "center",
-          gap: theme.space.md,
-        },
-        style,
-      ]}
+      style={{
+        paddingHorizontal: theme.space.lg,
+        paddingVertical: theme.space.xl * 2,
+        alignItems: "center",
+        gap: theme.space.md,
+      }}
     >
       <SymbolView name="waveform" size={48} tintColor={theme.color.fgMuted} />
       <Text

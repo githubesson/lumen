@@ -1,9 +1,4 @@
-import {
-  StyleSheet,
-  View,
-  type StyleProp,
-  type ViewStyle,
-} from "react-native";
+import { StyleSheet, View } from "react-native";
 import Animated, {
   FadeInLeft,
   FadeInRight,
@@ -24,7 +19,6 @@ export function HeroArtwork({
   size,
   transitionKey,
   direction,
-  style,
 }: {
   track: TrackListItem;
   size: number;
@@ -32,10 +26,9 @@ export function HeroArtwork({
   transitionKey: string;
   /** 1 when advancing forward in the queue, -1 when going back. */
   direction: 1 | -1;
-  style?: StyleProp<ViewStyle>;
 }) {
   return (
-    <View style={[styles.stage, style]}>
+    <View style={styles.stage}>
       <Animated.View
         key={transitionKey}
         entering={

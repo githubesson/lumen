@@ -1,6 +1,6 @@
 import * as Haptics from "expo-haptics";
 import { displayText, type TrackListItem } from "@music-library/core";
-import { View, type StyleProp, type ViewStyle } from "react-native";
+import { View } from "react-native";
 import { CoverArt } from "../cover-art";
 import { ShelfTile } from "../shelf-tile";
 
@@ -15,12 +15,10 @@ export function TrackTile({
   track,
   onPress,
   showArtwork = true,
-  style,
 }: {
   track: TrackListItem;
   onPress: (t: TrackListItem) => void;
   showArtwork?: boolean;
-  style?: StyleProp<ViewStyle>;
 }) {
   const title = displayText(track.title);
   const artist = displayText(track.artist);
@@ -38,7 +36,6 @@ export function TrackTile({
         void Haptics.selectionAsync();
         onPress(track);
       }}
-      style={style}
     />
   );
 }
@@ -54,7 +51,6 @@ export function AlbumTile({
   subtitle: rawSubtitle,
   onPress,
   showArtwork = true,
-  style,
 }: {
   id: string;
   hasCover?: boolean;
@@ -62,7 +58,6 @@ export function AlbumTile({
   subtitle?: string;
   onPress: (id: string) => void;
   showArtwork?: boolean;
-  style?: StyleProp<ViewStyle>;
 }) {
   const title = displayText(rawTitle);
   const subtitle = displayText(rawSubtitle) || undefined;
@@ -77,7 +72,6 @@ export function AlbumTile({
       width={SHELF_TILE_SIZE}
       accessibilityLabel={subtitle ? `${title} by ${subtitle}` : title}
       onPress={() => onPress(id)}
-      style={style}
     />
   );
 }

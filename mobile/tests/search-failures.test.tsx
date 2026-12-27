@@ -108,8 +108,8 @@ vi.mock("../components/artist/artist-hero", () => ({
 vi.mock("../components/artist/artist-play-controls", () => ({
   ArtistPlayControls: ({ detail }: { detail?: string }) => <p>{detail}</p>,
 }));
-vi.mock("../components/artist/popular-track-row", () => ({
-  PopularTrackRow: ({ rank, track }: { rank: number; track: { title: string } }) => (
+vi.mock("../components/library/ranked-track-row", () => ({
+  RankedTrackRow: ({ rank, track }: { rank: number; track: { title: string } }) => (
     <span>{`${rank}. ${track.title}`}</span>
   ),
 }));

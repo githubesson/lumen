@@ -1,11 +1,5 @@
 import { forwardRef } from "react";
-import {
-  StyleSheet,
-  Text,
-  View,
-  type StyleProp,
-  type ViewStyle,
-} from "react-native";
+import { StyleSheet, Text, View } from "react-native";
 import { CachedArtwork as Image } from "../cached-artwork";
 import { type PublicTrackShare } from "@music-library/core";
 
@@ -29,8 +23,7 @@ const STORY_STICKER_TITLE_UNITS_PER_LINE = 22;
 export const StoryStickerCapture = forwardRef<View, {
   share: PublicTrackShare | null;
   onCoverLoadEnd: () => void;
-  style?: StyleProp<ViewStyle>;
-}>(({ share, onCoverLoadEnd, style }, ref) => {
+}>(({ share, onCoverLoadEnd }, ref) => {
   const title = share?.title?.trim() || "Untitled track";
   const artist = share?.artist?.trim() || "Unknown artist";
   const titleLineCount = getStoryStickerTitleLineCount(title);
@@ -43,7 +36,6 @@ export const StoryStickerCapture = forwardRef<View, {
       style={[
         styles.storyStickerHost,
         wrappedTitle && { height: stickerHeight },
-        style,
       ]}
     >
       <View
