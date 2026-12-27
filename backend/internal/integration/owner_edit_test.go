@@ -47,6 +47,34 @@ func TestPerformerEditsKeepComposerCredit(t *testing.T) {
 	}
 }
 
+func TestComposerOnlyEditsKeepPerformers(t *testing.T) {
+	ctx, pool := openRedteamDB(t)
+	lib := library.NewStore(pool)
+	primary := pageArtist(t, ctx, pool, "Band")
+	guest := pageArtist(t, ctx, pool, "Guest")
+	writer := pageArtist(t, ctx, pool, "Original writer")
+	track := redteamTrack(t, ctx, pool, nil, nil)
+	credit(t, ctx, pool, track, primary, guest)
+	want := []library.TrackArtist{
+		{ID: primary, Name: artistName(t, ctx, pool, primary), Role: "primary"},
+		{ID: guest, Name: artistName(t, ctx, pool, guest), Role: "featured"},
+	}
+	for _, composer := range []string{"New writer", ""} {
+		mustExec(t, pool, `INSERT INTO track_artists(track_id, artist_id, role, position)
+			VALUES ($1, $2, 'composer', 2)`, track, writer)
+		if err := lib.UpdateTrack(ctx, track, library.TrackPatch{Composer: &composer}); err != nil {
+			t.Fatal(err)
+		}
+		got, err := lib.GetTrackPublic(ctx, track)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Composer != composer || !slices.Equal(got.Artists, want) {
+			t.Fatalf("got composer %q and credits %+v, want %q and %+v", got.Composer, got.Artists, composer, want)
+		}
+	}
+}
+
 // An uploader can fix their own personal tracks' tags and art; nobody else
 // can, and their art stays theirs.
 func TestOwnerEditsOwnPersonalTrack(t *testing.T) {

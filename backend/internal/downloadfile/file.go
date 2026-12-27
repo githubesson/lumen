@@ -150,7 +150,7 @@ func SkipFinal(reason string, supported func(name string) bool) bool {
 // Save installs a downloaded body without overwriting another file. Distinct
 // sources can produce the same name, so it only reuses a nonempty file at
 // target or a "-N" copy beside it after verifying the entire body matches.
-// Web pages saved under a song's name by older scans are never reused.
+// Reject web pages before checking for matches or installing the file.
 // The returned path is also meaningful on failure for download history.
 func Save(body io.Reader, target string) (filePath string, existing bool, err error) {
 	return save(body, target, true)
@@ -190,7 +190,13 @@ func save(body io.Reader, target string, reuse bool) (filePath string, existing 
 	if err := tmp.Close(); err != nil {
 		return target, false, err
 	}
-	if reuse && n > 0 && pathExists(name) && !isPage(tmpPath) {
+	if n == 0 {
+		return target, false, errors.New("empty download")
+	}
+	if isPage(tmpPath) {
+		return target, false, errors.New("download returned an HTML page")
+	}
+	if reuse && pathExists(name) {
 		if sameContent(name, tmpPath) {
 			return name, true, nil
 		}

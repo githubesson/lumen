@@ -311,10 +311,10 @@ func (c *Client) awaitQueuedPlayback(ctx context.Context, rawURL string, resp *h
 // playbackStatusURL accepts only a queue URL on the hifi-api host itself, so
 // a bad Location can't send the poll, or the cancelling DELETE, elsewhere.
 func (c *Client) playbackStatusURL(location string) (string, error) {
-	base, err := url.Parse(strings.TrimRight(strings.TrimSpace(c.cfg.HifiAPIURL), "/"))
-	if err != nil {
+	if err := c.configError(); err != nil {
 		return "", err
 	}
+	base := &c.hifiBase
 	ref, err := url.Parse(strings.TrimSpace(location))
 	if err != nil || location == "" {
 		return "", errors.New("hifi-api queued playback without a status URL")
@@ -356,10 +356,22 @@ func (c *Client) cancelQueuedPlayback(statusURL string) {
 	resp.Body.Close()
 }
 
+// ParseHifiAPIURL validates the optional sidecar address at startup and for
+// clients constructed directly. An empty address leaves TIDAL disabled.
+func ParseHifiAPIURL(raw string) (url.URL, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return url.URL{}, nil
+	}
+	base, err := url.Parse(raw)
+	if err != nil || base.Hostname() == "" || (base.Scheme != "http" && base.Scheme != "https") {
+		return url.URL{}, errors.New("TIDAL_HIFI_API_URL must be an absolute HTTP or HTTPS URL with a host")
+	}
+	return *base, nil
+}
+
 func (c *Client) hifiURL(p string) *url.URL {
-	base, _ := url.Parse(strings.TrimRight(strings.TrimSpace(c.cfg.HifiAPIURL), "/"))
-	rel := &url.URL{Path: p}
-	return base.ResolveReference(rel)
+	return c.hifiBase.ResolveReference(&url.URL{Path: p})
 }
 
 func extractStreamURL(manifest string) (string, error) {

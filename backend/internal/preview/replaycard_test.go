@@ -2,6 +2,7 @@ package preview
 
 import (
 	"context"
+	"golang.org/x/image/font/basicfont"
 	"image/color"
 	"testing"
 )
@@ -89,5 +90,13 @@ func TestFormatReplayCount(t *testing.T) {
 		if got := formatReplayCount(n); got != want {
 			t.Errorf("formatReplayCount(%d) = %q, want %q", n, got, want)
 		}
+	}
+}
+
+func TestWrapReplayTextFitsLongFirstWord(t *testing.T) {
+	face := basicfont.Face7x13
+	lines := wrapReplayText(face, "ABCDEFGHIJKLMNOPQRSTUVWXYZ word", 70, 2)
+	if len(lines) != 2 || lines[0] != "ABCDEFG..." || lines[1] != "word" {
+		t.Fatalf("wrapped title = %q", lines)
 	}
 }

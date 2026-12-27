@@ -120,7 +120,12 @@ func (tr windowTestTrack) serve(t *testing.T) (*Client, func() []string) {
 	media := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		local := r.Clone(r.Context())
 		local.URL.Scheme, local.URL.Host = "http", addr
-		return srv.Client().Transport.RoundTrip(local)
+		resp, err := srv.Client().Transport.RoundTrip(local)
+		if resp != nil {
+			// Keep the playlist's public base URL when routing it to the fixture.
+			resp.Request = r
+		}
+		return resp, err
 	})}
 	c := NewClient(Config{HifiAPIURL: srv.URL, Quality: "LOSSLESS", MediaClient: media})
 	return c, func() []string {

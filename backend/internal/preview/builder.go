@@ -808,17 +808,7 @@ func drawRoundedImage(dst *image.RGBA, src image.Image, x, y, w, h, r int) {
 }
 
 func centerSquare(r image.Rectangle) image.Rectangle {
-	w := r.Dx()
-	h := r.Dy()
-	if w == h {
-		return r
-	}
-	if w > h {
-		d := (w - h) / 2
-		return image.Rect(r.Min.X+d, r.Min.Y, r.Max.X-d, r.Max.Y)
-	}
-	d := (h - w) / 2
-	return image.Rect(r.Min.X, r.Min.Y+d, r.Max.X, r.Max.Y-d)
+	return centerAspectCrop(r, 1)
 }
 
 func drawRoundedRect(dst *image.RGBA, x, y, w, h, r int, c color.RGBA) {

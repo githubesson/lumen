@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"image"
 	"image/png"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -36,17 +38,20 @@ func TestCompareEntryMetadata(t *testing.T) {
 	renamed.Name = "Song (v2)"
 	for _, tc := range []struct {
 		name                string
-		prev, next          json.RawMessage
+		prev                json.RawMessage
+		next                Entry
 		wantTags, wantDiffs bool
 	}{
-		{"same", base, base, false, false},
-		{"row moved", base, entryMetadata(tracker, Pin{}, moved, BuildContext(tracker, Pin{}, moved)), false, true},
-		{"title changed", base, entryMetadata(tracker, Pin{}, renamed, BuildContext(tracker, Pin{}, renamed)), true, true},
+		{"same", base, entry, false, false},
+		{"row moved", base, moved, false, true},
+		{"title changed", base, renamed, true, true},
 		// Recorded before year/genre/comment were: not a tag change.
-		{"older record", json.RawMessage(`{"title":"Song","era":"Era","primary_artist":"Artist","featured":[],"producer":""}`), base, false, true},
-		{"no record", nil, base, true, true},
+		{"older record", json.RawMessage(`{"title":"Song","era":"Era","primary_artist":"Artist","featured":[],"producer":""}`), entry, false, true},
+		{"no record", nil, entry, true, true},
 	} {
-		tags, differs := compareEntryMetadata(tc.prev, tc.next, false)
+		track := BuildContext(tracker, Pin{}, tc.next)
+		patch, differs := compareEntryMetadata(tc.prev, entryMetadata(tracker, Pin{}, tc.next, track), track)
+		tags := patch != (library.TrackPatch{})
 		if tags != tc.wantTags || differs != tc.wantDiffs {
 			t.Errorf("%s: tags=%v differs=%v, want %v %v", tc.name, tags, differs, tc.wantTags, tc.wantDiffs)
 		}
@@ -56,13 +61,16 @@ func TestCompareEntryMetadata(t *testing.T) {
 	// above also lands in the comment, which it does take.)
 	retitled := entry
 	retitled.Name = "Another Song"
-	next := entryMetadata(tracker, Pin{}, retitled, BuildContext(tracker, Pin{}, retitled))
-	if tags, differs := compareEntryMetadata(base, next, true); tags || !differs {
-		t.Errorf("one of many, title changed: tags=%v differs=%v, want false true", tags, differs)
+	oneOfMany := func(e Entry) (library.TrackPatch, bool) {
+		tc := BuildContext(tracker, Pin{}, e)
+		tc.OneOfMany = true
+		return compareEntryMetadata(base, entryMetadata(tracker, Pin{}, e, tc), tc)
 	}
-	next = entryMetadata(tracker, Pin{}, renamed, BuildContext(tracker, Pin{}, renamed))
-	if tags, _ := compareEntryMetadata(base, next, true); !tags {
-		t.Error("one of many, version added: comment change not seen")
+	if patch, differs := oneOfMany(retitled); patch != (library.TrackPatch{}) || !differs {
+		t.Errorf("one of many, title changed: patch=%+v differs=%v, want no patch and updated history", patch, differs)
+	}
+	if patch, _ := oneOfMany(renamed); patch.Title != nil || patch.Comments == nil {
+		t.Errorf("one of many, version added: want just the comment, got %+v", patch)
 	}
 }
 
@@ -90,6 +98,7 @@ type rescanFixture struct {
 	entry     Entry
 	era       string
 	sourceURL string
+	downloads int
 }
 
 func newRescanFixture(t *testing.T, trackerID int64) *rescanFixture {
@@ -128,7 +137,7 @@ func newRescanFixture(t *testing.T, trackerID int64) *rescanFixture {
 		sourceURL: "https://files.example/" + sfx,
 	}
 	tc := BuildContext(f.tracker, pin, f.entry)
-	if err := (&Scanner{Library: lib}).applyTrackerMetadata(ctx, trackID, tc); err != nil {
+	if err := lib.UpdateTrack(ctx, trackID, tc.Patch()); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.RecordDownload(ctx, DownloadInput{
@@ -244,6 +253,45 @@ func TestRescanKeepsEditsUntilTrackerChanges(t *testing.T) {
 	}
 }
 
+func TestRescanCorrectsColonCreditsWithoutResettingEdits(t *testing.T) {
+	f := newRescanFixture(t, 10)
+	scanner := &Scanner{Store: f.store, Library: f.lib}
+	guest := "Jules " + uuid.NewString()
+	defer f.pool.Exec(f.ctx, "DELETE FROM artists WHERE name IN ($1, $2)", guest, ": "+guest)
+	entry := f.entry
+	entry.Name = "Song (Prod: Pat) (Feat: " + guest + ")"
+	entry.FileDate = "2020"
+	// Older scans kept the punctuation at the start of the names.
+	old := BuildContext(f.tracker, f.pin, entry)
+	old.Composer, old.Featured = ": Pat", []string{": " + guest}
+	if err := f.lib.UpdateTrack(f.ctx, f.trackID, old.Patch()); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.SetDownloadMetadata(f.ctx, f.pin.ID, f.sourceURL, entryMetadata(f.tracker, f.pin, entry, old)); err != nil {
+		t.Fatal(err)
+	}
+	title, genre, year, detached := "My title", "My genre", 1999, ""
+	if err := f.lib.UpdateTrack(f.ctx, f.trackID, library.TrackPatch{
+		Title: &title, Genre: &genre, Year: &year, AlbumTitle: &detached,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f.settle(t, scanner, f.run(t), entry)
+	var gotTitle, gotGenre, composer, featured string
+	var gotYear int
+	var noAlbum bool
+	err := f.pool.QueryRow(f.ctx, `
+		SELECT t.title, t.genre, t.year, t.album_id IS NULL, t.composer, a.name
+		FROM tracks t JOIN track_artists ta ON t.id = ta.track_id
+		JOIN artists a ON a.id = ta.artist_id
+		WHERE t.id = $1 AND ta.role = 'featured'`, f.trackID).
+		Scan(&gotTitle, &gotGenre, &gotYear, &noAlbum, &composer, &featured)
+	if err != nil || gotTitle != title || gotGenre != genre || gotYear != year || !noAlbum || composer != "Pat" || featured != guest {
+		t.Fatalf("after rescan: %q, %q, %d, detached=%v, composer=%q, featured=%q, err=%v",
+			gotTitle, gotGenre, gotYear, noAlbum, composer, featured, err)
+	}
+}
+
 // A tracker change that fails to apply isn't recorded as applied: the next
 // scan still sees it and tries again.
 func TestRescanRetriesFailedTagChange(t *testing.T) {
@@ -252,11 +300,10 @@ func TestRescanRetriesFailedTagChange(t *testing.T) {
 	renamed := f.entry
 	renamed.Name = "Song (Remix)"
 	tc := BuildContext(f.tracker, f.pin, renamed)
-	metadata := entryMetadata(f.tracker, f.pin, renamed, tc)
-
 	// A year the tracks table can't hold fails the whole update.
 	broken := tc
 	broken.Year = math.MaxInt32 + 1
+	metadata := entryMetadata(f.tracker, f.pin, renamed, broken)
 	run := f.run(t)
 	if !scanner.previousStillPresent(f.ctx, run, f.sourceURL, metadata, broken) {
 		t.Fatal("download not settled")
@@ -268,6 +315,54 @@ func TestRescanRetriesFailedTagChange(t *testing.T) {
 	f.settle(t, scanner, f.run(t), renamed)
 	if got := f.title(t); got != "Song (Remix)" {
 		t.Fatalf("change not applied on the scan after the failure: title %q", got)
+	}
+}
+
+// scannerForEntry serves one tracker row and its first linked file. An
+// inflated total simulates a tracker whose next page is unexpectedly empty.
+func (f *rescanFixture) scannerForEntry(t *testing.T, entry Entry, total int, served string) *Scanner {
+	t.Helper()
+	trackerPath := fmt.Sprintf("/api/v1/trackers/%d", f.pin.TrackerID)
+	httpClient := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		resp := &http.Response{StatusCode: 200, Header: make(http.Header), Request: r}
+		var data any
+		switch r.URL.Path {
+		case trackerPath:
+			data = f.tracker
+		case trackerPath + "/entries":
+			page := entriesPage{Total: total}
+			if r.URL.Query().Get("offset") == "0" {
+				page.Items = []Entry{entry}
+			}
+			data = page
+		case trackerPath + "/eras":
+			data = erasPage{}
+		default:
+			if r.URL.String() != entry.Links[0] {
+				t.Fatalf("unexpected download: %s", r.URL)
+			}
+			f.downloads++
+			file, err := os.Open(served)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body = file
+			return resp, nil
+		}
+		b, err := json.Marshal(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body = io.NopCloser(bytes.NewReader(b))
+		return resp, nil
+	})}
+	return &Scanner{
+		Store: f.store, Library: f.lib,
+		Client: &Client{HTTP: httpClient}, downloadHTTP: httpClient,
+		Ingest: &ingest.Service{
+			DB: f.pool, Library: f.lib, Storage: storage.NewLocal(f.root), MusicRoot: f.root,
+			Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		},
 	}
 }
 
@@ -287,36 +382,6 @@ func TestScanPinRetriesInitialMetadata(t *testing.T) {
 
 	entry := f.entry
 	entry.Links = []string{fresh, relink}
-	downloads := 0
-	httpClient := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		resp := &http.Response{StatusCode: 200, Header: make(http.Header), Request: r}
-		var data any
-		switch r.URL.Path {
-		case "/api/v1/trackers/8":
-			data = f.tracker
-		case "/api/v1/trackers/8/entries":
-			data = entriesPage{Items: []Entry{entry}, Total: 1}
-		case "/api/v1/trackers/8/eras":
-			data = erasPage{}
-		default:
-			if r.URL.String() != fresh {
-				t.Fatalf("unexpected download: %s", r.URL)
-			}
-			downloads++
-			file, err := os.Open(served)
-			if err != nil {
-				t.Fatal(err)
-			}
-			resp.Body = file
-			return resp, nil
-		}
-		b, err := json.Marshal(data)
-		if err != nil {
-			t.Fatal(err)
-		}
-		resp.Body = io.NopCloser(bytes.NewReader(b))
-		return resp, nil
-	})}
 	// Fail just the ownership query. Ingest and download history still
 	// have their working database connection.
 	closed, err := pgxpool.NewWithConfig(f.ctx, f.pool.Config())
@@ -324,26 +389,21 @@ func TestScanPinRetriesInitialMetadata(t *testing.T) {
 		t.Fatal(err)
 	}
 	closed.Close()
-	scanner := &Scanner{
-		Store: f.store, Library: library.NewStore(closed),
-		Client: &Client{HTTP: httpClient}, downloadHTTP: httpClient,
-		Ingest: &ingest.Service{
-			DB: f.pool, Library: f.lib, Storage: storage.NewLocal(f.root), MusicRoot: f.root,
-			Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-		},
-	}
-	metadata := entryMetadata(f.tracker, f.pin, entry, BuildContext(f.tracker, f.pin, entry))
+	scanner := f.scannerForEntry(t, entry, 1, served)
+	scanner.Library = library.NewStore(closed)
+	track := BuildContext(f.tracker, f.pin, entry)
+	metadata := entryMetadata(f.tracker, f.pin, entry, track)
 	tracks := map[string]uuid.UUID{}
 	scan := func(wantTitle, wantError string) {
 		t.Helper()
 		summary, err := scanner.ScanPin(f.ctx, f.pin)
-		if err != nil || summary.Downloaded+summary.Existing != 2 || downloads != 1 {
-			t.Fatalf("scan %+v, %v, downloads=%d", summary, err, downloads)
+		if err != nil || summary.Downloaded+summary.Existing != 2 || f.downloads != 1 {
+			t.Fatalf("scan %+v, %v, downloads=%d", summary, err, f.downloads)
 		}
 		history := f.run(t).history
 		for _, link := range entry.Links {
 			d := history[link]
-			if _, differs := compareEntryMetadata(d.Metadata, metadata, false); differs || d.Error != wantError || d.TrackID == nil {
+			if _, differs := compareEntryMetadata(d.Metadata, metadata, track); differs || d.Error != wantError || d.TrackID == nil {
 				t.Fatalf("unexpected history for %s: %+v", link, d)
 			}
 			if id, ok := tracks[link]; ok && id != *d.TrackID {
@@ -367,6 +427,45 @@ func TestScanPinRetriesInitialMetadata(t *testing.T) {
 		}
 	}
 	scan(edit, "") // no further writes once the retry succeeds
+}
+
+func TestScanPinImportsEntriesBeforeEarlyEmptyPage(t *testing.T) {
+	f := newRescanFixture(t, 9)
+	entry := f.entry
+	entry.Links = []string{f.sourceURL + "/new.flac"}
+	served := filepath.Join(t.TempDir(), "new.flac")
+	testmedia.WriteFLAC(t, served, entry.Links[0])
+	scanner := f.scannerForEntry(t, entry, 2, served)
+	summary, scanErr := scanner.ScanPin(f.ctx, f.pin)
+	if scanErr == nil || !strings.Contains(scanErr.Error(), "empty page at 1 of 2") ||
+		summary.Downloaded != 1 || summary.Ingested != 1 || f.run(t).history[entry.Links[0]].TrackID == nil {
+		t.Fatalf("scan = %+v, error = %v", summary, scanErr)
+	}
+	saved, err := f.store.GetPin(f.ctx, f.pin.ID)
+	if err != nil || saved.LastSuccessAt != nil || saved.LastError != scanErr.Error() {
+		t.Fatalf("scan status = %+v, error = %v", saved, err)
+	}
+}
+
+func TestScanPinRetriesHTMLResponse(t *testing.T) {
+	f := newRescanFixture(t, 11)
+	entry := f.entry
+	link := f.sourceURL + "/new.flac"
+	entry.Links = []string{link}
+	served := filepath.Join(t.TempDir(), "new.flac")
+	if err := os.WriteFile(served, []byte("<html><title>try later</title>"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	scanner := f.scannerForEntry(t, entry, 1, served)
+	summary, err := scanner.ScanPin(f.ctx, f.pin)
+	if err != nil || summary.Failed != 1 || f.run(t).history[link].Status != StatusFailed {
+		t.Fatalf("page: scan = %+v, error = %v", summary, err)
+	}
+	testmedia.WriteFLAC(t, served, link)
+	summary, err = scanner.ScanPin(f.ctx, f.pin)
+	if err != nil || summary.Downloaded != 1 || summary.Ingested != 1 || f.downloads != 2 {
+		t.Fatalf("retry: scan = %+v, error = %v, downloads = %d", summary, err, f.downloads)
+	}
 }
 
 // A link listed under two entries with different tags keeps the first

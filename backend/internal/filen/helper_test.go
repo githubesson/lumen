@@ -126,3 +126,39 @@ process.exitCode = 1
 		t.Fatalf("scan err = %v", err)
 	}
 }
+
+func TestScanPinReportsHistoryFailure(t *testing.T) {
+	t.Run("helper succeeds", func(t *testing.T) { checkHistoryFailure(t, "") })
+	t.Run("helper fails", func(t *testing.T) {
+		checkHistoryFailure(t, `
+process.stderr.write("share link expired\n")
+process.exitCode = 1
+`)
+	})
+}
+
+func checkHistoryFailure(t *testing.T, helperExit string) {
+	t.Helper()
+	scanner, pin := helperScanner(t, `
+for (const name of ["first.txt", "second.txt"]) {
+  console.log(JSON.stringify({event: "file", status: "skipped", relPath: name}))
+}
+`+helperExit)
+	ctx := t.Context()
+	scanner.Store = NewStore(testdb.FailOnce(t, scanner.Store.db, "INSERT INTO filen_downloads"))
+	summary, scanErr := scanner.ScanPin(ctx, pin)
+	if scanErr == nil || !strings.Contains(scanErr.Error(), "record filen download") || summary.Skipped != 2 {
+		t.Fatalf("scan = %+v, err = %v", summary, scanErr)
+	}
+	if helperExit != "" && !strings.Contains(scanErr.Error(), "filen download failed: share link expired") {
+		t.Fatalf("missing helper error: %v", scanErr)
+	}
+	saved, err := scanner.Store.GetPin(ctx, pin.ID)
+	if err != nil || saved.LastSuccessAt != nil || saved.LastError != scanErr.Error() {
+		t.Fatalf("scan status = %+v, err = %v", saved, err)
+	}
+	rows, err := scanner.Store.ListDownloads(ctx, pin.ID, 10)
+	if err != nil || len(rows) != 1 || rows[0].SourcePath != "second.txt" {
+		t.Fatalf("remaining history = %+v, err = %v", rows, err)
+	}
+}

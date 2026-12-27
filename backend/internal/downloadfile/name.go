@@ -65,10 +65,9 @@ func PickFilename(resp *http.Response, finalURL string, fallback string) string 
 		}
 	}
 	if u, err := url.Parse(finalURL); err == nil {
-		if base := path.Base(u.Path); base != "." && strings.Contains(base, ".") {
-			if unescaped, err := url.PathUnescape(base); err == nil {
-				return SanitizeName(unescaped)
-			}
+		// Split before decoding so an encoded slash belongs to the name.
+		base, err := url.PathUnescape(path.Base(u.EscapedPath()))
+		if err == nil && base != "." && strings.Contains(base, ".") {
 			return SanitizeName(base)
 		}
 	}

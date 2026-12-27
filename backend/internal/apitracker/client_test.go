@@ -3,9 +3,11 @@ package apitracker
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -115,5 +117,95 @@ func TestDefaultClientRefusesLoopback(t *testing.T) {
 	client := NewClient(srv.URL + "/api")
 	if _, err := client.FetchEras(context.Background(), 7); err == nil {
 		t.Fatal("expected the default client to refuse a loopback tracker API")
+	}
+}
+
+func TestFetchEntriesRespectsProviderPageSize(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		limit, total int
+	}{
+		{"total despite short page", 500, 5},
+		{"smaller page without total", 2, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+				page := entriesPage{Limit: tc.limit, Total: tc.total, Offset: offset}
+				for i := offset; i < min(offset+2, 5); i++ {
+					page.Items = append(page.Items, Entry{ID: int64(i + 1)})
+				}
+				_ = json.NewEncoder(w).Encode(page)
+			}))
+			defer srv.Close()
+			c := &Client{BaseURL: srv.URL, HTTP: srv.Client()}
+			got, err := c.FetchEntries(t.Context(), 7)
+			if err != nil || len(got) != 5 || got[4].ID != 5 {
+				t.Fatalf("received %d entries, err = %v", len(got), err)
+			}
+		})
+	}
+}
+
+func TestFetchEntriesKeepsFirstPageWhenNextRequestFails(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("offset") {
+		case "0":
+			_ = json.NewEncoder(w).Encode(entriesPage{Total: 5, Limit: 500, Items: []Entry{{ID: 11}, {ID: 12}}})
+		case "2":
+			http.Error(w, "try again", http.StatusServiceUnavailable)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	c := &Client{BaseURL: srv.URL, HTTP: srv.Client()}
+	got, err := c.FetchEntries(t.Context(), 7)
+	if err == nil || !strings.Contains(err.Error(), "503") {
+		t.Fatalf("expected the second page's HTTP 503, got %v", err)
+	}
+	if len(got) != 2 || got[0].ID != 11 || got[1].ID != 12 {
+		t.Fatalf("expected entries 11 and 12, got %+v", got)
+	}
+}
+
+func TestFetchEntriesStopsOnMissingProgress(t *testing.T) {
+	for _, page := range []entriesPage{
+		{Total: 7},
+		{Total: 7, Items: []Entry{{ID: 1}}},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(page)
+		}))
+		c := &Client{BaseURL: srv.URL, HTTP: srv.Client()}
+		got, err := c.FetchEntries(t.Context(), 7)
+		srv.Close()
+		if err == nil || got != nil {
+			t.Errorf("accepted a stalled page with %d entries", len(got))
+		}
+	}
+}
+
+func TestFetchEntriesUnknownTotalAtCap(t *testing.T) {
+	// Keep the response small even at the real limit.
+	fullPage := `{"items":[` + strings.Repeat("{},", 499) + `{}]}`
+	for _, total := range []int{maxTrackerEntries, maxTrackerEntries + 1} {
+		c := &Client{HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+			body := fullPage
+			if offset >= total {
+				body = `{"items":[]}`
+			} else if offset == maxTrackerEntries {
+				body = `{"items":[{}]}`
+			}
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+		})}}
+		got, err := c.FetchEntries(t.Context(), 7)
+		if total == maxTrackerEntries && (err != nil || len(got) != total) {
+			t.Errorf("at limit got %d entries, err = %v", len(got), err)
+		}
+		if total > maxTrackerEntries && (err == nil || got != nil) {
+			t.Errorf("over limit got %d entries, err = %v", len(got), err)
+		}
 	}
 }

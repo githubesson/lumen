@@ -310,6 +310,8 @@ func (s *Store) RecordSaved(ctx context.Context, tidalID string, localID uuid.UU
 			title = EXCLUDED.title,
 			artist = EXCLUDED.artist,
 			error = '',
+			attempts = 0,
+			next_attempt_at = NULL,
 			updated_at = NOW()`,
 		tidalID, status, localID, dbtext.Clean(filePath), dbtext.Clean(title), dbtext.Clean(artist))
 	return err

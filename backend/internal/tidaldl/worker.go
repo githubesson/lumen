@@ -182,7 +182,14 @@ func (w *Worker) drain(ctx context.Context) {
 			}
 			// Turning auto-download off, or removing the track, must stop
 			// the rest of this batch too.
-			if wanted, err := w.Store.StillWanted(ctx, c.RowID); err == nil && !wanted {
+			wanted, err := w.Store.StillWanted(ctx, c.RowID)
+			if err != nil {
+				if ctx.Err() == nil {
+					w.log().Warn("tidal auto-download request recheck failed", "tidal_track", c.TIDALID, "err", err)
+				}
+				return
+			}
+			if !wanted {
 				continue
 			}
 			if err := w.process(ctx, c, dest); err != nil {

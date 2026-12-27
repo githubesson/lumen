@@ -271,3 +271,25 @@ func TestSearchSurvivesAPanickingStream(t *testing.T) {
 		t.Fatalf("status %d, want 500: %s", w.Code, w.Body.String())
 	}
 }
+
+func TestSearchTracksCountsFilteredTIDALHits(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("offset") == "3" {
+			fmt.Fprint(w, `{"data":{"items":[{"id":42,"title":"Later"}]}}`)
+			return
+		}
+		fmt.Fprint(w, `{"data":{"items":[{"id":10},{"id":11,"title":"First"},{"title":"Missing ID"}]}}`)
+	}))
+	defer server.Close()
+	h := &Search{TIDAL: tidal.NewClient(tidal.Config{HifiAPIURL: server.URL})}
+	for _, tc := range []struct {
+		offset, next int
+		title        string
+	}{{0, 3, "First"}, {3, 0, "Later"}} {
+		w := runSearch(t, h, uuid.New(), fmt.Sprintf("q=song&type=track&sources=tidal&limit=3&tidal_offset=%d", tc.offset))
+		var resp searchResp
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil || len(resp.Tracks) != 1 || resp.Tracks[0].Title != tc.title || resp.NextOffsets["tidal"] != tc.next {
+			t.Fatalf("offset %d returned %s", tc.offset, w.Body.String())
+		}
+	}
+}

@@ -91,8 +91,8 @@ func (c *Client) TrackDetails(ctx context.Context, id string) (TrackDetails, err
 	if !validID(id) {
 		return TrackDetails{}, ErrInvalidID
 	}
-	if strings.TrimSpace(c.cfg.HifiAPIURL) == "" {
-		return TrackDetails{}, ErrNotConfigured
+	if err := c.configError(); err != nil {
+		return TrackDetails{}, err
 	}
 	u := c.hifiURL("/lumen/track")
 	q := u.Query()

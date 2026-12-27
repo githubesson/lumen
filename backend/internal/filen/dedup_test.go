@@ -135,7 +135,7 @@ func TestReadEventsRejectsInvalidRetainedFiles(t *testing.T) {
 		`{"event":"file","retained":true,"relPath":"song.mp3","status":"existing","size":11}`,
 	} {
 		summary := ScanSummary{}
-		if err := (&Scanner{}).readEvents(context.Background(), Pin{}, t.TempDir(), strings.NewReader(event), &summary, retained); err == nil {
+		if err, _ := (&Scanner{}).readEvents(context.Background(), Pin{}, t.TempDir(), strings.NewReader(event), &summary, retained); err == nil {
 			t.Fatal("accepted invalid retained event")
 		}
 		if summary.Existing != 0 {
@@ -227,8 +227,8 @@ func TestOnlyADuplicateDownloadIsRemoved(t *testing.T) {
 		again := write(status + ".flac")
 		event := fmt.Sprintf(`{"event":"file","status":%q,"relPath":%q,"path":%q,"size":%d}`, status, status+".flac", again, len(song))
 		summary := ScanSummary{}
-		if err := scanner.readEvents(ctx, pin, root, strings.NewReader(event), &summary, nil); err != nil || summary.Failed != 0 {
-			t.Fatalf("%s: %+v, %v", status, summary, err)
+		if err, recordErr := scanner.readEvents(ctx, pin, root, strings.NewReader(event), &summary, nil); err != nil || recordErr != nil || summary.Failed != 0 {
+			t.Fatalf("%s: %+v, %v, %v", status, summary, err, recordErr)
 		}
 		if _, err := os.Stat(again); os.IsNotExist(err) != removed {
 			t.Errorf("%s: the duplicate: %v", status, err)

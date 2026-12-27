@@ -124,24 +124,44 @@ const maxTrackerEntries = 100_000
 // maxTrackerJSONBytes caps a single decoded API response.
 const maxTrackerJSONBytes = 64 << 20
 
+// FetchEntries returns earlier pages alongside the error if a later request
+// fails or the provider runs out of rows before its advertised total.
 func (c *Client) FetchEntries(ctx context.Context, trackerID int64) ([]Entry, error) {
 	const limit = 500
-	offset := 0
-	out := []Entry{}
+	total := 0
+	var out []Entry
 	for {
-		if offset >= maxTrackerEntries {
-			return nil, fmt.Errorf("api tracker %d: more than %d entries", trackerID, maxTrackerEntries)
-		}
+		offset := len(out)
 		page, err := c.fetchEntriesPage(ctx, trackerID, limit, offset)
 		if err != nil {
-			return nil, err
+			return out, err
 		}
-		out = append(out, page.Items...)
-		if len(page.Items) == 0 || len(page.Items) < limit {
+		if page.Total > 0 {
+			total = page.Total
+		}
+		if len(page.Items) == 0 {
+			if offset < total {
+				return out, fmt.Errorf("api tracker %d: empty page at %d of %d entries", trackerID, offset, total)
+			}
 			break
 		}
-		offset += len(page.Items)
-		if page.Total > 0 && offset >= page.Total {
+		if page.Offset != offset {
+			return nil, fmt.Errorf("api tracker %d: received offset %d, expected %d", trackerID, page.Offset, offset)
+		}
+		// When the total is unknown a full page at the cap needs one
+		// more request to distinguish an exact fit from overflow.
+		if offset+len(page.Items) > maxTrackerEntries {
+			return nil, fmt.Errorf("api tracker %d: more than %d entries", trackerID, maxTrackerEntries)
+		}
+		out = append(out, page.Items...)
+		if total > 0 {
+			if len(out) >= total {
+				break
+			}
+			continue
+		}
+		// Some providers cap the requested page size.
+		if len(page.Items) < limit && (page.Limit <= 0 || len(page.Items) < page.Limit) {
 			break
 		}
 	}
@@ -230,7 +250,8 @@ func (c *Client) fetchEntriesPage(ctx context.Context, trackerID int64, limit, o
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return entriesPage{}, fmt.Errorf("api tracker entries %s: %s", resp.Status, strings.TrimSpace(string(body)))
 	}
-	var page entriesPage
+	// Providers that omit offset implicitly use the requested one.
+	page := entriesPage{Offset: offset}
 	if err := decodeJSON(resp.Body, &page); err != nil {
 		return entriesPage{}, err
 	}
