@@ -187,23 +187,19 @@ class ReloadTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.status_code, 409)
 
     async def test_relinking_the_catalog_account_keeps_its_role(self):
-        extension._flows["flow"] = extension.DeviceFlow(
-            device_code="device",
-            verification_url="https://link.tidal.com/ABCDE",
-            user_code="ABCDE",
-            expires_at=float("inf"),
-            interval=5,
+        start = httpx.Response(
+            200,
+            request=httpx.Request("POST", extension._DEVICE_AUTH_URL),
+            json={"deviceCode": "device", "verificationUriComplete": "link.tidal.com/ABCDE", "userCode": "ABCDE"},
         )
-        tidal = types.SimpleNamespace(
-            post=AsyncMock(
-                return_value=httpx.Response(
-                    200,
-                    json={"refresh_token": "catalog-9-new", "user": {"userId": 9}},
-                )
-            )
-        )
+        linked = httpx.Response(200, json={"refresh_token": "catalog-9-new", "user": {"userId": 9}})
+        tidal = types.SimpleNamespace(post=AsyncMock(side_effect=[start, linked]))
         with patch.object(hifi, "get_http_client", AsyncMock(return_value=tidal), create=True):
-            response = await self.client.get("/lumen/auth/device/flow")
+            flow = (await self.client.post("/lumen/auth/device")).json()
+            self.assertEqual(flow["verification_url"], "https://link.tidal.com/ABCDE")
+            self.assertEqual(flow["user_code"], "ABCDE")
+            response = await self.client.get(f"/lumen/auth/device/{flow['flow_id']}")
+        self.assertEqual(tidal.post.call_args.kwargs["data"]["device_code"], "device")
         self.assertEqual(response.json()["state"], "linked")
         saved = json.loads(TOKEN_FILE.read_text())
         self.assertEqual([(e["userID"], e.get("role")) for e in saved], [("1", None), ("9", "catalog")])
