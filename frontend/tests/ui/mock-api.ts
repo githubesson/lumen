@@ -412,7 +412,7 @@ const wavCache = new Map<number, Buffer>();
 
 /** Silence as 8 kHz 8-bit mono PCM, as long as the track, so the player bar
  *  shows the track's real length without any audio. */
-function silentWav(seconds: number): Buffer {
+export function silentWav(seconds: number): Buffer {
   const rate = 8000;
   const samples = Math.max(1, Math.round(seconds * rate));
   const cached = wavCache.get(samples);

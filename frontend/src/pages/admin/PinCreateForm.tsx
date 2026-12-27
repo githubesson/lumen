@@ -36,6 +36,13 @@ export function usePinForm({
   const [adding, setAdding] = useState(false);
   const effectiveRootPath = rootOptions.some((o) => !o.disabled && o.value === rootPath) ? rootPath : "";
 
+  // Folders may arrive after opening. Keep the first choice even if it
+  // disappears, so writing to another folder requires explicit selection.
+  if (open && !rootPath) {
+    const first = rootOptions.find((o) => !o.disabled);
+    if (first?.value) setRootPath(first.value);
+  }
+
   const close = () => {
     reset();
     setOpen(false);
@@ -49,9 +56,7 @@ export function usePinForm({
       close();
       setRootPath("");
     } else {
-      // Pick a default once. If this folder disappears while the form is
-      // open, require a new choice before writing to a different folder.
-      setRootPath(effectiveRootPath || rootOptions.find((o) => !o.disabled)?.value || "");
+      setRootPath(effectiveRootPath);
       setOpen(true);
     }
   };

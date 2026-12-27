@@ -25,6 +25,7 @@ export function useSnippetPreview({
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const hlsRef = useRef<Hls | null>(null);
+  const hlsFailedRef = useRef(false);
   const readyRef = useRef<Promise<void> | null>(null);
   const generationRef = useRef(0);
 
@@ -54,7 +55,9 @@ export function useSnippetPreview({
             const hls = new HlsRuntime({ autoStartLoad: false });
             hlsRef.current = hls;
             hls.on(HlsRuntime.Events.ERROR, (_, data) => {
-              if (!cancelled && data.fatal) playbackFailed();
+              if (cancelled || !data.fatal) return;
+              hlsFailedRef.current = true;
+              playbackFailed();
             });
             hls.attachMedia(a);
             hls.loadSource(previewUrl);
@@ -75,6 +78,7 @@ export function useSnippetPreview({
       a.removeEventListener("error", playbackFailed);
       hlsRef.current?.destroy();
       hlsRef.current = null;
+      hlsFailedRef.current = false;
       a.pause();
       a.removeAttribute("src");
       a.load();
@@ -138,8 +142,18 @@ export function useSnippetPreview({
     try {
       await readyRef.current;
       if (generation !== generationRef.current) return;
+      const hls = hlsRef.current;
+      // A fatal playlist failure can leave the element error-free, but
+      // startLoad alone won't request that playlist again.
+      if (hls && previewUrl && (hlsFailedRef.current || a.error)) {
+        hls.loadSource(previewUrl);
+        if (generation !== generationRef.current) return;
+        hlsFailedRef.current = false;
+      } else if (a.error) {
+        a.load();
+      }
       a.currentTime = startSec;
-      hlsRef.current?.startLoad(startSec);
+      hls?.startLoad(startSec);
       await a.play();
       if (generation === generationRef.current) setIsPlaying(true);
     } catch {

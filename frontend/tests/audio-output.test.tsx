@@ -82,16 +82,29 @@ function desktopOutput(audioSinkId?: string) {
   } };
 }
 
-it("persists the fallback in both stores when the desktop sink disappeared", async () => {
-  const { mount, sink, saveTweaks, restore } = desktopOutput("gone");
+it.each(["web", "desktop"])("uses the default for one %s session when a saved sink disappears", async (platform) => {
+  const { mount, sink, saveTweaks, restore } = desktopOutput("headset");
   try {
+    if (platform === "web") {
+      vi.unstubAllGlobals();
+      localStorage.setItem("player:sinkId", "headset");
+    }
     sink.mockRejectedValueOnce(new DOMException("Missing", "NotFoundError"));
-    const { result } = mount();
+    const first = mount();
     await act(async () => {});
-    expect(sink.mock.calls).toEqual([["gone"], [""]]);
-    expect(result.current.deviceId).toBe("");
+    expect(sink.mock.calls).toEqual([["headset"], [""]]);
+    expect(first.result.current.deviceId).toBe("");
+    expect(localStorage.getItem("player:sinkId")).toBe("headset");
+    expect(saveTweaks).not.toHaveBeenCalled();
+    first.unmount();
+
+    const second = mount();
+    await act(async () => {});
+    expect(second.result.current.deviceId).toBe("headset");
+    expect(sink).toHaveBeenLastCalledWith("headset");
+    await act(() => second.result.current.selectDevice(""));
     expect(localStorage.getItem("player:sinkId")).toBeNull();
-    expect(saveTweaks).toHaveBeenLastCalledWith({ audioSinkId: "" });
+    if (platform === "desktop") expect(saveTweaks).toHaveBeenLastCalledWith({ audioSinkId: "" });
   } finally { restore(); }
 });
 

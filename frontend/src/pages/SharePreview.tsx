@@ -112,10 +112,9 @@ export default function SharePreview() {
       setIsPlaying(false);
       return;
     }
-    if (video.ended || video.currentTime >= duration - 0.1) {
-      video.currentTime = 0;
-    }
     try {
+      if (video.error) video.load();
+      else if (video.ended || video.currentTime >= duration - 0.1) video.currentTime = 0;
       await video.play();
     } catch {
       if (videoRef.current === video) playbackFailed();

@@ -99,7 +99,8 @@ export function Select<V extends string = string>({
 
   const close = useCallback(() => {
     setOpen(false);
-    buttonRef.current?.focus();
+    // Outside mousedown must not scroll the click target out from under the pointer.
+    buttonRef.current?.focus({ preventScroll: true });
   }, []);
 
   const ignoreTrigger = useCallback(

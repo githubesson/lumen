@@ -38,6 +38,23 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+it("defaults to the first available folder when it arrives, without replacing a lost selection", async () => {
+  const view = render(section([]), { wrapper: ConfirmProvider });
+  await click("Add Filen share");
+  fireEvent.change(screen.getByLabelText("Filen share URL"), { target: { value: pin.share_url } });
+  const source = screen.getByRole("combobox");
+  view.rerender(section([missing]));
+  expect(source.textContent).toBe("Select source folder");
+  view.rerender(section([missing, music, extra]));
+  expect(source.textContent).toBe("Music");
+  expect(button("Pin share").matches(":disabled")).toBe(false);
+  view.rerender(section([extra, music]));
+  expect(source.textContent).toBe("Music");
+  view.rerender(section([extra]));
+  expect(source.textContent).toBe("Select source folder");
+  expect(button("Pin share").matches(":disabled")).toBe(true);
+});
+
 it("requires an available source and freezes all pin inputs while creating", async () => {
   stubDialogLayout();
   const request = deferred<FilenPin>();

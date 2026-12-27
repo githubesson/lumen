@@ -120,14 +120,16 @@ export function AudioOutputProvider({ audioRefs, children }: ProviderProps) {
         if (request !== generation.current) return;
         setError((e as Error).message || String(e));
         if ((e as DOMException).name === "NotFoundError" && id !== "") {
-          remember("", true);
+          // Use the default for this session. Keep the saved choice for the
+          // next launch, when the device may be connected again.
+          setDeviceId("");
           await Promise.all(
             elements.map((el) => el.setSinkId!("").catch(() => {})),
           );
         }
       }
     },
-    [audioRefs, remember],
+    [audioRefs],
   );
 
   const refresh = useCallback(async (requestLabels = true) => {
