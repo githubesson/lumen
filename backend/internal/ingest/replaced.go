@@ -3,6 +3,7 @@ package ingest
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"os"
 
 	"github.com/githubesson/lumen/internal/library"
@@ -53,7 +54,11 @@ func (s *Service) settleReplaced(ctx context.Context, paths []string, went bool)
 		}
 		var audio []byte
 		if info, err := os.Stat(path); err == nil {
-			if sum, err := library.FileAudio(ctx, s.DB, path); err == nil && unchangedSince(path, info) {
+			sum, err := library.FileAudio(ctx, s.DB, path)
+			if errors.Is(err, library.ErrUnverifiedAudio) {
+				continue // ingest protected this recording, including after a remove/create pair
+			}
+			if err == nil && unchangedSince(path, info) {
 				audio, _ = hex.DecodeString(sum)
 			}
 		}

@@ -27,6 +27,7 @@ import (
 	xdraw "golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
 
+	"github.com/githubesson/lumen/internal/audiofile"
 	"github.com/githubesson/lumen/internal/dbtext"
 	"github.com/githubesson/lumen/internal/imagesafe"
 	"github.com/githubesson/lumen/internal/library"
@@ -201,7 +202,7 @@ func (s *Service) ingestFile(ctx context.Context, path string, ownerID *uuid.UUI
 		}
 		return fail(err)
 	}
-	readAhead := src != nil && src.path == path && sameFile(src.stat, stat) && sameChangeTime(src.stat, stat)
+	readAhead := src != nil && src.path == path && sameFile(src.stat, stat) && audiofile.SameChangeTime(src.stat, stat)
 	if !readAhead {
 		src = readSource(ctx, path, stat)
 		// Write the cover to storage *before* opening the transaction. A storage
@@ -226,19 +227,19 @@ func (s *Service) ingestFile(ctx context.Context, path string, ownerID *uuid.UUI
 	if err != nil {
 		return fail(err)
 	}
-	var file, legacy []byte
+	var legacy []byte
 	if src.identity.File != "" {
-		file, err = hex.DecodeString(src.identity.File)
-		if err != nil {
-			return fail(err)
-		}
-		if old, err := s.Library.LegacyAudioAt(ctx, path); err != nil {
-			return fail(err)
-		} else if old {
-			sum, err := legacyAudioSum(ctx, path)
-			if err != nil {
+		sum := src.identity.LegacyM4A
+		if sum == "" {
+			if old, err := s.Library.LegacyAudioAt(ctx, path); err != nil {
 				return fail(err)
+			} else if old {
+				if sum, err = legacyAudioSum(ctx, path); err != nil {
+					return fail(err)
+				}
 			}
+		}
+		if sum != "" {
 			if legacy, err = hex.DecodeString(sum); err != nil {
 				return fail(err)
 			}
@@ -246,7 +247,7 @@ func (s *Service) ingestFile(ctx context.Context, path string, ownerID *uuid.UUI
 		// The stream and complete file were read separately. Never associate
 		// two identities if a file changed between reads.
 		now, err := os.Stat(path)
-		if err != nil || !sameFile(stat, now) || !sameChangeTime(stat, now) {
+		if err != nil || !sameFile(stat, now) || !audiofile.SameChangeTime(stat, now) {
 			return fail(errors.New("file changed while reading its audio"))
 		}
 	}
@@ -324,8 +325,8 @@ func (s *Service) ingestFile(ctx context.Context, path string, ownerID *uuid.UUI
 		trackInsert.Deleted = s.deleted.Load()
 		trackInsert.TakeOver = written
 	}
-	if file != nil {
-		if err := trackInsert.ResolveAudio(ctx, tx, file, legacy); err != nil {
+	if src.identity.File != "" {
+		if err := trackInsert.ResolveAudio(ctx, tx, src.identity, legacy); err != nil {
 			return fail(err)
 		}
 		shaBytes = trackInsert.AudioSHA256
@@ -450,8 +451,8 @@ func (s *Service) ingestFile(ctx context.Context, path string, ownerID *uuid.UUI
 		}
 	}
 
-	if file != nil {
-		if err := library.RememberFileAudio(ctx, tx, trackID, file, shaBytes); err != nil {
+	if src.identity.File != "" {
+		if err := library.RememberFileAudio(ctx, tx, trackID, src.identity, shaBytes); err != nil {
 			return fail(err)
 		}
 	}
@@ -466,7 +467,7 @@ func (s *Service) ingestFile(ctx context.Context, path string, ownerID *uuid.UUI
 	switch {
 	case !written:
 		// Only remember copies where we can also check for in-place edits
-		// that preserved the size and mtime (sameChangeTime).
+		// that preserved the size and mtime (audiofile.SameChangeTime).
 		if runtime.GOOS == "linux" && fingerprint != nil && original != nil && !adopted {
 			s.aliases.set(path, &knownAlias{
 				IngestedAlias: library.IngestedAlias{

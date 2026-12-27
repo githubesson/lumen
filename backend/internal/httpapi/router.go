@@ -410,7 +410,8 @@ func NewRouter(d Deps) http.Handler {
 			r.With(appmw.Timeout(usageRequestTimeout)).Get("/admin/library/roots/usage", adminRootsH.Usage)
 			ordinary.Post("/admin/library/roots", adminRootsH.Add)
 			ordinary.Patch("/admin/library/roots/{id}", adminRootsH.Patch)
-			ordinary.Delete("/admin/library/roots/{id}", adminRootsH.Delete)
+			// A move to another drive can require reading every remaining copy.
+			r.With(appmw.Timeout(removeRootTimeout)).Delete("/admin/library/roots/{id}", adminRootsH.Delete)
 			ordinary.Get("/admin/library/api-trackers/pins", adminAPITrackerH.List)
 			ordinary.Post("/admin/library/api-trackers/pins", adminAPITrackerH.Add)
 			ordinary.Patch("/admin/library/api-trackers/pins/{id}", adminAPITrackerH.Patch)
@@ -467,4 +468,5 @@ const (
 	previewRequestTimeout  = 5 * time.Minute
 	uploadRequestTimeout   = 15 * time.Minute
 	usageRequestTimeout    = 5 * time.Minute
+	removeRootTimeout      = 2 * time.Hour
 )

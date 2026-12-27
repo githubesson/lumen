@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"sync"
 
+	"github.com/githubesson/lumen/internal/audiofile"
 	"github.com/githubesson/lumen/internal/library"
 	"github.com/githubesson/lumen/internal/pathsafe"
 )
@@ -70,7 +71,7 @@ func (s *Service) unchangedAlias(ctx context.Context, path string, a *knownAlias
 	}
 	stillThere := func(path string, before os.FileInfo) bool {
 		now, err := os.Lstat(path)
-		return err == nil && now.Mode().IsRegular() && sameFile(before, now) && sameChangeTime(before, now) && !s.gone.has(path)
+		return err == nil && now.Mode().IsRegular() && sameFile(before, now) && audiofile.SameChangeTime(before, now) && !s.gone.has(path)
 	}
 	return stillThere(path, a.copy) && stillThere(a.OriginalPath, a.original) && s.aliases.get(path) == a
 }

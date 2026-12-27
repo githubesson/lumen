@@ -488,6 +488,31 @@ func TestRescanAsksAboutAnEmptiedFolder(t *testing.T) {
 	})
 }
 
+func TestRescanOnlyRootMissing(t *testing.T) {
+	m := newMovedLibrary(t)
+	m.roots = []string{m.primary}
+	all := m.addSongs(m.primary, "Song", 2)
+	m.rescan()
+	m.remove(m.primary)
+
+	p := &ingest.RescanProgress{}
+	if err := m.svc.Rescan(m.ctx, p); err == nil || p.FailureMessage() == "" {
+		t.Fatal("missing root did not fail the scan")
+	}
+	if got := kept(p); len(got) != 1 || got[0].Folder != m.primary || got[0].Tracks != len(all) {
+		t.Fatalf("kept = %+v", got)
+	}
+	m.wantAll(all)
+	p = &ingest.RescanProgress{}
+	if err := m.svc.RescanWithOptions(m.ctx, p, ingest.RescanOptions{Gone: m.roots}); err == nil {
+		t.Fatal("gone confirmation hid the unavailable root")
+	}
+	if p.Pruned.Load() != int64(len(all)) || len(kept(p)) != 0 {
+		t.Fatalf("pruned %d, kept %+v", p.Pruned.Load(), kept(p))
+	}
+	m.wantHidden(all)
+}
+
 // Saying that a folder's files are gone for good doesn't drop those that are
 // there after all.
 func TestRescanKeepsWhatIsThereOfAFolderSaidToBeGone(t *testing.T) {

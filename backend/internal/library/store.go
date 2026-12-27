@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -1131,15 +1130,23 @@ func (s *Store) ClearIngestErrorsForPath(ctx context.Context, path string) error
 	return err
 }
 
-// ClearIngestErrors does the same for many paths and returns how many of them
-// had any.
-func (s *Store) ClearIngestErrors(ctx context.Context, paths []string) (cleared int64, err error) {
+// ClearStaleIngestErrors removes errors for missing files, unless the current
+// scan reported them again. Invalid filenames are stored with replacement
+// characters, so their database path can look missing even on a live drive.
+func (s *Store) ClearStaleIngestErrors(ctx context.Context, paths []string, started time.Time) (cleared int64, err error) {
 	if len(paths) == 0 {
 		return 0, nil
 	}
 	err = s.db.QueryRow(ctx, `
-		WITH d AS (DELETE FROM ingest_errors WHERE file_path = ANY($1) RETURNING file_path)
-		SELECT COUNT(DISTINCT file_path) FROM d`, cleanPaths(paths)).Scan(&cleared)
+		WITH d AS (
+			DELETE FROM ingest_errors e WHERE file_path = ANY($1)
+			AND NOT EXISTS (
+				SELECT 1 FROM ingest_errors recent
+				WHERE recent.file_path = e.file_path AND recent.created_at >= $2
+			)
+			RETURNING file_path
+		)
+		SELECT COUNT(DISTINCT file_path) FROM d`, cleanPaths(paths), started).Scan(&cleared)
 	return cleared, err
 }
 
@@ -1424,102 +1431,6 @@ func (s *Store) SoftDeleteTracksUnderPath(ctx context.Context, prefix string) (i
 	tag, err := s.db.Exec(ctx, `
 		UPDATE tracks SET deleted_at = NOW()
 		WHERE deleted_at IS NULL AND source = 'local' AND file_path ^@ $1`, prefix)
-	if err != nil {
-		return 0, err
-	}
-	return tag.RowsAffected(), nil
-}
-
-// SoftDeleteRootTracks soft-deletes the tracks that stop being watched when
-// the root at prefix is removed: those with a file (the canonical path or a
-// deduplicated copy recorded as an alias) under prefix, and no file still
-// watched. A file is still watched when it's under a live root inside the
-// removed one (inner), or outside the removed root and under any live root
-// (live); a live root around the removed one doesn't count for files inside
-// it, since reaching this means its scan doesn't get there. An alias only
-// counts when its file still holds the same audio. Ingest unlinks copies in the
-// primary root and keeps just their metadata. A track kept only by an alias
-// gets that copy as its file, since playback opens the canonical path and
-// that one is no longer watched. Runs in the caller's transaction, alongside
-// the root's own deletion. All prefixes must end with the path separator.
-func SoftDeleteRootTracks(ctx context.Context, tx pgx.Tx, prefix string, inner, live []string) (int64, error) {
-	prefix, inner, live = dbtext.Clean(prefix), cleanPrefixes(inner), cleanPrefixes(live)
-	const candidate = `
-		t.deleted_at IS NULL AND t.source = 'local'
-		AND (starts_with(t.file_path, $1) OR EXISTS (
-			SELECT 1 FROM track_aliases a
-			WHERE a.track_id = t.id AND starts_with(a.file_path, $1)
-		))`
-	// watched($x): the path $x is under a location that stays watched.
-	watched := func(x string) string {
-		return `(EXISTS (SELECT 1 FROM unnest($2::text[]) k WHERE starts_with(` + x + `, k))
-			OR (NOT starts_with(` + x + `, $1)
-			    AND EXISTS (SELECT 1 FROM unnest($3::text[]) k WHERE starts_with(` + x + `, k))))`
-	}
-
-	// Only tracks whose own file will be lost need another copy. Finish
-	// reading the rows before checking a file, which can query this same
-	// transaction for its recorded identity when ffmpeg is unavailable.
-	rows, err := tx.Query(ctx, `
-		SELECT a.track_id, a.file_path, t.file_path, COALESCE(encode(t.audio_sha256, 'hex'), '')
-		FROM track_aliases a
-		JOIN tracks t ON t.id = a.track_id
-		WHERE `+candidate+` AND NOT `+watched("t.file_path")+` AND `+watched("a.file_path")+`
-		ORDER BY a.track_id, a.id FOR UPDATE OF t`, prefix, inner, live)
-	if err != nil {
-		return 0, err
-	}
-	type copyFile struct {
-		ID                    uuid.UUID
-		Path, Original, Audio string
-	}
-	copies, err := pgx.CollectRows(rows, pgx.RowToStructByPos[copyFile])
-	if err != nil {
-		return 0, err
-	}
-	var promoted uuid.UUID
-	for _, c := range copies {
-		if c.ID == promoted || c.Audio == "" {
-			continue
-		}
-		if err := ctx.Err(); err != nil {
-			return 0, err
-		}
-		info, err := os.Lstat(c.Path)
-		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
-			continue
-		}
-		if !aliasMatchesAudio(ctx, tx, c.Path, c.Audio) {
-			continue // leave the historical alias for reconciliation
-		}
-		now, err := os.Lstat(c.Path)
-		if err != nil || !os.SameFile(info, now) || info.Size() != now.Size() || !info.ModTime().Equal(now.ModTime()) {
-			continue
-		}
-		// Same audio, so normally the same container. If the extension
-		// differs, fall back to it the way ingest does for untagged files.
-		format := ""
-		if ext := filepath.Ext(c.Path); !strings.EqualFold(ext, filepath.Ext(c.Original)) {
-			format = strings.TrimPrefix(strings.ToUpper(ext), ".")
-		}
-		if _, err := tx.Exec(ctx, `
-			UPDATE tracks SET file_path = $2, file_size = $3,
-				ingested_file_path = NULL, ingested_file_size = NULL, ingested_mtime_ns = NULL,
-				format = COALESCE(NULLIF($4, ''), format), updated_at = NOW()
-			WHERE id = $1`, c.ID, c.Path, info.Size(), format); err != nil {
-			return 0, err
-		}
-		if _, err := tx.Exec(ctx, `DELETE FROM track_aliases WHERE track_id = $1 AND file_path = $2`, c.ID, c.Path); err != nil {
-			return 0, err
-		}
-		promoted = c.ID
-	}
-
-	// Any promoted track now has a watched file_path.
-	tag, err := tx.Exec(ctx, `
-		UPDATE tracks t SET deleted_at = NOW()
-		WHERE `+candidate+`
-		  AND NOT `+watched("t.file_path"), prefix, inner, live)
 	if err != nil {
 		return 0, err
 	}

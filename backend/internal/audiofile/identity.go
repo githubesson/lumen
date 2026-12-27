@@ -25,12 +25,18 @@ const (
 	subprocessErrTail  = 4 * 1024
 )
 
-// Identity records both the preferred audio identity and, for containers
-// relying on ffmpeg, the exact file identity usable when ffmpeg is offline.
-// File is empty for formats with a native audio reader.
+// Identity records the preferred audio hash and the evidence available when
+// ffmpeg cannot read a stream. File is empty for MP3 and FLAC. Media covers
+// every mdat payload of an MP4, so it survives edits to the other boxes.
 type Identity struct {
-	Audio string
-	File  string
+	Audio    string
+	File     string
+	Media    string
+	Fallback bool
+
+	// LegacyM4A is the old tag.Sum value only when it covered all media.
+	// Never use it to identify a new recording.
+	LegacyM4A string
 }
 
 // Identify reads the audio identity and its fallback for a library import.
@@ -38,8 +44,7 @@ func Identify(ctx context.Context, path string) (Identity, error) {
 	return identify(ctx, path, true)
 }
 
-// Check avoids reading the whole file again when ffmpeg works. File is
-// set only when the complete file was used as the fallback.
+// Check avoids reading the whole file again when ffmpeg works.
 func Check(ctx context.Context, path string) (Identity, error) {
 	return identify(ctx, path, false)
 }
@@ -73,12 +78,23 @@ func identify(ctx context.Context, path string, rememberFile bool) (Identity, er
 	}
 	defer f.Close()
 	h := sha256.New()
-	if _, err := io.Copy(h, &hashReadSeeker{ctx: ctx, ReadSeeker: f}); err != nil {
+	r := &hashReadSeeker{ctx: ctx, ReadSeeker: f}
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".m4a", ".mp4":
+		id.Media, id.LegacyM4A, err = mp4Media(io.TeeReader(r, h))
+	default:
+		_, err = io.Copy(h, r)
+	}
+	if err != nil {
 		return Identity{}, err
 	}
 	id.File = hex.EncodeToString(h.Sum(nil))
 	if id.Audio == "" {
-		id.Audio = id.File
+		id.Fallback = true
+		id.Audio = id.Media
+		if id.Audio == "" {
+			id.Audio = id.File
+		}
 	}
 	return id, nil
 }

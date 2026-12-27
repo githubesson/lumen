@@ -112,9 +112,6 @@ func (s *Service) rescan(ctx context.Context, p *RescanProgress, options RescanO
 		}
 		liveRoots = append(liveRoots, root)
 	}
-	if len(liveRoots) == 0 {
-		return fmt.Errorf("no usable music roots: %w", unavailable)
-	}
 	var fingerprints map[string]library.IngestFingerprint
 	if !options.Force && s.Library != nil {
 		var err error
@@ -153,17 +150,12 @@ func (s *Service) rescan(ctx context.Context, p *RescanProgress, options RescanO
 			"inserted", p.Inserted.Load()-beforeInserted,
 		)
 	}
-	if !scanned {
-		return fmt.Errorf("no usable music roots: %w", unavailable)
-	}
-	if s.Library != nil {
+	if scanned && s.Library != nil {
 		if err := s.findUploads(ctx, liveRoots, p); err != nil {
 			return err
 		}
-	}
-	// Tracks merged before ingest compared duplicates may still show an
-	// untagged original's metadata while a tagged copy sits in an alias.
-	if s.Library != nil {
+		// Tracks merged before ingest compared duplicates may still show an
+		// untagged original's metadata while a tagged copy sits in an alias.
 		if n, err := s.Library.AdoptFullerAliases(ctx); err != nil {
 			s.log().Warn("adopting fuller aliases failed", "err", err)
 		} else if n > 0 {
@@ -172,9 +164,16 @@ func (s *Service) rescan(ctx context.Context, p *RescanProgress, options RescanO
 		s.settleContested(ctx)
 	}
 	if s.Library != nil {
+		// Even when every drive is away, report kept folders and honor
+		// explicit confirmations that their files are gone for good.
 		if err := s.pruneMissing(ctx, roots, drives, options.Gone, started, p); err != nil {
 			return fmt.Errorf("prune missing: %w", err)
 		}
+	}
+	if !scanned {
+		return fmt.Errorf("no usable music roots: %w", unavailable)
+	}
+	if s.Library != nil {
 		drives.noteDown(noted, started.Add(time.Since(begun)))
 		if err := s.Library.SaveMusicDrives(ctx, noted); err != nil {
 			return fmt.Errorf("save music drives: %w", err)
@@ -565,7 +564,7 @@ func (s *Service) pruneMissing(ctx context.Context, roots []string, drives scanD
 			p.Pruned.Add(1)
 		}
 	}
-	if n, err := s.Library.ClearIngestErrors(ctx, stale); err != nil {
+	if n, err := s.Library.ClearStaleIngestErrors(ctx, stale, started); err != nil {
 		return fmt.Errorf("clear ingest errors: %w", err)
 	} else {
 		p.Pruned.Add(n)

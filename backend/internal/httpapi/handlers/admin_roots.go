@@ -1,10 +1,12 @@
 package handlers
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -198,35 +200,36 @@ func (h *AdminRoots) Delete(w http.ResponseWriter, r *http.Request) {
 		purge = v == "1" || strings.EqualFold(v, "true")
 	}
 
-	row, err := h.Store.Get(r.Context(), id)
+	rows, err := h.Store.List(r.Context())
 	if err != nil {
-		if errors.Is(err, musicroots.ErrNotFound) {
-			http.Error(w, "not found", http.StatusNotFound)
-			return
-		}
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
+	i := slices.IndexFunc(rows, func(row musicroots.Root) bool { return row.ID == id })
+	if i < 0 {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	row := rows[i]
 
 	var deleted int64
 	var purgeTracks func(pgx.Tx, []musicroots.Root) error
 	if purge && h.Library != nil {
-		// Only purge what stops being watched. Tracks with a file (or a
-		// deduplicated copy) another live root still scans stay: a purge would
-		// only bring them back as new rows without their history or playlist
-		// places. A live root around this one that scans into it means
-		// nothing stops being watched. The other roots come from inside the
-		// removal's transaction, so concurrent removals see each other.
-		purgeTracks = func(tx pgx.Tx, others []musicroots.Root) error {
+		// Hash before taking any locks. Recheck the watched folders under
+		// the topology lock in case another admin changed them meanwhile.
+		remaining := func(roots []musicroots.Root) []string {
 			live := []string{h.PrimaryRoot}
-			for _, o := range others {
-				if o.Enabled {
+			for _, o := range roots {
+				if o.ID != id && o.Enabled {
 					live = append(live, o.Path)
 				}
 			}
-			if coveringRoot(row.Path, live) != "" {
-				return nil
-			}
+			slices.Sort(live)
+			return live
+		}
+		live := remaining(rows)
+		var plan *library.RootPurge
+		if coveringRoot(row.Path, live) == "" {
 			var inner []string
 			keep := make([]string, len(live))
 			for i, other := range live {
@@ -235,8 +238,21 @@ func (h *AdminRoots) Delete(w http.ResponseWriter, r *http.Request) {
 					inner = append(inner, keep[i])
 				}
 			}
-			n, err := library.SoftDeleteRootTracks(r.Context(), tx, withSeparator(row.Path), inner, keep)
-			deleted = n
+			plan, err = h.Library.PrepareRootPurge(r.Context(), withSeparator(row.Path), inner, keep)
+			if err != nil {
+				rootRemovalError(w, err)
+				return
+			}
+		}
+		purgeTracks = func(tx pgx.Tx, others []musicroots.Root) error {
+			now := remaining(others)
+			if coveringRoot(row.Path, now) != "" {
+				return nil
+			}
+			if plan == nil || !slices.Equal(live, now) {
+				return library.ErrRootPurgeChanged
+			}
+			deleted, err = plan.Apply(r.Context(), tx)
 			return err
 		}
 	}
@@ -244,11 +260,7 @@ func (h *AdminRoots) Delete(w http.ResponseWriter, r *http.Request) {
 	// The purge and the root's removal commit together, so a failure can't
 	// leave the tracks gone and the root still configured.
 	if err := h.Store.DeleteWith(r.Context(), id, purgeTracks); err != nil {
-		if errors.Is(err, musicroots.ErrNotFound) {
-			http.Error(w, "not found", http.StatusNotFound)
-			return
-		}
-		http.Error(w, "internal error", http.StatusInternalServerError)
+		rootRemovalError(w, err)
 		return
 	}
 
@@ -262,6 +274,19 @@ func (h *AdminRoots) Delete(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"deleted_tracks": deleted,
 	})
+}
+
+func rootRemovalError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, musicroots.ErrNotFound):
+		http.Error(w, "not found", http.StatusNotFound)
+	case errors.Is(err, library.ErrUnverifiedCopies), errors.Is(err, library.ErrRootPurgeChanged):
+		http.Error(w, err.Error(), http.StatusConflict)
+	case errors.Is(err, context.DeadlineExceeded):
+		http.Error(w, "removing the music folder timed out", http.StatusGatewayTimeout)
+	default:
+		http.Error(w, "internal error", http.StatusInternalServerError)
+	}
 }
 
 type patchRootReq struct {
