@@ -113,7 +113,10 @@ func (s *Service) Scrobble(
 
 func (s *Service) connectionAndTrack(ctx context.Context, userID, trackID uuid.UUID) (*Connection, Track, error) {
 	connection, err := s.Store.Get(ctx, userID)
-	if err != nil || connection.SessionKey == "" {
+	if err != nil {
+		return nil, Track{}, err
+	}
+	if connection.SessionKey == "" {
 		return nil, Track{}, ErrNotConnected
 	}
 	detail, err := s.Library.GetTrack(ctx, trackID, userID)
