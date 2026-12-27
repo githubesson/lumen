@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/githubesson/lumen/internal/downloadfile"
@@ -115,6 +116,35 @@ func TestServeTaggedTIDAL(t *testing.T) {
 	})
 
 	t.Run("waits for a tag slot", func(t *testing.T) {
+		spool := spoolFile(t, audio)
+		synctest.Test(t, func(t *testing.T) {
+			// A channel created here lets Wait observe the blocked sender.
+			previous := tagSlots
+			tagSlots = make(chan struct{}, 1)
+			defer func() { tagSlots = previous }()
+			tagSlots <- struct{}{}
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				h.serveTaggedTIDAL(rec, req, "1", spool, "audio/flac", meta, nil)
+			}()
+			synctest.Wait()
+			select {
+			case <-done:
+				t.Fatal("download finished while every tag slot was taken")
+			default:
+			}
+			<-tagSlots
+			<-done
+			if rec.Code != http.StatusOK || !bytes.Contains(rec.Body.Bytes(), []byte(meta.Title)) {
+				t.Fatalf("download did not resume with tags after a slot opened, status %d", rec.Code)
+			}
+		})
+	})
+
+	t.Run("canceled while all tag slots are taken", func(t *testing.T) {
 		for range cap(tagSlots) {
 			tagSlots <- struct{}{}
 		}

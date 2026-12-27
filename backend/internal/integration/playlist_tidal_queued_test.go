@@ -5,14 +5,12 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 
 	"github.com/githubesson/lumen/internal/auth"
-	"github.com/githubesson/lumen/internal/db"
 	"github.com/githubesson/lumen/internal/httpapi"
 	"github.com/githubesson/lumen/internal/library"
 	"github.com/githubesson/lumen/internal/playlists"
@@ -24,26 +22,9 @@ import (
 // up to a day; tidal_retry_at says when to look again, and once the retry is
 // due the entry counts again.
 func TestPlaylistTracksTIDALQueued(t *testing.T) {
-	url := os.Getenv("LUMEN_REVIEW_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("set LUMEN_REVIEW_TEST_DATABASE_URL to an isolated PostgreSQL database")
-	}
-	if err := db.Migrate(url); err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	pool, err := db.Open(ctx, url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// A cleanup, not a defer: the data cleanup below must run before this.
-	t.Cleanup(pool.Close)
+	ctx, pool := openRedteamDB(t)
 
-	owner := uuid.New()
-	if _, err := pool.Exec(ctx, `INSERT INTO users(id, username, password_hash, role) VALUES($1,$2,'test','user')`,
-		owner, "queued-"+owner.String()); err != nil {
-		t.Fatal(err)
-	}
+	owner := redteamUser(t, ctx, pool)
 	lib := library.NewStore(pool)
 	pls := playlists.NewStore(pool)
 	sessions := auth.NewSessionStore(pool, "session", false, time.Hour)
@@ -72,7 +53,6 @@ func TestPlaylistTracksTIDALQueued(t *testing.T) {
 		pool.Exec(c, `DELETE FROM playlists WHERE id = $1`, playlist.ID)
 		pool.Exec(c, `DELETE FROM tidal_downloads WHERE tidal_id = ANY($1)`, []string{waiting, failed})
 		pool.Exec(c, `DELETE FROM tracks WHERE id = ANY($1)`, tracks)
-		pool.Exec(c, `DELETE FROM users WHERE id = $1`, owner)
 	})
 	if err := pls.AddTracks(ctx, playlist.ID, tracks, owner); err != nil {
 		t.Fatal(err)
@@ -82,10 +62,7 @@ func TestPlaylistTracksTIDALQueued(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	token, _, err := sessions.Create(ctx, owner, httptest.NewRequest(http.MethodGet, "/", nil))
-	if err != nil {
-		t.Fatal(err)
-	}
+	token := sessionToken(t, ctx, sessions, owner)
 	queued := func() (int, string) {
 		t.Helper()
 		req := httptest.NewRequest(http.MethodGet, "/api/playlists/"+playlist.ID.String()+"/tracks", nil)

@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/githubesson/lumen/internal/auth"
-	"github.com/githubesson/lumen/internal/db"
 	"github.com/githubesson/lumen/internal/httpapi/handlers"
 	"github.com/githubesson/lumen/internal/httpapi/middleware"
 	"github.com/githubesson/lumen/internal/ingest"
@@ -24,38 +23,13 @@ import (
 	"github.com/githubesson/lumen/internal/musicroots"
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func TestPlaybackReads(t *testing.T) {
-	url := os.Getenv("LUMEN_REVIEW_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("set LUMEN_REVIEW_TEST_DATABASE_URL to an isolated PostgreSQL database")
-	}
-	if err := db.Migrate(url); err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	cfg, err := pgxpool.ParseConfig(url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	counter := &readQueryCounter{}
-	cfg.ConnConfig.Tracer = counter
-	pool, err := pgxpool.NewWithConfig(ctx, cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pool.Close()
-	exec := func(sql string, args ...any) {
-		t.Helper()
-		if _, err := pool.Exec(ctx, sql, args...); err != nil {
-			t.Fatal(err)
-		}
-	}
+	ctx, pool, counter := openTracedDB(t)
 	viewer, other, trackID := uuid.New(), uuid.New(), uuid.New()
 	for _, id := range []uuid.UUID{viewer, other} {
-		exec(`INSERT INTO users(id,username,password_hash,role,must_reset_password) VALUES($1,$2,'test','admin',FALSE)`, id, "playback-"+id.String())
+		mustExec(t, pool, `INSERT INTO users(id,username,password_hash,role,must_reset_password) VALUES($1,$2,'test','admin',FALSE)`, id, "playback-"+id.String())
 		defer pool.Exec(ctx, `DELETE FROM users WHERE id=$1`, id)
 	}
 	primary, extra := t.TempDir(), t.TempDir()
@@ -65,7 +39,7 @@ func TestPlaybackReads(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Deliberately stale DB size: the stream must still stat the actual file.
-	exec(`INSERT INTO tracks(id,title,duration_ms,file_path,file_size,format,audio_sha256) VALUES($1,'test',1000,$2,999,'mp3',$3)`, trackID, filePath, trackID[:])
+	mustExec(t, pool, `INSERT INTO tracks(id,title,duration_ms,file_path,file_size,format,audio_sha256) VALUES($1,'test',1000,$2,999,'mp3',$3)`, trackID, filePath, trackID[:])
 	defer pool.Exec(ctx, `DELETE FROM tracks WHERE id=$1`, trackID)
 	lib := library.NewStore(pool)
 	roots := musicroots.NewStore(pool)
@@ -101,10 +75,7 @@ func TestPlaybackReads(t *testing.T) {
 		svc.AllRoots(ctx)
 	}}
 	sessions := auth.NewSessionStore(pool, "session", false, time.Hour)
-	token, _, err := sessions.Create(ctx, viewer, httptest.NewRequest(http.MethodGet, "/", nil))
-	if err != nil {
-		t.Fatal(err)
-	}
+	token := sessionToken(t, ctx, sessions, viewer)
 	router := chi.NewRouter()
 	router.Use(middleware.Authenticate(sessions), middleware.RequireUser)
 	router.Get("/tracks/{id}/stream", stream.Stream)
@@ -191,19 +162,19 @@ func TestPlaybackReads(t *testing.T) {
 	}
 
 	// Ownership and soft deletion are checked afresh on every request.
-	exec(`UPDATE tracks SET owner_id=$2 WHERE id=$1`, trackID, other)
+	mustExec(t, pool, `UPDATE tracks SET owner_id=$2 WHERE id=$1`, trackID, other)
 	checkStream(http.StatusNotFound, "", "")
-	exec(`UPDATE tracks SET owner_id=$2 WHERE id=$1`, trackID, viewer)
+	mustExec(t, pool, `UPDATE tracks SET owner_id=$2 WHERE id=$1`, trackID, viewer)
 	checkStream(http.StatusOK, "", audio)
-	exec(`UPDATE tracks SET deleted_at=NOW() WHERE id=$1`, trackID)
+	mustExec(t, pool, `UPDATE tracks SET deleted_at=NOW() WHERE id=$1`, trackID)
 	checkStream(http.StatusNotFound, "", "")
-	exec(`UPDATE tracks SET deleted_at=NULL WHERE id=$1`, trackID)
+	mustExec(t, pool, `UPDATE tracks SET deleted_at=NULL WHERE id=$1`, trackID)
 
 	// A materialized remote UUID still routes to TIDAL, even when hidden from
 	// library browsing. The unconfigured client returns 503 rather than using FS.
-	exec(`UPDATE tracks SET source='tidal', external_id='123', library_visible=FALSE WHERE id=$1`, trackID)
+	mustExec(t, pool, `UPDATE tracks SET source='tidal', external_id='123', library_visible=FALSE WHERE id=$1`, trackID)
 	checkStream(http.StatusServiceUnavailable, "", "")
-	exec(`UPDATE tracks SET source='local', external_id='', library_visible=TRUE WHERE id=$1`, trackID)
+	mustExec(t, pool, `UPDATE tracks SET source='local', external_id='', library_visible=TRUE WHERE id=$1`, trackID)
 
 	if err := os.Remove(filePath); err != nil {
 		t.Fatal(err)

@@ -24,7 +24,8 @@ func (c *readQueryCounter) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ p
 
 func (*readQueryCounter) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 
-func TestReadOptimizations(t *testing.T) {
+func openTracedDB(t *testing.T) (context.Context, *pgxpool.Pool, *readQueryCounter) {
+	t.Helper()
 	url := os.Getenv("LUMEN_REVIEW_TEST_DATABASE_URL")
 	if url == "" {
 		t.Skip("set LUMEN_REVIEW_TEST_DATABASE_URL to an isolated PostgreSQL database")
@@ -43,16 +44,15 @@ func TestReadOptimizations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer pool.Close()
-	exec := func(sql string, args ...any) {
-		t.Helper()
-		if _, err := pool.Exec(ctx, sql, args...); err != nil {
-			t.Fatal(err)
-		}
-	}
+	t.Cleanup(pool.Close)
+	return ctx, pool, counter
+}
+
+func TestReadOptimizations(t *testing.T) {
+	ctx, pool, counter := openTracedDB(t)
 	viewer, owner := uuid.New(), uuid.New()
 	for _, id := range []uuid.UUID{viewer, owner} {
-		exec(`INSERT INTO users(id, username, password_hash, role) VALUES($1,$2,'test','user')`, id, "read-"+id.String())
+		mustExec(t, pool, `INSERT INTO users(id, username, password_hash, role) VALUES($1,$2,'test','user')`, id, "read-"+id.String())
 		defer pool.Exec(ctx, `DELETE FROM users WHERE id=$1`, id)
 	}
 	lib := library.NewStore(pool)
@@ -81,7 +81,7 @@ func TestReadOptimizations(t *testing.T) {
 			}
 			defer pl.Delete(ctx, p.ID)
 			if tc.role != "" {
-				exec(`INSERT INTO playlist_collaborators(playlist_id,user_id,role,status) VALUES($1,$2,$3,$4)`, p.ID, viewer, tc.role, tc.status)
+				mustExec(t, pool, `INSERT INTO playlist_collaborators(playlist_id,user_id,role,status) VALUES($1,$2,$3,$4)`, p.ID, viewer, tc.role, tc.status)
 			}
 			if tc.want != "" {
 				want[p.ID] = tc.want
@@ -123,18 +123,19 @@ func TestReadOptimizations(t *testing.T) {
 	tracks := make([]uuid.UUID, 5)
 	for i := range tracks {
 		tracks[i] = uuid.New()
-		exec(`INSERT INTO tracks(id,title,duration_ms,file_path,file_size,format,audio_sha256) VALUES($1,'test',1000,$2,1,'mp3',$3)`, tracks[i], tracks[i].String(), tracks[i][:])
+		mustExec(t, pool, `INSERT INTO tracks(id,title,duration_ms,file_path,file_size,format,audio_sha256) VALUES($1,'test',1000,$2,1,'mp3',$3)`, tracks[i], tracks[i].String(), tracks[i][:])
 		defer pool.Exec(ctx, `DELETE FROM tracks WHERE id=$1`, tracks[i])
 	}
-	exec(`UPDATE tracks SET owner_id=$2 WHERE id=$1`, tracks[3], owner)
-	exec(`UPDATE tracks SET deleted_at=NOW() WHERE id=$1`, tracks[4])
+	mustExec(t, pool, `UPDATE tracks SET owner_id=$2 WHERE id=$1`, tracks[3], owner)
+	mustExec(t, pool, `UPDATE tracks SET deleted_at=NOW() WHERE id=$1`, tracks[4])
+
+	for _, id := range tracks[:2] {
+		if err := lib.SetFavorite(ctx, viewer, id, true); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	t.Run("favorites only include requested IDs for the viewer", func(t *testing.T) {
-		for _, id := range tracks[:2] {
-			if err := lib.SetFavorite(ctx, viewer, id, true); err != nil {
-				t.Fatal(err)
-			}
-		}
 		if err := lib.SetFavorite(ctx, owner, tracks[2], true); err != nil {
 			t.Fatal(err)
 		}
@@ -166,14 +167,14 @@ func TestReadOptimizations(t *testing.T) {
 			t.Fatal(err)
 		}
 		// Incorrect count, count with no history, and history missing a stats row.
-		exec(`UPDATE user_track_stats SET play_count=99, rating=4 WHERE user_id=$1 AND track_id=ANY($2::uuid[])`, viewer, tracks[:2])
-		exec(`INSERT INTO play_history(user_id,track_id,completion) VALUES($1,$2,1)`, viewer, tracks[2])
+		mustExec(t, pool, `UPDATE user_track_stats SET play_count=99, rating=4 WHERE user_id=$1 AND track_id=ANY($2::uuid[])`, viewer, tracks[:2])
+		mustExec(t, pool, `INSERT INTO play_history(user_id,track_id,completion) VALUES($1,$2,1)`, viewer, tracks[2])
 		migration, err := os.ReadFile("../db/migrations/0018_reconcile_play_counts.up.sql")
 		if err != nil {
 			t.Fatal(err)
 		}
 		// Execute the same multi-statement SQL used by the migration driver.
-		exec(string(migration))
+		mustExec(t, pool, string(migration))
 		for i, want := range []int{3, 0, 1} {
 			var count int
 			var favorite bool
@@ -217,11 +218,11 @@ func TestReadOptimizations(t *testing.T) {
 
 	t.Run("playlist cover is the first visible track with an album", func(t *testing.T) {
 		album := uuid.New()
-		exec(`INSERT INTO albums(id,title) VALUES($1,'cover test')`, album)
+		mustExec(t, pool, `INSERT INTO albums(id,title) VALUES($1,'cover test')`, album)
 		defer pool.Exec(ctx, `DELETE FROM albums WHERE id=$1`, album)
 		// The deleted track and the owner's personal track come first and
 		// both have the album, but the viewer can't see either.
-		exec(`UPDATE tracks SET album_id=$2 WHERE id=ANY($1::uuid[])`, []uuid.UUID{tracks[1], tracks[3], tracks[4]}, album)
+		mustExec(t, pool, `UPDATE tracks SET album_id=$2 WHERE id=ANY($1::uuid[])`, []uuid.UUID{tracks[1], tracks[3], tracks[4]}, album)
 		defer pool.Exec(ctx, `UPDATE tracks SET album_id=NULL WHERE id=ANY($1::uuid[])`, tracks)
 
 		mixed, err := pl.Create(ctx, viewer, "mixed", "", playlists.VisibilityPrivate)
@@ -240,9 +241,9 @@ func TestReadOptimizations(t *testing.T) {
 		}
 		defer pl.Delete(ctx, empty.ID)
 		for i, id := range []uuid.UUID{tracks[4], tracks[3], tracks[0], tracks[1]} {
-			exec(`INSERT INTO playlist_tracks(playlist_id,position,track_id) VALUES($1,$2,$3)`, mixed.ID, i, id)
+			mustExec(t, pool, `INSERT INTO playlist_tracks(playlist_id,position,track_id) VALUES($1,$2,$3)`, mixed.ID, i, id)
 		}
-		exec(`INSERT INTO playlist_tracks(playlist_id,position,track_id) VALUES($1,0,$2)`, noAlbum.ID, tracks[0])
+		mustExec(t, pool, `INSERT INTO playlist_tracks(playlist_id,position,track_id) VALUES($1,0,$2)`, noAlbum.ID, tracks[0])
 
 		counter.queries.Store(0)
 		rows, err := pl.ListForUser(ctx, viewer, nil)

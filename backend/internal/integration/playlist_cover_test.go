@@ -93,10 +93,7 @@ func TestPlaylistCoverAPI(t *testing.T) {
 
 	do := func(user uuid.UUID, method, path string, body *bytes.Buffer, contentType string) *httptest.ResponseRecorder {
 		t.Helper()
-		token, _, err := sessions.Create(ctx, user, httptest.NewRequest(http.MethodGet, "/", nil))
-		if err != nil {
-			t.Fatal(err)
-		}
+		token := sessionToken(t, ctx, sessions, user)
 		if body == nil {
 			body = &bytes.Buffer{}
 		}

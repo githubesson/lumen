@@ -85,12 +85,6 @@ func TestReplayArtistsSayWhetherTheyHaveAPage(t *testing.T) {
 	ctx, pool := openRedteamDB(t)
 	lib := library.NewStore(pool)
 	viewer, other := redteamUser(t, ctx, pool), redteamUser(t, ctx, pool)
-	exec := func(sql string, args ...any) {
-		t.Helper()
-		if _, err := pool.Exec(ctx, sql, args...); err != nil {
-			t.Fatal(err)
-		}
-	}
 
 	// In the library, and also on a TIDAL play with an artist streamed only.
 	local := pageArtist(t, ctx, pool, "Local")
@@ -102,7 +96,7 @@ func TestReplayArtistsSayWhetherTheyHaveAPage(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { pool.Exec(context.Background(), `DELETE FROM artists WHERE id=$1`, streamed) })
-	exec(`INSERT INTO track_artists(track_id,artist_id,role,position) VALUES($1,$2,'primary',1)`, duet, local)
+	mustExec(t, pool, `INSERT INTO track_artists(track_id,artist_id,role,position) VALUES($1,$2,'primary',1)`, duet, local)
 	// Only on another user's private upload, besides a TIDAL play: that page
 	// is theirs to see, not the viewer's.
 	private := pageArtist(t, ctx, pool, "Private")
@@ -112,7 +106,7 @@ func TestReplayArtistsSayWhetherTheyHaveAPage(t *testing.T) {
 	gone := pageArtist(t, ctx, pool, "Gone")
 	deleted := redteamTrack(t, ctx, pool, nil, nil)
 	credit(t, ctx, pool, deleted, gone)
-	exec(`UPDATE tracks SET deleted_at=NOW() WHERE id=$1`, deleted)
+	mustExec(t, pool, `UPDATE tracks SET deleted_at=NOW() WHERE id=$1`, deleted)
 	gonePlay := tidalPlay(t, ctx, pool, lib, artistName(t, ctx, pool, gone))
 	// Featured on a library track: a page lists every role.
 	guest := pageArtist(t, ctx, pool, "Guest")
@@ -122,7 +116,7 @@ func TestReplayArtistsSayWhetherTheyHaveAPage(t *testing.T) {
 	at := time.Date(2024, 3, 1, 12, 0, 0, 0, time.UTC)
 	for plays, track := range []uuid.UUID{privatePlay, gonePlay, guestPlay, duet} {
 		for range plays + 1 {
-			exec(`INSERT INTO play_history(user_id,track_id,played_at) VALUES($1,$2,$3)`, viewer, track, at)
+			mustExec(t, pool, `INSERT INTO play_history(user_id,track_id,played_at) VALUES($1,$2,$3)`, viewer, track, at)
 		}
 	}
 

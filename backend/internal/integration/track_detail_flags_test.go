@@ -66,10 +66,7 @@ func TestTrackDetailOwnedAndUnavailable(t *testing.T) {
 	}
 	get := func(viewer, id uuid.UUID) (flags, int) {
 		t.Helper()
-		token, _, err := sessions.Create(ctx, viewer, httptest.NewRequest(http.MethodGet, "/", nil))
-		if err != nil {
-			t.Fatal(err)
-		}
+		token := sessionToken(t, ctx, sessions, viewer)
 		req := httptest.NewRequest(http.MethodGet, "/tracks/"+id.String(), nil)
 		req.AddCookie(&http.Cookie{Name: "session", Value: token})
 		rec := httptest.NewRecorder()
@@ -138,10 +135,7 @@ func TestTrackDetailWithTracklessRelease(t *testing.T) {
 	}
 
 	sessions := auth.NewSessionStore(pool, "session", false, time.Hour)
-	token, _, err := sessions.Create(ctx, viewer, httptest.NewRequest(http.MethodGet, "/", nil))
-	if err != nil {
-		t.Fatal(err)
-	}
+	token := sessionToken(t, ctx, sessions, viewer)
 	router := chi.NewRouter()
 	router.Use(middleware.Authenticate(sessions), middleware.RequireUser)
 	router.Get("/tracks/{id}", (&handlers.Tracks{Library: lib}).Get)

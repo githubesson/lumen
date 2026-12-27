@@ -186,8 +186,10 @@ func TestRenderSharePageIncludesDiscordComponentEmbed(t *testing.T) {
 		t.Fatalf("component embed must sit inside <head>:\n%s", html)
 	}
 	rest := html[start+len(`<script id="discord:component-embed" type="application/json">`):]
-	end := strings.Index(rest, "</script>")
-	raw := rest[:end]
+	raw, _, closed := strings.Cut(rest, "</script>")
+	if !closed {
+		t.Fatal("component embed script is missing its closing tag")
+	}
 	if len(raw) > discordComponentEmbedMaxBytes {
 		t.Fatalf("payload is %d bytes, over Discord's %d cap", len(raw), discordComponentEmbedMaxBytes)
 	}
@@ -219,9 +221,6 @@ func TestRenderSharePageIncludesDiscordComponentEmbed(t *testing.T) {
 	// title text must render literally: Discord shows a backslash before a
 	// bracket as-is, so brackets stay unescaped. The heading is plain text,
 	// not a masked link, which Discord sometimes refuses to render.
-	if strings.Contains(raw, "</script>") {
-		t.Fatalf("payload contains an unescaped </script>: %s", raw)
-	}
 	wantText := "## Song [Live] </script>\n-# \\*NSYNC · No\\_Strings"
 	if text != wantText {
 		t.Fatalf("heading text = %q, want %q", text, wantText)

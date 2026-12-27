@@ -18,7 +18,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/githubesson/lumen/internal/db"
 	"github.com/githubesson/lumen/internal/downloadfile"
 	"github.com/githubesson/lumen/internal/ingest"
 	"github.com/githubesson/lumen/internal/library"
@@ -158,33 +157,8 @@ func libraryFile(t *testing.T) (root, path string) {
 
 func testPool(t *testing.T) *pgxpool.Pool {
 	t.Helper()
-	base := os.Getenv("LUMEN_REVIEW_TEST_DATABASE_URL")
-	if base == "" {
-		t.Skip("set LUMEN_REVIEW_TEST_DATABASE_URL to an isolated PostgreSQL database")
-	}
-	dsn := ownDatabase(t, base)
-	if err := db.Migrate(dsn); err != nil {
-		t.Fatal(err)
-	}
-	pool, err := db.Open(context.Background(), dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
+	_, pool := testdb.Open(t, "_tidaldl")
 	return pool
-}
-
-// ownDatabase returns a sibling database for this package's tests: they add
-// shared library tracks that other packages' tests (which count visible
-// tracks) would see.
-func ownDatabase(t *testing.T, base string) string {
-	t.Helper()
-	own, err := testdb.Sibling(context.Background(), base, "_tidaldl")
-	if err != nil {
-		t.Logf("using the shared test database: %v", err)
-		return base
-	}
-	return own
 }
 
 func TestDrainSavesTIDALTracksAndRepointsPlaylists(t *testing.T) {
@@ -440,19 +414,19 @@ func TestDrainLinksISRCMatchesWhenDownloadsCannotRun(t *testing.T) {
 	pool := testPool(t)
 	for _, tc := range []struct {
 		name    string
-		setup   func(w *Worker, root string)
+		setup   func(w *Worker)
 		wantErr string
 	}{
-		{"ffmpeg missing", func(w *Worker, _ string) {
+		{"ffmpeg missing", func(w *Worker) {
 			w.tag = nil // the real tagger path, which checks for ffmpeg
 			w.ffmpeg = func() bool { return false }
 		}, "ffmpeg"},
-		{"no destination", func(w *Worker, _ string) { w.PrimaryRoot = "" }, "no music root"},
-		{"volume nearly full", func(w *Worker, _ string) {
+		{"no destination", func(w *Worker) { w.PrimaryRoot = "" }, "no music root"},
+		{"volume nearly full", func(w *Worker) {
 			w.MinFreeBytes = 5 << 30
 			w.free = func(string) (uint64, bool) { return 1 << 30, true }
 		}, "not enough free space"},
-		{"ingest rejects the file", func(w *Worker, _ string) {
+		{"ingest rejects the file", func(w *Worker) {
 			tagWAV := wavTagger(t)
 			w.tag = func(ctx context.Context, r io.ReadCloser, c []byte, m mediaembed.Metadata, h mediaembed.FormatHint) (*mediaembed.Result, error) {
 				res, err := tagWAV(ctx, r, c, m, h)
@@ -465,15 +439,6 @@ func TestDrainLinksISRCMatchesWhenDownloadsCannotRun(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
-			lib := library.NewStore(pool)
-			pls := playlists.NewStore(pool)
-			store := NewStore(pool)
-
-			owner := uuid.New()
-			if _, err := pool.Exec(ctx, `INSERT INTO users(id, username, password_hash, role) VALUES($1,$2,'test','user')`,
-				owner, "tidaldl-"+owner.String()); err != nil {
-				t.Fatal(err)
-			}
 			run := uuid.NewString()[:8]
 			matchID, downloadID := "fm"+run, "fd"+run
 			isrc := "FF" + strings.ToUpper(run)
@@ -484,56 +449,39 @@ func TestDrainLinksISRCMatchesWhenDownloadsCannotRun(t *testing.T) {
 				existing, libPath, existing[:], isrc); err != nil {
 				t.Fatal(err)
 			}
-			var rows []uuid.UUID
-			for _, tid := range []string{downloadID, matchID} {
-				id, err := lib.UpsertRemoteTrack(ctx, library.RemoteTrackInput{
-					Source: "tidal", ExternalID: tid, Title: "Remote " + tid, ArtistNames: []string{"Remote"}, DurationMS: 1000,
-				})
-				if err != nil {
-					t.Fatal(err)
-				}
-				rows = append(rows, id)
-			}
-			pl, err := pls.Create(ctx, owner, "auto", "", playlists.VisibilityPrivate)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() {
-				c := context.Background()
-				pool.Exec(c, `DELETE FROM playlists WHERE id = $1`, pl.ID)
-				pool.Exec(c, `DELETE FROM tidal_downloads WHERE tidal_id = ANY($1)`, []string{matchID, downloadID})
-				pool.Exec(c, `DELETE FROM tracks WHERE id = $1 OR external_id = ANY($2)`, existing, []string{matchID, downloadID})
-				pool.Exec(c, `DELETE FROM users WHERE id = $1`, owner)
-			})
-			// The track that needs a download comes first, so a drain that gave
-			// up at its failure would never reach the match.
-			if err := pls.AddTracks(ctx, pl.ID, rows, owner); err != nil {
-				t.Fatal(err)
-			}
-			if err := pls.SetTIDALAutoDownload(ctx, pl.ID, true); err != nil {
-				t.Fatal(err)
-			}
+			t.Cleanup(func() { pool.Exec(ctx, `DELETE FROM tracks WHERE id = $1`, existing) })
 
+			// AddTracks gives both rows the same timestamp. Make the failing
+			// download older so the drain has to continue past it to link the match.
+			pl, _, rows := optedInPlaylist(t, pool, downloadID, matchID)
+			if _, err := pool.Exec(ctx, `UPDATE playlist_tracks SET added_at = added_at - INTERVAL '1 minute'
+				WHERE playlist_id = $1 AND track_id = $2`, pl, rows[0]); err != nil {
+				t.Fatal(err)
+			}
 			root := t.TempDir()
-			w := &Worker{
-				Store: store, Library: lib, PrimaryRoot: root,
-				Ingest: &ingest.Service{
-					DB: pool, Library: lib, Storage: storage.NewLocal(root), MusicRoot: root,
-					Roots: func(context.Context) []string { return []string{root, libRoot} },
-				},
-				source: &fakeSource{tracks: map[string]tidal.Track{
+			var order []string
+			w := testWorker(t, pool, root, &fakeSource{
+				tracks: map[string]tidal.Track{
 					matchID:    {ID: matchID, Title: "Match", ISRC: isrc},
 					downloadID: {ID: downloadID, Title: "Needs download", AlbumArtist: "Band"},
-				}},
-				tag: wavTagger(t),
-			}
-			tc.setup(w, root)
+				},
+				onTrack: func(id string) {
+					if id == downloadID || id == matchID {
+						order = append(order, id)
+					}
+				},
+			})
+			w.Ingest.Roots = func(context.Context) []string { return []string{root, libRoot} }
+			tc.setup(w)
 			w.drain(ctx)
 
-			if got, err := lib.DownloadedTIDALTrack(ctx, matchID); err != nil || got != existing {
+			if len(order) != 2 || order[0] != downloadID || order[1] != matchID {
+				t.Fatalf("processed %v, want the failed download %s before the match %s", order, downloadID, matchID)
+			}
+			if got, err := w.Library.DownloadedTIDALTrack(ctx, matchID); err != nil || got != existing {
 				t.Fatalf("ISRC match resolved to %v, %v; want %v", got, err, existing)
 			}
-			recent, err := store.Recent(ctx, 200)
+			recent, err := w.Store.Recent(ctx, 200)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -581,15 +529,6 @@ func TestDestinationRejectsDisabledRoot(t *testing.T) {
 func TestDrainSkipsUnplayableLocalCopies(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()
-	lib := library.NewStore(pool)
-	pls := playlists.NewStore(pool)
-	store := NewStore(pool)
-
-	owner := uuid.New()
-	if _, err := pool.Exec(ctx, `INSERT INTO users(id, username, password_hash, role) VALUES($1,$2,'test','user')`,
-		owner, "tidaldl-"+owner.String()); err != nil {
-		t.Fatal(err)
-	}
 	root := t.TempDir()    // the only music root
 	outside := t.TempDir() // exists, but not a music root
 	libRoot, playablePath := libraryFile(t)
@@ -638,74 +577,42 @@ func TestDrainSkipsUnplayableLocalCopies(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var rows []uuid.UUID
-	for _, tid := range []string{mixedID, missingID, staleID, deadTwinID, liveTwinID} {
-		id, err := lib.UpsertRemoteTrack(ctx, library.RemoteTrackInput{
-			Source: "tidal", ExternalID: tid, Title: "Remote " + tid, ArtistNames: []string{"Remote"}, DurationMS: 1000,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		rows = append(rows, id)
-	}
-	pl, err := pls.Create(ctx, owner, "auto", "", playlists.VisibilityPrivate)
-	if err != nil {
-		t.Fatal(err)
-	}
 	locals := []uuid.UUID{missingFile, outsideRoot, playable, onlyMissing, staleCopy, deadTwin, liveTwin}
 	t.Cleanup(func() {
-		c := context.Background()
-		pool.Exec(c, `DELETE FROM playlists WHERE id = $1`, pl.ID)
-		tids := []string{mixedID, missingID, staleID, deadTwinID, liveTwinID}
-		pool.Exec(c, `DELETE FROM tidal_downloads WHERE tidal_id = ANY($1)`, tids)
-		pool.Exec(c, `DELETE FROM tracks WHERE id = ANY($1) OR external_id = ANY($2) OR file_path LIKE $3`,
-			locals, tids, root+"%")
-		pool.Exec(c, `DELETE FROM users WHERE id = $1`, owner)
+		pool.Exec(ctx, `DELETE FROM tracks WHERE id = ANY($1) OR file_path LIKE $2`, locals, root+"%")
 	})
-	if err := pls.AddTracks(ctx, pl.ID, rows, owner); err != nil {
-		t.Fatal(err)
-	}
-	if err := pls.SetTIDALAutoDownload(ctx, pl.ID, true); err != nil {
-		t.Fatal(err)
-	}
-
-	w := &Worker{
-		Store: store, Library: lib, PrimaryRoot: root,
-		Ingest: &ingest.Service{
-			DB: pool, Library: lib, Storage: storage.NewLocal(root), MusicRoot: root,
-			Roots: func(context.Context) []string { return []string{root, libRoot} },
-		},
-		source: &fakeSource{tracks: map[string]tidal.Track{
-			mixedID:   {ID: mixedID, Title: "Mixed " + run, ISRC: mixedISRC},
-			missingID: {ID: missingID, Title: "Missing " + run, ISRC: missingISRC},
-			staleID:   {ID: staleID, Title: "Stale " + run},
-			deadTwinID: {ID: deadTwinID, Title: "Dead twin " + run, Artists: []string{"Twin Artist " + run},
-				AlbumTitle: "Twin Album " + run, AlbumArtist: "Twin Artist " + run},
-			liveTwinID: {ID: liveTwinID, Title: "Live twin " + run},
-		}},
-		tag: wavTaggerWith(t, map[string][]byte{"Dead twin " + run: deadAudio, "Live twin " + run: liveAudio}),
-	}
+	optedInPlaylist(t, pool, mixedID, missingID, staleID, deadTwinID, liveTwinID)
+	w := testWorker(t, pool, root, &fakeSource{tracks: map[string]tidal.Track{
+		mixedID:   {ID: mixedID, Title: "Mixed " + run, ISRC: mixedISRC},
+		missingID: {ID: missingID, Title: "Missing " + run, ISRC: missingISRC},
+		staleID:   {ID: staleID, Title: "Stale " + run},
+		deadTwinID: {ID: deadTwinID, Title: "Dead twin " + run, Artists: []string{"Twin Artist " + run},
+			AlbumTitle: "Twin Album " + run, AlbumArtist: "Twin Artist " + run},
+		liveTwinID: {ID: liveTwinID, Title: "Live twin " + run},
+	}})
+	w.Ingest.Roots = func(context.Context) []string { return []string{root, libRoot} }
+	w.tag = wavTaggerWith(t, map[string][]byte{"Dead twin " + run: deadAudio, "Live twin " + run: liveAudio})
 	w.drain(ctx)
 
-	if got, err := lib.DownloadedTIDALTrack(ctx, mixedID); err != nil || got != playable {
+	if got, err := w.Library.DownloadedTIDALTrack(ctx, mixedID); err != nil || got != playable {
 		t.Fatalf("mixed matches adopted %v, %v; want the playable %v", got, err, playable)
 	}
 	for tid, dead := range map[string]uuid.UUID{missingID: onlyMissing, staleID: staleCopy} {
-		got, err := lib.DownloadedTIDALTrack(ctx, tid)
+		got, err := w.Library.DownloadedTIDALTrack(ctx, tid)
 		if err != nil || got == dead {
 			t.Fatalf("%s resolved to %v, %v; want a fresh download instead of %v", tid, got, err, dead)
 		}
-		path, err := store.TrackFilePath(ctx, got)
+		path, err := w.Store.TrackFilePath(ctx, got)
 		if err != nil || !w.playable(ctx, path) {
 			t.Fatalf("%s saved to unplayable %q, %v", tid, path, err)
 		}
 	}
 
 	// The dead twin keeps its row (and history) but now plays the new copy.
-	if got, err := lib.DownloadedTIDALTrack(ctx, deadTwinID); err != nil || got != deadTwin {
+	if got, err := w.Library.DownloadedTIDALTrack(ctx, deadTwinID); err != nil || got != deadTwin {
 		t.Fatalf("dead twin resolved to %v, %v; want %v", got, err, deadTwin)
 	}
-	if path, err := store.TrackFilePath(ctx, deadTwin); err != nil || !w.playable(ctx, path) || !strings.HasPrefix(path, root) {
+	if path, err := w.Store.TrackFilePath(ctx, deadTwin); err != nil || !w.playable(ctx, path) || !strings.HasPrefix(path, root) {
 		t.Fatalf("dead twin was not moved onto the new copy: %q, %v", path, err)
 	}
 	if _, err := os.Stat(outsidePath); err != nil {
@@ -724,10 +631,10 @@ func TestDrainSkipsUnplayableLocalCopies(t *testing.T) {
 		t.Fatalf("repointed twin filed as %q / %q", twinArtist, twinAlbum)
 	}
 	// The live twin is reused, and the duplicate download discarded.
-	if got, err := lib.DownloadedTIDALTrack(ctx, liveTwinID); err != nil || got != liveTwin {
+	if got, err := w.Library.DownloadedTIDALTrack(ctx, liveTwinID); err != nil || got != liveTwin {
 		t.Fatalf("live twin resolved to %v, %v; want %v", got, err, liveTwin)
 	}
-	if path, _ := store.TrackFilePath(ctx, liveTwin); path != liveTwinPath {
+	if path, _ := w.Store.TrackFilePath(ctx, liveTwin); path != liveTwinPath {
 		t.Fatalf("live twin moved to %q", path)
 	}
 	var stray []string
@@ -744,17 +651,16 @@ func TestDrainSkipsUnplayableLocalCopies(t *testing.T) {
 
 // optedInPlaylist creates a user and an opted-in playlist holding a remote
 // row per TIDAL id, in order, cleaned up with the test.
-func optedInPlaylist(t *testing.T, pool *pgxpool.Pool, tids ...string) (uuid.UUID, []uuid.UUID) {
+func optedInPlaylist(t *testing.T, pool *pgxpool.Pool, tids ...string) (playlistID, owner uuid.UUID, rows []uuid.UUID) {
 	t.Helper()
 	ctx := context.Background()
 	lib := library.NewStore(pool)
 	pls := playlists.NewStore(pool)
-	owner := uuid.New()
+	owner = uuid.New()
 	if _, err := pool.Exec(ctx, `INSERT INTO users(id, username, password_hash, role) VALUES($1,$2,'test','user')`,
 		owner, "tidaldl-"+owner.String()); err != nil {
 		t.Fatal(err)
 	}
-	var rows []uuid.UUID
 	for _, tid := range tids {
 		id, err := lib.UpsertRemoteTrack(ctx, library.RemoteTrackInput{
 			Source: "tidal", ExternalID: tid, Title: "Remote " + tid, ArtistNames: []string{"Remote"}, DurationMS: 1000,
@@ -781,7 +687,7 @@ func optedInPlaylist(t *testing.T, pool *pgxpool.Pool, tids ...string) (uuid.UUI
 	if err := pls.SetTIDALAutoDownload(ctx, pl.ID, true); err != nil {
 		t.Fatal(err)
 	}
-	return pl.ID, rows
+	return pl.ID, owner, rows
 }
 
 func testWorker(t *testing.T, pool *pgxpool.Pool, root string, src *fakeSource) *Worker {
@@ -802,7 +708,7 @@ func TestDrainStopsWhenPlaylistOptsOutMidBatch(t *testing.T) {
 	ctx := context.Background()
 	run := uuid.NewString()[:8]
 	first, second := "sa"+run, "sb"+run
-	pl, _ := optedInPlaylist(t, pool, first, second)
+	pl, _, _ := optedInPlaylist(t, pool, first, second)
 	root := t.TempDir()
 	t.Cleanup(func() { pool.Exec(context.Background(), `DELETE FROM tracks WHERE file_path LIKE $1`, root+"%") })
 	src := &fakeSource{tracks: map[string]tidal.Track{
@@ -927,7 +833,7 @@ func TestDeletedSavedCopyFallsBackToTIDAL(t *testing.T) {
 	ctx := context.Background()
 	run := uuid.NewString()[:8]
 	tid := "fb" + run
-	pl, rows := optedInPlaylist(t, pool, tid)
+	pl, owner, rows := optedInPlaylist(t, pool, tid)
 	remote := rows[0]
 	root := t.TempDir()
 	t.Cleanup(func() { pool.Exec(context.Background(), `DELETE FROM tracks WHERE file_path LIKE $1`, root+"%") })
@@ -942,10 +848,6 @@ func TestDeletedSavedCopyFallsBackToTIDAL(t *testing.T) {
 		return id
 	}
 	// A listener's history on the TIDAL track must survive every round trip.
-	var owner uuid.UUID
-	if err := pool.QueryRow(ctx, `SELECT owner_id FROM playlists WHERE id = $1`, pl).Scan(&owner); err != nil {
-		t.Fatal(err)
-	}
 	if _, err := pool.Exec(ctx, `INSERT INTO user_track_stats(user_id, track_id, play_count, favorited) VALUES($1, $2, 3, TRUE)`,
 		owner, remote); err != nil {
 		t.Fatal(err)
@@ -1019,11 +921,7 @@ func TestFallbackReturnsEachEntryToItsOwnTIDALTrack(t *testing.T) {
 	run := uuid.NewString()[:8]
 	single, album := "fs"+run, "fa"+run
 	isrc := "FS" + strings.ToUpper(run)
-	pl, rows := optedInPlaylist(t, pool, single, album)
-	var owner uuid.UUID
-	if err := pool.QueryRow(ctx, `SELECT owner_id FROM playlists WHERE id = $1`, pl).Scan(&owner); err != nil {
-		t.Fatal(err)
-	}
+	pl, owner, rows := optedInPlaylist(t, pool, single, album)
 	libRoot, libPath := libraryFile(t)
 	shared := uuid.New()
 	if _, err := pool.Exec(ctx, `INSERT INTO tracks(id, title, duration_ms, file_path, file_size, format, audio_sha256, isrc)
@@ -1114,12 +1012,8 @@ func TestDrainRepairsRetiredRowsAndRetriedAdoptions(t *testing.T) {
 	ctx := context.Background()
 	run := uuid.NewString()[:8]
 	tid := "rr" + run
-	pl, rows := optedInPlaylist(t, pool, tid)
+	pl, owner, rows := optedInPlaylist(t, pool, tid)
 	remote := rows[0]
-	var owner uuid.UUID
-	if err := pool.QueryRow(ctx, `SELECT owner_id FROM playlists WHERE id = $1`, pl).Scan(&owner); err != nil {
-		t.Fatal(err)
-	}
 	root := t.TempDir()
 	t.Cleanup(func() { pool.Exec(context.Background(), `DELETE FROM tracks WHERE file_path LIKE $1`, root+"%") })
 	w := testWorker(t, pool, root, &fakeSource{tracks: map[string]tidal.Track{tid: {ID: tid, Title: "Retired " + run}}})
@@ -1168,7 +1062,7 @@ func TestAdoptRefusesADeletedLocalCopy(t *testing.T) {
 	ctx := context.Background()
 	run := uuid.NewString()[:8]
 	tid := "ag" + run
-	pl, rows := optedInPlaylist(t, pool, tid)
+	pl, _, rows := optedInPlaylist(t, pool, tid)
 	_, libPath := libraryFile(t)
 	local := uuid.New()
 	if _, err := pool.Exec(ctx, `INSERT INTO tracks(id, title, duration_ms, file_path, file_size, format, audio_sha256, deleted_at)
@@ -1198,7 +1092,7 @@ func TestSharedDownloadedCopyDoesNotMisattributeHistory(t *testing.T) {
 	root := t.TempDir()
 	t.Cleanup(func() { pool.Exec(context.Background(), `DELETE FROM tracks WHERE file_path LIKE $1`, root+"%") })
 
-	pl1, rows1 := optedInPlaylist(t, pool, first)
+	pl1, _, rows1 := optedInPlaylist(t, pool, first)
 	w := testWorker(t, pool, root, &fakeSource{tracks: map[string]tidal.Track{
 		first:  {ID: first, Title: "Song " + run},
 		second: {ID: second, Title: "Song " + run, ISRC: isrc},
@@ -1211,11 +1105,7 @@ func TestSharedDownloadedCopyDoesNotMisattributeHistory(t *testing.T) {
 	if _, err := pool.Exec(ctx, `UPDATE tracks SET isrc = $2 WHERE id = $1`, copyID, isrc); err != nil {
 		t.Fatal(err)
 	}
-	pl2, rows2 := optedInPlaylist(t, pool, second)
-	var listener uuid.UUID
-	if err := pool.QueryRow(ctx, `SELECT owner_id FROM playlists WHERE id = $1`, pl2).Scan(&listener); err != nil {
-		t.Fatal(err)
-	}
+	pl2, listener, rows2 := optedInPlaylist(t, pool, second)
 	if _, err := pool.Exec(ctx, `INSERT INTO user_track_stats(user_id, track_id, play_count) VALUES($1, $2, 4)`, listener, rows2[0]); err != nil {
 		t.Fatal(err)
 	}

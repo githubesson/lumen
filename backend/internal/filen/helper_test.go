@@ -9,29 +9,17 @@ import (
 	"testing"
 	"time"
 
-	"github.com/githubesson/lumen/internal/db"
+	"github.com/githubesson/lumen/internal/testdb"
 )
 
 // helperScanner runs scanPin against a stand-in helper script.
 func helperScanner(t *testing.T, code string) (*Scanner, Pin) {
 	t.Helper()
-	url := os.Getenv("LUMEN_REVIEW_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("set LUMEN_REVIEW_TEST_DATABASE_URL to an isolated PostgreSQL database")
-	}
 	node, err := exec.LookPath("node")
 	if err != nil {
 		t.Skip("node unavailable")
 	}
-	if err := db.Migrate(url); err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	pool, err := db.Open(ctx, url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
+	ctx, pool := testdb.Open(t, "")
 	store := NewStore(pool)
 	pin, err := store.AddPin(ctx, AddPinInput{RootPath: t.TempDir(), ShareURL: "https://drive.filen.io/f/test#key"})
 	if err != nil {

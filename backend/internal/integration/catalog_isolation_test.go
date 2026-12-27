@@ -4,60 +4,43 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
-	"os"
 	"testing"
 
-	"github.com/githubesson/lumen/internal/db"
 	"github.com/githubesson/lumen/internal/library"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+func inTx(t *testing.T, ctx context.Context, pool *pgxpool.Pool, fn func(pgx.Tx)) {
+	t.Helper()
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	fn(tx)
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
 
 // Personal uploads share album rows with the global library; these checks pin
 // down that one user's upload cannot change what other users see.
 func TestPersonalUploadsCannotAlterSharedCatalog(t *testing.T) {
-	url := os.Getenv("LUMEN_REVIEW_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("set LUMEN_REVIEW_TEST_DATABASE_URL to an isolated PostgreSQL database")
-	}
-	if err := db.Migrate(url); err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	pool, err := db.Open(ctx, url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pool.Close()
-	exec := func(t *testing.T, sql string, args ...any) {
-		t.Helper()
-		if _, err := pool.Exec(ctx, sql, args...); err != nil {
-			t.Fatal(err)
-		}
-	}
+	ctx, pool := openRedteamDB(t)
 	attacker, victim, bystander := uuid.New(), uuid.New(), uuid.New()
 	for _, id := range []uuid.UUID{attacker, victim, bystander} {
-		exec(t, `INSERT INTO users(id, username, password_hash, role) VALUES($1,$2,'test','user')`, id, "catalog-"+id.String())
+		mustExec(t, pool, `INSERT INTO users(id, username, password_hash, role) VALUES($1,$2,'test','user')`, id, "catalog-"+id.String())
 		defer pool.Exec(ctx, `DELETE FROM users WHERE id=$1`, id)
 	}
 	lib := library.NewStore(pool)
 
-	inTx := func(t *testing.T, fn func(pgx.Tx)) {
-		t.Helper()
-		tx, err := pool.Begin(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer tx.Rollback(ctx)
-		fn(tx)
-		if err := tx.Commit(ctx); err != nil {
-			t.Fatal(err)
-		}
-	}
 	upsertAlbum := func(t *testing.T, title string, year int, cover string, owner *uuid.UUID) uuid.UUID {
 		t.Helper()
 		var id uuid.UUID
-		inTx(t, func(tx pgx.Tx) {
+		inTx(t, ctx, pool, func(tx pgx.Tx) {
+			var err error
 			id, err = library.UpsertAlbum(ctx, tx, title, nil, year, false, cover, owner)
 			if err != nil {
 				t.Fatal(err)
@@ -72,7 +55,8 @@ func TestPersonalUploadsCannotAlterSharedCatalog(t *testing.T) {
 			inserted bool
 			replaced string
 		)
-		inTx(t, func(tx pgx.Tx) {
+		inTx(t, ctx, pool, func(tx pgx.Tx) {
+			var err error
 			id, inserted, replaced, err = library.InsertTrack(ctx, tx, in)
 			if err != nil {
 				t.Fatal(err)
@@ -176,7 +160,7 @@ func TestPersonalUploadsCannotAlterSharedCatalog(t *testing.T) {
 		if !inserted {
 			t.Fatal("personal insert reported dedup")
 		}
-		inTx(t, func(tx pgx.Tx) {
+		inTx(t, ctx, pool, func(tx pgx.Tx) {
 			if err := library.RecordAlias(ctx, tx, personalID, library.AliasInput{
 				FilePath: "/music/.users/" + attacker.String() + "/dupe.mp3", Title: "Attacker Alias",
 			}); err != nil {
@@ -271,7 +255,7 @@ func TestPersonalUploadsCannotAlterSharedCatalog(t *testing.T) {
 		if isPublic(personal) || !isPublic(global) || isPublic(uuid.New()) {
 			t.Fatalf("TrackIsPublic: personal=%v global=%v", isPublic(personal), isPublic(global))
 		}
-		exec(t, `UPDATE tracks SET deleted_at = NOW() WHERE id=$1`, global)
+		mustExec(t, pool, `UPDATE tracks SET deleted_at = NOW() WHERE id=$1`, global)
 		if isPublic(global) {
 			t.Fatal("TrackIsPublic true for a deleted track")
 		}

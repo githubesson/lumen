@@ -7,25 +7,13 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/githubesson/lumen/internal/db"
 	"github.com/githubesson/lumen/internal/library"
+	"github.com/githubesson/lumen/internal/testdb"
 	"github.com/google/uuid"
 )
 
 func TestPreviousStillPresentAfterDedup(t *testing.T) {
-	url := os.Getenv("LUMEN_REVIEW_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("set LUMEN_REVIEW_TEST_DATABASE_URL to an isolated PostgreSQL database")
-	}
-	if err := db.Migrate(url); err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	pool, err := db.Open(ctx, url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pool.Close()
+	ctx, pool := testdb.Open(t, "")
 	store := NewStore(pool)
 	pin, err := store.AddPin(ctx, AddPinInput{APIBaseURL: "https://tracker.example/api", TrackerID: 1, RootPath: t.TempDir()})
 	if err != nil {

@@ -57,8 +57,6 @@ type windowTestTrack struct {
 
 func (tr windowTestTrack) serve(t *testing.T) (*Client, func() []string) {
 	t.Helper()
-	streamClient, restore := allowLoopbackMedia()
-	t.Cleanup(restore)
 	var mu sync.Mutex
 	var fetched []string
 	pl := []string{"#EXTM3U", "#EXT-X-MEDIA-SEQUENCE:7"}
@@ -88,11 +86,10 @@ func (tr windowTestTrack) serve(t *testing.T) (*Client, func() []string) {
 		}
 	}
 	files["playlist.m3u8"] = []byte(strings.Join(append(pl, "#EXT-X-ENDLIST", ""), "\n"))
-	var srv *httptest.Server
-	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/trackManifests/" {
 			w.Header().Set("Content-Type", "application/json")
-			fmt.Fprintf(w, `{"data":{"data":{"attributes":{"trackPresentation":"FULL","uri":"%s/media/playlist.m3u8"}}}}`, srv.URL)
+			fmt.Fprint(w, `{"data":{"data":{"attributes":{"trackPresentation":"FULL","uri":"https://fake.audio.tidal.com/media/playlist.m3u8"}}}}`)
 			return
 		}
 		name := strings.TrimPrefix(r.URL.Path, "/media/")
@@ -117,8 +114,15 @@ func (tr windowTestTrack) serve(t *testing.T) (*Client, func() []string) {
 		}
 	}))
 	t.Cleanup(srv.Close)
-	c := NewClient(Config{HifiAPIURL: srv.URL, Quality: "LOSSLESS"})
-	c.stream = streamClient
+	// A failed file write can leave a segment fetch winding down during
+	// cleanup. Route this client's media locally without changing global policy.
+	addr := srv.Listener.Addr().String()
+	media := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		local := r.Clone(r.Context())
+		local.URL.Scheme, local.URL.Host = "http", addr
+		return srv.Client().Transport.RoundTrip(local)
+	})}
+	c := NewClient(Config{HifiAPIURL: srv.URL, Quality: "LOSSLESS", MediaClient: media})
 	return c, func() []string {
 		mu.Lock()
 		defer mu.Unlock()

@@ -10,27 +10,15 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/githubesson/lumen/internal/db"
 	"github.com/githubesson/lumen/internal/ingest"
 	"github.com/githubesson/lumen/internal/library"
 	"github.com/githubesson/lumen/internal/storage"
+	"github.com/githubesson/lumen/internal/testdb"
 	"github.com/google/uuid"
 )
 
 func TestPreviousStillPresentAfterDedup(t *testing.T) {
-	url := os.Getenv("LUMEN_REVIEW_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("set LUMEN_REVIEW_TEST_DATABASE_URL to an isolated PostgreSQL database")
-	}
-	if err := db.Migrate(url); err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	pool, err := db.Open(ctx, url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pool.Close()
+	ctx, pool := testdb.Open(t, "")
 	store := NewStore(pool)
 	pin, err := store.AddPin(ctx, AddPinInput{TrackerID: "test", RootPath: t.TempDir()})
 	if err != nil {
@@ -157,19 +145,7 @@ func writeTestFLAC(t *testing.T, path, audio string, comments ...string) {
 // A download whose tags beat an existing copy's becomes that track's file,
 // so the tracker's metadata applies to it as it would to a new track.
 func TestIngestPathAppliesTrackerMetadataToAdoptedDownload(t *testing.T) {
-	url := os.Getenv("LUMEN_REVIEW_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("set LUMEN_REVIEW_TEST_DATABASE_URL to an isolated PostgreSQL database")
-	}
-	if err := db.Migrate(url); err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	pool, err := db.Open(ctx, url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
+	ctx, pool := testdb.Open(t, "")
 	lib := library.NewStore(pool)
 	root := t.TempDir()
 	sfx := uuid.NewString()[:8]
@@ -251,19 +227,7 @@ func TestIngestPathAppliesTrackerMetadataToAdoptedDownload(t *testing.T) {
 // A pin whose root is missing (an unmounted volume, say) fails the scan with
 // the reason recorded, rather than recreating the root and writing into it.
 func TestScanPinRefusesUnavailableRoot(t *testing.T) {
-	url := os.Getenv("LUMEN_REVIEW_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("set LUMEN_REVIEW_TEST_DATABASE_URL to an isolated PostgreSQL database")
-	}
-	if err := db.Migrate(url); err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	pool, err := db.Open(ctx, url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
+	ctx, pool := testdb.Open(t, "")
 	store := NewStore(pool)
 	missing := filepath.Join(t.TempDir(), "unmounted")
 	pin, err := store.AddPin(ctx, AddPinInput{TrackerID: "unmounted", RootPath: missing, DestinationSubdir: "Leaks"})
@@ -290,19 +254,7 @@ func TestScanPinRefusesUnavailableRoot(t *testing.T) {
 // A link recorded as skipped isn't resolved and requested again while the
 // reason is about the link and still holds; any other skip is retried.
 func TestRecordedSkipFinality(t *testing.T) {
-	url := os.Getenv("LUMEN_REVIEW_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("set LUMEN_REVIEW_TEST_DATABASE_URL to an isolated PostgreSQL database")
-	}
-	if err := db.Migrate(url); err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	pool, err := db.Open(ctx, url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
+	ctx, pool := testdb.Open(t, "")
 	store := NewStore(pool)
 	pin, err := store.AddPin(ctx, AddPinInput{TrackerID: "skips", RootPath: t.TempDir()})
 	if err != nil {
@@ -361,19 +313,7 @@ func TestRecordedSkipFinality(t *testing.T) {
 // track; a record about the same file keeps it. Both the store and the scan's
 // history follow the rule.
 func TestRecordDownloadDropsTheTrackOfAFileItLeaves(t *testing.T) {
-	url := os.Getenv("LUMEN_REVIEW_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("set LUMEN_REVIEW_TEST_DATABASE_URL to an isolated PostgreSQL database")
-	}
-	if err := db.Migrate(url); err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	pool, err := db.Open(ctx, url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
+	ctx, pool := testdb.Open(t, "")
 	store := NewStore(pool)
 	root := t.TempDir()
 	pin, err := store.AddPin(ctx, AddPinInput{TrackerID: "moves-" + uuid.NewString()[:8], RootPath: root})

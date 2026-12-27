@@ -71,10 +71,7 @@ func TestShareRendersStoryOnlyWhenAsked(t *testing.T) {
 
 	var jobs sync.WaitGroup
 	sessions := auth.NewSessionStore(pool, "session", false, time.Hour)
-	token, _, err := sessions.Create(ctx, user, httptest.NewRequest("GET", "/", nil))
-	if err != nil {
-		t.Fatal(err)
-	}
+	token := sessionToken(t, ctx, sessions, user)
 	lib := library.NewStore(pool)
 	store := storage.NewLocal(t.TempDir())
 	router := httpapi.NewRouter(httpapi.Deps{

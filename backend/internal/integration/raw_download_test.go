@@ -33,14 +33,8 @@ func TestRawDownloadResumesTheStoredFile(t *testing.T) {
 	root := t.TempDir()
 	viewer, other := redteamUser(t, ctx, pool), redteamUser(t, ctx, pool)
 	sessions := auth.NewSessionStore(pool, "session", false, time.Hour)
-	token := func(user uuid.UUID) string {
-		token, _, err := sessions.Create(ctx, user, httptest.NewRequest(http.MethodGet, "/", nil))
-		if err != nil {
-			t.Fatal(err)
-		}
-		return token
-	}
-	viewerToken, otherToken := token(viewer), token(other)
+	viewerToken := sessionToken(t, ctx, sessions, viewer)
+	otherToken := sessionToken(t, ctx, sessions, other)
 	track := func(name string, data []byte, owner *uuid.UUID) (string, string) {
 		id, path := redteamTrack(t, ctx, pool, owner, nil), filepath.Join(root, name)
 		if err := os.WriteFile(path, data, 0o600); err != nil {

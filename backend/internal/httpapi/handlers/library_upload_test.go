@@ -19,8 +19,7 @@ func TestCreateUniqueUploadConcurrent(t *testing.T) {
 	paths := make(chan string, uploads)
 	errs := make(chan error, uploads)
 	var wg sync.WaitGroup
-	for i := 0; i < uploads; i++ {
-		i := i
+	for i := range uploads {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()

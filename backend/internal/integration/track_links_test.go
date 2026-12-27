@@ -80,10 +80,7 @@ type trackDetailBody struct {
 func linkRouter(t *testing.T, ctx context.Context, pool *pgxpool.Pool, h *handlers.Tracks, viewer uuid.UUID) func(method, path, body string) *httptest.ResponseRecorder {
 	t.Helper()
 	sessions := auth.NewSessionStore(pool, "session", false, time.Hour)
-	token, _, err := sessions.Create(ctx, viewer, httptest.NewRequest(http.MethodGet, "/", nil))
-	if err != nil {
-		t.Fatal(err)
-	}
+	token := sessionToken(t, ctx, sessions, viewer)
 	router := chi.NewRouter()
 	router.Use(middleware.Authenticate(sessions), middleware.RequireUser)
 	router.Get("/tracks/{id}", h.Get)
@@ -665,10 +662,7 @@ func TestWritesForAHiddenTrackLandOnTheSong(t *testing.T) {
 	t.Cleanup(func() { pool.Exec(context.Background(), `DELETE FROM playlists WHERE id = $1`, pl.ID) })
 
 	sessions := auth.NewSessionStore(pool, "session", false, time.Hour)
-	token, _, err := sessions.Create(ctx, user, httptest.NewRequest(http.MethodGet, "/", nil))
-	if err != nil {
-		t.Fatal(err)
-	}
+	token := sessionToken(t, ctx, sessions, user)
 	router := chi.NewRouter()
 	router.Use(middleware.Authenticate(sessions), middleware.RequireUser)
 	tracksH := &handlers.Tracks{Library: lib}
@@ -1089,10 +1083,7 @@ func TestAdminDeleteHandlerRemovesTheRightFiles(t *testing.T) {
 	}
 	t.Cleanup(func() { pool.Exec(context.Background(), `DELETE FROM users WHERE id=$1`, admin) })
 	sessions := auth.NewSessionStore(pool, "session", false, time.Hour)
-	token, _, err := sessions.Create(ctx, admin, httptest.NewRequest(http.MethodGet, "/", nil))
-	if err != nil {
-		t.Fatal(err)
-	}
+	token := sessionToken(t, ctx, sessions, admin)
 	router := chi.NewRouter()
 	router.Use(middleware.Authenticate(sessions), middleware.RequireUser)
 	router.Delete("/admin/tracks/{id}", (&handlers.Tracks{Library: lib, Ingest: svc}).AdminDelete)

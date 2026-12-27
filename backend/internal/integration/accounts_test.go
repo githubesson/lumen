@@ -18,6 +18,15 @@ import (
 	"github.com/githubesson/lumen/internal/users"
 )
 
+func sessionToken(t *testing.T, ctx context.Context, sessions *auth.SessionStore, user uuid.UUID) string {
+	t.Helper()
+	token, _, err := sessions.Create(ctx, user, httptest.NewRequest(http.MethodGet, "/", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return token
+}
+
 // Registering creates the account and uses up its invite together, and the
 // admin user endpoints answer 404 for an account that doesn't exist.
 func TestAccountRegistrationAndAdminUserAPI(t *testing.T) {
@@ -36,10 +45,7 @@ func TestAccountRegistrationAndAdminUserAPI(t *testing.T) {
 		DB: pool, Users: users.NewStore(pool), Invites: inv, Sessions: sessions,
 		Playlists: playlists.NewStore(pool), CoverSignKey: []byte("test-key"),
 	})
-	token, _, err := sessions.Create(ctx, admin, httptest.NewRequest(http.MethodGet, "/", nil))
-	if err != nil {
-		t.Fatal(err)
-	}
+	token := sessionToken(t, ctx, sessions, admin)
 	do := func(method, path, body string) *httptest.ResponseRecorder {
 		t.Helper()
 		req := httptest.NewRequest(method, path, strings.NewReader(body))

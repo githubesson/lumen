@@ -187,10 +187,7 @@ func TestADuplicateUploadIsRemoved(t *testing.T) {
 	id := m.ingest(song)
 	m.exec(`UPDATE users SET role = 'admin' WHERE id = $1`, m.user)
 	sessions := auth.NewSessionStore(m.pool, "session", false, time.Hour)
-	token, _, err := sessions.Create(m.ctx, m.user, httptest.NewRequest(http.MethodGet, "/", nil))
-	if err != nil {
-		t.Fatal(err)
-	}
+	token := sessionToken(t, m.ctx, sessions, m.user)
 	h := &handlers.Library{Library: m.lib, Ingest: m.svc, Background: m.ctx}
 	upload := middleware.Authenticate(sessions)(middleware.RequireUser(http.HandlerFunc(h.Upload)))
 	data, err := os.ReadFile(song)

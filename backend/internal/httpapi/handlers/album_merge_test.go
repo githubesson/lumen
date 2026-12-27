@@ -10,6 +10,7 @@ import (
 )
 
 func TestMergeAlbumTracksSwapsInLibraryCopies(t *testing.T) {
+	queueCoverWarms(t)
 	release := tidal.Album{ID: "100", Title: "Record", CoverURL: "https://resources.tidal.com/images/c/640x640.jpg", Tracks: []tidal.Track{
 		{ID: "1", Title: "One", TrackNo: 1, DiscNo: 1, DurationMS: 1000, Artists: []string{"Band"}},
 		{ID: "2", Title: "Two", TrackNo: 2, DiscNo: 1, DurationMS: 2000, ISRC: "usabc2100002"},

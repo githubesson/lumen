@@ -112,10 +112,7 @@ func TestLocalDownloadCarriesLibraryMetadata(t *testing.T) {
 
 	viewer := redteamUser(t, ctx, pool)
 	sessions := auth.NewSessionStore(pool, "session", false, time.Hour)
-	token, _, err := sessions.Create(ctx, viewer, httptest.NewRequest(http.MethodGet, "/", nil))
-	if err != nil {
-		t.Fatal(err)
-	}
+	token := sessionToken(t, ctx, sessions, viewer)
 	router := chi.NewRouter()
 	router.Use(middleware.Authenticate(sessions), middleware.RequireUser)
 	h := &handlers.Tracks{Library: lib, Storage: svc.Storage, Ingest: svc}

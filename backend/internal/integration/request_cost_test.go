@@ -45,10 +45,7 @@ func countedAPIWithTIDAL(t *testing.T, pool *pgxpool.Pool, user uuid.UUID, clien
 	}
 	t.Cleanup(traced.Close)
 	sessions := auth.NewSessionStore(traced, "session", false, time.Hour)
-	token, _, err := sessions.Create(t.Context(), user, httptest.NewRequest("GET", "/", nil))
-	if err != nil {
-		t.Fatal(err)
-	}
+	token := sessionToken(t, t.Context(), sessions, user)
 	lib := library.NewStore(traced)
 	router := httpapi.NewRouter(httpapi.Deps{
 		DB: traced, Sessions: sessions, Library: lib, Users: users.NewStore(traced),

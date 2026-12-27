@@ -121,7 +121,6 @@ func TestValidatePlaybackQueue(t *testing.T) {
 		{"inconsistent total", "total", 70},
 		{"missing tracks", "tracks", nil},
 		{"invalid track", "tracks", []playbackCommandTrack{{ID: "t1"}}},
-		{"too many tracks", "tracks", make([]playbackCommandTrack, 51)},
 		{"invalid repeat", "repeat", "invalid"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -137,6 +136,19 @@ func TestValidatePlaybackQueue(t *testing.T) {
 	}
 	if _, err := validatePlaybackQueue(marshalCommandArgs(base)); err != nil {
 		t.Fatal(err)
+	}
+	// Keep every entry and the offset valid on both sides of the limit.
+	tracks := make([]playbackCommandTrack, 51)
+	for i := range tracks {
+		tracks[i] = playbackCommandTrack{ID: uuid.NewString(), Title: "Song", DurationMS: 1000}
+	}
+	base["total"], base["tracks"] = 121, tracks[:50]
+	if _, err := validatePlaybackQueue(marshalCommandArgs(base)); err != nil {
+		t.Fatalf("50 tracks: %v", err)
+	}
+	base["tracks"] = tracks
+	if _, err := validatePlaybackQueue(marshalCommandArgs(base)); err == nil {
+		t.Fatal("accepted 51 tracks")
 	}
 	base["tracks"] = []playbackCommandTrack{}
 	base["index"], base["offset"], base["total"] = 0, 0, 0

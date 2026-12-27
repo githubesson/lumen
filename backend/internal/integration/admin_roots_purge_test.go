@@ -9,33 +9,19 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/githubesson/lumen/internal/db"
 	"github.com/githubesson/lumen/internal/httpapi/handlers"
 	"github.com/githubesson/lumen/internal/library"
 	"github.com/githubesson/lumen/internal/musicroots"
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // Removing a folder with purge only drops tracks nothing watches any more:
 // not those under a watched folder inside it, and none at all when a folder
 // around it is still watched.
 func TestRemoveRootPurgeKeepsWatchedTracks(t *testing.T) {
-	url := os.Getenv("LUMEN_REVIEW_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("set LUMEN_REVIEW_TEST_DATABASE_URL to an isolated PostgreSQL database")
-	}
-	if err := db.Migrate(url); err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	pool, err := pgxpool.New(ctx, url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
+	ctx, pool := openRedteamDB(t)
 
 	primary, ext := t.TempDir(), t.TempDir()
 	keepDir := filepath.Join(ext, "keep")
@@ -158,7 +144,7 @@ func TestRemoveRootPurgeKeepsWatchedTracks(t *testing.T) {
 
 	// A failed removal leaves both the root and its tracks as they were.
 	boom := errors.New("boom")
-	err = store.DeleteWith(ctx, ids[3], func(tx pgx.Tx, _ []musicroots.Root) error {
+	err := store.DeleteWith(ctx, ids[3], func(tx pgx.Tx, _ []musicroots.Root) error {
 		if _, err := library.SoftDeleteRootTracks(ctx, tx, hidden+string(filepath.Separator), nil, []string{primary + string(filepath.Separator)}); err != nil {
 			return err
 		}

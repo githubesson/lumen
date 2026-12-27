@@ -8,11 +8,44 @@ import (
 	"context"
 	"errors"
 	"net/url"
+	"os"
 	"strings"
+	"testing"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/githubesson/lumen/internal/db"
 )
+
+// Open migrates the configured test database and closes the pool after the
+// test's fixtures are cleaned up. A nonempty suffix requests a sibling for
+// packages whose tests need their own library.
+func Open(t testing.TB, suffix string) (context.Context, *pgxpool.Pool) {
+	t.Helper()
+	url := os.Getenv("LUMEN_REVIEW_TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("set LUMEN_REVIEW_TEST_DATABASE_URL to an isolated PostgreSQL database")
+	}
+	ctx := context.Background()
+	if suffix != "" {
+		if own, err := Sibling(ctx, url, suffix); err != nil {
+			t.Logf("using the shared test database: %v", err)
+		} else {
+			url = own
+		}
+	}
+	if err := db.Migrate(url); err != nil {
+		t.Fatal(err)
+	}
+	pool, err := db.Open(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	return ctx, pool
+}
 
 // Sibling creates (if missing) a database next to the one base points at,
 // named with suffix, and returns its URL. It fails when the role can't

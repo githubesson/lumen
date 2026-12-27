@@ -805,10 +805,7 @@ func TestTheOldTrackOfAReplacedFileOverHTTP(t *testing.T) {
 		Storage: m.svc.Storage, Ingest: m.svc, MusicRoot: m.primary, CoverSignKey: []byte("test-key"),
 		Preview: &preview.Builder{CacheDir: t.TempDir(), FFmpegPath: ffmpeg}, StartJob: func(job func()) { job() },
 	})
-	token, _, err := sessions.Create(m.ctx, m.user, httptest.NewRequest(http.MethodGet, "/", nil))
-	if err != nil {
-		t.Fatal(err)
-	}
+	token := sessionToken(t, m.ctx, sessions, m.user)
 	do := func(method, target, body string, header ...string) *httptest.ResponseRecorder {
 		t.Helper()
 		if u, err := url.Parse(target); err != nil {

@@ -63,10 +63,7 @@ func TestMCP(t *testing.T) {
 	defer server.Close()
 	client := func(id uuid.UUID) (*mcp.ClientSession, string, auth.APIKey, string) {
 		t.Helper()
-		cookie, _, err := sessions.Create(ctx, id, httptest.NewRequest("GET", "/", nil))
-		if err != nil {
-			t.Fatal(err)
-		}
+		cookie := sessionToken(t, ctx, sessions, id)
 		key, listed, err := keys.Create(ctx, id, auth.HashToken(cookie), "test", nil)
 		if err != nil {
 			t.Fatal(err)

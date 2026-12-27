@@ -23,15 +23,9 @@ func TestCatalogPagesPreserveMetadataOrderAndVisibility(t *testing.T) {
 	ctx, pool := openRedteamDB(t)
 	viewer, other := redteamUser(t, ctx, pool), redteamUser(t, ctx, pool)
 	lib := library.NewStore(pool)
-	exec := func(sql string, args ...any) {
-		t.Helper()
-		if _, err := pool.Exec(ctx, sql, args...); err != nil {
-			t.Fatal(err)
-		}
-	}
 	albums := []uuid.UUID{redteamAlbum(t, ctx, pool, "", nil), redteamAlbum(t, ctx, pool, "", nil)}
-	exec(`UPDATE albums SET title='Zed' WHERE id=$1`, albums[0])
-	exec(`UPDATE albums SET title='Alpha' WHERE id=$1`, albums[1])
+	mustExec(t, pool, `UPDATE albums SET title='Zed' WHERE id=$1`, albums[0])
+	mustExec(t, pool, `UPDATE albums SET title='Alpha' WHERE id=$1`, albums[1])
 	var ids []uuid.UUID
 	artists := []string{"Bravo, Alpha", "Zulu", "Charlie"}
 	for i, title := range []string{"Zeta", "alpha", "Beta"} {
@@ -41,15 +35,15 @@ func TestCatalogPagesPreserveMetadataOrderAndVisibility(t *testing.T) {
 		}
 		id := redteamTrack(t, ctx, pool, &viewer, album)
 		ids = append(ids, id)
-		exec(`UPDATE tracks SET title=$2, duration_ms=$3, created_at=$4 WHERE id=$1`,
+		mustExec(t, pool, `UPDATE tracks SET title=$2, duration_ms=$3, created_at=$4 WHERE id=$1`,
 			id, "optimization "+title, []int{3000, 1000, 2000}[i], time.Date(2020, 1, i+1, 0, 0, 0, 0, time.UTC))
 		for position, name := range strings.Split(artists[i], ", ") {
 			artist := uuid.New()
-			exec(`INSERT INTO artists(id,name) VALUES($1,$2)`, artist, name)
+			mustExec(t, pool, `INSERT INTO artists(id,name) VALUES($1,$2)`, artist, name)
 			t.Cleanup(func() { pool.Exec(context.Background(), `DELETE FROM artists WHERE id=$1`, artist) })
-			exec(`INSERT INTO track_artists(track_id,artist_id,position) VALUES($1,$2,$3)`, id, artist, position)
+			mustExec(t, pool, `INSERT INTO track_artists(track_id,artist_id,position) VALUES($1,$2,$3)`, id, artist, position)
 		}
-		exec(`INSERT INTO track_aliases(track_id,file_path,title) VALUES($1,$2,'Alias only')`, id, id.String())
+		mustExec(t, pool, `INSERT INTO track_aliases(track_id,file_path,title) VALUES($1,$2,'Alias only')`, id, id.String())
 	}
 	for i := range 3 {
 		owner := &viewer
@@ -57,12 +51,12 @@ func TestCatalogPagesPreserveMetadataOrderAndVisibility(t *testing.T) {
 			owner = &other
 		}
 		id := redteamTrack(t, ctx, pool, owner, nil)
-		exec(`UPDATE tracks SET title='optimization invisible', created_at=NOW() WHERE id=$1`, id)
+		mustExec(t, pool, `UPDATE tracks SET title='optimization invisible', created_at=NOW() WHERE id=$1`, id)
 		if i == 1 {
-			exec(`UPDATE tracks SET deleted_at=NOW() WHERE id=$1`, id)
+			mustExec(t, pool, `UPDATE tracks SET deleted_at=NOW() WHERE id=$1`, id)
 		}
 		if i == 2 {
-			exec(`UPDATE tracks SET library_visible=FALSE WHERE id=$1`, id)
+			mustExec(t, pool, `UPDATE tracks SET library_visible=FALSE WHERE id=$1`, id)
 		}
 	}
 	for order, indexes := range map[string][]int{
@@ -70,21 +64,21 @@ func TestCatalogPagesPreserveMetadataOrderAndVisibility(t *testing.T) {
 		"album": {2, 1, 0}, "artist": {0, 2, 1},
 	} {
 		for _, query := range []string{"", "optimization", "Alias only"} {
-			var got []uuid.UUID
-			for offset := range 3 {
-				rows, err := lib.ListTracks(ctx, library.ListTracksParams{ViewerID: viewer, Sort: order, Query: query, Limit: 1, Offset: offset})
+			page := library.ListTracksParams{ViewerID: viewer, Sort: order, Query: query, Limit: 1}
+			for offset, wantIndex := range indexes {
+				page.Offset = offset
+				rows, err := lib.ListTracks(ctx, page)
 				if err != nil || len(rows) != 1 {
 					t.Fatalf("sort=%s query=%q offset=%d: %+v, %v", order, query, offset, rows, err)
 				}
-				wantIndex := indexes[offset]
 				row := rows[0]
 				if row.ID != ids[wantIndex] || row.Artist != artists[wantIndex] || row.Aka != "Alias only" || !row.Owned {
 					t.Fatalf("sort=%s query=%q offset=%d lost metadata/order: %+v", order, query, offset, row)
 				}
-				got = append(got, row.ID)
 			}
-			if len(got) != 3 {
-				t.Fatal("missing visible rows")
+			page.Offset = len(indexes)
+			if rows, err := lib.ListTracks(ctx, page); err != nil || len(rows) != 0 {
+				t.Fatalf("sort=%s query=%q offset=%d: want empty page, got %+v, %v", order, query, page.Offset, rows, err)
 			}
 		}
 		// Search chooses matching tracks while preserving all primary artists.
@@ -115,32 +109,26 @@ func TestRecentTimestampRepairAndReplayQueries(t *testing.T) {
 	ctx, pool := openRedteamDB(t)
 	viewer, other := redteamUser(t, ctx, pool), redteamUser(t, ctx, pool)
 	lib := library.NewStore(pool)
-	exec := func(sql string, args ...any) {
-		t.Helper()
-		if _, err := pool.Exec(ctx, sql, args...); err != nil {
-			t.Fatal(err)
-		}
-	}
 	played := redteamTrack(t, ctx, pool, &viewer, nil)
 	remote := redteamTrack(t, ctx, pool, nil, nil)
 	favorite := redteamTrack(t, ctx, pool, &viewer, nil)
 	private := redteamTrack(t, ctx, pool, &other, nil)
 	deleted := redteamTrack(t, ctx, pool, &viewer, nil)
-	exec(`UPDATE tracks SET source='tidal',external_id=$2,library_visible=FALSE WHERE id=$1`, remote, uuid.NewString())
-	exec(`UPDATE tracks SET deleted_at=NOW() WHERE id=$1`, deleted)
+	mustExec(t, pool, `UPDATE tracks SET source='tidal',external_id=$2,library_visible=FALSE WHERE id=$1`, remote, uuid.NewString())
+	mustExec(t, pool, `UPDATE tracks SET deleted_at=NOW() WHERE id=$1`, deleted)
 	old, newer := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(2020, 2, 1, 0, 0, 0, 0, time.UTC)
-	exec(`INSERT INTO play_history(user_id,track_id,played_at) VALUES($1,$2,$3),($1,$2,$4)`, viewer, played, old, newer)
+	mustExec(t, pool, `INSERT INTO play_history(user_id,track_id,played_at) VALUES($1,$2,$3),($1,$2,$4)`, viewer, played, old, newer)
 	for _, id := range []uuid.UUID{remote, private, deleted} {
-		exec(`INSERT INTO play_history(user_id,track_id,played_at) VALUES($1,$2,$3)`, viewer, id, newer.Add(time.Hour))
+		mustExec(t, pool, `INSERT INTO play_history(user_id,track_id,played_at) VALUES($1,$2,$3)`, viewer, id, newer.Add(time.Hour))
 	}
-	exec(`INSERT INTO user_track_stats(user_id,track_id,play_count,last_played_at,favorited,rating)
+	mustExec(t, pool, `INSERT INTO user_track_stats(user_id,track_id,play_count,last_played_at,favorited,rating)
 		VALUES($1,$2,2,$3,TRUE,4),($1,$4,0,$3,TRUE,5)`, viewer, played, old, favorite)
 	// Run the actual timestamp repair against legacy rows.
 	migration, err := os.ReadFile("../db/migrations/0023_recent_track_timestamps.up.sql")
 	if err != nil {
 		t.Fatal(err)
 	}
-	exec(string(migration))
+	mustExec(t, pool, string(migration))
 	var at *time.Time
 	var favorited bool
 	var rating, plays int
@@ -164,9 +152,9 @@ func TestRecentTimestampRepairAndReplayQueries(t *testing.T) {
 		t.Fatalf("recent after playback = %+v, %v", rows, err)
 	}
 	artist := uuid.New()
-	exec(`INSERT INTO artists(id,name) VALUES($1,$2)`, artist, "replay-"+artist.String())
+	mustExec(t, pool, `INSERT INTO artists(id,name) VALUES($1,$2)`, artist, "replay-"+artist.String())
 	t.Cleanup(func() { pool.Exec(context.Background(), `DELETE FROM artists WHERE id=$1`, artist) })
-	exec(`INSERT INTO track_artists(track_id,artist_id) VALUES($1,$2)`, played, artist)
+	mustExec(t, pool, `INSERT INTO track_artists(track_id,artist_id) VALUES($1,$2)`, played, artist)
 	counter := &readQueryCounter{}
 	cfg := pool.Config().Copy()
 	cfg.ConnConfig.Tracer = counter

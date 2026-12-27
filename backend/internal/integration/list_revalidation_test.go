@@ -50,10 +50,7 @@ func newListServer(t *testing.T, pool *pgxpool.Pool, accounts ...uuid.UUID) *lis
 	t.Cleanup(traced.Close)
 	sessions := auth.NewSessionStore(traced, "session", false, time.Hour)
 	for _, account := range accounts {
-		token, _, err := sessions.Create(t.Context(), account, httptest.NewRequest("GET", "/", nil))
-		if err != nil {
-			t.Fatal(err)
-		}
+		token := sessionToken(t, t.Context(), sessions, account)
 		s.tokens[account] = token
 	}
 	s.router = httpapi.NewRouter(httpapi.Deps{

@@ -52,10 +52,7 @@ func TestCoverRevalidation(t *testing.T) {
 	})
 	cookies := map[uuid.UUID]*http.Cookie{}
 	for _, user := range []uuid.UUID{admin, owner, other} {
-		token, _, err := sessions.Create(ctx, user, httptest.NewRequest(http.MethodGet, "/", nil))
-		if err != nil {
-			t.Fatal(err)
-		}
+		token := sessionToken(t, ctx, sessions, user)
 		cookies[user] = &http.Cookie{Name: "session", Value: token}
 	}
 	// get returns the response's status, tag and query count.

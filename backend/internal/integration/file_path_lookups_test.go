@@ -30,12 +30,6 @@ func TestFilePathLookupsNeverScanTheLibrary(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(own.Close)
-	exec := func(sql string, args ...any) {
-		t.Helper()
-		if _, err := own.Exec(ctx, sql, args...); err != nil {
-			t.Fatal(err)
-		}
-	}
 	root := "/lookups-" + uuid.NewString() + "/"
 	filenPin, gridPin := uuid.New(), uuid.New()
 	t.Cleanup(func() {
@@ -48,24 +42,24 @@ func TestFilePathLookupsNeverScanTheLibrary(t *testing.T) {
 	// Enough rows that a scan costs the planner more than the indexes do.
 	const files = 4000
 	path := func(i int) string { return fmt.Sprintf("%sd%d/%d.mp3", root, i/10, i) }
-	exec(`INSERT INTO tracks(title, duration_ms, file_path, file_size, format, audio_sha256)
+	mustExec(t, own, `INSERT INTO tracks(title, duration_ms, file_path, file_size, format, audio_sha256)
 		SELECT 'Lookup', 1000, $1 || 'd' || i/10 || '/' || i || '.mp3', 1, 'mp3', sha256(convert_to($1 || i, 'UTF8'))
 		FROM generate_series(0, $2::int - 1) i`, root, files)
-	exec(`INSERT INTO track_aliases(track_id, file_path)
+	mustExec(t, own, `INSERT INTO track_aliases(track_id, file_path)
 		SELECT id, file_path || '.copy' FROM tracks WHERE starts_with(file_path, $1)`, root)
-	exec(`INSERT INTO ingest_errors(file_path, error)
+	mustExec(t, own, `INSERT INTO ingest_errors(file_path, error)
 		SELECT $1 || 'broken/' || i, 'broken' FROM generate_series(1, $2::int) i`, root, files)
-	exec(`INSERT INTO filen_share_pins(id, root_path, share_url) VALUES ($1, $2, 'https://example.invalid')`, filenPin, root)
-	exec(`INSERT INTO filen_downloads(pin_id, source_path, status, track_id)
+	mustExec(t, own, `INSERT INTO filen_share_pins(id, root_path, share_url) VALUES ($1, $2, 'https://example.invalid')`, filenPin, root)
+	mustExec(t, own, `INSERT INTO filen_downloads(pin_id, source_path, status, track_id)
 		SELECT $1, file_path, 'downloaded', id FROM tracks WHERE starts_with(file_path, $2)`, filenPin, root)
-	exec(`INSERT INTO artistgrid_tracker_pins(id, root_path, tracker_id) VALUES ($1, $2, 'lookups')`, gridPin, root)
-	exec(`INSERT INTO artistgrid_downloads(pin_id, source_url, status, track_id)
+	mustExec(t, own, `INSERT INTO artistgrid_tracker_pins(id, root_path, tracker_id) VALUES ($1, $2, 'lookups')`, gridPin, root)
+	mustExec(t, own, `INSERT INTO artistgrid_downloads(pin_id, source_url, status, track_id)
 		SELECT $1, file_path, 'downloaded', id FROM tracks WHERE starts_with(file_path, $2)`, gridPin, root)
 	// Repeated runs delete the fixtures. Vacuum can then shrink the heap
 	// but leave the path index large enough to favor a scan even for a
 	// selective folder lookup. Cost this fixture with a fresh index.
-	exec(`REINDEX INDEX tracks_file_path_idx`)
-	exec(`ANALYZE tracks, track_aliases, ingest_errors, filen_downloads, artistgrid_downloads`)
+	mustExec(t, own, `REINDEX INDEX tracks_file_path_idx`)
+	mustExec(t, own, `ANALYZE tracks, track_aliases, ingest_errors, filen_downloads, artistgrid_downloads`)
 
 	lib := library.NewStore(own)
 	scans := func() map[string]int64 {

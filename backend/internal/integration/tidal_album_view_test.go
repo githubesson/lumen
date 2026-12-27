@@ -6,7 +6,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -15,7 +14,6 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/githubesson/lumen/internal/auth"
-	"github.com/githubesson/lumen/internal/db"
 	"github.com/githubesson/lumen/internal/httpapi"
 	"github.com/githubesson/lumen/internal/library"
 	"github.com/githubesson/lumen/internal/tidal"
@@ -25,23 +23,11 @@ import (
 // A library album that copies part of a TIDAL release lists the whole
 // release, with library copies in place of the TIDAL tracks they copy.
 func TestLibraryAlbumShowsFullTIDALRelease(t *testing.T) {
-	url := os.Getenv("LUMEN_REVIEW_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("set LUMEN_REVIEW_TEST_DATABASE_URL to an isolated PostgreSQL database")
-	}
-	if err := db.Migrate(url); err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	pool, err := db.Open(ctx, url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
+	ctx, pool := openRedteamDB(t)
 
 	run := uuid.NewString()[:8]
 	rel := "view" + run
-	viewer := uuid.New()
+	viewer := redteamUser(t, ctx, pool)
 	album := uuid.New()
 	saved, isrcCopy, extra := uuid.New(), uuid.New(), uuid.New()
 	t.Cleanup(func() {
@@ -50,13 +36,11 @@ func TestLibraryAlbumShowsFullTIDALRelease(t *testing.T) {
 		pool.Exec(c, `DELETE FROM tracks WHERE id = ANY($1)`, []uuid.UUID{saved, isrcCopy, extra})
 		pool.Exec(c, `DELETE FROM albums WHERE id = $1`, album)
 		pool.Exec(c, `DELETE FROM tidal_albums WHERE tidal_id = $1`, rel)
-		pool.Exec(c, `DELETE FROM users WHERE id = $1`, viewer)
 	})
 	for _, q := range []struct {
 		sql  string
 		args []any
 	}{
-		{`INSERT INTO users(id, username, password_hash, role) VALUES($1, $2, 'test', 'user')`, []any{viewer, "albumview-" + run}},
 		{`INSERT INTO albums(id, title, tidal_album_id) VALUES($1, $2, $3)`, []any{album, "Record " + run, rel}},
 		{`INSERT INTO tracks(id, album_id, title, track_no, duration_ms, file_path, file_size, format, audio_sha256, isrc)
 		  VALUES ($1, $4, 'One', 1, 1000, $5, 5, 'flac', $8, NULL),
@@ -87,10 +71,7 @@ func TestLibraryAlbumShowsFullTIDALRelease(t *testing.T) {
 	router := httpapi.NewRouter(httpapi.Deps{
 		DB: pool, Users: users.NewStore(pool), Sessions: sessions, Library: lib, CoverSignKey: []byte("test-key"),
 	})
-	token, _, err := sessions.Create(ctx, viewer, httptest.NewRequest(http.MethodGet, "/", nil))
-	if err != nil {
-		t.Fatal(err)
-	}
+	token := sessionToken(t, ctx, sessions, viewer)
 	get := func(path string, out any) {
 		t.Helper()
 		req := httptest.NewRequest(http.MethodGet, path, nil)
@@ -146,10 +127,7 @@ func TestLibraryAlbumShowsFullTIDALRelease(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { pool.Exec(context.Background(), `DELETE FROM users WHERE id = $1`, editor) })
-	editToken, _, err := sessions.Create(ctx, editor, httptest.NewRequest(http.MethodGet, "/", nil))
-	if err != nil {
-		t.Fatal(err)
-	}
+	editToken := sessionToken(t, ctx, sessions, editor)
 	patch := httptest.NewRequest(http.MethodPatch, "/api/albums/"+album.String(), strings.NewReader(`{"release_year":2022}`))
 	patch.Header.Set("Content-Type", "application/json")
 	patch.AddCookie(&http.Cookie{Name: "session", Value: editToken})
@@ -189,32 +167,14 @@ func TestTIDALAlbumPageFallsBackToStoredRelease(t *testing.T) {
 }
 
 func testTIDALAlbumPageFallback(t *testing.T, total string) {
-	url := os.Getenv("LUMEN_REVIEW_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("set LUMEN_REVIEW_TEST_DATABASE_URL to an isolated PostgreSQL database")
-	}
-	if err := db.Migrate(url); err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	pool, err := db.Open(ctx, url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
+	ctx, pool := openRedteamDB(t)
 
 	run := uuid.NewString()[:8]
 	rel := "770" + strconv.Itoa(int(time.Now().UnixNano()%100000))
-	viewer := uuid.New()
+	viewer := redteamUser(t, ctx, pool)
 	t.Cleanup(func() {
-		c := context.Background()
-		pool.Exec(c, `DELETE FROM tidal_albums WHERE tidal_id = $1`, rel)
-		pool.Exec(c, `DELETE FROM users WHERE id = $1`, viewer)
+		pool.Exec(context.Background(), `DELETE FROM tidal_albums WHERE tidal_id = $1`, rel)
 	})
-	if _, err := pool.Exec(ctx, `INSERT INTO users(id, username, password_hash, role) VALUES($1, $2, 'test', 'user')`,
-		viewer, "partial-"+run); err != nil {
-		t.Fatal(err)
-	}
 	lib := library.NewStore(pool)
 	// Stored before copyright lines were kept: the live fetch fills it in.
 	stored := tidal.Album{ID: rel, Title: "Long " + run, TrackCount: 150, ReleaseYear: 2019, ReleaseDate: "2019-02-01"}
@@ -244,10 +204,7 @@ func testTIDALAlbumPageFallback(t *testing.T, total string) {
 		DB: pool, Users: users.NewStore(pool), Sessions: sessions, Library: lib, CoverSignKey: []byte("test-key"),
 		TIDAL: tidal.NewClient(tidal.Config{HifiAPIURL: proxy.URL}),
 	})
-	token, _, err := sessions.Create(ctx, viewer, httptest.NewRequest(http.MethodGet, "/", nil))
-	if err != nil {
-		t.Fatal(err)
-	}
+	token := sessionToken(t, ctx, sessions, viewer)
 	req := httptest.NewRequest(http.MethodGet, "/api/tidal/albums/"+rel, nil)
 	req.AddCookie(&http.Cookie{Name: "session", Value: token})
 	rec := httptest.NewRecorder()
@@ -296,33 +253,14 @@ func testTIDALAlbumPageFallback(t *testing.T, total string) {
 // Browsing album pages doesn't add to the permanent release store; a release
 // the library references (already stored, linked, queued) is refreshed.
 func TestTIDALAlbumPageStoresOnlyReferencedReleases(t *testing.T) {
-	url := os.Getenv("LUMEN_REVIEW_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("set LUMEN_REVIEW_TEST_DATABASE_URL to an isolated PostgreSQL database")
-	}
-	if err := db.Migrate(url); err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	pool, err := db.Open(ctx, url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
+	ctx, pool := openRedteamDB(t)
 
-	run := uuid.NewString()[:8]
 	browsed := "880" + strconv.Itoa(int(time.Now().UnixNano()%100000))
 	stored := browsed + "1"
-	viewer := uuid.New()
+	viewer := redteamUser(t, ctx, pool)
 	t.Cleanup(func() {
-		c := context.Background()
-		pool.Exec(c, `DELETE FROM tidal_albums WHERE tidal_id = ANY($1)`, []string{browsed, stored})
-		pool.Exec(c, `DELETE FROM users WHERE id = $1`, viewer)
+		pool.Exec(context.Background(), `DELETE FROM tidal_albums WHERE tidal_id = ANY($1)`, []string{browsed, stored})
 	})
-	if _, err := pool.Exec(ctx, `INSERT INTO users(id, username, password_hash, role) VALUES($1, $2, 'test', 'user')`,
-		viewer, "browse-"+run); err != nil {
-		t.Fatal(err)
-	}
 	lib := library.NewStore(pool)
 	if err := lib.SaveTIDALAlbum(ctx, tidal.Album{ID: stored, Title: "Old title", TrackCount: 1,
 		Tracks: []tidal.Track{{ID: "s1", Title: "T"}}}); err != nil {
@@ -338,10 +276,7 @@ func TestTIDALAlbumPageStoresOnlyReferencedReleases(t *testing.T) {
 		DB: pool, Users: users.NewStore(pool), Sessions: sessions, Library: lib, CoverSignKey: []byte("test-key"),
 		TIDAL: tidal.NewClient(tidal.Config{HifiAPIURL: proxy.URL}),
 	})
-	token, _, err := sessions.Create(ctx, viewer, httptest.NewRequest(http.MethodGet, "/", nil))
-	if err != nil {
-		t.Fatal(err)
-	}
+	token := sessionToken(t, ctx, sessions, viewer)
 	for _, id := range []string{browsed, stored} {
 		req := httptest.NewRequest(http.MethodGet, "/api/tidal/albums/"+id, nil)
 		req.AddCookie(&http.Cookie{Name: "session", Value: token})

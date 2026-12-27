@@ -73,8 +73,6 @@ function fileTimeoutMs() {
   return Number.isFinite(n) && n > 0 ? n : 30 * 60 * 1000
 }
 
-const FILE_TIMEOUT_MS = fileTimeoutMs()
-
 export function exceedsSizeLimit(size, chunks, limit = MAX_FILE_BYTES) {
   const declared = Number(size)
   const chunkCount = Number(chunks)
@@ -111,9 +109,18 @@ export function parseShareUrl(raw) {
 function sanitizeSegment(name) {
   const sanitized = String(name ?? "")
     .replace(/[<>:"/\\|?*\x00-\x1f]/g, "_")
-    .slice(0, 200)
   if (!sanitized || sanitized === "." || sanitized === "..") return "unnamed"
-  return sanitized
+  // Leave room for the UUID and .part on filesystems with a 255-byte limit.
+  if (Buffer.byteLength(sanitized) <= 200) return sanitized
+  const ext = isAllowedFile(sanitized) ? path.extname(sanitized) : ""
+  let remaining = 200 - Buffer.byteLength(ext)
+  let stem = ""
+  for (const char of sanitized) {
+    remaining -= Buffer.byteLength(char)
+    if (remaining < 0) break
+    stem += char
+  }
+  return stem + ext
 }
 
 function resolveInside(root, target) {
@@ -130,7 +137,7 @@ function joinInside(root, ...segments) {
   return resolveInside(root, path.join(root, ...segments))
 }
 
-function anonymousSdk() {
+export function anonymousSdk() {
   return new FilenSDK({
     email: "anonymous",
     password: "anonymous",
@@ -145,7 +152,7 @@ function anonymousSdk() {
   })
 }
 
-async function tempPathForTarget(outDir, target) {
+function tempPathForTarget(outDir, target) {
   return resolveInside(outDir, path.join(path.dirname(target), `.${path.basename(target)}.${randomUUID()}.part`))
 }
 
@@ -168,7 +175,7 @@ function isNameFor(name, target) {
 // up left behind for target, or for a "-N" name an earlier run downloaded it
 // under. Only ones untouched for longer than a download may take: anything
 // newer can belong to a helper still running.
-export async function removeStaleParts(target, olderThanMs = FILE_TIMEOUT_MS) {
+export async function removeStaleParts(target, olderThanMs = fileTimeoutMs()) {
   const dir = path.dirname(target)
   let names
   try {
@@ -217,11 +224,9 @@ export function exitCleanlyOnSignals() {
 }
 
 // downloadWithTimeout aborts a download that runs past timeoutMs.
-export async function downloadWithTimeout(cloud, params, timeoutMs = FILE_TIMEOUT_MS) {
+export async function downloadWithTimeout(cloud, params, timeoutMs = fileTimeoutMs()) {
   const controller = new AbortController()
   const download = cloud.downloadFileToLocal({ ...params, abortSignal: controller.signal })
-  // It rejects once aborted, after the race below has settled.
-  download.catch(() => {})
   let timer
   const timeout = new Promise((_, reject) => {
     timer = setTimeout(() => {
@@ -239,7 +244,7 @@ export async function downloadWithTimeout(cloud, params, timeoutMs = FILE_TIMEOU
 async function fetchInto(cloud, params, outDir, target) {
   await fs.mkdir(path.dirname(target), { recursive: true })
   await removeStaleParts(target)
-  const tmpPath = await tempPathForTarget(outDir, target)
+  const tmpPath = tempPathForTarget(outDir, target)
   activeTempFiles.add(tmpPath)
   try {
     await downloadWithTimeout(cloud, { ...params, to: tmpPath })
@@ -271,6 +276,16 @@ async function fileDigest(file) {
   return hash.digest("hex")
 }
 
+// Some destination volumes do not allow hard links.
+async function publishFile(tmpPath, target) {
+  try {
+    await fs.link(tmpPath, target)
+  } catch (err) {
+    if (err.code === "EEXIST") throw err
+    await fs.copyFile(tmpPath, target, fsConstants.COPYFILE_EXCL)
+  }
+}
+
 async function installNoOverwrite(outDir, tmpPath, initial, size) {
   const ext = path.extname(initial)
   const stem = initial.slice(0, initial.length - ext.length)
@@ -278,17 +293,10 @@ async function installNoOverwrite(outDir, tmpPath, initial, size) {
   for (let i = 0; i < 10000; i++) {
     const target = i === 0 ? initial : resolveInside(outDir, `${stem}-${i}${ext}`)
     try {
-      await fs.link(tmpPath, target)
+      await publishFile(tmpPath, target)
       return { status: "downloaded", path: target }
     } catch (err) {
-      if (err.code !== "EEXIST") {
-        try {
-          await fs.copyFile(tmpPath, target, fsConstants.COPYFILE_EXCL)
-          return { status: "downloaded", path: target }
-        } catch (copyErr) {
-          if (copyErr.code !== "EEXIST") throw copyErr
-        }
-      }
+      if (err.code !== "EEXIST") throw err
     }
 
     // Without a retained source mapping, different share names can sanitize
@@ -296,7 +304,7 @@ async function installNoOverwrite(outDir, tmpPath, initial, size) {
     const st = await fs.lstat(target).catch(() => null)
     if (!st?.isFile() || st.size !== size) continue
     digest ??= await fileDigest(tmpPath)
-    if (digest === await fileDigest(target).catch(() => null)) {
+    if (digest === (await fileDigest(target).catch(() => null))) {
       return { status: "existing", path: target }
     }
   }
@@ -323,63 +331,29 @@ export async function downloadSingleFile(cloud, linkUuid, linkKey, password, out
     }
     throw err
   }
-  const relPath = info.name
-  const initial = joinInside(outDir, sanitizeSegment(info.name))
-  if (!isAllowedFile(relPath)) {
-    emit({
-      event: "file",
-      status: "skipped",
-      relPath,
-      path: initial,
-      size: info.size,
-      error: "unsupported file extension"
-    })
-    return
-  }
-  if (exceedsSizeLimit(info.size, info.chunks)) {
-    emit({
-      event: "file",
-      status: "skipped",
-      relPath,
-      path: initial,
-      size: info.size,
-      error: "file exceeds size limit"
-    })
-    return
-  }
-  if (await reuseRetained(retained, relPath, info.size)) return
+  await downloadEntry(cloud, outDir, retained, {
+    file: info,
+    key: linkKey,
+    relPath: info.name,
+    localPath: joinInside(outDir, sanitizeSegment(info.name))
+  })
+}
+
+async function downloadEntry(cloud, outDir, retained, { file, key, relPath, localPath }) {
+  const { uuid, bucket, region, chunks, version, size } = file
+  const event = { event: "file", relPath, size }
+  const skip = error => emit({ ...event, status: "skipped", path: localPath, error })
+  if (!isAllowedFile(relPath)) return skip("unsupported file extension")
+  if (exceedsSizeLimit(size, chunks)) return skip("file exceeds size limit")
+  if (await reuseRetained(retained, relPath, size)) return
+
   try {
-    const params = {
-      uuid: info.uuid,
-      bucket: info.bucket,
-      region: info.region,
-      chunks: info.chunks,
-      version: info.version,
-      key: linkKey,
-      size: info.size
-    }
-    const target = await fetchInto(cloud, params, outDir, initial)
-    emit({ event: "file", ...target, relPath, size: info.size })
+    const params = { uuid, bucket, region, chunks, version, key, size }
+    const target = await fetchInto(cloud, params, outDir, localPath)
+    emit({ ...event, ...target })
   } catch (err) {
-    if (readOnlyError(err)) {
-      emit({
-        event: "file",
-        status: "skipped",
-        relPath,
-        path: initial,
-        size: info.size,
-        error: "destination is read-only"
-      })
-      return
-    }
-    emit({
-      event: "file",
-      status: "failed",
-      relPath,
-      path: "",
-      size: info.size,
-      error: String(err?.message ?? err)
-    })
+    if (readOnlyError(err)) return skip("destination is read-only")
+    emit({ ...event, status: "failed", path: "", error: String(err?.message ?? err) })
     throw err
   }
 }
@@ -394,20 +368,11 @@ async function walkFolder(cloud, linkUuid, linkKey, password, salt, folderUuid, 
   })
   for (const file of content.files) {
     const name = file.metadata?.name ?? `file_${file.uuid}`
-    const childRel = relPath ? `${relPath}/${name}` : name
     jobs.push({
-      relPath: childRel,
-      localPath: resolveInside(outDir, path.join(localDir, sanitizeSegment(name))),
-      size: file.size,
-      params: {
-        uuid: file.uuid,
-        bucket: file.bucket,
-        region: file.region,
-        chunks: file.chunks,
-        version: file.version,
-        key: file.metadata.key,
-        size: file.size
-      }
+      file,
+      key: file.metadata.key,
+      relPath: relPath ? `${relPath}/${name}` : name,
+      localPath: resolveInside(outDir, path.join(localDir, sanitizeSegment(name)))
     })
   }
   await Promise.all(
@@ -445,53 +410,10 @@ export async function downloadFolderLink(cloud, linkUuid, linkKey, password, out
   await walkFolder(cloud, linkUuid, linkKey, password, info.salt, info.parent, outDir, rootLocal, "", jobs)
   let failed = 0
   for (const job of jobs) {
-    if (!isAllowedFile(job.relPath)) {
-      emit({
-        event: "file",
-        status: "skipped",
-        relPath: job.relPath,
-        path: job.localPath,
-        size: job.size,
-        error: "unsupported file extension"
-      })
-      continue
-    }
-    if (exceedsSizeLimit(job.size, job.params.chunks)) {
-      emit({
-        event: "file",
-        status: "skipped",
-        relPath: job.relPath,
-        path: job.localPath,
-        size: job.size,
-        error: "file exceeds size limit"
-      })
-      continue
-    }
-    if (await reuseRetained(retained, job.relPath, job.size)) continue
     try {
-      const target = await fetchInto(cloud, job.params, outDir, job.localPath)
-      emit({ event: "file", ...target, relPath: job.relPath, size: job.size })
-    } catch (err) {
-      if (readOnlyError(err)) {
-        emit({
-          event: "file",
-          status: "skipped",
-          relPath: job.relPath,
-          path: job.localPath,
-          size: job.size,
-          error: "destination is read-only"
-        })
-        continue
-      }
+      await downloadEntry(cloud, outDir, retained, job)
+    } catch {
       failed++
-      emit({
-        event: "file",
-        status: "failed",
-        relPath: job.relPath,
-        path: "",
-        size: job.size,
-        error: String(err?.message ?? err)
-      })
     }
   }
   if (failed > 0) throw new Error(`${failed} file(s) failed`)
