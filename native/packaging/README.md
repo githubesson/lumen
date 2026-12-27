@@ -20,7 +20,7 @@ packaging/windows/package.sh target/x86_64-pc-windows-gnu/dist/lumen.exe <versio
 
 | File | What |
 | --- | --- |
-| `Lumen-Native-V-x64-setup.exe` | NSIS installer (`windows/installer.nsi`): per user, folder can be changed, Start menu and desktop shortcuts, uninstall entry "Lumen (native)" |
+| `Lumen-Native-V-x64-setup.exe` | Lumen setup for the current user, with a choice of folder, Start menu entry and optional desktop shortcut |
 | `Lumen-Native-V-x64-portable.zip` | `Lumen.exe` alone. It can't update itself |
 | `Lumen-Native-V-SHA256SUMS.txt` | `sha256sum` of both, which the in-app updater checks |
 
@@ -33,6 +33,19 @@ common controls 6, long paths, UTF-8) are compiled in by `build.rs`. Builds
 stamp `LUMEN_BUILD_VERSION` when set (CI's version), else Cargo.toml's, and
 bake in `DISCORD_CLIENT_ID` and `UPDATE_REPO_URL` like the Electron build
 (environment first, then `native/.env`).
+
+Interactive setup uses the client's own Rune window, fonts and controls
+(`src/setup.rs`). NSIS extracts the client into its temporary directory and
+runs it with `--lumen-setup <package> <destination>` before the normal app
+startup. Install starts the same package with `/S` and an unquoted final
+`/D=<destination>`. This worker stages the executable in the target folder,
+replaces it, and registers the shortcuts and uninstaller. `--updated` also
+bypasses the UI and preserves the user's desktop shortcut choice.
+
+To smoke test the package, choose a folder with spaces, turn off the desktop
+shortcut and install. Confirm that Open Lumen starts the installed app.
+After quitting, run the package with `/S --updated` and verify that the
+shortcut stays absent. Uninstall should leave unrelated files in place.
 
 Until it replaces the Electron app, the installer puts the app in
 `%LOCALAPPDATA%\Programs\Lumen Native` beside the Electron one; both read the

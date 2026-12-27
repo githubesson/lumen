@@ -32,6 +32,11 @@ fn brand_stops(top: Color, purple: Color) -> Vec<(f32, Color)> {
 
 /// `.brand-mark`: the app icon tile, `size` px square.
 pub fn brand_mark(t: &Theme, size: f32) -> El {
+    brand_mark_with_shadow(t, size, true)
+}
+
+/// The installer can draw before a GPU is available if it skips the blurred layer.
+pub fn brand_mark_with_shadow(t: &Theme, size: f32, shadow: bool) -> El {
     let top = if t.dark() { rune::color::hex("#161616").unwrap() } else { Color::WHITE };
     // `color(display-p3 0.48 0.139 0.968)`, clipped to sRGB as Chromium draws it
     // on an sRGB display.
@@ -53,7 +58,7 @@ pub fn brand_mark(t: &Theme, size: f32) -> El {
         .child(
             el().size(glyph, glyph)
                 // `filter: drop-shadow(0 0.5px 1px …)` under the 90% white glyph.
-                .child(icon(&BRAND_WAVE, glyph).color(shadow_tint).absolute(0.0, 0.5).blur(0.5))
+                .child(icon(&BRAND_WAVE, glyph).color(shadow_tint).absolute(0.0, 0.5).blur(if shadow { 0.5 } else { 0.0 }))
                 .child(icon(&BRAND_WAVE, glyph).color(Color::WHITE).opacity(0.9).absolute(0.0, 0.0)),
         )
 }

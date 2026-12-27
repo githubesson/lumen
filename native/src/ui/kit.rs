@@ -433,6 +433,10 @@ pub fn segment_lit(t: &Theme, e: El, radius: f32) -> El {
 
 /// `Switch` (`.switch` in settings.css).
 pub fn switch(t: &Theme, key: &str, checked: bool, disabled: bool, on_toggle: impl Fn(&mut App) + 'static) -> El {
+    switch_for(t, key, checked, disabled, on_toggle)
+}
+
+pub fn switch_for<S: 'static>(t: &Theme, key: &str, checked: bool, disabled: bool, on_toggle: impl Fn(&mut S) + 'static) -> El {
     let thumb = el()
         .key(format!("{key}-thumb"))
         .size(16.0, 16.0)

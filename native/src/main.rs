@@ -18,6 +18,8 @@ mod resource;
 mod rooms;
 mod route;
 mod shell;
+#[cfg(windows)]
+mod setup;
 mod theme;
 mod ui;
 
@@ -28,6 +30,10 @@ pub const FONTS: &[&[u8]] = &[
 ];
 
 fn main() {
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--lumen-setup")) {
+        return setup::run();
+    }
     // Match lumen.desktop so Wayland taskbars and docks can identify this window.
     rune::set_app_id("lumen");
     // `requestSingleInstanceLock`: a second launch brings the first forward.
