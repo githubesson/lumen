@@ -15,7 +15,7 @@ import {
   type GestureResponderEvent,
 } from "react-native";
 import { useNavigationContainerRef, useRouter } from "expo-router";
-import { Directory, File } from "expo-file-system";
+import { Directory } from "expo-file-system";
 import * as Haptics from "expo-haptics";
 import { SymbolView } from "expo-symbols";
 import {
@@ -620,11 +620,10 @@ function useResolvedTrackActionModel(
     try {
       const { filename, ext } = await prepareTrackDownload(track);
       if (offlineStore.playbackSyncSuspended()) return;
-      const destination = new File(selectedDir, filename);
-      const file = await downloadStreamToFile(downloadStreamUrl(track.id), destination, ext);
+      const file = await downloadStreamToFile(downloadStreamUrl(track.id), selectedDir, filename, ext);
 
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-      Alert.alert("Downloaded", `Saved ${file.name}.`);
+      Alert.alert("Downloaded", file.uri.startsWith("content://") ? "Saved to the selected folder." : `Saved ${file.name}.`);
     } catch (error) {
       Alert.alert(
         "Download failed",

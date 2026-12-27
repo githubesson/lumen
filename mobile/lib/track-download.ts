@@ -1,4 +1,4 @@
-import { File } from "expo-file-system";
+import { type Directory, File } from "expo-file-system";
 
 // Byte-level validation of downloaded streams, which only the mobile client
 // does: it persists streams to disk, so it must never write an error page out
@@ -8,7 +8,7 @@ import { File } from "expo-file-system";
 /** Validate the prefix and type before writing into the user-selected folder.
  * URLSession streams straight to a temporary file on iOS. Other platforms
  * consume the Expo response stream with bounded memory. */
-export async function downloadStreamToFile(url: string, destination: File, ext?: string) {
+export async function downloadStreamToFile(url: string, directory: Directory, filename: string, ext?: string) {
   const { mediaTempFile, writeResponse } = await import("./media-files");
   const native = process.env.EXPO_OS === "ios" ? await import("../modules/lumen-transfers") : null;
   let temp: File | undefined;
@@ -37,8 +37,28 @@ export async function downloadStreamToFile(url: string, destination: File, ext?:
     } finally {
       reader.close();
     }
-    const target = availableDestination(destination, ext);
-    // Another writer may claim the name between the check and the native copy.
+    if (directory.uri.startsWith("content://")) {
+      // Android document providers allocate the child URI. Appending a
+      // filename to the picked tree URI can still resolve to the folder.
+      const entries = directory.list();
+      const names = new Set(entries.map(entry => entry.name));
+      const name = availableName(filename, ext, candidate => names.has(candidate));
+      const type = contentType?.split(";")[0]?.trim() || "application/octet-stream";
+      const created = directory.createFile(name, type);
+      if (created.uri === directory.uri || entries.some(entry => entry.uri === created.uri)) {
+        throw new Error("The selected folder did not provide a new file.");
+      }
+      await temp.readableStream().pipeTo(created.writableStream());
+      return created;
+    }
+    const name = availableName(filename, ext, candidate => new File(directory, candidate).exists);
+    const target = new File(directory, name);
+    if (process.env.EXPO_OS === "android") {
+      // Android's local copy can replace a file after checking for it.
+      target.create({ overwrite: false });
+      await temp.readableStream().pipeTo(target.writableStream());
+      return target;
+    }
     await temp.copy(target, { overwrite: false });
     return target;
   } finally {
@@ -46,15 +66,14 @@ export async function downloadStreamToFile(url: string, destination: File, ext?:
   }
 }
 
-function availableDestination(destination: File, ext?: string) {
-  if (!destination.exists) return destination;
-  const { parentDirectory, name, extension: fileExtension } = destination;
+function availableName(name: string, ext: string | undefined, taken: (name: string) => boolean) {
+  if (!taken(name)) return name;
   // With no known audio format, even a suffix like ".abc" belongs to the title.
-  const extension = ext && fileExtension.toLowerCase() === `.${ext}` ? fileExtension : "";
+  const extension = ext && name.toLowerCase().endsWith(`.${ext}`) ? name.slice(-ext.length - 1) : "";
   const stem = name.slice(0, name.length - extension.length);
   for (let suffix = 1; ; suffix += 1) {
-    const candidate = new File(parentDirectory, `${stem} (${suffix})${extension}`);
-    if (!candidate.exists) return candidate;
+    const candidate = `${stem} (${suffix})${extension}`;
+    if (!taken(candidate)) return candidate;
   }
 }
 
