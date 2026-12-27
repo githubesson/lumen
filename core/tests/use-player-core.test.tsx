@@ -1149,7 +1149,71 @@ describe("usePlayerCore", () => {
     act(() => result.current.controls.jumpTo(0));
     act(() => emit("timeupdate"));
     expect(state.time).toBe(40);
+    act(() => result.current.controls.seek(0));
+    act(() => emit("timeupdate"));
+    state.time = 35;
+    act(() => emit("timeupdate"));
     expect(api.recordPlay).toHaveBeenCalledExactlyOnceWith("a", 0.4);
+  });
+
+  it.each<["web" | "native", string, (controls: PlayerControls) => void]>([
+    ["web", "row", (controls) => controls.play(t("a"))],
+    ["web", "queue", (controls) => controls.jumpTo(1)],
+    ["web", "another copy in the queue", (controls) => controls.jumpTo(0)],
+    ["web", "Play", (controls) => controls.toggle()],
+    ["native", "seek and row", (controls) => { controls.seek(0); controls.play(t("a")); }],
+    ["native", "seek and Play", (controls) => { controls.seek(0); controls.toggle(); }],
+    ["native", "Previous and row", (controls) => { controls.prev(); controls.play(t("a")); }],
+  ])("counts a new listen and scrobble on %s replay via %s", async (platform, _how, restart) => {
+    const now = vi.spyOn(performance, "now").mockReturnValue(0);
+    const date = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+    const { result, state, emit, adapter } = await setup();
+    const track = t("a");
+    const queue = platform === "web" ? [t("a"), track] : [track];
+    act(() => result.current.controls.play(track, queue));
+    state.dur = state.time = 180;
+    now.mockReturnValue(180_000);
+    act(() => { emit("timeupdate"); emit("ended"); });
+    expect(api.recordPlay).toHaveBeenCalledOnce();
+    expect(api.scrobbleTrack).toHaveBeenCalledExactlyOnceWith("a", 1000, 180);
+
+    // HTML audio rewinds on play after ending. Native playback needs a seek.
+    if (platform === "web") {
+      vi.mocked(adapter.play).mockImplementationOnce(async () => { state.time = 0; });
+    }
+    date.mockReturnValue(1_200_000);
+    now.mockReturnValue(200_000);
+    act(() => restart(result.current.controls));
+    expect(adapter.load).toHaveBeenCalledOnce();
+    expect(state.time).toBe(0);
+    act(() => { emit("play"); emit("timeupdate"); });
+    state.time = 30;
+    now.mockReturnValue(230_000);
+    act(() => emit("timeupdate"));
+    expect(api.recordPlay).toHaveBeenCalledTimes(2);
+    expect(api.scrobbleTrack).toHaveBeenCalledOnce();
+    state.time = 90;
+    now.mockReturnValue(290_000);
+    act(() => emit("timeupdate"));
+    expect(api.recordPlay).toHaveBeenCalledTimes(2);
+    expect(api.scrobbleTrack).toHaveBeenCalledTimes(2);
+    expect(api.scrobbleTrack).toHaveBeenLastCalledWith("a", 1200, 90);
+  });
+
+  it("keeps the previous report on late updates and a native replay that stays at the end", async () => {
+    const now = vi.spyOn(performance, "now").mockReturnValue(0);
+    const { result, state, emit } = await setup();
+    act(() => result.current.controls.play(t("a")));
+    state.dur = state.time = 180;
+    now.mockReturnValue(180_000);
+    act(() => { emit("timeupdate"); emit("ended"); });
+    act(() => emit("timeupdate"));
+    act(() => result.current.controls.play(t("a")));
+    act(() => emit("timeupdate"));
+    now.mockReturnValue(300_000);
+    act(() => emit("timeupdate"));
+    expect(api.recordPlay).toHaveBeenCalledOnce();
+    expect(api.scrobbleTrack).toHaveBeenCalledOnce();
   });
 
   it("writes a volume change still inside the debounce when the player unmounts", async () => {

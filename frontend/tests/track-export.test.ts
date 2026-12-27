@@ -11,6 +11,7 @@ import type { ExportTrackFileItem, ExportTrackFilesResult } from "../src/contrac
 let folder: string;
 let server: http.Server;
 let exportFiles: (event: unknown, items: ExportTrackFileItem[]) => Promise<ExportTrackFilesResult>;
+let stopExports: ReturnType<typeof registerIpcHandlers>;
 vi.mock("electron", () => ({
   ipcMain: {
     handle(channel: string, handler: typeof exportFiles) {
@@ -26,7 +27,7 @@ beforeEach(async () => {
   folder = await fs.mkdtemp(join(tmpdir(), "lumen-export-"));
   server = http.createServer();
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  registerIpcHandlers({
+  stopExports = registerIpcHandlers({
     windows: { mainWindow: null } as never,
     localProxy: { port: (server.address() as AddressInfo).port } as never,
     updateManager: {} as never,
@@ -38,6 +39,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  await stopExports();
   server.closeAllConnections();
   await new Promise<void>((resolve) => server.close(() => resolve()));
   await fs.rm(folder, { recursive: true, force: true });
@@ -59,15 +61,18 @@ it("keeps a file that appears during the request and retries without downloading
   expect(respond).toHaveBeenCalledTimes(1);
 });
 
-it("preserves occupied names on drives without hard links", async () => {
-  const unsupported = Object.assign(new Error("unsupported"), { code: "ENOTSUP" });
-  vi.mocked(fs.link).mockRejectedValueOnce(unsupported).mockRejectedValueOnce(unsupported);
-  await fs.writeFile(join(folder, "song.flac"), "user file");
-  server.on("request", (_req, res) => res.end("new track"));
-  expect(await download("one")).toMatchObject({ ok: true, saved: 1 });
-  expect(await read("song.flac")).toBe("user file");
-  expect(await read("song (1).flac")).toBe("new track");
-});
+it.each(["ENOTSUP", "EPERM", "EISDIR", "UNKNOWN", "EINVAL", "EXDEV", "EMLINK", "EACCES"])(
+  "preserves occupied names on drives without hard links (%s)",
+  async (code) => {
+    const unsupported = Object.assign(new Error("unsupported"), { code });
+    vi.mocked(fs.link).mockRejectedValueOnce(unsupported).mockRejectedValueOnce(unsupported);
+    await fs.writeFile(join(folder, "song.flac"), "user file");
+    server.on("request", (_req, res) => res.end("new track"));
+    expect(await download("one")).toMatchObject({ ok: true, saved: 1 });
+    expect(await read("song.flac")).toBe("user file");
+    expect(await read("song (1).flac")).toBe("new track");
+  },
+);
 
 it("publishes both exports when two IPC requests choose the same name", async () => {
   const pending = new Map<http.ServerResponse, string>();
@@ -93,4 +98,40 @@ it("removes its own partial download when a response is cut short", async () => 
   expect(await download("broken")).toMatchObject({ ok: false, saved: 0, failed: 1 });
   expect(await fs.readdir(folder)).toEqual(["song.flac"]);
   expect(await read("song.flac")).toBe("user file");
+});
+
+it("aborts stalled exports on quit, waits for cleanup and skips the rest of each batch", async () => {
+  const respond = vi.fn<http.RequestListener>((_req, res) => res.write("partial"));
+  server.on("request", respond);
+  const item = { url: "/api/song", filename: "song.flac" };
+  const batches = Promise.all([exportFiles({}, [item, item]), download("other")]);
+  await vi.waitFor(async () => {
+    const dirs = await fs.readdir(folder);
+    expect(dirs).toHaveLength(2);
+    for (const dir of dirs) expect(await read(join(dir, "pending"))).toBe("partial");
+  });
+  const pending = stopExports();
+  expect(pending).toBeDefined();
+  await pending;
+  expect(await fs.readdir(folder)).toEqual([]);
+  expect(await batches).toEqual([{ ok: false, canceled: true }, { ok: false, canceled: true }]);
+  expect(respond).toHaveBeenCalledTimes(2);
+  expect(stopExports()).toBeUndefined();
+});
+
+it("lets an exclusive copy already underway finish before quitting", async () => {
+  const { copyFile } = await vi.importActual<typeof fs>("node:fs/promises");
+  vi.mocked(fs.link).mockRejectedValueOnce(Object.assign(new Error("unsupported"), { code: "EISDIR" }));
+  let pending: ReturnType<typeof stopExports>;
+  vi.mocked(fs.copyFile).mockImplementationOnce(async (...args) => {
+    pending = stopExports();
+    await copyFile(...args);
+  });
+  server.on("request", (_req, res) => res.end("new track"));
+  const exportResult = download("one");
+  await vi.waitFor(() => expect(pending).toBeDefined());
+  await pending;
+  expect(await fs.readdir(folder)).toEqual(["song.flac"]);
+  expect(await read("song.flac")).toBe("new track");
+  expect(await exportResult).toMatchObject({ ok: true, saved: 1 });
 });

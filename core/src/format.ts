@@ -94,6 +94,7 @@ export function pluralize(
 export function displayText(value: string | null | undefined, fallback = ""): string {
   return (value ?? fallback)
     .replace(/Ã\u0082Â·|Â·/g, "·")
+    .replace(/Â([\u00a0©®£])/g, "$1")
     .replace(/Ã¢â\u0082¬â€œ/g, "—")
     .replace(/Ã\u0085Â\u0081/g, "L")
     .replace(/Ã\u0084/g, "")

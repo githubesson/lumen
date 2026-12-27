@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import type { DesktopConfig, DesktopConfigPatch, ServerTestResult } from "../electron";
+import type { DesktopConfig, DesktopConfigPatch, DesktopConfigUpdateResult, ServerTestResult } from "../contracts/desktop";
 import { electron } from "./platform";
 
 /**
@@ -50,13 +50,12 @@ export function useDesktopConfig(): DesktopConfig | null {
 /** Save settings; a new server reloads the window onto its sign-in page. */
 export async function updateDesktopConfig(
   patch: DesktopConfigPatch,
-): Promise<{ ok: true; changed: boolean; config: DesktopConfig } | { ok: false; error: string }> {
+): Promise<DesktopConfigUpdateResult> {
   const desktop = electron();
   if (!desktop) return { ok: false, error: "Only the desktop app has these settings." };
   const result = await desktop.updateConfig(patch);
-  if (!result.ok) return result;
-  publish(result.config);
-  return { ok: true, changed: result.changed, config: result.config };
+  if (result.ok) publish(result.config);
+  return result;
 }
 
 /** Replace the now-playing API's token; links with the old one stop working. */
