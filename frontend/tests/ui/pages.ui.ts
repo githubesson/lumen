@@ -11,6 +11,7 @@ import {
   tidalArtist,
   tidalArtistId,
 } from "./fixtures";
+import { deferred } from "../deferred";
 import { checkUI, go, ready, signedIn } from "./helpers";
 import { fixReplayDate, test } from "./mock-api";
 
@@ -254,6 +255,30 @@ test("admin library", async ({ page }, testInfo) => {
   await ready(page, page.getByText("/mnt/nas/uploads/lossless").first());
   await expect(page.getByText("Enabled", { exact: true })).toHaveCount(2);
   await checkUI(page, testInfo);
+});
+
+test("admin library stays usable while a folder removal checks copies", async ({ page }, testInfo) => {
+  const request = deferred<void>();
+  await page.route("**/api/admin/library/roots/root-2", async (route) => {
+    await request.promise;
+    await route.fulfill({ status: 409, json: { error: "Could not verify the backup." } });
+  });
+  await go(page, "/admin");
+  const remove = page.getByRole("button", { name: "Remove /mnt/nas/uploads/lossless" });
+  await remove.click();
+  await page.getByRole("button", { name: "Remove tracks" }).click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(page.getByText("Removing…")).toBeVisible();
+  const tabs = page.getByRole("navigation", { name: "Admin section" });
+  await tabs.getByText("Users").click();
+  await expect(page.getByRole("heading", { name: "Music folders" })).toHaveCount(0);
+  await tabs.getByText("Folders").click();
+  await expect(remove).toBeDisabled();
+  await expect(page.getByRole("button", { name: "Pause /mnt/nas/uploads/lossless" })).toBeDisabled();
+  await checkUI(page, testInfo);
+  request.resolve();
+  await expect(page.getByRole("alert")).toContainText("Could not verify the backup.");
+  await expect(remove).toBeEnabled();
 });
 
 test("admin audio analysis estimates a run before opting in", async ({ page }) => {

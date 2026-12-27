@@ -22,11 +22,15 @@ export function LibraryAdminSection({ section, scan, tidal }: {
     error: loadError,
     loading: loadingRoots,
     reload: reloadRoots,
+    update: updateRoots,
   } = useApiResource<MusicRoot[]>(
     () => api.listMusicRoots(),
     "Failed to load roots.",
     { cacheKey: "admin:roots" },
   );
+  const forgetRoot = useCallback((id: string) => {
+    updateRoots((rows) => rows?.filter((row) => row.id !== id) ?? null);
+  }, [updateRoots]);
   const [actionError, setActionError] = useState<string | null>(null);
   const error = actionError ?? (section === "library" ? scan.error : null);
 
@@ -60,6 +64,7 @@ export function LibraryAdminSection({ section, scan, tidal }: {
           loadingRoots={loadingRoots}
           scan={scan}
           reloadRoots={reloadRoots}
+          forgetRoot={forgetRoot}
           onError={onError}
         />
       )}
