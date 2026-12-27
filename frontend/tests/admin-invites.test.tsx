@@ -129,3 +129,33 @@ it("says so when the server sends the invite back without its token", async () =
   fireEvent.click(screen.getByRole("button", { name: "Create" }));
   expect(await screen.findByText(/didn't send its link/)).toBeTruthy();
 });
+
+it("offers a retry instead of loading forever after an uncached invite read fails", async () => {
+  vi.mocked(api.listInvites).mockRejectedValueOnce(new Error());
+  render(<InvitesAdminSection />, { wrapper: ConfirmProvider });
+  await screen.findByText("Failed to load invites.");
+  expect(screen.queryByText(/^Loading/)).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+  await screen.findByText(/No active invites/);
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it("clears the ready link and revoke error after a successful retry", async () => {
+  vi.mocked(api.listInvites).mockResolvedValueOnce([]).mockResolvedValueOnce([invite({ id: "new" })]);
+  vi.spyOn(api, "revokeInvite").mockRejectedValueOnce(new Error()).mockResolvedValueOnce(undefined);
+  render(<InvitesAdminSection />, { wrapper: ConfirmProvider });
+  fireEvent.click(screen.getByRole("button", { name: "Create" }));
+  const revoke = async () => {
+    fireEvent.click(await screen.findByRole("button", { name: /^Revoke user invite/i }));
+    const dialog = await screen.findByRole("alertdialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Revoke" }));
+  };
+  await revoke();
+  await screen.findByText("Failed to revoke.");
+  expect(screen.getByRole("button", { name: "Copy" })).toBeTruthy();
+  await revoke();
+  await screen.findByText(/No active invites/);
+  expect(screen.queryByRole("button", { name: "Copy" })).toBeNull();
+  expect(screen.queryByText(/Invite ready/)).toBeNull();
+  expect(screen.queryByRole("alert")).toBeNull();
+});

@@ -16,11 +16,9 @@ const pinName = (pin: APITrackerPin) => pin.label || pin.tracker_name || `Tracke
 
 export function APITrackerPinsSection({
   rootOptions,
-  defaultRootPath,
   onError,
 }: {
   rootOptions: RootOption[];
-  defaultRootPath: string;
   onError: (message: string) => void;
 }) {
   const manager = usePinManager<APITrackerPin, APITrackerDownload>({
@@ -43,7 +41,7 @@ export function APITrackerPinsSection({
   const [primaryArtist, setPrimaryArtist] = useState("");
   const [apiBaseURL, setApiBaseURL] = useState("");
   const form = usePinForm({
-    defaultRootPath,
+    rootOptions,
     create: (common) =>
       api.createAPITrackerPin({
         ...common,
@@ -78,7 +76,6 @@ export function APITrackerPinsSection({
 
       <PinCreateForm
         form={form}
-        rootOptions={rootOptions}
         submitLabel="Pin tracker"
         hasSource={!!tracker.trim()}
         beforeDestination={

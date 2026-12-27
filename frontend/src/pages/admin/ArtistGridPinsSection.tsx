@@ -20,11 +20,9 @@ const pinName = (pin: ArtistGridPin) => pin.label || pin.tracker_id;
 
 export function ArtistGridPinsSection({
   rootOptions,
-  defaultRootPath,
   onError,
 }: {
   rootOptions: RootOption[];
-  defaultRootPath: string;
   onError: (message: string) => void;
 }) {
   const manager = usePinManager<ArtistGridPin, ArtistGridDownload>({
@@ -46,7 +44,7 @@ export function ArtistGridPinsSection({
   const [tab, setTab] = useState("");
   const [primaryArtist, setPrimaryArtist] = useState("");
   const form = usePinForm({
-    defaultRootPath,
+    rootOptions,
     create: (common) =>
       api.createArtistGridPin({
         ...common,
@@ -79,7 +77,6 @@ export function ArtistGridPinsSection({
 
       <PinCreateForm
         form={form}
-        rootOptions={rootOptions}
         submitLabel="Pin tracker"
         hasSource={!!tracker.trim()}
         fieldMinWidth={140}

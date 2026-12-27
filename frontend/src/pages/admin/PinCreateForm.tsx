@@ -14,14 +14,14 @@ interface CommonPinInput {
 }
 
 export function usePinForm({
-  defaultRootPath,
+  rootOptions,
   create,
   reset,
   reload,
   onError,
   failureMessage,
 }: {
-  defaultRootPath: string;
+  rootOptions: RootOption[];
   create: (input: CommonPinInput) => Promise<unknown>;
   reset: () => void;
   reload: () => Promise<unknown>;
@@ -34,7 +34,7 @@ export function usePinForm({
   const [scanMinutes, setScanMinutes] = useState("60");
   const [open, setOpen] = useState(false);
   const [adding, setAdding] = useState(false);
-  const effectiveRootPath = rootPath || defaultRootPath;
+  const effectiveRootPath = rootOptions.some((o) => !o.disabled && o.value === rootPath) ? rootPath : "";
 
   const close = () => {
     reset();
@@ -49,13 +49,16 @@ export function usePinForm({
       close();
       setRootPath("");
     } else {
+      // Pick a default once. If this folder disappears while the form is
+      // open, require a new choice before writing to a different folder.
+      setRootPath(effectiveRootPath || rootOptions.find((o) => !o.disabled)?.value || "");
       setOpen(true);
     }
   };
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
-    if (adding) return;
+    if (adding || !effectiveRootPath) return;
     onError("");
     setAdding(true);
     try {
@@ -78,6 +81,7 @@ export function usePinForm({
   return {
     open,
     toggle,
+    rootOptions,
     effectiveRootPath,
     setRootPath,
     destinationSubdir,
@@ -93,7 +97,6 @@ export function usePinForm({
 
 export function PinCreateForm({
   form,
-  rootOptions,
   sourceField,
   beforeDestination,
   children,
@@ -102,7 +105,6 @@ export function PinCreateForm({
   fieldMinWidth = 160,
 }: {
   form: ReturnType<typeof usePinForm>;
-  rootOptions: RootOption[];
   sourceField: ReactNode;
   beforeDestination?: ReactNode;
   children?: ReactNode;
@@ -112,81 +114,83 @@ export function PinCreateForm({
 }) {
   if (!form.open) return null;
   return (
-    <form
-      onSubmit={form.submit}
-      className="surface"
-      style={{ padding: 20, display: "grid", gap: 14 }}
-    >
-      <div
-        style={{
-          display: "grid",
-          gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 240px), 1fr))",
-          gap: 12,
-        }}
+    <form onSubmit={form.submit}>
+      <fieldset
+        disabled={form.adding}
+        className="surface"
+        style={{ margin: 0, minWidth: 0, padding: 20, display: "grid", gap: 14 }}
       >
-        {sourceField}
-        <Field label="Source folder">
-          <Select
-            value={form.effectiveRootPath}
-            onChange={form.setRootPath}
-            options={rootOptions}
-            placeholder="Select source folder"
-            disabled={!rootOptions.length}
-          />
-        </Field>
-      </div>
-      <div
-        style={{
-          display: "grid",
-          gridTemplateColumns: `repeat(auto-fit, minmax(${fieldMinWidth}px, 1fr))`,
-          gap: 12,
-        }}
-      >
-        {beforeDestination}
-        <Field label="Destination subfolder">
-          <TextInput
-            value={form.destinationSubdir}
-            onChange={(e) => form.setDestinationSubdir(e.target.value)}
-            placeholder="Relative to source"
-          />
-        </Field>
-        {children}
-        <Field label="Every (minutes)">
-          <TextInput
-            type="number"
-            min={5}
-            step={5}
-            value={form.scanMinutes}
-            onChange={(e) => form.setScanMinutes(e.target.value)}
-          />
-        </Field>
-      </div>
-      <div
-        style={{
-          display: "flex",
-          alignItems: "end",
-          gap: 12,
-          flexWrap: "wrap",
-        }}
-      >
-        <div style={{ flex: "1 1 260px" }}>
-          <Field label="Label">
-            <TextInput
-              value={form.label}
-              onChange={(e) => form.setLabel(e.target.value)}
-              placeholder="Optional display name"
+        <div
+          style={{
+            display: "grid",
+            gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 240px), 1fr))",
+            gap: 12,
+          }}
+        >
+          {sourceField}
+          <Field label="Source folder">
+            <Select
+              value={form.effectiveRootPath}
+              onChange={form.setRootPath}
+              options={form.rootOptions}
+              placeholder="Select source folder"
+              disabled={form.adding || !form.rootOptions.some((o) => !o.disabled)}
             />
           </Field>
         </div>
-        <Button
-          type="submit"
-          variant="primary"
-          leadingIcon={<LinkIcon className="size-4" />}
-          disabled={form.adding || !hasSource || !form.effectiveRootPath}
+        <div
+          style={{
+            display: "grid",
+            gridTemplateColumns: `repeat(auto-fit, minmax(${fieldMinWidth}px, 1fr))`,
+            gap: 12,
+          }}
         >
-          {form.adding ? "Pinning..." : submitLabel}
-        </Button>
-      </div>
+          {beforeDestination}
+          <Field label="Destination subfolder">
+            <TextInput
+              value={form.destinationSubdir}
+              onChange={(e) => form.setDestinationSubdir(e.target.value)}
+              placeholder="Relative to source"
+            />
+          </Field>
+          {children}
+          <Field label="Every (minutes)">
+            <TextInput
+              type="number"
+              min={5}
+              step={5}
+              value={form.scanMinutes}
+              onChange={(e) => form.setScanMinutes(e.target.value)}
+            />
+          </Field>
+        </div>
+        <div
+          style={{
+            display: "flex",
+            alignItems: "end",
+            gap: 12,
+            flexWrap: "wrap",
+          }}
+        >
+          <div style={{ flex: "1 1 260px" }}>
+            <Field label="Label">
+              <TextInput
+                value={form.label}
+                onChange={(e) => form.setLabel(e.target.value)}
+                placeholder="Optional display name"
+              />
+            </Field>
+          </div>
+          <Button
+            type="submit"
+            variant="primary"
+            leadingIcon={<LinkIcon className="size-4" />}
+            disabled={form.adding || !hasSource || !form.effectiveRootPath}
+          >
+            {form.adding ? "Pinning..." : submitLabel}
+          </Button>
+        </div>
+      </fieldset>
     </form>
   );
 }

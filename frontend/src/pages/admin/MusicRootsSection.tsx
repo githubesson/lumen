@@ -74,11 +74,13 @@ function Measuring() {
  */
 export function MusicRootsSection({
   roots,
+  loadingRoots,
   scan,
   reloadRoots,
   onError,
 }: {
   roots: MusicRoot[] | null;
+  loadingRoots: boolean;
   scan: ReturnType<typeof useAdminRescan>;
   reloadRoots: () => Promise<void>;
   onError: (message: string) => void;
@@ -197,6 +199,7 @@ export function MusicRootsSection({
               <TextInput
                 name="path"
                 value={path}
+                disabled={adding}
                 onChange={(e) => setPath(e.target.value)}
                 placeholder="Absolute path, e.g. /mnt/external/flac"
                 required
@@ -206,6 +209,7 @@ export function MusicRootsSection({
               <TextInput
                 name="label"
                 value={label}
+                disabled={adding}
                 onChange={(e) => setLabel(e.target.value)}
                 placeholder="Optional"
               />
@@ -226,7 +230,7 @@ export function MusicRootsSection({
             </tr>
           </thead>
           <tbody>
-            {roots === null && (
+            {roots === null && loadingRoots && (
               <tr>
                 <td colSpan={5} className="mono" style={{ color: "var(--muted-foreground)" }}>
                   Loading…

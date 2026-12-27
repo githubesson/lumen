@@ -132,7 +132,7 @@ export function UsersAdminSection() {
           disabled={refreshing}
           leadingIcon={<ArrowPathIcon className="size-3.5" />}
         >
-          Refresh
+          {loadError ? "Try again" : "Refresh"}
         </Button>
       </div>
 
@@ -156,7 +156,7 @@ export function UsersAdminSection() {
               </tr>
             </thead>
             <tbody>
-              {users === null && (
+              {users === null && refreshing && (
                 <tr>
                   <td
                     colSpan={4}

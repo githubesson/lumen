@@ -43,6 +43,7 @@ export function DeleteUserDialog({
     data: preview,
     error: previewError,
     reload: reloadPreview,
+    update: updatePreview,
   } = useApiResource<UserDeparturePreview>(
     (signal) => api.userDeparturePreview(user.id, { signal }),
     "Couldn't load their playlists.",
@@ -85,7 +86,8 @@ export function DeleteUserDialog({
       await onDeleted();
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
-        // They made a playlist since the preview loaded.
+        // A failed refresh must not leave the outdated preview submittable.
+        updatePreview(() => null);
         setError("They own playlists that weren't listed yet. Check them below, then try again.");
         await reloadPreview();
       } else {
@@ -126,7 +128,8 @@ export function DeleteUserDialog({
         className="overflow-y-auto px-4 py-4"
         style={{ display: "grid", gap: 12, fontSize: 14 }}
       >
-        {(error || previewError) && <ErrorBanner message={error ?? previewError ?? ""} />}
+        {previewError && <ErrorBanner message={previewError} onRetry={reloadPreview} />}
+        {preview && error && <ErrorBanner message={error} />}
         <p style={{ margin: 0 }}>
           Their account, personal uploads, favorites and play history are
           removed. This can&apos;t be undone.

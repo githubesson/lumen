@@ -205,3 +205,13 @@ it("cancels both watches on leaving Admin", async () => {
   expect(scanSignal?.aborted).toBe(true);
   expect(wait.mock.calls[0][1]?.signal?.aborted).toBe(true);
 });
+
+it("retries a failed folder list without claiming that the first read is still loading", async () => {
+  vi.mocked(api.listMusicRoots).mockRejectedValueOnce(new Error());
+  openAdmin();
+  await screen.findByText("Failed to load roots.");
+  expect(screen.queryByText(/^Loading/)).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+  await screen.findByText(/No folders yet/);
+  expect(screen.queryByText("Failed to load roots.")).toBeNull();
+});

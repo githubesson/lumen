@@ -51,7 +51,7 @@ function renderSection(roots: MusicRoot[] = [primary, inner]) {
     return (
       <>
         {scan.error && <div role="alert">{scan.error}</div>}
-        <MusicRootsSection roots={roots} scan={scan} reloadRoots={reloadRoots} onError={vi.fn()} />
+        <MusicRootsSection roots={roots} loadingRoots={false} scan={scan} reloadRoots={reloadRoots} onError={vi.fn()} />
       </>
     );
   }
@@ -164,4 +164,20 @@ it("follows a scan already running, and stops saying it's scanning after reads k
   } finally {
     vi.useRealTimers();
   }
+});
+
+it("locks folder fields until the add finishes and restores them on failure", async () => {
+  const request = deferred<MusicRoot>();
+  vi.spyOn(api, "addMusicRoot").mockReturnValue(request.promise);
+  renderSection([primary]);
+  fireEvent.click(screen.getByRole("button", { name: "Add folder" }));
+  const path = screen.getByLabelText("Server path");
+  const label = screen.getByLabelText("Label");
+  fireEvent.change(path, { target: { value: inner.path } });
+  fireEvent.click(screen.getByRole("button", { name: "Add folder" }));
+  expect(path.matches(":disabled")).toBe(true);
+  expect(label.matches(":disabled")).toBe(true);
+  await act(async () => { request.reject(new Error()); });
+  expect(path.matches(":disabled")).toBe(false);
+  expect(screen.getByDisplayValue(inner.path)).toBeTruthy();
 });
