@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   canStartTrack,
   clampVolume,
@@ -12,6 +12,10 @@ import {
 } from "../src/player/player-core";
 
 describe("fisherYatesWithAnchor", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   it("preserves repeated playlist entries when the playing track is the anchor", () => {
     const first = { id: "a", entry: 1 };
     const repeated = { id: "a", entry: 2 };
@@ -42,8 +46,10 @@ describe("fisherYatesWithAnchor", () => {
   });
 
   it("shuffles everything when the anchor is null or unknown", () => {
+    vi.spyOn(Math, "random").mockReturnValue(0);
     for (const anchor of [null, "missing"]) {
       const result = fisherYatesWithAnchor(items, anchor);
+      expect(result.map((t) => t.id)).toEqual(["b", "c", "d", "e", "a"]);
       expect(result).toHaveLength(items.length);
       expect([...result.map((t) => t.id)].sort()).toEqual(
         items.map((t) => t.id).sort(),

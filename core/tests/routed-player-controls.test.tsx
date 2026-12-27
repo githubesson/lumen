@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, renderHook } from "@testing-library/react";
+import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   REMOTE_VOLUME_INTERVAL_MS,
@@ -12,6 +12,10 @@ import type {
   RemotePlaybackCommandResult,
 } from "../src/player/activity-sync";
 import type { TrackListItem } from "../src/api";
+import { deferred } from "./deferred";
+import { createPlayerControls } from "./player-controls";
+
+afterEach(cleanup);
 
 const track: TrackListItem = { id: "t1", title: "One", duration_ms: 1000 };
 const second: TrackListItem = { ...track, id: "t2", title: "Two" };
@@ -40,24 +44,7 @@ const applied: RemotePlaybackCommandResult = {
 };
 
 function setup(targetDevice: PlaybackDevice | null = null) {
-  const controls: PlayerControls = {
-    play: vi.fn(),
-    playNext: vi.fn(() => true),
-    resume: vi.fn(),
-    pause: vi.fn(),
-    toggle: vi.fn(),
-    next: vi.fn(),
-    prev: vi.fn(),
-    jumpTo: vi.fn(),
-    seek: vi.fn(),
-    setVolume: vi.fn(),
-    setMuted: vi.fn(),
-    toggleMute: vi.fn(),
-    setShuffle: vi.fn(),
-    toggleShuffle: vi.fn(),
-    setRepeat: vi.fn(),
-    cycleRepeat: vi.fn(),
-  };
+  const controls = createPlayerControls();
   const options: RoutedPlayerControlsOptions = {
     controls,
     targetDevice,
@@ -500,13 +487,14 @@ describe("routed player controls: a list still loading", () => {
 
   it("waits for the list when the window reaches its end, then sends only the latest pick", async () => {
     const { result, options } = setup(device);
-    let finish!: (tracks: TrackListItem[]) => void;
-    const rest = () => new Promise<TrackListItem[]>((resolve) => { finish = resolve; });
-    result.current.play(list[95], list.slice(0, 100), { rest });
-    const finishFirst = finish;
-    result.current.play(list[96], list.slice(0, 100), { rest });
+    const firstPick = deferred<TrackListItem[]>();
+    const latestPick = deferred<TrackListItem[]>();
+    result.current.play(list[95], list.slice(0, 100), { rest: () => firstPick.promise });
+    result.current.play(list[96], list.slice(0, 100), { rest: () => latestPick.promise });
     expect(options.sendCommand).not.toHaveBeenCalled();
-    await act(async () => { finishFirst(list); finish(list); });
+    await act(async () => firstPick.resolve(list));
+    expect(options.sendCommand).not.toHaveBeenCalled();
+    await act(async () => latestPick.resolve(list));
     expect(sentIds(options)).toEqual([list.slice(72, 122).map((item) => item.id)]);
   });
 
@@ -514,14 +502,14 @@ describe("routed player controls: a list still loading", () => {
   function playNearEnd() {
     const queue = { tracks: [track, second], index: 0, offset: 0, total: 2, revision: "r1", shuffle: false, repeat: "off" as const };
     const view = setup({ ...device, queue });
-    let finish!: () => Promise<void>;
-    let fail!: () => Promise<void>;
-    const rest = () => new Promise<TrackListItem[]>((resolve, reject) => {
-      finish = () => act(async () => resolve(list));
-      fail = () => act(async () => reject(new Error("offline")));
-    });
-    view.result.current.play(list[95], list.slice(0, 100), { rest });
-    return { ...view, finish, fail, sent: () => vi.mocked(view.options.sendCommand).mock.calls.map(([action]) => action) };
+    const pending = deferred<TrackListItem[]>();
+    view.result.current.play(list[95], list.slice(0, 100), { rest: () => pending.promise });
+    return {
+      ...view,
+      finish: () => act(async () => pending.resolve(list)),
+      fail: () => act(async () => pending.reject(new Error("offline"))),
+      sent: () => vi.mocked(view.options.sendCommand).mock.calls.map(([action]) => action),
+    };
   }
 
   it.each<[string, (controls: PlayerControls) => void, string]>([

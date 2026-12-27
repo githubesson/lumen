@@ -1,15 +1,3 @@
-/**
- * Audio container/extension detection and download filenames.
- *
- * These previously existed as two copies — `frontend/src/lib/download.ts` and
- * `mobile/lib/track-download.ts` — whose overlapping halves were identical
- * character-for-character. Nothing here touches the DOM or a native module:
- * the only I/O is `fetch` through the API transport, which both runtimes
- * provide. The platform modules keep the parts that genuinely differ (an
- * `<a download>` click on web, an `expo-file-system` write on mobile) and
- * re-export these.
- */
-
 import { api, probeStreamUrl } from "./api";
 import type { TrackDetail, TrackListItem } from "./api";
 import { rawFetch } from "./api-transport";

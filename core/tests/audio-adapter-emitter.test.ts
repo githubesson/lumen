@@ -9,9 +9,9 @@ describe("createAudioAdapterEmitter", () => {
     emitter.on("play", onPlay);
     emitter.on("pause", onPause);
     emitter.emit("play");
+    emitter.emit("ended");
     expect(onPlay).toHaveBeenCalledOnce();
     expect(onPause).not.toHaveBeenCalled();
-    emitter.emit("ended");
   });
 
   it("unsubscribes a handler without disturbing the others", () => {

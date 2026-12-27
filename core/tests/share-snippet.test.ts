@@ -88,6 +88,14 @@ describe("snippetDragTarget", () => {
   // 100 s across 200 px: the 14 px edge zone is 7 s wide.
   const strip = { startSec: 30, endSec: 60, durationSec: 100, widthPx: 200 };
 
+  it("grabs each edge at 14 pixels and recenters one pixel farther out", () => {
+    expect(snippetDragTarget({ ...strip, atSec: 23 }).kind).toBe("start");
+    expect(snippetDragTarget({ ...strip, atSec: 67 }).kind).toBe("end");
+    for (const atSec of [22.5, 67.5]) {
+      expect(snippetDragTarget({ ...strip, atSec })).toMatchObject({ kind: "window", recenter: true });
+    }
+  });
+
   it("grabs the nearer edge within the edge zone, keeping the grab offset", () => {
     expect(SNIPPET_EDGE_HIT_PX).toBe(14);
     expect(snippetDragTarget({ ...strip, atSec: 25 })).toEqual({

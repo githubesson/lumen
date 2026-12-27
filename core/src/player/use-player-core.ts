@@ -980,10 +980,6 @@ export function usePlayerCore({
     [],
   );
 
-  const setMutedValue = useCallback<PlayerControls["setMuted"]>((value) => {
-    setMuted(value);
-  }, []);
-
   const setShuffle = useCallback<PlayerControls["setShuffle"]>((value) => {
     if (value === shuffle) return;
     notePick();
@@ -1081,10 +1077,6 @@ export function usePlayerCore({
       bufferingAttemptRef.current === playbackAttemptRef.current ? null : performance.now();
   }, [currentId]);
 
-  // Keyed on the id, and the id is all the body reads. Previously the body
-  // dereferenced `current` while declaring only `[current?.id]`, so two
-  // different TrackListItem objects with the same id — the same track refetched
-  // with updated favourite state, say — left the effect holding the old object.
   useEffect(() => {
     if (currentId && isPlaying && !offline && !isOffline?.()) {
       void api.updateNowPlaying(currentId).catch(() => {});
@@ -1113,12 +1105,7 @@ export function usePlayerCore({
     restRef.current = undefined;
   }, [adapter]);
 
-  // Values the adapter event handlers read at fire time. Held in a ref so the
-  // subscription effect below can depend on `[adapter]` alone: it previously
-  // listed isPlaying/current/next/nextTrackToPrepare/repeat, so all six
-  // listeners were torn down and re-registered on essentially every playback
-  // state change — exactly the churn the ref pattern elsewhere in this file
-  // exists to avoid.
+  // Event handlers read current state without resubscribing on each playback change.
   const eventStateRef = useRef({
     isPlaying,
     current,
@@ -1432,7 +1419,7 @@ export function usePlayerCore({
       jumpTo,
       seek,
       setVolume,
-      setMuted: setMutedValue,
+      setMuted,
       toggleMute,
       setShuffle,
       toggleShuffle,
@@ -1451,7 +1438,6 @@ export function usePlayerCore({
       jumpTo,
       seek,
       setVolume,
-      setMutedValue,
       toggleMute,
       setShuffle,
       toggleShuffle,

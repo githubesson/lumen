@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, renderHook } from "@testing-library/react";
+import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { TrackListItem } from "../src/api";
 import { api } from "../src/api";
@@ -12,6 +12,7 @@ import {
   usePlayerCore,
   type UsePlayerCoreOptions,
 } from "../src/player/use-player-core";
+import { deferred } from "./deferred";
 
 // use-player-core only touches the network through these; keep them silent.
 vi.mock("../src/api", () => ({
@@ -91,14 +92,13 @@ function createMemoryStorage(): Storage {
 
 async function setup(options: Partial<UsePlayerCoreOptions> = {}) {
   const fake = createFakeAdapter();
-  const utils = renderHook(() =>
-    usePlayerCore({
-      adapter: fake.adapter,
-      storage: createMemoryStorage(),
-      interpolateProgress: false,
-      ...options,
-    }),
-  );
+  const config = {
+    adapter: fake.adapter,
+    storage: createMemoryStorage(),
+    interpolateProgress: false,
+    ...options,
+  };
+  const utils = renderHook(() => usePlayerCore(config));
   // Flush the volume-hydration microtask so later assertions are stable.
   await act(async () => {});
   return { ...fake, ...utils };
@@ -114,6 +114,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
@@ -505,13 +507,11 @@ describe("usePlayerCore", () => {
   it("reports a failed synchronous handoff even after React commits the next track", async () => {
     const { result, adapter, emit } = await setup();
     act(() => result.current.controls.play(t("a"), queue4()));
-    let rejectHandoff!: (error: Error) => void;
-    vi.mocked(adapter.play).mockReturnValueOnce(new Promise<void>((_, reject) => {
-      rejectHandoff = reject;
-    }));
+    const handoff = deferred();
+    vi.mocked(adapter.play).mockReturnValueOnce(handoff.promise);
     act(() => emit("ended"));
     expect(result.current.state.current?.id).toBe("b");
-    await act(async () => rejectHandoff(new Error("native playback failed")));
+    await act(async () => handoff.reject(new Error("native playback failed")));
     expect(result.current.state.isPlaying).toBe(false);
   });
 
@@ -539,12 +539,11 @@ describe("usePlayerCore", () => {
 
   it("does not pause a new song when the previous play request rejects late", async () => {
     const { result, adapter, state } = await setup();
-    let rejectOldPlay!: (error: Error) => void;
-    const pending = new Promise<void>((_, reject) => { rejectOldPlay = reject; });
-    vi.mocked(adapter.play).mockReturnValueOnce(pending);
+    const oldPlay = deferred();
+    vi.mocked(adapter.play).mockReturnValueOnce(oldPlay.promise);
     act(() => result.current.controls.play(t("a"), [t("a"), t("b")]));
     act(() => result.current.controls.next());
-    await act(async () => rejectOldPlay(new Error("source replaced")));
+    await act(async () => oldPlay.reject(new Error("source replaced")));
     expect(result.current.state.isPlaying).toBe(true);
     expect(state.playing).toBe(true);
   });
@@ -646,16 +645,14 @@ describe("usePlayerCore", () => {
     /** Plays "a" from the first two tracks; `finish` brings the whole list. */
     async function playStart(options?: Partial<UsePlayerCoreOptions>) {
       const fake = await setup(options);
-      let finish!: (list: TrackListItem[]) => void;
-      let fail!: (reason: Error) => void;
-      const list = new Promise<TrackListItem[]>((yes, no) => { finish = yes; fail = no; });
+      const list = deferred<TrackListItem[]>();
       return {
         ...fake,
         play: (tracks = [t("a"), t("b")], at = 0, previewTotal?: number) => act(() => {
-          fake.result.current.controls.play(tracks[at], tracks, { rest: () => list, previewTotal });
+          fake.result.current.controls.play(tracks[at], tracks, { rest: () => list.promise, previewTotal });
         }),
-        finish: (tracks: TrackListItem[]) => act(async () => finish(tracks)),
-        fail: () => act(async () => fail(new Error("offline"))),
+        finish: (tracks: TrackListItem[]) => act(async () => list.resolve(tracks)),
+        fail: () => act(async () => list.reject(new Error("offline"))),
       };
     }
 
@@ -1415,18 +1412,22 @@ describe("usePlayerCore with unavailable tracks", () => {
   });
 
   it("wraps past them with repeat=all, shuffled or not", async () => {
-    const { result } = await setup();
+    const { result, state, adapter } = await setup();
     act(() => result.current.controls.play(t("b"), [gone("a"), t("b")]));
     act(() => result.current.controls.setRepeat("all"));
-    act(() => result.current.controls.next());
-    expect(result.current.state.current?.id).toBe("b");
-    expect(result.current.state.isPlaying).toBe(true);
-
-    act(() => result.current.controls.setShuffle(true));
-    for (let i = 0; i < 5; i++) {
+    const expectRestart = () => {
+      state.time = 42;
+      vi.mocked(adapter.play).mockClear();
       act(() => result.current.controls.next());
-      expect(result.current.state.current?.id).toBe("b");
-    }
+      expect(state.time).toBe(0);
+      expect(adapter.play).toHaveBeenCalledOnce();
+      expect(result.current.state).toMatchObject({ current: { id: "b" }, isPlaying: true });
+    };
+    expectRestart();
+    // Put the unavailable track both after and before the playable one.
+    vi.spyOn(Math, "random").mockReturnValueOnce(0).mockReturnValue(0.99);
+    act(() => result.current.controls.setShuffle(true));
+    for (let i = 0; i < 5; i++) expectRestart();
   });
 
   it("does not preload an unavailable next track", async () => {
@@ -1607,44 +1608,30 @@ describe("usePlayerCore playback errors", () => {
   });
 
   it("keeps what the audio player said about the failure", async () => {
-    const fake = createFakeAdapter();
-    fake.adapter.errorDetail = () => "MEDIA_ERR_DECODE: PIPELINE_ERROR_DECODE";
-    const { result } = renderHook(() =>
-      usePlayerCore({
-        adapter: fake.adapter,
-        storage: createMemoryStorage(),
-        interpolateProgress: false,
-      }),
-    );
+    const { adapter, result, emit } = await setup();
+    adapter.errorDetail = () => "MEDIA_ERR_DECODE: PIPELINE_ERROR_DECODE";
     act(() => result.current.controls.play(t("a")));
 
-    act(() => fake.emit("error"));
+    act(() => emit("error"));
     expect(result.current.state.playbackError?.details.player).toBe(
       "MEDIA_ERR_DECODE: PIPELINE_ERROR_DECODE",
     );
   });
 
   it("keeps no address from what the audio player said, and caps it", async () => {
-    const fake = createFakeAdapter();
+    const { adapter, result, emit } = await setup();
     let said = 'hls.js keyLoadError: Invalid key URI: "https://cdn.example/key?token=secret"';
-    fake.adapter.errorDetail = () => said;
-    const { result } = renderHook(() =>
-      usePlayerCore({
-        adapter: fake.adapter,
-        storage: createMemoryStorage(),
-        interpolateProgress: false,
-      }),
-    );
+    adapter.errorDetail = () => said;
     act(() => result.current.controls.play(t("a")));
 
-    act(() => fake.emit("error"));
+    act(() => emit("error"));
     expect(result.current.state.playbackError?.details.player).toBe(
       'hls.js keyLoadError: Invalid key URI: "<address>"',
     );
 
     said = `MEDIA_ERR_DECODE:\n${"x".repeat(400)}`;
     act(() => result.current.controls.toggle());
-    act(() => fake.emit("error"));
+    act(() => emit("error"));
     const player = result.current.state.playbackError?.details.player ?? "";
     expect(player).toHaveLength(300);
     expect(player.startsWith("MEDIA_ERR_DECODE: xxx")).toBe(true);
@@ -1662,14 +1649,15 @@ describe("usePlayerCore playback errors", () => {
   });
 
   it("ignores a probe that answers after another track started", async () => {
-    let answer!: (response: Response) => void;
-    vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>((resolve) => { answer = resolve; })));
+    const probe = deferred<Response>();
+    vi.stubGlobal("fetch", vi.fn(() => probe.promise));
     const { result, emit } = await setup();
     act(() => result.current.controls.play(tidal("1"), [tidal("1"), t("b")]));
     act(() => emit("error"));
 
+    expect(fetch).toHaveBeenCalledOnce();
     act(() => result.current.controls.next());
-    answer(new Response(refusal, { status: 502 }));
+    probe.resolve(new Response(refusal, { status: 502 }));
     await settle();
     expect(result.current.state.current?.id).toBe("b");
     expect(result.current.state.playbackError).toBeNull();
@@ -1755,15 +1743,15 @@ describe("usePlayerCore playback errors", () => {
   });
 
   it("shows the generic message while it asks the server why", async () => {
-    let answer!: (response: Response) => void;
-    vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>((resolve) => { answer = resolve; })));
+    const probe = deferred<Response>();
+    vi.stubGlobal("fetch", vi.fn(() => probe.promise));
     const { result, emit } = await setup();
     act(() => result.current.controls.play(tidal("1")));
 
     act(() => emit("error"));
     expect(result.current.state.playbackError?.message).toBe("Couldn't play this track.");
     expect(result.current.state.playbackError?.details.server).toBeUndefined();
-    answer(new Response(refusal, { status: 502 }));
+    probe.resolve(new Response(refusal, { status: 502 }));
     await settle();
     expect(result.current.state.playbackError?.message).toBe(refusal);
   });

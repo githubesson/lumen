@@ -1,15 +1,3 @@
-/**
- * The time window the Replay screen aggregates over.
- *
- * This was duplicated between `frontend/src/pages/Replay.tsx` and
- * `mobile/components/replay/period.ts`. The date arithmetic (`periodRange`)
- * and the cache key were identical; the label strings and the picker order had
- * already drifted. The arithmetic is the part that must never diverge — a
- * wrong `from`/`to` silently returns the wrong numbers — so it is shared
- * outright, while the one label difference that reads as a deliberate platform
- * choice is a parameter rather than two implementations.
- */
-
 import type { ReplayBucket } from "../api";
 
 /**
@@ -25,18 +13,7 @@ export type Period =
 
 /** Stable string key for query caching and picker selection. */
 export function periodKey(p: Period): string {
-  switch (p.kind) {
-    case "all":
-      return "all";
-    case "this-year":
-      return "this-year";
-    case "year":
-      return `year:${p.year}`;
-    case "this-month":
-      return "this-month";
-    case "last-30":
-      return "last-30";
-  }
+  return p.kind === "year" ? `year:${p.year}` : p.kind;
 }
 
 /**
@@ -95,19 +72,15 @@ export function periodLabel(p: Period): string {
 /** Fuller title for the hero, playlist names, and share images. */
 export function periodTitle(p: Period): string {
   switch (p.kind) {
-    case "all":
-      return "All time";
     case "this-year":
       return `This year · ${new Date().getFullYear()}`;
-    case "year":
-      return String(p.year);
     case "this-month":
       return new Date().toLocaleDateString(undefined, {
         month: "long",
         year: "numeric",
       });
-    case "last-30":
-      return "Last 30 days";
+    default:
+      return periodLabel(p);
   }
 }
 

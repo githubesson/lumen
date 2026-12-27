@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
-import { act, renderHook } from "@testing-library/react";
+import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { deferred } from "./deferred";
 
 const mint = vi.hoisted(() => vi.fn());
 vi.mock("../src/api-media", async (original) => ({
@@ -10,17 +11,8 @@ vi.mock("../src/api-media", async (original) => ({
 
 import { useShareLinkSession } from "../src/share-link-session";
 
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (err: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
-
 afterEach(() => {
+  cleanup();
   mint.mockReset();
 });
 

@@ -6,14 +6,7 @@ import {
   lastFMConnectionState,
   useLastFMConnection,
 } from "../src/lastfm/use-lastfm-connection";
-
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((done) => {
-    resolve = done;
-  });
-  return { promise, resolve };
-}
+import { deferred } from "./deferred";
 
 beforeEach(() => {
   vi.spyOn(api, "getLastFMStatus").mockResolvedValue({

@@ -1,15 +1,6 @@
 /**
- * Controlling *another* device's playback ("cast" mode).
- *
- * The web and mobile `PlayerProvider`s each grew a full copy of this: the same
- * optimistic-state reducer, the same 50-track queue window, the same field
- * pick, the same device filter, the same pending-command counter. They were
- * identical character-for-character, and the two places they had already
- * drifted were both in playback state — a web-local `nextRepeat` shadowing
- * core's `nextRepeatMode`, and two spellings of the position extrapolation.
- *
- * Target selection and offline fallback are shared here too. Platform providers
- * handle how commands are triggered (keyboard shortcuts vs. lock-screen controls).
+ * Remote playback, target selection and offline fallback. Each client handles
+ * its own command triggers, such as keyboard shortcuts or lock-screen controls.
  */
 
 import { useCallback, useEffect, useMemo, useState } from "react";

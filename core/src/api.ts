@@ -3,6 +3,7 @@ import {
   buildQuery,
   fetchAndRead,
   fetchPage,
+  pathID,
   readJson,
   request,
   requestVoid,
@@ -147,19 +148,6 @@ let serverHasTidal = false;
 // What servers that don't report `tidal` answer an explicit TIDAL search with
 // when they have none. A search that never named a source isn't told.
 const TIDAL_NOT_CONFIGURED = "TIDAL is not configured.";
-
-/**
- * Percent-encode a value destined for a URL *path* segment.
- *
- * Track ids went through this while album, playlist, invite, collaborator and
- * position ids were raw-interpolated. `pathID` is the one helper; `trackPathID`
- * remains as its original name.
- */
-function pathID(value: string | number): string {
-  return encodeURIComponent(String(value));
-}
-
-const trackPathID = pathID;
 
 /** A read sent with the ETag of the last one, if there was one. */
 const readIfChanged = <T>(
@@ -535,9 +523,9 @@ export const api = {
       `/api/artists/${pathID(id)}/tracks?release_preview=1`, options,
     ),
   getTrack: (id: string, options: RequestOptions = {}) =>
-    request<TrackDetail>(`/api/tracks/${trackPathID(id)}`, options),
+    request<TrackDetail>(`/api/tracks/${pathID(id)}`, options),
   updateTrack: (id: string, patch: TrackPatch, options: RequestOptions = {}) =>
-    request<TrackDetail>(`/api/tracks/${trackPathID(id)}`, {
+    request<TrackDetail>(`/api/tracks/${pathID(id)}`, {
       method: "PATCH",
       body: JSON.stringify(patch),
       ...options,
@@ -545,24 +533,24 @@ export const api = {
   // Delete a track from the caller's personal library. Owner-scoped on the
   // server: only the user's own personal uploads can be removed (others 404).
   deleteTrack: (id: string) =>
-    requestVoid(`/api/tracks/${trackPathID(id)}`, { method: "DELETE" }),
+    requestVoid(`/api/tracks/${pathID(id)}`, { method: "DELETE" }),
   // Remove a global (shared-library) track. Admin-only on the server: it
   // hard-deletes the track and unlinks its file(s) from disk so a rescan
   // won't re-add it. Personal uploads aren't global and 404 here — use
   // `deleteTrack` for those.
   deleteGlobalTrack: (id: string) =>
-    requestVoid(`/api/admin/tracks/${trackPathID(id)}`, { method: "DELETE" }),
+    requestVoid(`/api/admin/tracks/${pathID(id)}`, { method: "DELETE" }),
   // Admin-only: link another library track with this one as a file of the
   // same song. Answers with the group's shown track, which may be the other.
   linkTrack: (id: string, otherId: string) =>
-    request<TrackDetail>(`/api/admin/tracks/${trackPathID(id)}/links`, {
+    request<TrackDetail>(`/api/admin/tracks/${pathID(id)}/links`, {
       method: "POST",
       body: JSON.stringify({ track_id: otherId }),
     }),
   // Admin-only: take a track out of its linked group. Answers with the
   // group's shown track afterwards.
   unlinkTrack: (id: string) =>
-    request<TrackDetail>(`/api/admin/tracks/${trackPathID(id)}/links`, { method: "DELETE" }),
+    request<TrackDetail>(`/api/admin/tracks/${pathID(id)}/links`, { method: "DELETE" }),
   updateAlbum: (id: string, patch: AlbumPatch) =>
     request<Album>(`/api/albums/${pathID(id)}`, {
       method: "PATCH",
@@ -583,7 +571,7 @@ export const api = {
   setTrackCover: async (id: string, file: CoverUploadFile, options: RequestOptions = {}) => {
     const fd = new FormData();
     fd.append("file", file as unknown as Blob);
-    const track = await request<TrackDetail>(`/api/tracks/${trackPathID(id)}/cover`, { method: "PUT", body: fd, ...options });
+    const track = await request<TrackDetail>(`/api/tracks/${pathID(id)}/cover`, { method: "PUT", body: fd, ...options });
     if (track.album_id) markAlbumCoverChanged(track.album_id);
     return track;
   },
@@ -594,12 +582,12 @@ export const api = {
     return album;
   },
   recordPlay: (id: string, completion: number) =>
-    requestVoid(`/api/tracks/${trackPathID(id)}/play`, {
+    requestVoid(`/api/tracks/${pathID(id)}/play`, {
       method: "POST",
       body: JSON.stringify({ completion }),
     }),
   scrobbleTrack: (id: string, startedAt: number, listenedSeconds: number) =>
-    requestVoid(`/api/tracks/${trackPathID(id)}/scrobble`, {
+    requestVoid(`/api/tracks/${pathID(id)}/scrobble`, {
       method: "POST",
       body: JSON.stringify({
         started_at: startedAt,
@@ -607,7 +595,7 @@ export const api = {
       }),
     }),
   updateNowPlaying: (id: string) =>
-    requestVoid(`/api/tracks/${trackPathID(id)}/now-playing`, {
+    requestVoid(`/api/tracks/${pathID(id)}/now-playing`, {
       method: "POST",
     }),
   getLastFMStatus: () => request<LastFMStatus>("/api/integrations/lastfm"),
@@ -643,9 +631,9 @@ export const api = {
 
   /** With `edit`, resolves to a receipt if the edited copy is now the server's list. */
   favorite: (id: string, edit?: FavoriteEdit) =>
-    sendEdit<FavoriteReceipt>(`/api/tracks/${trackPathID(id)}/favorite${buildQuery({ ...edit })}`, "POST"),
+    sendEdit<FavoriteReceipt>(`/api/tracks/${pathID(id)}/favorite${buildQuery({ ...edit })}`, "POST"),
   unfavorite: (id: string, edit?: FavoriteEdit) =>
-    sendEdit<FavoriteReceipt>(`/api/tracks/${trackPathID(id)}/favorite${buildQuery({ ...edit })}`, "DELETE"),
+    sendEdit<FavoriteReceipt>(`/api/tracks/${pathID(id)}/favorite${buildQuery({ ...edit })}`, "DELETE"),
   favoriteSummary: (seed: string, options: RequestOptions = {}) =>
     request<{ ids: string[]; tracks: TrackListItem[] }>(
       `/api/favorites/summary${buildQuery({ seed })}`, options,
@@ -987,8 +975,7 @@ export interface PlaylistImportStatus {
   preview?: { name: string; warning?: string; rows: ImportRow[] };
 }
 
-export interface TrackListItem {
-  id: string;
+interface TrackFields {
   db_track_id?: string;
   source?: TrackSource;
   source_id?: string;
@@ -1001,12 +988,16 @@ export interface TrackListItem {
   track_no?: number;
   duration_ms: number;
   artist?: string;
+  has_cover?: boolean;
+  cover_url?: string;
+}
+
+export interface TrackListItem extends TrackFields {
+  id: string;
   aka?: string;
   favorited?: boolean;
-  has_cover?: boolean;
   /** Skip this listing's thumbnail lookup. A queued copy can gain art later. */
   skip_list_cover?: boolean;
-  cover_url?: string;
   /** True when the track is the current user's own personal upload — only
    *  these can be deleted via `deleteTrack`. */
   owned?: boolean;
@@ -1203,24 +1194,10 @@ export interface PlaylistCover {
   cover_url?: string;
 }
 
-export interface PlaylistTrackEntry {
+export interface PlaylistTrackEntry extends TrackFields {
   position: number;
   track_id: string;
   unavailable?: boolean;
-  db_track_id?: string;
-  source?: TrackSource;
-  source_id?: string;
-  /** Original TIDAL ID of a playlist row now backed by a local download. */
-  tidal_origin?: string;
-  source_album_id?: string;
-  title: string;
-  album_id?: string;
-  album_title?: string;
-  track_no?: number;
-  duration_ms: number;
-  artist?: string;
-  has_cover?: boolean;
-  cover_url?: string;
   added_by_id?: string;
   added_by?: string;
   added_at: string;
@@ -1632,17 +1609,13 @@ export interface RescanKeptFolder {
   reason: string;
 }
 
-export interface ArtistGridPin {
+interface PinFields {
   id: string;
   root_id?: string;
   root_path: string;
   destination_subdir: string;
   destination_path: string;
-  tracker_id: string;
-  tracker_url: string;
-  tab: string;
   label: string;
-  primary_artist: string;
   enabled: boolean;
   scan_interval_seconds: number;
   last_scan_at?: string | null;
@@ -1651,6 +1624,13 @@ export interface ArtistGridPin {
   created_at: string;
   updated_at: string;
   root_exists: boolean;
+}
+
+export interface ArtistGridPin extends PinFields {
+  tracker_id: string;
+  tracker_url: string;
+  tab: string;
+  primary_artist: string;
 }
 
 export interface ArtistGridPinCreate {
@@ -1676,44 +1656,31 @@ export interface ArtistGridPinPatch {
   scan_interval_seconds?: number;
 }
 
-export type ArtistGridDownloadStatus =
-  | "downloaded"
-  | "existing"
-  | "skipped"
-  | "failed";
+type PinDownloadStatus = "downloaded" | "existing" | "skipped" | "failed";
 
-export interface ArtistGridDownload {
+export type ArtistGridDownloadStatus = PinDownloadStatus;
+
+interface DownloadFields {
   id: number;
   pin_id: string;
-  source_url: string;
-  resolved_url?: string;
   file_path?: string;
-  status: ArtistGridDownloadStatus;
   error?: string;
   track_id?: string;
-  metadata?: unknown;
   first_seen_at: string;
   downloaded_at?: string | null;
   updated_at: string;
 }
 
-export interface FilenPin {
-  id: string;
-  root_id?: string;
-  root_path: string;
-  destination_subdir: string;
-  destination_path: string;
+export interface ArtistGridDownload extends DownloadFields {
+  source_url: string;
+  resolved_url?: string;
+  status: ArtistGridDownloadStatus;
+  metadata?: unknown;
+}
+
+export interface FilenPin extends PinFields {
   share_url: string;
   password_set: boolean;
-  label: string;
-  enabled: boolean;
-  scan_interval_seconds: number;
-  last_scan_at?: string | null;
-  last_success_at?: string | null;
-  last_error?: string;
-  created_at: string;
-  updated_at: string;
-  root_exists: boolean;
 }
 
 export interface FilenPinCreate {
@@ -1736,48 +1703,22 @@ export interface FilenPinPatch {
   scan_interval_seconds?: number;
 }
 
-export type FilenDownloadStatus =
-  | "downloaded"
-  | "existing"
-  | "skipped"
-  | "failed";
+export type FilenDownloadStatus = PinDownloadStatus;
 
-export interface FilenDownload {
-  id: number;
-  pin_id: string;
+export interface FilenDownload extends DownloadFields {
   source_path: string;
-  file_path?: string;
   size_bytes: number;
   status: FilenDownloadStatus;
-  error?: string;
-  track_id?: string;
   metadata?: Record<string, unknown>;
-  first_seen_at: string;
-  downloaded_at?: string | null;
-  updated_at: string;
 }
 
-export interface APITrackerPin {
-  id: string;
-  root_id?: string;
-  root_path: string;
-  destination_subdir: string;
-  destination_path: string;
+export interface APITrackerPin extends PinFields {
   api_base_url: string;
   tracker_id: number;
   tracker_name: string;
   tracker_url: string;
   tab: string;
-  label: string;
   primary_artist: string;
-  enabled: boolean;
-  scan_interval_seconds: number;
-  last_scan_at?: string | null;
-  last_success_at?: string | null;
-  last_error?: string;
-  created_at: string;
-  updated_at: string;
-  root_exists: boolean;
 }
 
 export interface APITrackerPinCreate {
@@ -1805,24 +1746,12 @@ export interface APITrackerPinPatch {
   scan_interval_seconds?: number;
 }
 
-export type APITrackerDownloadStatus =
-  | "downloaded"
-  | "existing"
-  | "skipped"
-  | "failed";
+export type APITrackerDownloadStatus = PinDownloadStatus;
 
-export interface APITrackerDownload {
-  id: number;
-  pin_id: string;
+export interface APITrackerDownload extends DownloadFields {
   entry_id?: number;
   source_url: string;
   resolved_url?: string;
-  file_path?: string;
   status: APITrackerDownloadStatus;
-  error?: string;
-  track_id?: string;
   metadata?: Record<string, unknown>;
-  first_seen_at: string;
-  downloaded_at?: string | null;
-  updated_at: string;
 }

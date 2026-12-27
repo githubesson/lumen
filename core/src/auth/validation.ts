@@ -1,3 +1,5 @@
+import { utf8ByteLength } from "../utf8";
+
 export type RegistrationValidation = {
   username: string;
   usernameError: string | null;
@@ -63,20 +65,4 @@ function passwordRuleError(password: string): string | null {
     : utf8ByteLength(password) > 256
       ? "Password must be no more than 256 bytes."
       : null;
-}
-
-function utf8ByteLength(value: string): number {
-  let bytes = 0;
-  for (const character of value) {
-    const codePoint = character.codePointAt(0) ?? 0;
-    bytes +=
-      codePoint <= 0x7f
-        ? 1
-        : codePoint <= 0x7ff
-          ? 2
-          : codePoint <= 0xffff
-            ? 3
-            : 4;
-  }
-  return bytes;
 }

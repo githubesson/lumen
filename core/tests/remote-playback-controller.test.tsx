@@ -6,11 +6,12 @@ import type {
   PlaybackDevice,
   PlaybackRemoteSessionSnapshot,
 } from "../src/player/activity-sync";
-import type { PlayerClock, PlayerControls, PlayerState } from "../src/player/player-core";
+import type { PlayerClock, PlayerState } from "../src/player/player-core";
 import {
   useRemotePlaybackController,
   type UseRemotePlaybackControllerOptions,
 } from "../src/player/use-remote-playback-controller";
+import { createPlayerControls } from "./player-controls";
 
 const mock = vi.hoisted(() => ({
   session: null as unknown as PlaybackRemoteSessionSnapshot,
@@ -59,27 +60,6 @@ const localState: PlayerState = {
 };
 const localTime: PlayerClock = { currentTime: 42, duration: 200, position: () => 42 };
 
-function controls(): PlayerControls {
-  return {
-    play: vi.fn(),
-    playNext: vi.fn(() => true),
-    resume: vi.fn(),
-    pause: vi.fn(),
-    toggle: vi.fn(),
-    next: vi.fn(),
-    prev: vi.fn(),
-    jumpTo: vi.fn(),
-    seek: vi.fn(),
-    setVolume: vi.fn(),
-    setMuted: vi.fn(),
-    toggleMute: vi.fn(),
-    setShuffle: vi.fn(),
-    toggleShuffle: vi.fn(),
-    setRepeat: vi.fn(),
-    cycleRepeat: vi.fn(),
-  };
-}
-
 function setup(target: PlaybackDevice = device()) {
   mock.session = {
     deviceId: "phone",
@@ -89,7 +69,7 @@ function setup(target: PlaybackDevice = device()) {
   };
   const options: UseRemotePlaybackControllerOptions = {
     state: localState,
-    controls: controls(),
+    controls: createPlayerControls(),
     time: localTime,
   };
   const hook = renderHook(

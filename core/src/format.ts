@@ -1,13 +1,3 @@
-/**
- * Display formatters shared by the web and mobile clients.
- *
- * These previously existed as two independent copies — `frontend/src/lib/format.ts`
- * and `mobile/lib/format.ts` — each of which carried a comment explaining that it
- * had been created to *de*-duplicate inline helpers. They then drifted from each
- * other: different empty-duration sentinels and a different byte-rounding rule.
- * This is the single implementation; the platform modules are thin re-exports.
- */
-
 /** Duration in seconds -> "m:ss". Guards against NaN/Infinity/negative. */
 export function formatDurationSec(sec: number): string {
   if (!Number.isFinite(sec) || sec < 0) return "0:00";
@@ -40,13 +30,7 @@ export function formatTotalMs(totalMs: number): string {
   return `${h} hr ${m} min`;
 }
 
-/**
- * Byte count -> human-readable size ("4.2 MB"); em dash for non-positive.
- *
- * Rounding takes the useful half of each old copy: whole numbers for raw bytes
- * (the web copy printed "50.0 B") and for values at or above 100 (the mobile
- * copy printed "146.5 KB"), one decimal otherwise.
- */
+/** Round raw bytes and values of 100 or more to integers, smaller scaled values to one decimal. */
 export function formatBytes(bytes: number | null | undefined): string {
   if (bytes == null || !Number.isFinite(bytes) || bytes <= 0) return "—";
   const units = ["B", "KB", "MB", "GB", "TB"];

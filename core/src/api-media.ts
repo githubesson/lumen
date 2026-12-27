@@ -1,4 +1,4 @@
-import { apiUrl, rawFetch, request } from "./api-transport";
+import { apiUrl, pathID, rawFetch, request } from "./api-transport";
 import type {
   StoryBackgroundCrop,
   StoryBackgroundUploadFile,
@@ -6,8 +6,6 @@ import type {
   TrackListItem,
   TrackSource,
 } from "./api";
-
-const pathID = (value: string | number) => encodeURIComponent(String(value));
 
 export function streamUrl(id: string): string {
   return apiUrl(`/api/tracks/${pathID(id)}/stream`);

@@ -1,12 +1,5 @@
 import type { PlaylistTrackEntry, TrackListItem } from "./api";
 
-/**
- * Predicates over a track's `source`. Shared so the two clients cannot answer
- * "can this be edited / shared?" differently: the web had these as named
- * helpers while the mobile app open-coded `track.source === "tidal"` at six
- * call sites, which is how a rule drifts without anyone noticing.
- */
-
 const BARE_ID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
 /**

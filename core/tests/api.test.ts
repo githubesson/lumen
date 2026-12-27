@@ -512,7 +512,6 @@ describe("request deadlines", () => {
     vi.unstubAllGlobals();
   });
 
-  // Resolves with a body, or rejects once the request's signal aborts.
   const hangingFetch = () =>
     vi.fn(
       (_url: string, init: RequestInit) =>
@@ -521,27 +520,25 @@ describe("request deadlines", () => {
         }),
     );
 
-  it("gives folder usage longer than the default 30s", async () => {
-    vi.useFakeTimers();
-    const fetchMock = hangingFetch();
-    vi.stubGlobal("fetch", fetchMock);
-    const aborted = vi.fn();
-    api.musicRootUsage().catch(aborted);
+  async function expectAbortAfter(request: Promise<unknown>, deadlineMs: number) {
+    const rejected = vi.fn();
+    request.catch(rejected);
+    await vi.advanceTimersByTimeAsync(deadlineMs - 1);
+    expect(rejected).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(rejected).toHaveBeenCalledWith(expect.objectContaining({ name: "AbortError" }));
+  }
 
-    await vi.advanceTimersByTimeAsync(60_000);
-    expect(aborted).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(5 * 60_000);
-    expect(aborted).toHaveBeenCalled();
+  it("allows 15s beyond the server's five-minute folder walk", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("fetch", hangingFetch());
+    await expectAbortAfter(api.musicRootUsage(), 315_000);
   });
 
   it("still aborts ordinary requests at 30s", async () => {
     vi.useFakeTimers();
     vi.stubGlobal("fetch", hangingFetch());
-    const aborted = vi.fn();
-    api.listMusicRoots().catch(aborted);
-
-    await vi.advanceTimersByTimeAsync(30_000);
-    expect(aborted).toHaveBeenCalled();
+    await expectAbortAfter(api.listMusicRoots(), 30_000);
   });
 
   // Headers arrive at once; the body never does, and a manually built
@@ -552,13 +549,7 @@ describe("request deadlines", () => {
   it("keeps the deadline while a JSON body is read", async () => {
     vi.useFakeTimers();
     vi.stubGlobal("fetch", stalledBody());
-    const rejected = vi.fn();
-    api.listMusicRoots().catch(rejected);
-
-    await vi.advanceTimersByTimeAsync(29_999);
-    expect(rejected).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(1);
-    expect(rejected).toHaveBeenCalledWith(expect.objectContaining({ name: "AbortError" }));
+    await expectAbortAfter(api.listMusicRoots(), 30_000);
   });
 
   it("aborts a stalled body when the caller cancels", async () => {
@@ -577,11 +568,7 @@ describe("request deadlines", () => {
   it("reads the Replay image under the deadline", async () => {
     vi.useFakeTimers();
     vi.stubGlobal("fetch", stalledBody({ "Content-Type": "image/png" }));
-    const rejected = vi.fn();
-    api.getReplayImage().catch(rejected);
-
-    await vi.advanceTimersByTimeAsync(60_000);
-    expect(rejected).toHaveBeenCalledWith(expect.objectContaining({ name: "AbortError" }));
+    await expectAbortAfter(api.getReplayImage(), 60_000);
   });
 
   it("returns the Replay image bytes", async () => {

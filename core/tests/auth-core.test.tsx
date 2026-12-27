@@ -1,10 +1,13 @@
 // @vitest-environment jsdom
-import { act, renderHook } from "@testing-library/react";
+import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type ReactNode } from "react";
 import { api, ApiError, type Me } from "../src/api";
 import { AuthProvider, useAuth } from "../src/auth/auth-core";
 import type { Storage } from "../src/storage";
+import { deferred } from "./deferred";
+
+afterEach(cleanup);
 
 const h = vi.hoisted(() => ({
   me: vi.fn(),
@@ -40,21 +43,18 @@ const staleUser: Me = {
 };
 
 describe("AuthProvider setMe", () => {
-  let resolveInitialRefresh!: (me: Me) => void;
-  let rejectInitialRefresh!: (error: unknown) => void;
+  let initialRefresh: ReturnType<typeof deferred<Me>>;
   let storage: Storage;
 
+  function Wrapper({ children }: { children: ReactNode }) {
+    return <AuthProvider sessionCache={storage}>{children}</AuthProvider>;
+  }
+
   beforeEach(() => {
-    h.me.mockReset();
+    initialRefresh = deferred<Me>();
+    h.me.mockReset().mockReturnValue(initialRefresh.promise);
     h.login.mockReset().mockResolvedValue(registeredUser);
     h.logout.mockReset().mockResolvedValue(undefined);
-    h.me.mockImplementation(
-      () =>
-        new Promise<Me>((resolve, reject) => {
-          resolveInitialRefresh = resolve;
-          rejectInitialRefresh = reject;
-        }),
-    );
     storage = {
       getItem: vi.fn(async () => null),
       setItem: vi.fn(async () => {}),
@@ -62,15 +62,16 @@ describe("AuthProvider setMe", () => {
     };
   });
 
-  it("adopts a registered user atomically and ignores an older refresh", async () => {
-    function Wrapper({ children }: { children: ReactNode }) {
-      return <AuthProvider sessionCache={storage}>{children}</AuthProvider>;
-    }
-
+  async function startRefresh() {
     const { result } = renderHook(() => useAuth(), { wrapper: Wrapper });
     await act(async () => {});
+    expect(h.me).toHaveBeenCalledOnce();
     expect(result.current.status).toBe("loading");
+    return result;
+  }
 
+  it("adopts a registered user atomically and ignores an older refresh", async () => {
+    const result = await startRefresh();
     act(() => result.current.setMe(registeredUser));
     expect(result.current.status).toBe("authed");
     expect(result.current.me).toEqual(registeredUser);
@@ -81,7 +82,7 @@ describe("AuthProvider setMe", () => {
     );
 
     await act(async () => {
-      resolveInitialRefresh(staleUser);
+      initialRefresh.resolve(staleUser);
       await Promise.resolve();
     });
     expect(result.current.status).toBe("authed");
@@ -89,16 +90,11 @@ describe("AuthProvider setMe", () => {
   });
 
   it("ignores an older refresh that rejects after registration", async () => {
-    function Wrapper({ children }: { children: ReactNode }) {
-      return <AuthProvider sessionCache={storage}>{children}</AuthProvider>;
-    }
-
-    const { result } = renderHook(() => useAuth(), { wrapper: Wrapper });
-    await act(async () => {});
+    const result = await startRefresh();
     act(() => result.current.setMe(registeredUser));
 
     await act(async () => {
-      rejectInitialRefresh(new ApiError(401, "unauthorized"));
+      initialRefresh.reject(new ApiError(401, "unauthorized"));
       await Promise.resolve();
     });
 
@@ -108,15 +104,10 @@ describe("AuthProvider setMe", () => {
   });
 
   it("moves to guest when the current refresh is unauthorized", async () => {
-    function Wrapper({ children }: { children: ReactNode }) {
-      return <AuthProvider sessionCache={storage}>{children}</AuthProvider>;
-    }
-
-    const { result } = renderHook(() => useAuth(), { wrapper: Wrapper });
-    await act(async () => {});
+    const result = await startRefresh();
 
     await act(async () => {
-      rejectInitialRefresh(new ApiError(401, "unauthorized"));
+      initialRefresh.reject(new ApiError(401, "unauthorized"));
       await Promise.resolve();
     });
 
@@ -126,12 +117,7 @@ describe("AuthProvider setMe", () => {
   });
 
   it("moves to guest and clears the cache when given null", async () => {
-    function Wrapper({ children }: { children: ReactNode }) {
-      return <AuthProvider sessionCache={storage}>{children}</AuthProvider>;
-    }
-
-    const { result } = renderHook(() => useAuth(), { wrapper: Wrapper });
-    await act(async () => {});
+    const result = await startRefresh();
     act(() => result.current.setMe(registeredUser));
     await act(async () => result.current.setMe(null));
 
@@ -140,13 +126,6 @@ describe("AuthProvider setMe", () => {
     expect(storage.removeItem).toHaveBeenCalledWith("auth.me.v1");
   });
 });
-
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (error: unknown) => void;
-  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
-  return { promise, resolve, reject };
-}
 
 describe("auth transitions", () => {
   let kv: Map<string, string>;
