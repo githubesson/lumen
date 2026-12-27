@@ -718,13 +718,17 @@ func RecordAlias(ctx context.Context, q pgx.Tx, trackID uuid.UUID, a AliasInput)
 	return err
 }
 
-// ReplaceTrackArtists wipes and re-inserts track_artists for a track. Used by
-// the edit endpoint when an admin rewrites the artist list.
+// ReplaceTrackArtists replaces all credits with the supplied performers.
 func ReplaceTrackArtists(ctx context.Context, q pgx.Tx, trackID uuid.UUID, names []string) error {
+	return replaceTrackArtists(ctx, q, trackID, names, true)
+}
+
+func replaceTrackArtists(ctx context.Context, q pgx.Tx, trackID uuid.UUID, names []string, replaceComposer bool) error {
 	if len(names) > MaxTrackArtists {
 		return fmt.Errorf("%w: at most %d artists per track", ErrInvalidInput, MaxTrackArtists)
 	}
-	if _, err := q.Exec(ctx, `DELETE FROM track_artists WHERE track_id = $1`, trackID); err != nil {
+	if _, err := q.Exec(ctx, `
+		DELETE FROM track_artists WHERE track_id = $1 AND ($2 OR role <> 'composer')`, trackID, replaceComposer); err != nil {
 		return err
 	}
 	// One statement each for the artist upsert and the link insert, rather than
@@ -935,7 +939,9 @@ func (s *Store) UpdateTrack(ctx context.Context, id uuid.UUID, p TrackPatch) err
 	}
 
 	if p.Artists != nil {
-		if err := ReplaceTrackArtists(ctx, tx, id, *p.Artists); err != nil {
+		// Artists lists performers only. Keep composer credits when the
+		// patch leaves the composer field alone.
+		if err := replaceTrackArtists(ctx, tx, id, *p.Artists, p.Composer != nil); err != nil {
 			return fmt.Errorf("replace artists: %w", err)
 		}
 	}
