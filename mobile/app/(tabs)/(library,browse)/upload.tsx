@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Paths } from "expo-file-system";
 import { deleteAsync } from "expo-file-system/legacy";
-import { isPickerCopy, uploadSelection, type PickedFile } from "../../../lib/mobile-upload";
+import { isPickerCopy, uploadReport, uploadSelection, type PickedFile } from "../../../lib/mobile-upload";
 import { useIsOffline } from "../../../lib/offline-mode";
 import {
   Alert,
@@ -20,7 +20,6 @@ import {
   isUploadableFile,
   libraryChanged,
   pluralize,
-  summarizeUploadResults,
   uploadAddedAny,
   uploadResultStatus,
   uploadScope,
@@ -61,7 +60,7 @@ export default function UploadScreen() {
   const [chosenScope, setScope] = useState<UploadScope>(() => defaultUploadScope(isAdmin));
   const scope = uploadScope(isAdmin, chosenScope);
   const [uploading, setUploading] = useState(false);
-  const [results, setResults] = useState<UploadResult[] | null>(null);
+  const [report, setReport] = useState<ReturnType<typeof uploadReport> | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const offline = useIsOffline();
@@ -105,7 +104,7 @@ export default function UploadScreen() {
       void Haptics.selectionAsync();
       owned.current = dedupeByUri([...owned.current, ...picked]);
       setFiles(owned.current);
-      setResults(null);
+      setReport(null);
       setError(unsupported.length ? unsupportedFilesMessage(unsupported) : null);
     } catch {
       setError("Couldn't open the file picker");
@@ -116,7 +115,7 @@ export default function UploadScreen() {
     releaseCopies(owned.current);
     owned.current = [];
     setFiles([]);
-    setResults(null);
+    setReport(null);
     setError(null);
   };
 
@@ -126,7 +125,7 @@ export default function UploadScreen() {
     controller.current = run;
     setUploading(true);
     setError(null);
-    const { results: combined, pending, failure } = await uploadSelection(
+    const outcome = await uploadSelection(
       files,
       (batch) => api.uploadMusic(
         batch.map(({ uri, name, type }) => ({ uri, name, type })),
@@ -136,19 +135,22 @@ export default function UploadScreen() {
       run.signal,
     );
     controller.current = null;
-    if (uploadAddedAny(combined)) libraryChanged.emit();
+    if (uploadAddedAny(outcome.results)) libraryChanged.emit();
     if (!mounted.current) return releaseCopies(files);
+    const { pending, failure } = outcome;
     owned.current = pending;
     const keep = new Set(pending);
     releaseCopies(files.filter((file) => !keep.has(file)));
     setUploading(false);
     setFiles(pending);
-    setResults(combined);
+    const report = uploadReport(outcome, run.signal.aborted);
+    setReport(report);
+    if (run.signal.aborted) return;
     setError(failure);
     void Haptics.notificationAsync(
-      failure
-        ? Haptics.NotificationFeedbackType.Error
-        : Haptics.NotificationFeedbackType.Success,
+      report.success
+        ? Haptics.NotificationFeedbackType.Success
+        : Haptics.NotificationFeedbackType.Error,
     );
   };
 
@@ -167,7 +169,7 @@ export default function UploadScreen() {
     }
   };
 
-  const summary = results ? summarizeUploadResults(results) : null;
+  const results = report?.results;
 
   return (
     <>
@@ -267,7 +269,7 @@ export default function UploadScreen() {
               />
             ) : null}
 
-            {summary ? (
+            {report ? (
               <View
                 style={{
                   backgroundColor: theme.color.bgElev1,
@@ -284,7 +286,7 @@ export default function UploadScreen() {
                     fontWeight: "600",
                   }}
                 >
-                  Upload complete
+                  {report.heading}
                 </Text>
                 <Text
                   style={{
@@ -293,12 +295,12 @@ export default function UploadScreen() {
                     fontVariant: ["tabular-nums"],
                   }}
                 >
-                  {uploadSummaryLabel(summary)}
+                  {uploadSummaryLabel(report.summary)}
                 </Text>
                 <View style={{ flexDirection: "row", gap: 12, marginTop: 8 }}>
                   <Pressable
                     onPress={() => {
-                      setResults(null);
+                      setReport(null);
                     }}
                     style={({ pressed }) => ({
                       paddingVertical: 6,

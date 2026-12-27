@@ -2,6 +2,7 @@ import {
   errorMessage,
   planUploadBatches,
   sendUploadBatch,
+  summarizeUploadResults,
   tooLargeUploadResult,
   uploadResultStatus,
   type UploadResult,
@@ -61,4 +62,21 @@ export async function uploadSelection(
     return result ?? { file: file.name, inserted: false, error: failure ?? "Upload failed." };
   });
   return { results, pending, failure };
+}
+
+/** One outcome drives both the results heading and the notification haptic. */
+export function uploadReport(
+  { results, failure }: Awaited<ReturnType<typeof uploadSelection>>,
+  canceled: boolean,
+) {
+  const summary = summarizeUploadResults(results);
+  const success = !canceled && !failure && summary.failed === 0;
+  const heading = canceled
+    ? "Upload canceled"
+    : success
+      ? "Upload complete"
+      : summary.failed === results.length
+        ? "Upload failed"
+        : "Some files failed";
+  return { results, summary, heading, success };
 }

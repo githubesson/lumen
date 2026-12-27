@@ -65,6 +65,15 @@ beforeEach(() => {
   mock.query = { data: undefined, isPending: true, isError: false, isLoadingError: false };
 });
 
+it("offers a reconnect message only when offline lyrics have no saved copy", () => {
+  expect(render()).toContain("loading");
+  mock.query.fetchStatus = "paused";
+  expect(render()).toContain("Reconnect");
+  expect(render()).not.toContain("loading");
+  mock.query = { fetchStatus: "paused", data: lyrics({ plainLyrics: "Saved line" }) };
+  expect(render()).toContain("Saved line");
+});
+
 it("asks again for lyrics saved without word timings, and keeps the rest", () => {
   render();
   const { staleTime } = mock.options as Options;

@@ -372,6 +372,9 @@ export const LyricsSection = forwardRef<
   ]);
 
   if (lyricsQuery.isPending) {
+    if (lyricsQuery.fetchStatus === "paused") {
+      return <LyricsMessage text="Reconnect to load lyrics." />;
+    }
     return (
       <View style={{ flex: 1, alignItems: "center", justifyContent: "center" }}>
         <ActivityIndicator color={theme.color.fgMuted} />

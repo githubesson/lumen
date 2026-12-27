@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "@music-library/core";
-import { isPickerCopy, uploadSelection } from "../lib/mobile-upload";
+import { isPickerCopy, uploadReport, uploadSelection } from "../lib/mobile-upload";
 
 function file(id: number, size = 1) {
   return { uri: "file:///" + id, name: "same.mp3", size: size << 20, type: "audio/mpeg" };
@@ -23,6 +23,7 @@ describe("mobile uploads", () => {
     expect(send.mock.calls).toEqual([[[files[0]]], [[files[1]]]]);
     await vi.advanceTimersByTimeAsync(1);
     expect(await upload).toEqual({ results: [...added, ...added], pending: [], failure: null });
+    expect(uploadReport(await upload, false)).toMatchObject({ heading: "Upload complete", success: true });
     expect(send).toHaveBeenLastCalledWith([files[1]]);
     expect(send).toHaveBeenCalledTimes(3);
   });
@@ -39,8 +40,25 @@ describe("mobile uploads", () => {
     const outcome = await upload;
     expect(outcome.pending).toEqual(files.slice(1));
     expect(outcome.failure).toBe("Upload canceled.");
+    expect(uploadReport(outcome, run.signal.aborted)).toMatchObject({ heading: "Upload canceled", success: false });
     expect(vi.getTimerCount()).toBe(0);
     expect(send).toHaveBeenCalledTimes(2);
+  });
+
+  it("reports failed files even when the upload request succeeded", async () => {
+    const send = vi.fn(async () => [
+      { file: "same.mp3", inserted: true },
+      { file: "same.mp3", inserted: false, error: "quota" },
+    ]);
+    const signal = new AbortController().signal;
+    const mixed = await uploadSelection([file(1), file(2)], send, signal);
+    expect(mixed.failure).toBeNull();
+    expect(uploadReport(mixed, false)).toMatchObject({
+      success: false, heading: "Some files failed", summary: { added: 1, failed: 1 },
+    });
+    const oversized = await uploadSelection([file(3, 600)], send, signal);
+    expect(uploadReport(oversized, false)).toMatchObject({ success: false, heading: "Upload failed" });
+    expect(send).toHaveBeenCalledOnce();
   });
 
   it("splits large requests and retains failures and unsent entries by identity", async () => {
