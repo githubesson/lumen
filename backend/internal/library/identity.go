@@ -24,6 +24,29 @@ func (s *Store) LegacyAudioAt(ctx context.Context, path string) (bool, error) {
 	return present, err
 }
 
+// WholeFileAliases maps each copy to the originals still identified by
+// their file bytes. A retagged copy alone cannot upgrade their identity.
+func (s *Store) WholeFileAliases(ctx context.Context) (map[string][]string, error) {
+	rows, err := s.db.Query(ctx, `
+		SELECT a.file_path, t.file_path FROM track_aliases a JOIN tracks t ON t.id = a.track_id
+		JOIN track_audio_files f ON f.track_id = t.id AND f.file_sha256 = t.audio_sha256
+		WHERE f.audio_sha256 = t.audio_sha256 AND t.deleted_at IS NULL
+		  AND t.owner_id IS NULL AND t.source = 'local' AND a.file_path <> t.file_path`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	paths := make(map[string][]string)
+	for rows.Next() {
+		var path, original string
+		if err := rows.Scan(&path, &original); err != nil {
+			return nil, err
+		}
+		paths[path] = append(paths[path], original)
+	}
+	return paths, rows.Err()
+}
+
 type audioQuery interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
 }
@@ -55,9 +78,6 @@ func (p *RootPurge) aliasMatchesAudio(ctx context.Context, q audioQuery, c rootC
 		return legacyAliasMatches(ctx, id, c.Path, c.Original, c.Audio, c.OriginalSize)
 	}
 	if c.WholeFile {
-		if id.File == c.Audio {
-			return true, nil
-		}
 		// Different file bytes can be a tag edit. Only compare streams if
 		// the original still has the bytes that established this track.
 		if id.Fallback {

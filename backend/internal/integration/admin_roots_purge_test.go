@@ -440,34 +440,57 @@ func TestRemoveRootVerifiesOldRecordingsAndKeepsHistory(t *testing.T) {
 	}
 }
 
-func TestRemoveRootRetaggedWholeFileCopy(t *testing.T) {
+// An empty hash makes FFmpeg fail, so ingest can identify only the file bytes.
+func wholeFileFFmpeg(t *testing.T) func(string) {
+	t.Helper()
 	if runtime.GOOS == "windows" || !ffsafe.HasFFmpeg() {
 		t.Skip("requires a POSIX ffmpeg stand-in")
 	}
+	bin := t.TempDir()
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return func(hash string) {
+		t.Helper()
+		script := "#!/bin/sh\nexit 1\n"
+		if hash != "" {
+			script = "#!/bin/sh\necho SHA256=" + hash + "\n"
+		}
+		if err := os.WriteFile(filepath.Join(bin, "ffmpeg"), []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func (m *movedLibrary) writeWholeFile(path, tag string) {
+	m.t.Helper()
+	if err := os.WriteFile(path, []byte(strings.Repeat(m.sfx, 128)+tag), 0o600); err != nil {
+		m.t.Fatal(err)
+	}
+}
+
+func (m *movedLibrary) rescanWithoutNewTracks() {
+	m.t.Helper()
+	p := &ingest.RescanProgress{}
+	if err := m.svc.RescanWithOptions(m.ctx, p, ingest.RescanOptions{Force: true}); err != nil || p.Errored.Load() != 0 || p.Inserted.Load() != 0 {
+		m.t.Fatalf("forced scan inserted %d with %d errors, %v", p.Inserted.Load(), p.Errored.Load(), err)
+	}
+}
+
+func TestRemoveRootRetaggedWholeFileCopy(t *testing.T) {
 	for _, scenario := range []string{"retagged", "missing original", "changed original", "another track at copy", "changed during verification"} {
 		t.Run(scenario, func(t *testing.T) {
+			setHash := wholeFileFFmpeg(t)
+			setHash("")
 			m := newMovedLibrary(t)
 			remove := removalRequest(t, m)
-			bin := t.TempDir()
-			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-			write := func(path, contents string) {
-				t.Helper()
-				if err := os.WriteFile(path, []byte(contents), 0o700); err != nil {
-					t.Fatal(err)
-				}
-			}
-			command := filepath.Join(bin, "ffmpeg")
-			write(command, "#!/bin/sh\nexit 1\n")
 			original, copyPath := filepath.Join(m.extra, "song.ogg"), filepath.Join(m.primary, "copy.ogg")
-			data := strings.Repeat(m.sfx, 128)
-			write(original, data)
+			m.writeWholeFile(original, "")
 			id := m.ingest(original)
 			m.love(id)
-			write(copyPath, data)
+			m.writeWholeFile(copyPath, "")
 			if m.ingest(copyPath) != id {
 				t.Fatal("duplicate did not record an alias")
 			}
-			write(copyPath, data+"new title")
+			m.writeWholeFile(copyPath, "new title")
 
 			checkConflict := func() {
 				t.Helper()
@@ -480,20 +503,19 @@ func TestRemoveRootRetaggedWholeFileCopy(t *testing.T) {
 			if scenario == "another track at copy" {
 				m.ingest(copyPath)
 			}
-			stream := strings.ReplaceAll(uuid.NewString()+uuid.NewString(), "-", "")
-			write(command, "#!/bin/sh\necho SHA256="+stream+"\n")
+			setHash(strings.ReplaceAll(uuid.NewString()+uuid.NewString(), "-", ""))
 			switch scenario {
 			case "missing original":
 				m.move(original, original+".gone")
 			case "changed original":
-				write(original, data+"different bytes")
+				m.writeWholeFile(original, "different bytes")
 			case "changed during verification":
 				sep := string(filepath.Separator)
 				plan, err := m.lib.PrepareRootPurge(m.ctx, m.extra+sep, nil, []string{m.primary + sep})
 				if err != nil {
 					t.Fatal(err)
 				}
-				write(original, data+"changed after the comparison")
+				m.writeWholeFile(original, "changed after the comparison")
 				tx, err := m.pool.Begin(m.ctx)
 				if err != nil {
 					t.Fatal(err)
@@ -508,17 +530,14 @@ func TestRemoveRootRetaggedWholeFileCopy(t *testing.T) {
 				m.wantOnly(id, copyPath)
 				for _, offline := range []bool{false, true} {
 					if offline {
-						write(command, "#!/bin/sh\nexit 1\n")
+						setHash("")
 					}
-					p := &ingest.RescanProgress{}
-					if err := m.svc.RescanWithOptions(m.ctx, p, ingest.RescanOptions{Force: true}); err != nil || p.Errored.Load() != 0 || p.Inserted.Load() != 0 {
-						t.Fatalf("forced scan inserted %d with %d errors, %v", p.Inserted.Load(), p.Errored.Load(), err)
-					}
+					m.rescanWithoutNewTracks()
 					m.wantOnly(id, copyPath)
 				}
 				// The old bytes can also come back while FFmpeg is down.
 				returned := filepath.Join(m.primary, "returned.ogg")
-				write(returned, data)
+				m.writeWholeFile(returned, "")
 				if m.ingest(returned) != id {
 					t.Fatal("original bytes lost their association with the recording")
 				}
@@ -527,6 +546,93 @@ func TestRemoveRootRetaggedWholeFileCopy(t *testing.T) {
 			checkConflict()
 		})
 	}
+}
+
+func TestRemoveRootPrefersExactCopy(t *testing.T) {
+	for _, order := range []string{"exact first", "exact last"} {
+		for _, scenario := range []string{"FFmpeg offline", "drive gone", "FFmpeg restored"} {
+			t.Run(order+"/"+scenario, func(t *testing.T) {
+				setHash := wholeFileFFmpeg(t)
+				setHash("")
+				m := newMovedLibrary(t)
+				remove := removalRequest(t, m)
+				original := filepath.Join(m.extra, "song.ogg")
+				m.writeWholeFile(original, "")
+				id := m.ingest(original)
+				m.love(id)
+				// Rescans see the edited copy first, regardless of registration order.
+				edited, exact := filepath.Join(m.primary, "a.ogg"), filepath.Join(m.primary, "z.ogg")
+				copies := []string{exact, edited}
+				if order == "exact last" {
+					copies[0], copies[1] = edited, exact
+				}
+				for _, path := range copies {
+					m.writeWholeFile(path, "")
+					if m.ingest(path) != id {
+						t.Fatalf("no alias for %s", path)
+					}
+				}
+				m.writeWholeFile(edited, "new title")
+				stream := strings.ReplaceAll(uuid.NewString()+uuid.NewString(), "-", "")
+				if scenario == "FFmpeg offline" {
+					// The exact copy can't excuse a different track's unverifiable alias.
+					other := filepath.Join(m.extra, "other.ogg")
+					bad := filepath.Join(m.primary, "bad.ogg")
+					m.writeWholeFile(other, "other")
+					otherID := m.ingest(other)
+					m.copyFile(other, bad, false)
+					if m.ingest(bad) != otherID {
+						t.Fatal("no alias for the other track")
+					}
+					m.writeWholeFile(bad, "other edited")
+					body := remove(http.StatusConflict)
+					if live := m.live(); !strings.Contains(body, bad) || live[id] != original || live[otherID] != other {
+						t.Fatalf("failed removal changed tracks or omitted the bad copy: %v, %s", live, body)
+					}
+					m.remove(bad)
+				} else {
+					setHash(stream)
+					if scenario == "drive gone" {
+						m.remove(m.extra)
+					}
+				}
+				remove(http.StatusOK)
+				m.wantCopies(id, exact, edited)
+				m.wantFiles(exact, edited)
+				setHash(stream)
+				m.rescanWithoutNewTracks()
+				m.wantCopies(id, exact, edited)
+			})
+		}
+	}
+}
+
+func TestRescanRetaggedCopyBeforeUnchangedOriginal(t *testing.T) {
+	setHash := wholeFileFFmpeg(t)
+	setHash("")
+	m := newMovedLibrary(t)
+	original, edited := filepath.Join(m.extra, "song.ogg"), filepath.Join(m.primary, "copy.ogg")
+	m.writeWholeFile(original, "")
+	id := m.ingest(original)
+	m.love(id)
+	m.writeWholeFile(edited, "")
+	if m.ingest(edited) != id {
+		t.Fatal("duplicate did not record an alias")
+	}
+	// A successful probe would have made the original eligible to skip.
+	info, err := os.Stat(original)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.exec(`UPDATE tracks SET duration_ms = 1000, ingested_file_path = file_path,
+		ingested_file_size = $2, ingested_mtime_ns = $3 WHERE id = $1`, id, info.Size(), info.ModTime().UnixNano())
+	m.writeWholeFile(edited, "new title")
+	setHash(strings.ReplaceAll(uuid.NewString()+uuid.NewString(), "-", ""))
+	p := m.rescan()
+	if p.Total.Load() != 2 || p.Processed.Load() != 2 || p.Errored.Load() != 0 || p.Inserted.Load() != 0 {
+		t.Fatalf("total=%d processed=%d errors=%d inserted=%d", p.Total.Load(), p.Processed.Load(), p.Errored.Load(), p.Inserted.Load())
+	}
+	m.wantCopies(id, original, edited)
 }
 
 func TestRemoveRootNeedsAnAccessibleDriveAndComparableAudio(t *testing.T) {

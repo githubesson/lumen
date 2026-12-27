@@ -29,7 +29,7 @@ type rootCopy struct {
 	WholeFile             bool
 }
 
-type verifiedRetag struct {
+type verifiedCopy struct {
 	rootCopy
 	recording audiofile.Identity
 }
@@ -43,7 +43,7 @@ type RootPurge struct {
 	copies      []rootCopy
 	files       map[string]os.FileInfo
 	promotions  []rootCopy
-	retagged    []verifiedRetag
+	upgrades    []verifiedCopy
 }
 
 // Inside the removed root, only a watched root nested within it counts.
@@ -70,8 +70,8 @@ var purgeCopies = `
 	WHERE ` + purgeCandidates + ` AND ` + watchedPath("a.file_path") + `
 	ORDER BY a.track_id, a.id`
 
-// PrepareRootPurge verifies every watched copy of a track whose own file
-// will no longer be watched. All prefixes end with a path separator.
+// PrepareRootPurge checks watched copies before a track loses its original.
+// An exact byte match settles that track. All prefixes end in a separator.
 func (s *Store) PrepareRootPurge(ctx context.Context, prefix string, inner, live []string) (*RootPurge, error) {
 	p := &RootPurge{
 		prefix: dbtext.Clean(prefix), inner: cleanPrefixes(inner), live: cleanPrefixes(live),
@@ -88,9 +88,37 @@ func (s *Store) PrepareRootPurge(ctx context.Context, prefix string, inner, live
 		return nil, err
 	}
 	var failed []string
-	for _, c := range p.copies {
+	for copies := p.copies; len(copies) > 0; {
+		// purgeCopies orders all aliases of a track together.
+		n := 1
+		for n < len(copies) && copies[n].ID == copies[0].ID {
+			n++
+		}
+		chosen, bad := p.chooseCopy(ctx, s.db, copies[:n])
 		if err := ctx.Err(); err != nil {
 			return nil, err
+		}
+		failed = append(failed, bad...)
+		if chosen != nil {
+			p.promotions = append(p.promotions, chosen.rootCopy)
+			if chosen.WholeFile && !chosen.recording.Fallback {
+				p.upgrades = append(p.upgrades, *chosen)
+			}
+		}
+		copies = copies[n:]
+	}
+	if len(failed) != 0 {
+		return nil, unverifiedCopies(failed)
+	}
+	return p, nil
+}
+
+func (p *RootPurge) chooseCopy(ctx context.Context, q audioQuery, copies []rootCopy) (*verifiedCopy, []string) {
+	var first *verifiedCopy
+	var failed []string
+	for _, c := range copies {
+		if ctx.Err() != nil {
+			break
 		}
 		info, err := p.observe(c.Path)
 		if err != nil || (info == nil && !p.rootAvailable(c.Path)) {
@@ -102,28 +130,23 @@ func (s *Store) PrepareRootPurge(ctx context.Context, prefix string, inner, live
 			continue
 		}
 		id, err := audiofile.Identify(ctx, c.Path)
-		var match bool
-		if err == nil {
-			match, err = p.aliasMatchesAudio(ctx, s.db, c, id)
-		}
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
 		if err != nil {
 			failed = append(failed, c.Path)
 			continue
 		}
-		if match && (len(p.promotions) == 0 || p.promotions[len(p.promotions)-1].ID != c.ID) {
-			p.promotions = append(p.promotions, c)
-			if c.WholeFile && id.File != c.Audio {
-				p.retagged = append(p.retagged, verifiedRetag{c, id})
-			}
+		// The stored bytes are conclusive even if another copy was edited
+		// and neither the original drive nor FFmpeg is available anymore.
+		if c.WholeFile && id.File != "" && id.File == c.Audio {
+			return &verifiedCopy{c, id}, nil
+		}
+		match, err := p.aliasMatchesAudio(ctx, q, c, id)
+		if err != nil {
+			failed = append(failed, c.Path)
+		} else if match && first == nil {
+			first = &verifiedCopy{c, id}
 		}
 	}
-	if len(failed) != 0 {
-		return nil, unverifiedCopies(failed)
-	}
-	return p, nil
+	return first, failed
 }
 
 func unverifiedCopies(paths []string) error {
@@ -206,8 +229,8 @@ func (p *RootPurge) Apply(ctx context.Context, tx pgx.Tx) (int64, error) {
 		return 0, unverifiedCopies(changed)
 	}
 
-	if len(p.retagged) > 0 {
-		if err := p.upgradeRetagged(ctx, tx); err != nil {
+	if len(p.upgrades) > 0 {
+		if err := p.upgradeRecordings(ctx, tx); err != nil {
 			return 0, err
 		}
 	}
@@ -262,13 +285,12 @@ func (p *RootPurge) Apply(ctx context.Context, tx pgx.Tx) (int64, error) {
 	return tag.RowsAffected(), nil
 }
 
-// A retagged copy was verified against the original stream. Save that stream
-// for both sets of bytes, so either file still resolves to this track even
-// if FFmpeg goes away again. Never take over another track's recording.
-func (p *RootPurge) upgradeRetagged(ctx context.Context, tx pgx.Tx) error {
+// Save the verified stream for the original bytes and any retagged copy,
+// so either resolves to this track if FFmpeg goes away again.
+func (p *RootPurge) upgradeRecordings(ctx context.Context, tx pgx.Tx) error {
 	var ids []uuid.UUID
 	var paths, streams, originals, files, media []string
-	for _, c := range p.retagged {
+	for _, c := range p.upgrades {
 		ids = append(ids, c.ID)
 		paths = append(paths, c.Path)
 		streams = append(streams, c.recording.Audio)
@@ -283,15 +305,18 @@ func (p *RootPurge) upgradeRetagged(ctx context.Context, tx pgx.Tx) error {
 			    AS c(id, path, stream, original, file_hash, media)
 			WHERE t.id = c.id AND NOT EXISTS (
 				SELECT 1 FROM tracks other
-				WHERE other.id <> t.id AND other.owner_id IS NOT DISTINCT FROM t.owner_id
-				  AND (other.audio_sha256 = decode(c.stream, 'hex')
-				    OR (other.file_path = c.path AND other.deleted_at IS NULL))
+				WHERE other.audio_sha256 = decode(c.stream, 'hex')
+				  AND other.id <> t.id AND other.owner_id IS NOT DISTINCT FROM t.owner_id
+			) AND NOT EXISTS (
+				SELECT 1 FROM tracks other
+				WHERE other.file_path = c.path AND other.deleted_at IS NULL
+				  AND other.id <> t.id AND other.owner_id IS NOT DISTINCT FROM t.owner_id
 			)
 			RETURNING t.id, t.audio_sha256, c.original, c.file_hash, c.media
 		), copies AS (
 			INSERT INTO track_audio_files(track_id, file_sha256, media_sha256, audio_sha256)
 			SELECT id, decode(file_hash, 'hex'), decode(NULLIF(media, ''), 'hex'), audio_sha256
-			FROM upgraded WHERE file_hash <> ''
+			FROM upgraded WHERE file_hash <> '' AND file_hash <> original
 			ON CONFLICT (track_id, file_sha256) DO UPDATE
 			SET audio_sha256 = excluded.audio_sha256, media_sha256 = excluded.media_sha256
 		)
