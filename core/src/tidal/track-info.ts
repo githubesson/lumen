@@ -1,6 +1,5 @@
 import {
   ApiError,
-  trackCredits,
   type TidalAlbum,
   type TidalStreamQuality,
   type TidalTrackInfo,
@@ -16,6 +15,7 @@ import {
   formatDurationMs,
   formatSampleRate,
 } from "../format";
+import { trackCreditGroups } from "../track-credits";
 import { isTidalTrack } from "../track";
 
 /**
@@ -76,16 +76,14 @@ function ownTrackCredits(
   track: { artists?: TrackArtist[]; composer?: string },
   linked: boolean,
 ): TrackInfoCredit[] {
-  const names = (role: string): TrackInfoName[] =>
-    (track.artists ?? [])
-      .filter((artist) => artist.role === role)
-      .map((artist): TrackInfoName =>
-        linked && artist.id
-          ? { name: artist.name, kind: "artist", source: "local", id: artist.id }
-          : { name: artist.name },
-      );
-  const [primary, featured, producers] = trackCredits(track);
-  return [creditOf(primary.label, names("primary")), creditOf(featured.label, names("featured")), producers];
+  const { primary, featured, producers } = trackCreditGroups(track);
+  const credit = ({ label, artists }: typeof primary) =>
+    creditOf(label, artists.map((artist): TrackInfoName =>
+      linked && artist.id
+        ? { name: artist.name, kind: "artist", source: "local", id: artist.id }
+        : { name: artist.name },
+    ));
+  return [credit(primary), credit(featured), producers];
 }
 
 /**
@@ -288,29 +286,10 @@ export function trackInfoArtistAlbumId(
 const isBlank = (value: string | null | undefined) => !value?.trim() || value === "—";
 
 /**
- * A track's info view, the same on both clients: Credits, Release and Audio,
- * with notes for what TIDAL couldn't supply, and the artists, album and year
- * for a header.
- *
- * - Credits: TIDAL's for a TIDAL track that has them (`tidalTrackCredits`),
- *   else the track's own (`trackCredits`). Primary artist, Featured and
- *   Producers always show, "—" saying nobody is credited.
- * - Release: Released (TIDAL's date) or else Year, Genre, Track, Disc, BPM,
- *   Key, ISRC, Comments and Copyright.
- * - Audio: for a TIDAL track its stream (Source, then `tidalAudioRows`, whose
- *   Quality shows "—" while nothing is known), Channels and Duration; for a
- *   file its Format, Bitrate, Bit depth, Sample rate, Channels, Duration, File size and
- *   File name.
- *
- * Any other row shows only when the track has a value, Genre included (TIDAL
- * has no genres, and an empty one on a file says nothing either). A section
- * with no rows and no note is left out. Tag text is cleaned with `displayText`.
- *
- * Names link where a page exists: a library track's artists and album to
- * their library pages; a TIDAL track's album, and the artists and credited
- * people TIDAL gives ids for, to their TIDAL pages. When TIDAL gave no artist
- * ids, `tidalAlbum` (see `trackInfoArtistAlbumId`) can still link the
- * primary artist, when it's the album's.
+ * Prefer TIDAL credits and fall back to the track's tags. Keep placeholders
+ * for primary artist, featured artists, producers and unknown stream quality.
+ * Omit other empty rows and sections without a note. Link names with known
+ * IDs, including a matching primary artist identified by the TIDAL album.
  */
 export function trackInfoRows(
   track: TrackDetail,
@@ -321,7 +300,7 @@ export function trackInfoRows(
   const row = (label: string, value: string | null | undefined, wide?: boolean): TrackInfoRow | null =>
     isBlank(value) ? null : { label, value: value!.trim(), ...(wide ? { wide } : {}) };
   const kept = (label: string, value: string, wide?: boolean): TrackInfoRow =>
-    isBlank(value) ? { label, value: "—", empty: true, ...(wide ? { wide } : {}) } : row(label, value, wide)!;
+    row(label, value, wide) ?? { label, value: "—", empty: true, ...(wide ? { wide } : {}) };
   const count = (n: number | null | undefined) => (n ? String(n) : "");
 
   const ownCredits = info ? tidalTrackCredits(track, info) : ownTrackCredits(track, !isTidalTrack(track));

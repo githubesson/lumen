@@ -22,10 +22,7 @@ type InviteState = Pick<Invite, "revoked_at" | "expires_at" | "uses" | "max_uses
  */
 export function inviteStatus(inv: InviteState, now = Date.now()): InviteStatus {
   if (inv.revoked_at) return "revoked";
-  if (inv.expires_at) {
-    const expiresAt = Date.parse(inv.expires_at);
-    if (!Number.isNaN(expiresAt) && expiresAt <= now) return "expired";
-  }
+  if (inv.expires_at && Date.parse(inv.expires_at) <= now) return "expired";
   if (inv.uses >= inv.max_uses) return "exhausted";
   return "active";
 }

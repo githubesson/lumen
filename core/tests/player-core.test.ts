@@ -50,10 +50,6 @@ describe("fisherYatesWithAnchor", () => {
     for (const anchor of [null, "missing"]) {
       const result = fisherYatesWithAnchor(items, anchor);
       expect(result.map((t) => t.id)).toEqual(["b", "c", "d", "e", "a"]);
-      expect(result).toHaveLength(items.length);
-      expect([...result.map((t) => t.id)].sort()).toEqual(
-        items.map((t) => t.id).sort(),
-      );
     }
   });
 

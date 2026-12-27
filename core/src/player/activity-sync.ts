@@ -572,10 +572,7 @@ export function usePlaybackActivityPublisher({
           resolveRemoteCommandResult(message);
         }
       };
-      socket.onerror = () => {
-        // onclose owns reconnect scheduling; browsers intentionally expose
-        // very little detail for WebSocket handshake failures.
-      };
+      // Failed connections also close, so cleanup and retries belong here.
       socket.onclose = () => {
         if (socketRef.current === socket) socketRef.current = null;
         if (commandTransport?.socket === socket) {
@@ -993,7 +990,7 @@ function executePlaybackCommand(
         break;
       }
       case "play_track": {
-        const track = commandTrack(args, "track");
+        const track = commandTrack(args.track, "track");
         const queue = commandTrackQueue(args);
         const accepted = args.radio === undefined
           ? controls.play(track, queue)
@@ -1071,11 +1068,7 @@ function commandRadio(value: unknown) {
   return { seed, nextPage, station };
 }
 
-function commandTrack(
-  args: Record<string, unknown>,
-  key: string,
-): TrackListItem {
-  const value = args[key];
+function commandTrack(value: unknown, key: string): TrackListItem {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new Error(`${key} must be a track`);
   }
@@ -1094,10 +1087,7 @@ function commandTrack(
 
 function commandTrackQueue(args: Record<string, unknown>): TrackListItem[] {
   if (!Array.isArray(args.queue)) throw new Error("queue must be an array");
-  return args.queue.map((track, index) => {
-    const key = `queue[${index}]`;
-    return commandTrack({ [key]: track }, key);
-  });
+  return args.queue.map((track, index) => commandTrack(track, `queue[${index}]`));
 }
 
 function commandNumber(args: Record<string, unknown>, key: string): number {

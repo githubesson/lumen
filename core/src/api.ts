@@ -484,12 +484,12 @@ export const api = {
   },
   // Song-only callers (playlist pickers, Siri, etc.) never receive other types.
   searchTracks: (params: Omit<SearchParams, "type"> = {}) => {
-    const searchOffsets = params.searchOffsets === undefined ? undefined : Object.fromEntries(
-      Object.entries(params.searchOffsets).filter(([key]) => key === "local" || key === "tidal"),
-    );
-    const sources = searchOffsets === undefined ? params.sources : Object.keys(searchOffsets).filter(
+    const offsets = params.searchOffsets;
+    if (offsets === undefined) return api.search({ ...params, type: "track" });
+    const sources = Object.keys(offsets).filter(
       (key): key is TrackSource => key === "local" || key === "tidal",
     );
+    const searchOffsets = Object.fromEntries(sources.map((key) => [key, offsets[key]]));
     return api.search({ ...params, type: "track", searchOffsets, sources });
   },
   getTidalReleases: (id: string, options: RequestOptions = {}) =>
@@ -768,9 +768,7 @@ export const api = {
     }),
   deletePlaylist: (id: string) =>
     requestVoid(`/api/playlists/${pathID(id)}`, { method: "DELETE" }),
-  /** Admin-only: save the playlist's TIDAL tracks into the server library. */
-  // Give a playlist its own cover (see `setAlbumCover` for `file`). Owner
-  // only; returns the updated playlist.
+  /** The owner can set a custom cover. Returns the updated playlist. */
   setPlaylistCover: (id: string, file: CoverUploadFile) => {
     const fd = new FormData();
     fd.append("file", file as unknown as Blob);
@@ -780,6 +778,7 @@ export const api = {
   removePlaylistCover: (id: string) =>
     request<Playlist>(`/api/playlists/${pathID(id)}/cover`, { method: "DELETE" }),
 
+  /** Admins can save the playlist's TIDAL tracks to the server library. */
   setPlaylistTidalAutoDownload: (id: string, enabled: boolean) =>
     requestVoid(`/api/playlists/${pathID(id)}/tidal-auto-download`, {
       method: "PUT",

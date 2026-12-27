@@ -56,7 +56,7 @@ export function extensionForFormat(format?: string): string | undefined {
   if (["m4a", "mp4", "mp4a", "aac", "alac"].includes(normalized)) return "m4a";
   if (normalized.includes("ogg")) return "ogg";
   if (normalized.includes("opus")) return "opus";
-  if (normalized.includes("wav") || normalized.includes("wave")) return "wav";
+  if (normalized.includes("wav")) return "wav";
   if (normalized.includes("webm")) return "webm";
   if (normalized.includes("quicktime") || normalized === "mov") return "mov";
   return undefined;

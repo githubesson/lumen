@@ -12,7 +12,6 @@ import type {
   TrackListItem,
 } from "../api";
 import { displayText, pluralize } from "../format";
-import { playableTracks } from "../track";
 import { periodKey, periodRange, periodTitle, type Period } from "./period";
 
 export type ReplayRange = ReturnType<typeof periodRange>;
@@ -174,7 +173,7 @@ export function topArtistAction(
   tracks: readonly TrackListItem[],
 ): TopArtistAction {
   if (artist.has_page) return "open";
-  return playableTracks(tracks).length > 0 ? "play" : null;
+  return tracks.some((track) => !track.unavailable) ? "play" : null;
 }
 
 /** An artist a track credits, with the page its name links to, if any. */

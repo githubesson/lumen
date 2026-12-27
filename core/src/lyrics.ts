@@ -40,7 +40,7 @@ export function parseSyncedLyrics(text?: string | null): SyncedLine[] {
         Number(stamp[1]) * 60 +
         Number(stamp[2]) +
         Number(`0.${(stamp[3] ?? "0").padEnd(3, "0")}`);
-      if (Number.isFinite(time) && lyricText) {
+      if (lyricText) {
         lines.push({
           time,
           text: lyricText,
@@ -96,13 +96,8 @@ function wordStarts(
     ? Math.max(next.time, line.time + 0.2)
     : Math.max(Math.min(duration, line.time + estimatedTail), line.time + 0.2);
   const lineDuration = Math.max(0.2, end - line.time);
-  const weights = words.map((word) =>
-    Math.max(1, word.replace(/[^\p{L}\p{N}]/gu, "").length || word.length),
-  );
-  const totalWeight = Math.max(
-    1,
-    weights.reduce((sum, value) => sum + value, 0),
-  );
+  const weights = words.map((word) => word.replace(/[^\p{L}\p{N}]/gu, "").length || word.length);
+  const totalWeight = weights.reduce((sum, value) => sum + value, 0);
   const minSlice = Math.min(0.14, lineDuration / words.length);
   const distributableDuration = Math.max(
     0,

@@ -85,11 +85,7 @@ export function playlistEntryToTrack(entry: PlaylistTrackEntry): TrackListItem {
   };
 }
 
-/**
- * A track stored in this library (as opposed to a streaming source like
- * TIDAL). Only local tracks can be edited, moved between albums, or exported
- * as files.
- */
+/** Only local tracks can be edited or moved between albums. */
 export function isLocalTrack(track: Pick<TrackListItem, "source">): boolean {
   return !track.source || track.source === "local";
 }

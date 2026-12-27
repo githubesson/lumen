@@ -85,8 +85,8 @@ function firstPlayableIndex(
   from: number,
   to: number,
   isPlayable?: (trackId: string) => boolean,
+  step: 1 | -1 = 1,
 ): number {
-  const step = from <= to ? 1 : -1;
   for (let i = from; step > 0 ? i <= to : i >= to; i += step) {
     const track = queue[i];
     if (!track) continue;
@@ -477,6 +477,13 @@ export function usePlayerCore({
     setPlaybackError(null);
   }, []);
 
+  const resetListen = useCallback((buffering = false) => {
+    lastFMScrobbledRef.current = null;
+    trackStartedAtRef.current = Math.floor(Date.now() / 1000);
+    listenedSecondsRef.current = 0;
+    listeningTickRef.current = buffering ? null : performance.now();
+  }, []);
+
   // A failed source stays failed, so play() alone can't revive it. Load it
   // again as a fresh start does, and start it here the way next() does.
   // load() drops the adapter's prepared next track, so drop its marker too,
@@ -487,10 +494,7 @@ export function usePlayerCore({
       clearPlaybackError();
       clearPreparedNext();
       playbackReportedRef.current = null;
-      lastFMScrobbledRef.current = null;
-      trackStartedAtRef.current = Math.floor(Date.now() / 1000);
-      listenedSecondsRef.current = 0;
-      listeningTickRef.current = performance.now();
+      resetListen();
       moveClock(0, 0);
       setDuration(0);
       loadedTrackIdRef.current = track.id;
@@ -504,7 +508,7 @@ export function usePlayerCore({
       handoffRef.current = { track, attempt: playbackAttemptRef.current };
       setIsPlaying(true);
     },
-    [adapter, clearPlaybackError, clearPreparedNext, moveClock, resolvePlayableUri, startPlayback],
+    [adapter, clearPlaybackError, clearPreparedNext, moveClock, resetListen, resolvePlayableUri, startPlayback],
   );
 
   // What `play`'s list is still missing, while it loads. When the queue runs
@@ -790,14 +794,7 @@ export function usePlayerCore({
     const state = queueStateRef.current;
     const { queue, index, sourceQueue, shuffle } = state;
     if (!queue.length) return false;
-    // Guard the empty forward range explicitly: firstPlayableIndex infers
-    // scan direction from from/to ordering, so (index+1, length-1) at the
-    // last track would scan BACKWARD and return the current track instead
-    // of -1 — replaying it instead of stopping or wrapping.
-    let nextIndex =
-      index + 1 < queue.length
-        ? firstPlayableIndex(queue, index + 1, queue.length - 1, isTrackPlayable)
-        : -1;
+    let nextIndex = firstPlayableIndex(queue, index + 1, queue.length - 1, isTrackPlayable);
     let nextQueue: TrackListItem[] | null = null;
     if (nextIndex === -1) {
       if (restRef.current) {
@@ -826,9 +823,7 @@ export function usePlayerCore({
       if (nextIndex === -1) return stop();
     }
 
-    const nextTrack = (nextQueue ?? queue)[nextIndex] ?? null;
-    if (!nextTrack) return stop();
-
+    const nextTrack = (nextQueue ?? queue)[nextIndex];
     const prepared = preparedNextRef.current;
     const nextUri = resolvePlayableUri(nextTrack.id);
     const isPrepared = prepared?.trackId === nextTrack.id && prepared.uri === nextUri;
@@ -863,12 +858,7 @@ export function usePlayerCore({
       startPlayback();
     }
     handoffRef.current = { track: nextTrack, attempt: playbackAttemptRef.current };
-    if (sameTrack) {
-      lastFMScrobbledRef.current = null;
-      trackStartedAtRef.current = Math.floor(Date.now() / 1000);
-      listenedSecondsRef.current = 0;
-      listeningTickRef.current = performance.now();
-    }
+    if (sameTrack) resetListen();
 
     clearPlaybackError();
     if (nextQueue) setQueue(nextQueue);
@@ -893,6 +883,7 @@ export function usePlayerCore({
     isTrackPlayable,
     moveClock,
     repeat,
+    resetListen,
     resolvePlayableUri,
     startPlayback,
   ]);
@@ -913,6 +904,22 @@ export function usePlayerCore({
     [adapter, moveClock],
   );
 
+  const selectAt = useCallback(
+    (i: number) => {
+      const track = queue[i];
+      notePick();
+      playNextRunRef.current = null;
+      clearPreparedNext();
+      setIndex(i);
+      setCurrent(track);
+      queueStateRef.current = { ...queueStateRef.current, current: track, index: i };
+      startTrack(track);
+      resetClockForTrackChange(track.id);
+      playbackReportedRef.current = null;
+    },
+    [clearPreparedNext, notePick, queue, resetClockForTrackChange, startTrack],
+  );
+
   const prev = useCallback<PlayerControls["prev"]>(() => {
     if (!queue.length) return;
     const restartCurrent = () => {
@@ -929,26 +936,15 @@ export function usePlayerCore({
       restartCurrent();
       return;
     }
-    const ni =
-      index > 0
-        ? firstPlayableIndex(queue, index - 1, 0, isTrackPlayable)
-        : -1;
+    const ni = firstPlayableIndex(queue, index - 1, 0, isTrackPlayable, -1);
     if (ni === -1) {
       // Nothing playable behind us — restart the current track instead of
       // landing on an unplayable one.
       restartCurrent();
       return;
     }
-    notePick();
-    playNextRunRef.current = null;
-    clearPreparedNext();
-    setIndex(ni);
-    setCurrent(queue[ni]);
-    queueStateRef.current = { ...queueStateRef.current, current: queue[ni], index: ni };
-    startTrack(queue[ni]);
-    resetClockForTrackChange(queue[ni].id);
-    playbackReportedRef.current = null;
-  }, [adapter, clearPreparedNext, current, queue, index, isTrackPlayable, notePick, resetClockForTrackChange, retryFailedTrack, seek, startTrack]);
+    selectAt(ni);
+  }, [adapter, current, queue, index, isTrackPlayable, retryFailedTrack, seek, selectAt]);
 
   const jumpTo = useCallback<PlayerControls["jumpTo"]>(
     (i) => {
@@ -956,17 +952,9 @@ export function usePlayerCore({
       // Silently ignore taps on tracks that can't start (unavailable, or not
       // downloaded while offline) — queue UIs dim them instead.
       if (!canStartTrack(queue[i], isTrackPlayable)) return;
-      notePick();
-      playNextRunRef.current = null;
-      clearPreparedNext();
-      setIndex(i);
-      setCurrent(queue[i]);
-      queueStateRef.current = { ...queueStateRef.current, current: queue[i], index: i };
-      startTrack(queue[i]);
-      resetClockForTrackChange(queue[i].id);
-      playbackReportedRef.current = null;
+      selectAt(i);
     },
-    [clearPreparedNext, queue, isTrackPlayable, notePick, resetClockForTrackChange, startTrack],
+    [queue, isTrackPlayable, selectAt],
   );
 
   const setVolume = useCallback<PlayerControls["setVolume"]>((v) => {
@@ -1026,13 +1014,8 @@ export function usePlayerCore({
       ? (id: string) => !!resolveTrackUri?.(id) && (isTrackPlayable?.(id) ?? true)
       : isTrackPlayable;
     if (!current || repeat === "one" || !queue.length) return null;
-    // Same empty-range guard as next(): at the last track the unguarded
-    // scan returns the CURRENT track and we'd preload what's playing.
-    const ni =
-      index + 1 < queue.length
-        ? firstPlayableIndex(queue, index + 1, queue.length - 1, playable)
-        : -1;
-    if (ni !== -1) return queue[ni] ?? null;
+    const ni = firstPlayableIndex(queue, index + 1, queue.length - 1, playable);
+    if (ni !== -1) return queue[ni];
     // A repeat-all shuffle creates a fresh permutation at the boundary, so
     // its next track is intentionally unknown until then.
     if (repeat === "all" && !shuffle) {
@@ -1068,14 +1051,9 @@ export function usePlayerCore({
 
   useEffect(() => {
     if (!currentId) return;
-    trackStartedAtRef.current = Math.floor(Date.now() / 1000);
-    lastFMScrobbledRef.current = null;
-    listenedSecondsRef.current = 0;
-    // next() can start playback and receive waiting before this commit.
-    // Keep that attempt's tick stopped until its first timeupdate.
-    listeningTickRef.current =
-      bufferingAttemptRef.current === playbackAttemptRef.current ? null : performance.now();
-  }, [currentId]);
+    // A waiting event can precede this commit. Keep its tick stopped until playback resumes.
+    resetListen(bufferingAttemptRef.current === playbackAttemptRef.current);
+  }, [currentId, resetListen]);
 
   useEffect(() => {
     if (currentId && isPlaying && !offline && !isOffline?.()) {
@@ -1267,10 +1245,7 @@ export function usePlayerCore({
         // as a fresh play — otherwise playbackReportedRef stays pinned to this
         // trackId and the timeupdate guard never fires recordPlay again.
         playbackReportedRef.current = null;
-        lastFMScrobbledRef.current = null;
-        trackStartedAtRef.current = Math.floor(Date.now() / 1000);
-        listenedSecondsRef.current = 0;
-        listeningTickRef.current = performance.now();
+        resetListen();
         if (currentTrack && !eventStateRef.current.isOffline?.()) void api.updateNowPlaying(currentTrack.id).catch(() => {});
         seek(0);
         // Mirror the other play() sites: if the platform refuses to restart
@@ -1373,7 +1348,7 @@ export function usePlayerCore({
       offPause();
       offError();
     };
-  }, [adapter, clearPreparedNext, moveClock, seek, startPlayback]);
+  }, [adapter, clearPreparedNext, moveClock, resetListen, seek, startPlayback]);
 
   useEffect(() => () => adapter.clearPrepared?.(), [adapter]);
   useEffect(() => () => probeRef.current?.abort(), []);

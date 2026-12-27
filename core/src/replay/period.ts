@@ -100,14 +100,11 @@ export function periodRange(p: Period): {
   switch (p.kind) {
     case "all":
       return { bucket: "month" };
-    case "this-year": {
-      const from = new Date(Date.UTC(now.getFullYear(), 0, 1));
-      const to = new Date(Date.UTC(now.getFullYear() + 1, 0, 1));
-      return { from: from.toISOString(), to: to.toISOString(), bucket: "month" };
-    }
+    case "this-year":
     case "year": {
-      const from = new Date(Date.UTC(p.year, 0, 1));
-      const to = new Date(Date.UTC(p.year + 1, 0, 1));
+      const year = p.kind === "year" ? p.year : now.getFullYear();
+      const from = new Date(Date.UTC(year, 0, 1));
+      const to = new Date(Date.UTC(year + 1, 0, 1));
       return { from: from.toISOString(), to: to.toISOString(), bucket: "month" };
     }
     case "this-month": {
