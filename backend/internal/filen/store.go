@@ -107,22 +107,10 @@ func (s *Store) ListPins(ctx context.Context) ([]Pin, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := []Pin{}
-	for rows.Next() {
-		p, err := scanPin(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, p)
-	}
-	return out, rows.Err()
+	return pgx.CollectRows(rows, pinRow)
 }
 
-func (s *Store) DuePins(ctx context.Context, limit int) ([]Pin, error) {
-	if limit <= 0 {
-		limit = pinscan.DefaultScanBatch
-	}
+func (s *Store) DuePins(ctx context.Context) ([]Pin, error) {
 	rows, err := s.db.Query(ctx, `
 		SELECT id, root_id, root_path, destination_subdir, share_url, password,
 		       label, enabled, scan_interval_seconds, last_scan_at, last_success_at,
@@ -134,20 +122,11 @@ func (s *Store) DuePins(ctx context.Context, limit int) ([]Pin, error) {
 		      OR last_scan_at + (scan_interval_seconds * INTERVAL '1 second') <= NOW()
 		  )
 		ORDER BY last_scan_at ASC NULLS FIRST
-		LIMIT $1`, limit)
+		LIMIT $1`, pinscan.DefaultScanBatch)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := []Pin{}
-	for rows.Next() {
-		p, err := scanPin(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, p)
-	}
-	return out, rows.Err()
+	return pgx.CollectRows(rows, pinRow)
 }
 
 func (s *Store) GetPin(ctx context.Context, id uuid.UUID) (Pin, error) {
@@ -335,23 +314,12 @@ func (s *Store) ListDownloads(ctx context.Context, pinID uuid.UUID, limit int) (
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := []Download{}
-	for rows.Next() {
-		d, err := scanDownload(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, d)
-	}
-	return out, rows.Err()
+	return pgx.CollectRows(rows, scanDownload)
 }
 
-type scanner interface {
-	Scan(dest ...any) error
-}
+func pinRow(row pgx.CollectableRow) (Pin, error) { return scanPin(row) }
 
-func scanPin(row scanner) (Pin, error) {
+func scanPin(row pgx.Row) (Pin, error) {
 	var (
 		p           Pin
 		rootID      pgtype.UUID
@@ -372,7 +340,7 @@ func scanPin(row scanner) (Pin, error) {
 	return p, nil
 }
 
-func scanDownload(row scanner) (Download, error) {
+func scanDownload(row pgx.CollectableRow) (Download, error) {
 	var (
 		d            Download
 		trackID      pgtype.UUID

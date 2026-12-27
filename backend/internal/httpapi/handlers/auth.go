@@ -47,12 +47,7 @@ const (
 func decodeAuthJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 	r.Body = http.MaxBytesReader(w, r.Body, maxAuthBodyBytes)
 	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
-		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
-			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
-			return false
-		}
-		http.Error(w, "bad request", http.StatusBadRequest)
+		writeJSONDecodeError(w, err)
 		return false
 	}
 	return true
@@ -229,9 +224,8 @@ func (h *Auth) Logout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Auth) Me(w http.ResponseWriter, r *http.Request) {
-	u, ok := middleware.UserFromContext(r.Context())
+	u, ok := requireUser(w, r)
 	if !ok {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
 	writeJSON(w, http.StatusOK, toResp(u))
@@ -243,9 +237,8 @@ type resetPasswordReq struct {
 }
 
 func (h *Auth) ResetPassword(w http.ResponseWriter, r *http.Request) {
-	u, ok := middleware.UserFromContext(r.Context())
+	u, ok := requireUser(w, r)
 	if !ok {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
 	var req resetPasswordReq

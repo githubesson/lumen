@@ -61,7 +61,7 @@ func TestHomeFreezesOnlyTheDailyOrder(t *testing.T) {
 	if err := lib.RecordPlay(ctx, viewer, last, 1); err != nil {
 		t.Fatal(err)
 	}
-	if err := lib.SetFavorite(ctx, viewer, last, true); err != nil {
+	if err := lib.SetFavorite(ctx, viewer, last); err != nil {
 		t.Fatal(err)
 	}
 	exec(t, pool, `INSERT INTO audio_analysis (track_id,audio_sha256,energy,brightness,elapsed_ms)

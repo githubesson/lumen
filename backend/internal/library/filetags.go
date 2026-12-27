@@ -335,7 +335,7 @@ func (st *shownTrack) updateAlbums(ctx context.Context, q pgx.Tx, t TrackInsert,
 // FollowCopy gives a track the tags corrected in a duplicate, if it shows the
 // tags of that one (tags_swapped).
 func FollowCopy(ctx context.Context, q pgx.Tx, trackID uuid.UUID, t TrackInsert) (taken bool, err error) {
-	if err := cleanTrackFilePath(&t); err != nil {
+	if err := validateTrackFilePath(t.FilePath); err != nil {
 		return false, err
 	}
 	var shows bool

@@ -21,27 +21,20 @@ type Metadata struct {
 	AlbumArtist string
 	Album       string
 	TrackNo     int
-	TrackTotal  int
 	DiscNo      int
-	DiscTotal   int
 	Year        int
 	Genre       string
 	Composer    string
 	Comment     string
 	ISRC        string // normalized, "" when absent or malformed
 	Format      string // "MP3", "FLAC", "M4A", "OGG", "WAV", ...
-	Picture     *Picture
+	Picture     []byte
 	Untitled    bool // Title is the file's name, for lack of a tag
 }
 
 type ArtistRef struct {
 	Name string
 	Role string // "primary" | "featured" | "composer"
-}
-
-type Picture struct {
-	MIMEType string
-	Data     []byte
 }
 
 var supportedExt = map[string]bool{
@@ -85,7 +78,7 @@ func parse(rs io.ReadSeeker, path string) (*Metadata, error) {
 	m, err := readTags(rs)
 	if err != nil {
 		// tag.ErrNoTagsFound is fine for WAV and similar — fall back to filename.
-		if errors.Is(err, tag.ErrNoTagsFound) || strings.Contains(err.Error(), "no tags") || fallbackOnlyContainer(path) {
+		if errors.Is(err, tag.ErrNoTagsFound) || fallbackOnlyContainer(path) {
 			return fallbackFromFilename(path), nil
 		}
 		return nil, fmt.Errorf("read tags: %w", err)
@@ -115,17 +108,15 @@ func recoverTagPanic(err *error) {
 // (genre references, track "3/12"), so a panic in them is caught as well.
 func fromTags(m tag.Metadata, path string) (_ *Metadata, err error) {
 	defer recoverTagPanic(&err)
-	tr, trTotal := m.Track()
-	dsc, dscTotal := m.Disc()
+	tr, _ := m.Track()
+	dsc, _ := m.Disc()
 
 	md := &Metadata{
 		Title:       strings.TrimSpace(m.Title()),
 		AlbumArtist: strings.TrimSpace(m.AlbumArtist()),
 		Album:       strings.TrimSpace(m.Album()),
 		TrackNo:     tr,
-		TrackTotal:  trTotal,
 		DiscNo:      dsc,
-		DiscTotal:   dscTotal,
 		Year:        m.Year(),
 		Genre:       strings.TrimSpace(m.Genre()),
 		Composer:    composerTag(m),
@@ -136,7 +127,7 @@ func fromTags(m tag.Metadata, path string) (_ *Metadata, err error) {
 	md.Artists = splitArtists(m.Artist(), md.Composer)
 
 	if p := m.Picture(); p != nil {
-		md.Picture = &Picture{MIMEType: p.MIMEType, Data: append([]byte(nil), p.Data...)}
+		md.Picture = append([]byte(nil), p.Data...)
 	}
 	if md.Title == "" {
 		md.Untitled = true
@@ -155,11 +146,7 @@ func fallbackFromFilename(path string) *Metadata {
 }
 
 func fallbackOnlyContainer(path string) bool {
-	switch strings.ToLower(filepath.Ext(path)) {
-	case ".webm":
-		return true
-	}
-	return false
+	return strings.EqualFold(filepath.Ext(path), ".webm")
 }
 
 // composerTag is the file's composer tag. For Vorbis comments (FLAC, Ogg) the

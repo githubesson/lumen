@@ -284,16 +284,7 @@ func TestDrainSavesTIDALTracksAndRepointsPlaylists(t *testing.T) {
 	if plays != 5 || !fav {
 		t.Fatalf("merged stats = %d plays, favorited %v; want 5, true", plays, fav)
 	}
-	var leftovers int
-	if err := pool.QueryRow(ctx, `
-		SELECT (SELECT COUNT(*) FROM user_track_stats WHERE track_id = $1)
-		     + (SELECT COUNT(*) FROM play_history WHERE track_id = $1)
-		     + (SELECT COUNT(*) FROM playlist_tracks WHERE track_id = $1)`, remote[matchID]).Scan(&leftovers); err != nil {
-		t.Fatal(err)
-	}
-	if leftovers != 0 {
-		t.Fatalf("%d references still point at the remote row", leftovers)
-	}
+	requireNoRemoteReferences(t, pool, remote[matchID])
 
 	// Download: written under the destination, ingested, playlists repointed.
 	saved, err := lib.DownloadedTIDALTrack(ctx, downloadID)
@@ -308,16 +299,7 @@ func TestDrainSavesTIDALTracksAndRepointsPlaylists(t *testing.T) {
 	if !strings.HasPrefix(path, root+string(filepath.Separator)) || !strings.HasSuffix(path, layout) {
 		t.Fatalf("saved to %q, want %s/…/%s", path, root, layout)
 	}
-	var artists string
-	if err := pool.QueryRow(ctx, `
-		SELECT STRING_AGG(ar.name, '|' ORDER BY ta.position)
-		FROM track_artists ta JOIN artists ar ON ar.id = ta.artist_id
-		WHERE ta.track_id = $1`, saved).Scan(&artists); err != nil {
-		t.Fatal(err)
-	}
-	if artists != "Simon & Garfunkel|Guest" {
-		t.Fatalf("artists = %q", artists)
-	}
+	requireTrackArtists(t, pool, saved, "Simon & Garfunkel|Guest")
 	var inManual int
 	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM playlist_tracks WHERE playlist_id = $1 AND track_id = $2`,
 		manual.ID, saved).Scan(&inManual); err != nil {
@@ -361,10 +343,46 @@ func TestDrainSavesTIDALTracksAndRepointsPlaylists(t *testing.T) {
 		t.Fatalf("second failure did not back off further: %+v", broken)
 	}
 
-	// Once saved, a `tidal:` reference resolves to the local copy.
 	if got, err := lib.DownloadedTIDALTrack(ctx, brokenID); !errors.Is(err, library.ErrNotFound) {
 		t.Fatalf("failed track resolved to %v, %v", got, err)
 	}
+}
+
+func requireNoRemoteReferences(t *testing.T, pool *pgxpool.Pool, remote uuid.UUID) {
+	t.Helper()
+	var leftovers int
+	if err := pool.QueryRow(t.Context(), `
+		SELECT (SELECT COUNT(*) FROM user_track_stats WHERE track_id = $1)
+		     + (SELECT COUNT(*) FROM play_history WHERE track_id = $1)
+		     + (SELECT COUNT(*) FROM playlist_tracks WHERE track_id = $1)`, remote).Scan(&leftovers); err != nil {
+		t.Fatal(err)
+	}
+	if leftovers != 0 {
+		t.Fatalf("%d references still point at the remote row", leftovers)
+	}
+}
+
+func requireTrackArtists(t *testing.T, pool *pgxpool.Pool, saved uuid.UUID, want string) {
+	t.Helper()
+	var artists string
+	if err := pool.QueryRow(t.Context(), `
+		SELECT STRING_AGG(ar.name, '|' ORDER BY ta.position)
+		FROM track_artists ta JOIN artists ar ON ar.id = ta.artist_id
+		WHERE ta.track_id = $1`, saved).Scan(&artists); err != nil {
+		t.Fatal(err)
+	}
+	if artists != want {
+		t.Fatalf("artists = %q, want %q", artists, want)
+	}
+}
+
+func downloadAlbumMarker(t *testing.T, pool *pgxpool.Pool, tid string) string {
+	t.Helper()
+	var marker string
+	if err := pool.QueryRow(t.Context(), `SELECT tidal_album_id FROM tidal_downloads WHERE tidal_id = $1`, tid).Scan(&marker); err != nil {
+		t.Fatal(err)
+	}
+	return marker
 }
 
 func containsRow(cs []Candidate, id uuid.UUID) bool {
@@ -489,12 +507,14 @@ func TestDrainLinksISRCMatchesWhenDownloadsCannotRun(t *testing.T) {
 				t.Fatalf("failed download = %+v, want error containing %q", d, tc.wantErr)
 			}
 			var leftovers []string
-			_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+			if err := filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
 				if err == nil && !d.IsDir() {
 					leftovers = append(leftovers, p)
 				}
-				return nil
-			})
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
 			if len(leftovers) > 0 {
 				t.Fatalf("failed download left files behind: %v", leftovers)
 			}
@@ -513,13 +533,13 @@ func TestDestinationRejectsDisabledRoot(t *testing.T) {
 	t.Cleanup(func() { roots.Delete(context.Background(), root.ID) })
 	w := &Worker{Roots: roots, PrimaryRoot: t.TempDir()}
 	settings := Settings{RootID: &root.ID, Subdir: "TIDAL"}
-	if got, err := w.destinationFor(ctx, settings); err != nil || got != filepath.Join(root.Path, "TIDAL") {
+	if got, err := w.DestinationFor(ctx, settings); err != nil || got != filepath.Join(root.Path, "TIDAL") {
 		t.Fatalf("enabled root: %q, %v", got, err)
 	}
 	if _, err := roots.SetEnabled(ctx, root.ID, false); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := w.destinationFor(ctx, settings); err == nil || !strings.Contains(err.Error(), "disabled") {
+	if _, err := w.DestinationFor(ctx, settings); err == nil || !strings.Contains(err.Error(), "disabled") {
 		t.Fatalf("disabled root accepted: %v", err)
 	}
 }
@@ -638,12 +658,14 @@ func TestDrainSkipsUnplayableLocalCopies(t *testing.T) {
 		t.Fatalf("live twin moved to %q", path)
 	}
 	var stray []string
-	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+	if err := filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
 		if err == nil && !d.IsDir() && strings.Contains(p, "Live twin") {
 			stray = append(stray, p)
 		}
-		return nil
-	})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if len(stray) > 0 {
 		t.Fatalf("duplicate download left behind: %v", stray)
 	}
@@ -760,24 +782,28 @@ func TestWatcherWinningIngestStillGetsTIDALArtists(t *testing.T) {
 			w := testWorker(t, pool, root, &fakeSource{tracks: map[string]tidal.Track{
 				tid: {ID: tid, Title: "Duet " + run, Artists: []string{"Simon & Garfunkel", "Guest"}},
 			}})
-			tc.hook(w, func(path string) { w.Ingest.IngestFile(ctx, path) })
+			var watched uuid.UUID
+			tc.hook(w, func(path string) {
+				out := w.Ingest.IngestFile(ctx, path)
+				if out.Err != nil || !out.Inserted {
+					t.Fatalf("watcher did not insert the file first: %+v", out)
+				}
+				watched = out.TrackID
+			})
 			w.drain(ctx)
+			if watched == uuid.Nil {
+				t.Fatal("watcher did not run")
+			}
 
 			saved, err := w.Library.DownloadedTIDALTrack(ctx, tid)
+			if err != nil || saved != watched {
+				t.Fatalf("saved track = %v, %v, want watcher track %v", saved, err, watched)
+			}
+			requireTrackArtists(t, pool, saved, "Simon & Garfunkel|Guest")
+			recent, err := w.Store.Recent(ctx, 200)
 			if err != nil {
 				t.Fatal(err)
 			}
-			var artists string
-			if err := pool.QueryRow(ctx, `
-				SELECT STRING_AGG(ar.name, '|' ORDER BY ta.position)
-				FROM track_artists ta JOIN artists ar ON ar.id = ta.artist_id
-				WHERE ta.track_id = $1`, saved).Scan(&artists); err != nil {
-				t.Fatal(err)
-			}
-			if artists != "Simon & Garfunkel|Guest" {
-				t.Fatalf("artists = %q", artists)
-			}
-			recent, _ := w.Store.Recent(ctx, 200)
 			if d := findDownload(recent, tid); d == nil || d.Status != StatusDownloaded {
 				t.Fatalf("status = %+v, want downloaded", d)
 			}
@@ -1003,16 +1029,12 @@ func (zeroReader) Read(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// Stats and history that land on a retired TIDAL row after adoption (a play
-// that resolved the old id just before the swap) move to the saved copy on
-// the next drain. And a retry after adoption failed keeps the download's
-// "downloaded" provenance instead of rediscovering the file as "existing".
-func TestDrainRepairsRetiredRowsAndRetriedAdoptions(t *testing.T) {
+func TestDrainRepairsRetiredRows(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()
 	run := uuid.NewString()[:8]
 	tid := "rr" + run
-	pl, owner, rows := optedInPlaylist(t, pool, tid)
+	_, owner, rows := optedInPlaylist(t, pool, tid)
 	remote := rows[0]
 	root := t.TempDir()
 	t.Cleanup(func() { pool.Exec(context.Background(), `DELETE FROM tracks WHERE file_path LIKE $1`, root+"%") })
@@ -1023,35 +1045,75 @@ func TestDrainRepairsRetiredRowsAndRetriedAdoptions(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// A late play on the retired row.
+	// No playlist entry remains to queue another adoption. Only the sweep
+	// can pick up a late play on the retired row.
+	requireNoRemoteReferences(t, pool, remote)
 	if _, err := pool.Exec(ctx, `INSERT INTO user_track_stats(user_id, track_id, play_count) VALUES($1, $2, 1)`, owner, remote); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := pool.Exec(ctx, `INSERT INTO play_history(user_id, track_id) VALUES($1, $2)`, owner, remote); err != nil {
 		t.Fatal(err)
 	}
-	// And an adoption that never happened: the entry is still on the remote
-	// row, though the download was recorded.
-	if _, err := pool.Exec(ctx, `UPDATE playlist_tracks SET track_id = $1, tidal_origin = NULL WHERE playlist_id = $2`, remote, pl); err != nil {
-		t.Fatal(err)
-	}
 	w.drain(ctx)
 
-	var leftover, localPlays int
+	requireNoRemoteReferences(t, pool, remote)
+	var plays, history int
 	if err := pool.QueryRow(ctx, `
-		SELECT (SELECT COUNT(*) FROM user_track_stats WHERE track_id = $1)
-		     + (SELECT COUNT(*) FROM play_history WHERE track_id = $1)
-		     + (SELECT COUNT(*) FROM playlist_tracks WHERE track_id = $1)`, remote).Scan(&leftover); err != nil {
+		SELECT play_count, (SELECT COUNT(*) FROM play_history WHERE user_id = $1 AND track_id = $2)
+		FROM user_track_stats WHERE user_id = $1 AND track_id = $2`, owner, local).Scan(&plays, &history); err != nil {
 		t.Fatal(err)
 	}
-	if leftover != 0 {
-		t.Fatalf("%d references still on the retired row", leftover)
+	if plays != 1 || history != 1 {
+		t.Fatalf("saved copy has %d plays and %d history rows, want one each", plays, history)
 	}
-	if err := pool.QueryRow(ctx, `SELECT play_count FROM user_track_stats WHERE user_id = $1 AND track_id = $2`,
-		owner, local).Scan(&localPlays); err != nil || localPlays != 1 {
-		t.Fatalf("saved copy plays = %d, %v; want 1", localPlays, err)
+}
+
+func TestDrainRetriesInterruptedAdoption(t *testing.T) {
+	pool := testPool(t)
+	ctx := t.Context()
+	tid := "retry" + uuid.NewString()[:8]
+	pl, _, rows := optedInPlaylist(t, pool, tid)
+	remote := rows[0]
+	root := t.TempDir()
+	t.Cleanup(func() { pool.Exec(context.Background(), `DELETE FROM tracks WHERE file_path LIKE $1`, root+"%") })
+	w := testWorker(t, pool, root, &fakeSource{tracks: map[string]tidal.Track{tid: {ID: tid, Title: "Retry " + tid}}})
+
+	// Only the download store uses this connection pool. Its first INSERT is
+	// RecordSaved. Interrupt the attempt after that commit, before adoption.
+	attempt, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cfg := pool.Config()
+	cfg.ConnConfig.Tracer = afterInsert(cancel)
+	interrupted, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
 	}
-	recent, _ := w.Store.Recent(ctx, 200)
+	t.Cleanup(interrupted.Close)
+	w.Store = NewStore(interrupted)
+	err = w.process(attempt, Candidate{RowID: remote, TIDALID: tid}, func() (string, error) { return root, nil })
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("interrupted save returned %v, want cancellation", err)
+	}
+	w.Store = NewStore(pool)
+	local, err := w.Library.DownloadedTIDALTrack(ctx, tid)
+	if err != nil {
+		t.Fatalf("saved mapping did not survive cancellation: %v", err)
+	}
+	checkEntry := func(want uuid.UUID) {
+		t.Helper()
+		var got uuid.UUID
+		if err := pool.QueryRow(ctx, `SELECT track_id FROM playlist_tracks WHERE playlist_id = $1`, pl).Scan(&got); err != nil || got != want {
+			t.Fatalf("playlist entry = %v, %v, want %v", got, err, want)
+		}
+	}
+	checkEntry(remote)
+	// With no stats or history to sweep, the playlist must drive the retry.
+	w.drain(ctx)
+	checkEntry(local)
+	recent, err := w.Store.Recent(ctx, 200)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if d := findDownload(recent, tid); d == nil || d.Status != StatusDownloaded || d.LocalTrackID == nil || *d.LocalTrackID != local {
 		t.Fatalf("provenance after retry = %+v, want downloaded → %v", d, local)
 	}
@@ -1184,9 +1246,8 @@ func TestDownloadIsFiledUnderItsTIDALRelease(t *testing.T) {
 	if err != nil || len(cached.Tracks) != 3 || len(cached.Artists) != 2 || cached.ReleaseYear != 2021 {
 		t.Fatalf("cached release = %+v, %v", cached, err)
 	}
-	var marker string
-	if err := pool.QueryRow(ctx, `SELECT tidal_album_id FROM tidal_downloads WHERE tidal_id = $1`, tid).Scan(&marker); err != nil || marker != rel {
-		t.Fatalf("download album marker = %q, %v", marker, err)
+	if marker := downloadAlbumMarker(t, pool, tid); marker != rel {
+		t.Fatalf("download album marker = %q, want %q", marker, rel)
 	}
 }
 
@@ -1239,9 +1300,8 @@ func TestBackfillRefilesOlderDownloads(t *testing.T) {
 	if albumID == oldAlbum || artist != "Rapper "+run || linked != rel || cover != "covers/old.jpg" || year != 2024 || trackNo != 5 {
 		t.Fatalf("refiled into %v by %q, link %q, cover %q, year %d, track %d", albumID, artist, linked, cover, year, trackNo)
 	}
-	var marker string
-	if err := pool.QueryRow(ctx, `SELECT tidal_album_id FROM tidal_downloads WHERE tidal_id = $1`, tid).Scan(&marker); err != nil || marker != rel {
-		t.Fatalf("marker = %q, %v", marker, err)
+	if marker := downloadAlbumMarker(t, pool, tid); marker != rel {
+		t.Fatalf("download album marker = %q, want %q", marker, rel)
 	}
 }
 
@@ -1272,8 +1332,8 @@ func TestRequestedAlbumTracksAreSaved(t *testing.T) {
 	if n, err := store.RequestTracks(ctx, rel, []string{good, bad}, uuid.Nil); err != nil || n != 2 {
 		t.Fatalf("queued %d, %v", n, err)
 	}
-	if n, _ := store.RequestTracks(ctx, rel, []string{good}, uuid.Nil); n != 0 {
-		t.Fatal("re-queued an already queued track")
+	if n, err := store.RequestTracks(ctx, rel, []string{good}, uuid.Nil); err != nil || n != 0 {
+		t.Fatalf("repeat request queued %d, %v, want 0 and no error", n, err)
 	}
 	if q, err := lib.TIDALAlbumQueued(ctx, rel); err != nil || q != 2 {
 		t.Fatalf("album queued = %d, %v", q, err)
@@ -1332,15 +1392,7 @@ func TestUnresolvedReleaseIsRetriedByBackfill(t *testing.T) {
 	if err != nil {
 		t.Fatalf("not saved without its release: %v", err)
 	}
-	marker := func() string {
-		t.Helper()
-		var m string
-		if err := pool.QueryRow(ctx, `SELECT tidal_album_id FROM tidal_downloads WHERE tidal_id = $1`, tid).Scan(&m); err != nil {
-			t.Fatal(err)
-		}
-		return m
-	}
-	if m := marker(); m != "" {
+	if m := downloadAlbumMarker(t, pool, tid); m != "" {
 		t.Fatalf("marker = %q, want it left unresolved", m)
 	}
 
@@ -1356,8 +1408,8 @@ func TestUnresolvedReleaseIsRetriedByBackfill(t *testing.T) {
 		WHERE t.id = $1`, local).Scan(&artist, &year); err != nil {
 		t.Fatal(err)
 	}
-	if artist != "Rapper" || year != 2019 || marker() != rel {
-		t.Fatalf("after recovery: artist %q, year %d, marker %q", artist, year, marker())
+	if marker := downloadAlbumMarker(t, pool, tid); artist != "Rapper" || year != 2019 || marker != rel {
+		t.Fatalf("after recovery: artist %q, year %d, marker %q", artist, year, marker)
 	}
 }
 
@@ -1397,21 +1449,13 @@ func TestFailedFilingIsRetriedByBackfill(t *testing.T) {
 	if _, err := w.Library.DownloadedTIDALTrack(ctx, tid); err != nil {
 		t.Fatalf("not saved: %v", err)
 	}
-	marker := func() string {
-		t.Helper()
-		var m string
-		if err := pool.QueryRow(ctx, `SELECT tidal_album_id FROM tidal_downloads WHERE tidal_id = $1`, tid).Scan(&m); err != nil {
-			t.Fatal(err)
-		}
-		return m
-	}
-	if m := marker(); m != "" {
+	if m := downloadAlbumMarker(t, pool, tid); m != "" {
 		t.Fatalf("marker = %q after a failed filing, want it left for the backfill", m)
 	}
 
 	dropTrigger()
 	w.drain(ctx)
-	if m := marker(); m != rel {
+	if m := downloadAlbumMarker(t, pool, tid); m != rel {
 		t.Fatalf("marker = %q after the backfill, want %q", m, rel)
 	}
 }

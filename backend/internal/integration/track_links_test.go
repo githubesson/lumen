@@ -18,7 +18,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -26,12 +25,19 @@ import (
 	"github.com/githubesson/lumen/internal/auth"
 	"github.com/githubesson/lumen/internal/db"
 	"github.com/githubesson/lumen/internal/httpapi/handlers"
-	"github.com/githubesson/lumen/internal/httpapi/middleware"
 	"github.com/githubesson/lumen/internal/ingest"
 	"github.com/githubesson/lumen/internal/library"
 	"github.com/githubesson/lumen/internal/playlists"
 	"github.com/githubesson/lumen/internal/storage"
 )
+
+func localIngest(pool *pgxpool.Pool, lib *library.Store, primary string, roots ...string) *ingest.Service {
+	return &ingest.Service{
+		DB: pool, Library: lib, Storage: storage.NewLocal(primary), MusicRoot: primary,
+		Roots:  func(context.Context) []string { return slices.Clone(roots) },
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+}
 
 // writeWAV writes an untagged 24-bit stereo 44.1 kHz PCM WAV of the given
 // length whose samples repeat audio, so files with different audio differ.
@@ -81,8 +87,7 @@ func linkRouter(t *testing.T, ctx context.Context, pool *pgxpool.Pool, h *handle
 	t.Helper()
 	sessions := auth.NewSessionStore(pool, "session", false, time.Hour)
 	token := sessionToken(t, ctx, sessions, viewer)
-	router := chi.NewRouter()
-	router.Use(middleware.Authenticate(sessions), middleware.RequireUser)
+	router := authenticatedRouter(sessions)
 	router.Get("/tracks/{id}", h.Get)
 	router.Get("/tracks/{id}/stream", h.Stream)
 	router.Post("/admin/tracks/{id}/links", h.Link)
@@ -121,11 +126,7 @@ func TestLinkedTracksShowTheFullestTagsAndPlayTheBestFile(t *testing.T) {
 		pool.Exec(bg, `DELETE FROM albums a WHERE title IN ($1,'Others') AND NOT EXISTS(SELECT 1 FROM tracks t WHERE t.album_id=a.id)`, album)
 		pool.Exec(bg, `DELETE FROM artists WHERE name = $1`, artist)
 	})
-	svc := &ingest.Service{
-		DB: pool, Library: lib, Storage: storage.NewLocal(root), MusicRoot: root,
-		Roots:  func(context.Context) []string { return []string{root} },
-		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-	}
+	svc := localIngest(pool, lib, root, root)
 	ingestNew := func(path string) uuid.UUID {
 		t.Helper()
 		out := svc.IngestFile(ctx, path)
@@ -274,6 +275,33 @@ func TestLinkedTracksShowTheFullestTagsAndPlayTheBestFile(t *testing.T) {
 	}
 }
 
+func linkTracks(t *testing.T, ctx context.Context, lib *library.Store, x, y uuid.UUID) uuid.UUID {
+	t.Helper()
+	shown, err := lib.LinkTracks(ctx, x, y)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return shown
+}
+
+func linkedTo(t *testing.T, ctx context.Context, pool *pgxpool.Pool, id uuid.UUID) *uuid.UUID {
+	t.Helper()
+	var to *uuid.UUID
+	if err := pool.QueryRow(ctx, "SELECT linked_to FROM tracks WHERE id = $1", id).Scan(&to); err != nil {
+		t.Fatal(err)
+	}
+	return to
+}
+
+func trackPath(t *testing.T, ctx context.Context, pool *pgxpool.Pool, id uuid.UUID) string {
+	t.Helper()
+	var path string
+	if err := pool.QueryRow(ctx, "SELECT file_path FROM tracks WHERE id = $1", id).Scan(&path); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
 // Groups merge, a soft-deleted shown track hands its place to the fullest
 // of the rest, an admin delete takes the whole group, and only live shared
 // library tracks link.
@@ -288,11 +316,7 @@ func TestLinkedTrackGroups(t *testing.T) {
 		pool.Exec(bg, `DELETE FROM tracks WHERE starts_with(file_path, $1)`, root)
 		pool.Exec(bg, `DELETE FROM artists WHERE name = $1`, artist)
 	})
-	svc := &ingest.Service{
-		DB: pool, Library: lib, Storage: storage.NewLocal(root), MusicRoot: root,
-		Roots:  func(context.Context) []string { return []string{root} },
-		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-	}
+	svc := localIngest(pool, lib, root, root)
 	add := func(name string, tags ...string) uuid.UUID {
 		t.Helper()
 		p := filepath.Join(root, name)
@@ -305,36 +329,20 @@ func TestLinkedTrackGroups(t *testing.T) {
 	}
 	a := add("a.flac", "TITLE=Arctic "+sfx, "ARTIST="+artist)
 	b, c, d := add("b.flac"), add("c.flac"), add("d.flac")
-	link := func(x, y uuid.UUID) uuid.UUID {
-		t.Helper()
-		shown, err := lib.LinkTracks(ctx, x, y)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return shown
-	}
-	linkedTo := func(id uuid.UUID) *uuid.UUID {
-		t.Helper()
-		var to *uuid.UUID
-		if err := pool.QueryRow(ctx, `SELECT linked_to FROM tracks WHERE id = $1`, id).Scan(&to); err != nil {
-			t.Fatal(err)
-		}
-		return to
-	}
-	if shown := link(b, c); shown != b {
+	if shown := linkTracks(t, ctx, lib, b, c); shown != b {
 		t.Fatalf("equally bare tracks: shown %s, want the target %s", shown, b)
 	}
 	// Linking a track of one group with a track of another merges them
 	// under the fullest-tagged.
-	if shown := link(c, a); shown != a {
+	if shown := linkTracks(t, ctx, lib, c, a); shown != a {
 		t.Fatalf("merged group shows %s, want the tagged %s", shown, a)
 	}
 	for _, id := range []uuid.UUID{b, c} {
-		if to := linkedTo(id); to == nil || *to != a {
+		if to := linkedTo(t, ctx, pool, id); to == nil || *to != a {
 			t.Fatalf("%s linked to %v, want %s", id, to, a)
 		}
 	}
-	if shown := link(b, c); shown != a {
+	if shown := linkTracks(t, ctx, lib, b, c); shown != a {
 		t.Fatalf("relinking within a group = %s", shown)
 	}
 
@@ -343,14 +351,14 @@ func TestLinkedTrackGroups(t *testing.T) {
 	if err := lib.SoftDeleteByPath(ctx, filepath.Join(root, "a.flac")); err != nil {
 		t.Fatal(err)
 	}
-	if to := linkedTo(b); to != nil {
+	if to := linkedTo(t, ctx, pool, b); to != nil {
 		t.Fatalf("b still linked to %s", to)
 	}
-	if to := linkedTo(c); to == nil || *to != b {
+	if to := linkedTo(t, ctx, pool, c); to == nil || *to != b {
 		t.Fatalf("c linked to %v, want %s", to, b)
 	}
 
-	// An admin delete of the shown track removes the group and its files.
+	// The store removes the group and returns the paths for the handler to delete.
 	paths, err := lib.DeleteGlobalTrack(ctx, b)
 	if err != nil {
 		t.Fatal(err)
@@ -375,13 +383,13 @@ func TestLinkedTrackGroups(t *testing.T) {
 			t.Fatalf("linking %s = %v", name, err)
 		}
 	}
-	if to := linkedTo(d); to != nil {
+	if to := linkedTo(t, ctx, pool, d); to != nil {
 		t.Fatalf("d linked to %s after refused links", to)
 	}
 
 	// One statement can delete a whole group, the shown track first or not.
 	e := add("e.flac")
-	link(d, e)
+	linkTracks(t, ctx, lib, d, e)
 	if _, err := pool.Exec(ctx, `DELETE FROM tracks WHERE id IN ($1, $2)`, d, e); err != nil {
 		t.Fatalf("deleting a group in one statement: %v", err)
 	}
@@ -399,40 +407,20 @@ func TestLinksStayOneLevelDeep(t *testing.T) {
 		if tagged {
 			credit(t, ctx, pool, id, pageArtist(t, ctx, pool, "Deep"))
 		}
-		var path string
-		if err := pool.QueryRow(ctx, `SELECT file_path FROM tracks WHERE id = $1`, id).Scan(&path); err != nil {
-			t.Fatal(err)
-		}
-		return id, path
-	}
-	link := func(x, y uuid.UUID) uuid.UUID {
-		t.Helper()
-		shown, err := lib.LinkTracks(ctx, x, y)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return shown
-	}
-	linkedTo := func(id uuid.UUID) *uuid.UUID {
-		t.Helper()
-		var to *uuid.UUID
-		if err := pool.QueryRow(ctx, `SELECT linked_to FROM tracks WHERE id = $1`, id).Scan(&to); err != nil {
-			t.Fatal(err)
-		}
-		return to
+		return id, trackPath(t, ctx, pool, id)
 	}
 
 	s, sPath := track(false)
 	l, lPath := track(false)
 	s2, _ := track(true)
-	link(s, l)
+	linkTracks(t, ctx, lib, s, l)
 	if err := lib.SoftDeleteByPath(ctx, lPath); err != nil {
 		t.Fatal(err)
 	}
-	if shown := link(s, s2); shown != s2 {
+	if shown := linkTracks(t, ctx, lib, s, s2); shown != s2 {
 		t.Fatalf("merged group shows %s, want the credited %s", shown, s2)
 	}
-	if to := linkedTo(l); to == nil || *to != s2 {
+	if to := linkedTo(t, ctx, pool, l); to == nil || *to != s2 {
 		t.Fatalf("soft-deleted track linked to %v, want %s", to, s2)
 	}
 	if err := lib.HardDeleteByPath(ctx, sPath); err != nil {
@@ -445,15 +433,15 @@ func TestLinksStayOneLevelDeep(t *testing.T) {
 	p, pPath := track(true)
 	m1, m1Path := track(false)
 	m2, m2Path := track(false)
-	link(p, m1)
-	link(p, m2)
+	linkTracks(t, ctx, lib, p, m1)
+	linkTracks(t, ctx, lib, p, m2)
 	if err := lib.SoftDeleteByPath(ctx, m2Path); err != nil {
 		t.Fatal(err)
 	}
 	if shown, err := lib.UnlinkTrack(ctx, p); err != nil || shown != m1 {
 		t.Fatalf("unlinking the shown track = %s, %v; want %s", shown, err, m1)
 	}
-	if to := linkedTo(m2); to == nil || *to != m1 {
+	if to := linkedTo(t, ctx, pool, m2); to == nil || *to != m1 {
 		t.Fatalf("soft-deleted track linked to %v, want %s", to, m1)
 	}
 	for _, path := range []string{pPath, m1Path} {
@@ -461,7 +449,7 @@ func TestLinksStayOneLevelDeep(t *testing.T) {
 			t.Fatalf("deleting %s: %v", path, err)
 		}
 	}
-	if to := linkedTo(m2); to != nil {
+	if to := linkedTo(t, ctx, pool, m2); to != nil {
 		t.Fatalf("soft-deleted track still linked to %s after its group went", to)
 	}
 }
@@ -498,10 +486,7 @@ func TestConcurrentLinkingKeepsGroupsConsistent(t *testing.T) {
 	for i := range ids {
 		ids[i] = redteamTrack(t, ctx, pool, nil, nil)
 	}
-	deadlocks := deadlocksDuring(t, ctx, pool, func(lib *library.Store, _ *playlists.Store) { raceLinks(t, ctx, lib, ids) })
-	if deadlocks != 0 {
-		t.Fatalf("%d deadlocks, retried or not", deadlocks)
-	}
+	requireNoDeadlocks(t, ctx, pool, func(lib *library.Store, _ *playlists.Store) { raceLinks(t, ctx, lib, ids) })
 	var chained, misplaced int
 	if err := pool.QueryRow(ctx, `
 		SELECT COUNT(*) FILTER (WHERE h.linked_to IS NOT NULL),
@@ -605,14 +590,21 @@ func TestPlayRecordedDuringALinkIsKept(t *testing.T) {
 	// The link waits on that row; then the play finishes.
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		var waiting int
+		var waiting bool
 		if err := pool.QueryRow(ctx, `
-			SELECT COUNT(*) FROM pg_stat_activity
-			WHERE datname = current_database() AND wait_event_type = 'Lock'`).Scan(&waiting); err != nil {
+			SELECT EXISTS (
+				SELECT FROM pg_stat_activity
+				WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid))
+			)`, play.Conn().PgConn().PID()).Scan(&waiting); err != nil {
 			t.Fatal(err)
 		}
-		if waiting > 0 {
+		if waiting {
 			break
+		}
+		select {
+		case err := <-linked:
+			t.Fatalf("link finished before the play committed: %v", err)
+		default:
 		}
 		if time.Now().After(deadline) {
 			t.Fatal("the link never waited on the play")
@@ -663,8 +655,7 @@ func TestWritesForAHiddenTrackLandOnTheSong(t *testing.T) {
 
 	sessions := auth.NewSessionStore(pool, "session", false, time.Hour)
 	token := sessionToken(t, ctx, sessions, user)
-	router := chi.NewRouter()
-	router.Use(middleware.Authenticate(sessions), middleware.RequireUser)
+	router := authenticatedRouter(sessions)
 	tracksH := &handlers.Tracks{Library: lib}
 	router.Post("/tracks/{id}/favorite", tracksH.Favorite)
 	router.Delete("/tracks/{id}/favorite", tracksH.Unfavorite)
@@ -730,10 +721,7 @@ func TestWritesForAHiddenTrackLandOnTheSong(t *testing.T) {
 		if err := pls.AddEntries(ctx, pl.ID, []uuid.UUID{id}, nil, user); err != nil {
 			t.Fatal(err)
 		}
-		var path string
-		if err := pool.QueryRow(ctx, `SELECT file_path FROM tracks WHERE id = $1`, id).Scan(&path); err != nil {
-			t.Fatal(err)
-		}
+		path := trackPath(t, ctx, pool, id)
 		if i == 0 {
 			err = lib.HardDeleteByPath(ctx, path)
 		} else {
@@ -815,10 +803,7 @@ func TestOneStatementDeleteHandsRefsToTheSurvivor(t *testing.T) {
 func TestPruneAndAdminDeleteOfOneGroupBothSucceed(t *testing.T) {
 	ctx, pool := openRedteamDB(t)
 	user := redteamUser(t, ctx, pool)
-	deadlocks := deadlocksDuring(t, ctx, pool, func(lib *library.Store, _ *playlists.Store) { pruneAndAdminDelete(t, ctx, pool, lib, user) })
-	if deadlocks != 0 {
-		t.Fatalf("%d deadlocks", deadlocks)
-	}
+	requireNoDeadlocks(t, ctx, pool, func(lib *library.Store, _ *playlists.Store) { pruneAndAdminDelete(t, ctx, pool, lib, user) })
 }
 
 func pruneAndAdminDelete(t *testing.T, ctx context.Context, pool *pgxpool.Pool, lib *library.Store, user uuid.UUID) {
@@ -834,10 +819,7 @@ func pruneAndAdminDelete(t *testing.T, ctx context.Context, pool *pgxpool.Pool, 
 			user, shown, hidden); err != nil {
 			t.Fatal(err)
 		}
-		var shownPath string
-		if err := pool.QueryRow(ctx, `SELECT file_path FROM tracks WHERE id = $1`, shown).Scan(&shownPath); err != nil {
-			t.Fatal(err)
-		}
+		shownPath := trackPath(t, ctx, pool, shown)
 		var pruneErr, deleteErr error
 		var wg sync.WaitGroup
 		wg.Add(2)
@@ -854,10 +836,9 @@ func pruneAndAdminDelete(t *testing.T, ctx context.Context, pool *pgxpool.Pool, 
 	}
 }
 
-// deadlocksDuring runs race on connections of its own and returns how many
-// deadlocks Postgres broke in the test database meanwhile, retried ones
-// included. Closing those connections flushes their statistics.
-func deadlocksDuring(t *testing.T, ctx context.Context, pool *pgxpool.Pool, race func(lib *library.Store, pls *playlists.Store)) int64 {
+// Run each race on separate connections so closing them flushes their
+// statistics, including deadlocks retried by the store.
+func requireNoDeadlocks(t *testing.T, ctx context.Context, pool *pgxpool.Pool, race func(lib *library.Store, pls *playlists.Store)) {
 	t.Helper()
 	count := func() int64 {
 		t.Helper()
@@ -872,8 +853,10 @@ func deadlocksDuring(t *testing.T, ctx context.Context, pool *pgxpool.Pool, race
 	if err != nil {
 		t.Fatal(err)
 	}
-	race(library.NewStore(own), playlists.NewStore(own))
-	own.Close()
+	func() {
+		defer own.Close()
+		race(library.NewStore(own), playlists.NewStore(own))
+	}()
 	// The closed sessions report their statistics as they exit.
 	after := count()
 	for range 10 {
@@ -884,7 +867,9 @@ func deadlocksDuring(t *testing.T, ctx context.Context, pool *pgxpool.Pool, race
 		}
 		after = n
 	}
-	return after - before
+	if deadlocks := after - before; deadlocks != 0 {
+		t.Fatalf("%d deadlocks, including retries", deadlocks)
+	}
 }
 
 // Deleting a hidden file leaves room for a playlist add or a play on the
@@ -899,7 +884,7 @@ func TestHiddenDeletesLeaveRoomForPlaylistAdds(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { pool.Exec(context.Background(), `DELETE FROM playlists WHERE id = $1`, pl.ID) })
-	deadlocks := deadlocksDuring(t, ctx, pool, func(lib *library.Store, pls *playlists.Store) {
+	requireNoDeadlocks(t, ctx, pool, func(lib *library.Store, pls *playlists.Store) {
 		for i := range 40 {
 			shown, hidden := redteamTrack(t, ctx, pool, nil, nil), redteamTrack(t, ctx, pool, nil, nil)
 			if _, err := lib.LinkTracks(ctx, shown, hidden); err != nil {
@@ -912,10 +897,7 @@ func TestHiddenDeletesLeaveRoomForPlaylistAdds(t *testing.T) {
 				pl.ID, hidden); err != nil {
 				t.Fatal(err)
 			}
-			var path string
-			if err := pool.QueryRow(ctx, `SELECT file_path FROM tracks WHERE id = $1`, hidden).Scan(&path); err != nil {
-				t.Fatal(err)
-			}
+			path := trackPath(t, ctx, pool, hidden)
 			var deleteErr, addErr error
 			var wg sync.WaitGroup
 			wg.Add(2)
@@ -934,26 +916,20 @@ func TestHiddenDeletesLeaveRoomForPlaylistAdds(t *testing.T) {
 			}
 		}
 	})
-	if deadlocks != 0 {
-		t.Fatalf("%d deadlocks", deadlocks)
-	}
 }
 
 // A link re-pointing a soft-deleted file and a prune of that file don't
 // deadlock: the link locks soft-deleted files too, in the same order.
 func TestLinkAndPruneOfASoftDeletedFile(t *testing.T) {
 	ctx, pool := openRedteamDB(t)
-	deadlocks := deadlocksDuring(t, ctx, pool, func(lib *library.Store, _ *playlists.Store) {
+	requireNoDeadlocks(t, ctx, pool, func(lib *library.Store, _ *playlists.Store) {
 		for i := range 40 {
 			oldShown, gone, fuller := redteamTrack(t, ctx, pool, nil, nil), redteamTrack(t, ctx, pool, nil, nil), redteamTrack(t, ctx, pool, nil, nil)
 			credit(t, ctx, pool, fuller, pageArtist(t, ctx, pool, "Fuller"))
 			if _, err := lib.LinkTracks(ctx, oldShown, gone); err != nil {
 				t.Fatal(err)
 			}
-			var path string
-			if err := pool.QueryRow(ctx, `SELECT file_path FROM tracks WHERE id = $1`, gone).Scan(&path); err != nil {
-				t.Fatal(err)
-			}
+			path := trackPath(t, ctx, pool, gone)
 			if err := lib.SoftDeleteByPath(ctx, path); err != nil {
 				t.Fatal(err)
 			}
@@ -968,9 +944,6 @@ func TestLinkAndPruneOfASoftDeletedFile(t *testing.T) {
 			}
 		}
 	})
-	if deadlocks != 0 {
-		t.Fatalf("%d deadlocks", deadlocks)
-	}
 }
 
 // A linked file that went (its row soft-deleted) and came back is a new
@@ -982,10 +955,7 @@ func TestAdminDeleteSparesAFileThatCameBack(t *testing.T) {
 	if _, err := lib.LinkTracks(ctx, shown, hidden); err != nil {
 		t.Fatal(err)
 	}
-	var path string
-	if err := pool.QueryRow(ctx, `SELECT file_path FROM tracks WHERE id = $1`, hidden).Scan(&path); err != nil {
-		t.Fatal(err)
-	}
+	path := trackPath(t, ctx, pool, hidden)
 	if err := lib.SoftDeleteByPath(ctx, path); err != nil {
 		t.Fatal(err)
 	}
@@ -1012,10 +982,7 @@ func TestAdminDeleteRemovesAFileWithAStaleTwin(t *testing.T) {
 	ctx, pool := openRedteamDB(t)
 	lib := library.NewStore(pool)
 	stale, current := redteamTrack(t, ctx, pool, nil, nil), redteamTrack(t, ctx, pool, nil, nil)
-	var path string
-	if err := pool.QueryRow(ctx, `SELECT file_path FROM tracks WHERE id = $1`, stale).Scan(&path); err != nil {
-		t.Fatal(err)
-	}
+	path := trackPath(t, ctx, pool, stale)
 	if err := lib.SoftDeleteByPath(ctx, path); err != nil {
 		t.Fatal(err)
 	}
@@ -1037,9 +1004,7 @@ func TestAdminDeleteRemovesAFileWithAStaleTwin(t *testing.T) {
 		older, newer); err != nil {
 		t.Fatal(err)
 	}
-	if err := pool.QueryRow(ctx, `SELECT file_path FROM tracks WHERE id = $1`, older).Scan(&path); err != nil {
-		t.Fatal(err)
-	}
+	path = trackPath(t, ctx, pool, older)
 	if paths, err = lib.DeleteGlobalTrack(ctx, newer); err != nil || !slices.Equal(paths, []string{path}) {
 		t.Fatalf("deleted paths = %v, %v; want %s", paths, err, path)
 	}
@@ -1059,11 +1024,7 @@ func TestAdminDeleteHandlerRemovesTheRightFiles(t *testing.T) {
 		pool.Exec(bg, `DELETE FROM tracks WHERE starts_with(file_path, $1)`, root)
 		pool.Exec(bg, `DELETE FROM artists WHERE name = $1`, artist)
 	})
-	svc := &ingest.Service{
-		DB: pool, Library: lib, Storage: storage.NewLocal(root), MusicRoot: root,
-		Roots:  func(context.Context) []string { return []string{root} },
-		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-	}
+	svc := localIngest(pool, lib, root, root)
 	ingestNew := func(name string, tags ...string) (uuid.UUID, string) {
 		t.Helper()
 		p := filepath.Join(root, name)
@@ -1084,8 +1045,7 @@ func TestAdminDeleteHandlerRemovesTheRightFiles(t *testing.T) {
 	t.Cleanup(func() { pool.Exec(context.Background(), `DELETE FROM users WHERE id=$1`, admin) })
 	sessions := auth.NewSessionStore(pool, "session", false, time.Hour)
 	token := sessionToken(t, ctx, sessions, admin)
-	router := chi.NewRouter()
-	router.Use(middleware.Authenticate(sessions), middleware.RequireUser)
+	router := authenticatedRouter(sessions)
 	router.Delete("/admin/tracks/{id}", (&handlers.Tracks{Library: lib, Ingest: svc}).AdminDelete)
 	adminDelete := func(id uuid.UUID) {
 		t.Helper()
@@ -1137,17 +1097,14 @@ func TestAdminDeleteHandlerRemovesTheRightFiles(t *testing.T) {
 // don't deadlock, and the soft delete isn't lost.
 func TestWatcherSoftDeleteAndALinkDontDeadlock(t *testing.T) {
 	ctx, pool := openRedteamDB(t)
-	deadlocks := deadlocksDuring(t, ctx, pool, func(lib *library.Store, _ *playlists.Store) {
+	requireNoDeadlocks(t, ctx, pool, func(lib *library.Store, _ *playlists.Store) {
 		for i := range 40 {
 			shown, hidden, fuller := redteamTrack(t, ctx, pool, nil, nil), redteamTrack(t, ctx, pool, nil, nil), redteamTrack(t, ctx, pool, nil, nil)
 			credit(t, ctx, pool, fuller, pageArtist(t, ctx, pool, "Watcher"))
 			if _, err := lib.LinkTracks(ctx, shown, hidden); err != nil {
 				t.Fatal(err)
 			}
-			var path string
-			if err := pool.QueryRow(ctx, `SELECT file_path FROM tracks WHERE id = $1`, shown).Scan(&path); err != nil {
-				t.Fatal(err)
-			}
+			path := trackPath(t, ctx, pool, shown)
 			var linkErr, softErr error
 			var wg sync.WaitGroup
 			wg.Add(2)
@@ -1164,7 +1121,4 @@ func TestWatcherSoftDeleteAndALinkDontDeadlock(t *testing.T) {
 			}
 		}
 	})
-	if deadlocks != 0 {
-		t.Fatalf("%d deadlocks", deadlocks)
-	}
 }

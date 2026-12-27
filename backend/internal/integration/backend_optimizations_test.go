@@ -2,9 +2,6 @@ package integration
 
 import (
 	"context"
-	"encoding/binary"
-	"io"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -14,7 +11,6 @@ import (
 
 	"github.com/githubesson/lumen/internal/ingest"
 	"github.com/githubesson/lumen/internal/library"
-	"github.com/githubesson/lumen/internal/storage"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -59,6 +55,16 @@ func TestCatalogPagesPreserveMetadataOrderAndVisibility(t *testing.T) {
 			mustExec(t, pool, `UPDATE tracks SET library_visible=FALSE WHERE id=$1`, id)
 		}
 	}
+	// Alpha matches an artist on one track and an album on another.
+	matches := map[string]map[int]bool{
+		"Bravo": {0: true}, "Alpha": {0: true, 1: true},
+	}
+	for query, matched := range matches {
+		count, err := lib.CountTracks(ctx, viewer, query)
+		if err != nil || count != int64(len(matched)) {
+			t.Fatalf("count query=%q = %d, %v", query, count, err)
+		}
+	}
 	for order, indexes := range map[string][]int{
 		"recent": {2, 1, 0}, "title": {1, 2, 0}, "duration": {1, 2, 0},
 		"album": {2, 1, 0}, "artist": {0, 2, 1},
@@ -81,11 +87,7 @@ func TestCatalogPagesPreserveMetadataOrderAndVisibility(t *testing.T) {
 				t.Fatalf("sort=%s query=%q offset=%d: want empty page, got %+v, %v", order, query, page.Offset, rows, err)
 			}
 		}
-		// Search chooses matching tracks while preserving all primary artists.
-		// Alpha matches an artist on one track and an album on another.
-		for query, matched := range map[string]map[int]bool{
-			"Bravo": {0: true}, "Alpha": {0: true, 1: true},
-		} {
+		for query, matched := range matches {
 			offset := 0
 			for _, index := range indexes {
 				if !matched[index] {
@@ -96,10 +98,6 @@ func TestCatalogPagesPreserveMetadataOrderAndVisibility(t *testing.T) {
 					t.Fatalf("search sort=%s query=%q offset=%d: %+v, %v", order, query, offset, rows, err)
 				}
 				offset++
-			}
-			count, err := lib.CountTracks(ctx, viewer, query)
-			if err != nil || count != int64(len(matched)) {
-				t.Fatalf("count query=%q = %d, %v", query, count, err)
 			}
 		}
 	}
@@ -156,7 +154,7 @@ func TestRecentTimestampRepairAndReplayQueries(t *testing.T) {
 	t.Cleanup(func() { pool.Exec(context.Background(), `DELETE FROM artists WHERE id=$1`, artist) })
 	mustExec(t, pool, `INSERT INTO track_artists(track_id,artist_id) VALUES($1,$2)`, played, artist)
 	counter := &readQueryCounter{}
-	cfg := pool.Config().Copy()
+	cfg := pool.Config()
 	cfg.ConnConfig.Tracer = counter
 	traced, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
@@ -197,29 +195,19 @@ func TestRescanFingerprintsForceAndNestedRoots(t *testing.T) {
 				}
 			}
 			nested := filepath.Join(root, "artist")
-			if err := os.MkdirAll(nested, 0700); err != nil {
-				t.Fatal(err)
-			}
 			file := filepath.Join(nested, "fingerprint.flac")
-			// A FLAC STREAMINFO block with a two-second stereo stream and a small
-			// audio payload exercises the native parsers without requiring ffmpeg.
-			data := make([]byte, 4+4+34+32)
-			copy(data, "fLaC")
-			data[4], data[7] = 0x80, 34
-			binary.BigEndian.PutUint64(data[18:26], uint64(44100)<<44|uint64(1)<<41|uint64(15)<<36|88200)
-			copy(data[42:], "fingerprint-audio-payload")
-			if err := os.WriteFile(file, data, 0600); err != nil {
+			payload := make([]byte, 32)
+			copy(payload, "fingerprint-audio-payload")
+			writeFLAC(t, file, string(payload))
+			info, err := os.Stat(file)
+			if err != nil {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() {
 				pool.Exec(context.Background(), `DELETE FROM tracks WHERE starts_with(file_path,$1)`, root+string(filepath.Separator))
 				pool.Exec(context.Background(), `DELETE FROM albums a WHERE title='Others' AND NOT EXISTS(SELECT 1 FROM tracks t WHERE t.album_id=a.id)`)
 			})
-			svc := &ingest.Service{
-				DB: pool, Library: lib, Storage: storage.NewLocal(root), MusicRoot: root,
-				Roots:  func(context.Context) []string { return []string{nested, root, root} },
-				Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-			}
+			svc := localIngest(pool, lib, root, nested, root, root)
 			first := svc.IngestFile(ctx, file)
 			if first.Err != nil || !first.Inserted {
 				t.Fatalf("first ingest = %+v", first)
@@ -230,7 +218,7 @@ func TestRescanFingerprintsForceAndNestedRoots(t *testing.T) {
 			}
 			for _, scanRoot := range []string{root, absoluteRoot} {
 				fingerprints, err := lib.IngestFingerprints(ctx, []string{scanRoot})
-				if err != nil || len(fingerprints) != 1 || fingerprints[absFile].Size != int64(len(data)) {
+				if err != nil || len(fingerprints) != 1 || fingerprints[absFile].Size != info.Size() {
 					t.Fatalf("successful fingerprint root=%q = %+v, %v", scanRoot, fingerprints, err)
 				}
 			}

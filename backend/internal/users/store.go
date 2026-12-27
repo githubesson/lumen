@@ -154,20 +154,14 @@ func (s *Store) Count(ctx context.Context) (int, error) {
 	return n, err
 }
 
-type scanner interface {
-	Scan(dst ...any) error
-}
-
-func scanUser(row scanner) (*models.User, error) {
+func scanUser(row pgx.Row) (*models.User, error) {
 	var u models.User
-	var role string
-	if err := row.Scan(&u.ID, &u.Username, &u.PasswordHash, &role, &u.Disabled,
+	if err := row.Scan(&u.ID, &u.Username, &u.PasswordHash, &u.Role, &u.Disabled,
 		&u.MustResetPassword, &u.InviteID, &u.LastLoginAt, &u.CreatedAt, &u.UpdatedAt); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrNotFound
 		}
 		return nil, err
 	}
-	u.Role = models.Role(role)
 	return &u, nil
 }

@@ -67,6 +67,10 @@ func comparePlayback(a, b LinkedFile) int {
 	if c := cmp.Compare(b.Bitrate, a.Bitrate); c != 0 {
 		return c
 	}
+	return compareVersions(a, b)
+}
+
+func compareVersions(a, b LinkedFile) int {
 	if a.Shown != b.Shown {
 		if a.Shown {
 			return -1
@@ -154,16 +158,7 @@ func (s *Store) LinkedTracks(ctx context.Context, trackID uuid.UUID) ([]LinkedTr
 		tracks[i].Plays = tracks[i].TrackID == best.TrackID
 	}
 	slices.SortFunc(tracks, func(a, b LinkedTrack) int {
-		if a.Shown != b.Shown {
-			if a.Shown {
-				return -1
-			}
-			return 1
-		}
-		if c := a.CreatedAt.Compare(b.CreatedAt); c != 0 {
-			return c
-		}
-		return strings.Compare(a.TrackID.String(), b.TrackID.String())
+		return compareVersions(a.LinkedFile, b.LinkedFile)
 	})
 	return tracks, nil
 }
@@ -387,7 +382,7 @@ func showLinked(ctx context.Context, tx pgx.Tx, shown uuid.UUID, ids, formerly [
 		return err
 	}
 	_, err := tx.Exec(ctx, `
-		UPDATE tracks SET linked_to = $1 WHERE linked_to = ANY($2) AND id <> $1`, shown, formerly)
+		UPDATE tracks SET linked_to = $1 WHERE linked_to = ANY($2) AND linked_to <> $1 AND id <> $1`, shown, formerly)
 	return err
 }
 

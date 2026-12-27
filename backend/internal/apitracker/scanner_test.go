@@ -52,9 +52,7 @@ func TestDownloadOneSkipsUnsupportedExtensionBeforeWriting(t *testing.T) {
 	status, resolved, filePath, _, _, err := scanner.downloadOne(
 		context.Background(),
 		NewClient(""),
-		Pin{},
 		t.TempDir(),
-		Entry{Era: "era", Type: "category"},
 		"fallback",
 		srv.URL,
 		TrackContext{Album: "era", Genre: "category"},
@@ -209,9 +207,7 @@ func TestDownloadOneRejectsLoopbackByDefaultBeforeRequest(t *testing.T) {
 	status, resolved, filePath, _, _, err := scanner.downloadOne(
 		context.Background(),
 		NewClient(""),
-		Pin{},
 		t.TempDir(),
-		Entry{},
 		"fallback.mp3",
 		srv.URL,
 		TrackContext{Album: "era", Genre: "category"},
@@ -245,9 +241,7 @@ func TestDownloadOneRedactsNon2xxResponseBody(t *testing.T) {
 	_, _, _, _, _, err := scanner.downloadOne(
 		context.Background(),
 		NewClient(""),
-		Pin{},
 		t.TempDir(),
-		Entry{},
 		"fallback.mp3",
 		srv.URL,
 		TrackContext{Album: "era", Genre: "category"},
@@ -268,9 +262,7 @@ func TestDownloadOneFetchesPixeldrainThroughAMirror(t *testing.T) {
 	status, resolved, filePath, _, _, err := scanner.downloadOne(
 		context.Background(),
 		NewClient(""),
-		Pin{},
 		t.TempDir(),
-		Entry{Era: "era", Type: "category"},
 		"fallback",
 		"https://pixeldrain.com/u/AXCPM2gM",
 		TrackContext{Album: "era", Genre: "category"},

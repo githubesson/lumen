@@ -67,9 +67,7 @@ func ProbeAudio(ctx context.Context, path string) (*AudioInfo, error) {
 /* ------------------------------------------------------------------ MP3 ---- */
 
 const (
-	mpegV25       = 0 // 2.5
 	mpegVReserved = 1
-	mpegV2        = 2
 	mpegV1        = 3
 
 	layerReserved = 0
@@ -185,17 +183,17 @@ func (h *mpegFrame) frameLength() int {
 }
 
 // findFrameSync scans for the first valid MPEG frame header in b. Returns
-// -1 when none is found.
-func findFrameSync(b []byte) int {
+// its offset and header, or -1 and nil if none is found.
+func findFrameSync(b []byte) (int, *mpegFrame) {
 	for i := 0; i+4 <= len(b); i++ {
 		if b[i] != 0xFF || (b[i+1]&0xE0) != 0xE0 {
 			continue
 		}
-		if parseFrameHeader(b[i:]) != nil {
-			return i
+		if h := parseFrameHeader(b[i:]); h != nil {
+			return i, h
 		}
 	}
-	return -1
+	return -1, nil
 }
 
 // findXingOrVBRI searches the first frame's payload for a LAME-style Xing/Info
@@ -205,9 +203,6 @@ func findXingOrVBRI(frame []byte) (frames int, totalBytes int, ok bool) {
 	for i := 0; i+8 <= len(frame); i++ {
 		tag := frame[i : i+4]
 		if bytes.Equal(tag, []byte("Xing")) || bytes.Equal(tag, []byte("Info")) {
-			if i+8 > len(frame) {
-				return 0, 0, false
-			}
 			flags := binary.BigEndian.Uint32(frame[i+4 : i+8])
 			off := i + 8
 			if flags&0x01 != 0 && off+4 <= len(frame) {
@@ -258,13 +253,9 @@ func probeMP3(path string) (*AudioInfo, error) {
 		return nil, err
 	}
 
-	syncOff := findFrameSync(buf)
-	if syncOff < 0 {
-		return nil, fmt.Errorf("no MPEG frame sync in first %d bytes", bufSize)
-	}
-	h := parseFrameHeader(buf[syncOff:])
+	syncOff, h := findFrameSync(buf)
 	if h == nil {
-		return nil, fmt.Errorf("invalid MPEG frame header")
+		return nil, fmt.Errorf("no MPEG frame sync in first %d bytes", bufSize)
 	}
 
 	// Limit the Xing search to this frame's declared length; beyond that
@@ -278,9 +269,6 @@ func probeMP3(path string) (*AudioInfo, error) {
 	if xingFrames, xingBytes, ok := findXingOrVBRI(buf[syncOff:frameEnd]); ok && xingFrames > 0 {
 		// Accurate VBR/CBR path: duration = frames × samples_per_frame / sample_rate.
 		spf := samplesPerFrame[h.version][h.layer]
-		if spf == 0 {
-			spf = 1152
-		}
 		durMS := int64(xingFrames) * int64(spf) * 1000 / int64(h.sampleRate)
 		out.DurationMS = int(durMS)
 		if xingBytes > 0 && durMS > 0 {
@@ -293,9 +281,7 @@ func probeMP3(path string) (*AudioInfo, error) {
 
 	// No Xing/VBRI — assume CBR and derive duration from the audio-byte range.
 	audioBytes := end - start - int64(syncOff)
-	if h.bitrate > 0 && audioBytes > 0 {
-		out.DurationMS = int(audioBytes * 8 * 1000 / int64(h.bitrate))
-	}
+	out.DurationMS = int(audioBytes * 8 * 1000 / int64(h.bitrate))
 	out.Bitrate = h.bitrate
 	return out, nil
 }
@@ -310,15 +296,7 @@ func probeFLAC(path string) (*AudioInfo, error) {
 	defer f.Close()
 
 	// Tolerate a leading ID3v2 (off-spec but seen in the wild).
-	var off int64
-	hdr := make([]byte, 10)
-	if n, _ := f.ReadAt(hdr, 0); n == 10 && bytes.Equal(hdr[:3], []byte("ID3")) {
-		off = 10 + int64(syncsafe28(hdr[6:10]))
-		if hdr[5]&0x10 != 0 {
-			off += 10
-		}
-	}
-
+	off := leadingID3v2Size(f)
 	magic := make([]byte, 4)
 	if _, err := f.ReadAt(magic, off); err != nil {
 		return nil, err
@@ -396,18 +374,9 @@ func ProbeAudioStream(parent context.Context, path string) (*AudioInfo, error) {
 		path,
 	)
 	cmd := exec.CommandContext(ctx, "ffprobe", args...)
-	out := &boundedBytes{max: subprocessOutLimit}
-	stderr := ffsafe.NewTail(subprocessErrTail)
-	cmd.Stdout = out
-	cmd.Stderr = stderr
-	if err := cmd.Run(); err != nil {
-		if ctx.Err() != nil {
-			return nil, fmt.Errorf("ffprobe: %w", ctx.Err())
-		}
-		return nil, fmt.Errorf("ffprobe: %w (stderr tail=%s)", err, strings.TrimSpace(stderr.String()))
-	}
-	if out.Truncated() {
-		return nil, fmt.Errorf("ffprobe output exceeded %d bytes", subprocessOutLimit)
+	out, err := runMediaCommand(ctx, cmd, "ffprobe")
+	if err != nil {
+		return nil, err
 	}
 	var parsed struct {
 		Streams []struct {
@@ -422,7 +391,7 @@ func ProbeAudioStream(parent context.Context, path string) (*AudioInfo, error) {
 			Duration string `json:"duration"`
 		} `json:"format"`
 	}
-	if err := json.Unmarshal(out.Bytes(), &parsed); err != nil {
+	if err := json.Unmarshal(out, &parsed); err != nil {
 		return nil, fmt.Errorf("ffprobe json: %w", err)
 	}
 	info := &AudioInfo{}

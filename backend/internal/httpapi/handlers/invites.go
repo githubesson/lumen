@@ -4,7 +4,6 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/githubesson/lumen/internal/httpapi/middleware"
 	"github.com/githubesson/lumen/internal/invites"
 	"github.com/githubesson/lumen/internal/models"
 )
@@ -33,9 +32,8 @@ type inviteResp struct {
 }
 
 func (h *Invites) Create(w http.ResponseWriter, r *http.Request) {
-	actor, ok := middleware.UserFromContext(r.Context())
+	actor, ok := requireUser(w, r)
 	if !ok {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
 	// The body is optional here, but it still has to be capped — this was the

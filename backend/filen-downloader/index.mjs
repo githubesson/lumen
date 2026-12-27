@@ -13,7 +13,7 @@ function usage() {
 }
 
 function parseArgs(argv) {
-  const args = { json: false, retainedStdin: false, password: "", passwordEnv: "", url: "", outDir: "" }
+  const args = { retainedStdin: false, password: "", passwordEnv: "", url: "", outDir: "" }
   const rest = []
   // Everything after a bare `--` is positional, so a share URL that happens to
   // start with a dash can never be read as an option.
@@ -22,7 +22,7 @@ function parseArgs(argv) {
     const a = argv[i]
     if (positionalOnly) rest.push(a)
     else if (a === "--") positionalOnly = true
-    else if (a === "--json") args.json = true
+    else if (a === "--json") continue // Accepted for compatibility. Output is always JSON.
     else if (a === "--retained-stdin") args.retainedStdin = true
     else if (a === "--password" || a === "-p") args.password = argv[++i] ?? ""
     else if (a === "--password-env") args.passwordEnv = argv[++i] ?? ""

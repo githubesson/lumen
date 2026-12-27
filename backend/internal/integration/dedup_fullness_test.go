@@ -2,11 +2,8 @@ package integration
 
 import (
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"fmt"
-	"io"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,52 +13,20 @@ import (
 	"testing"
 	"time"
 
-	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/githubesson/lumen/internal/auth"
 	"github.com/githubesson/lumen/internal/httpapi/handlers"
-	"github.com/githubesson/lumen/internal/httpapi/middleware"
 	"github.com/githubesson/lumen/internal/ingest"
 	"github.com/githubesson/lumen/internal/library"
-	"github.com/githubesson/lumen/internal/storage"
+	"github.com/githubesson/lumen/internal/testmedia"
 )
 
-// writeFLAC writes a minimal FLAC whose audio payload is audio, tagged with
-// Vorbis comments ("KEY=value") when any are given. Files sharing audio
-// dedup into one track whatever their tags.
 func writeFLAC(t *testing.T, path, audio string, comments ...string) {
 	t.Helper()
-	block := func(typ byte, last bool, body []byte) []byte {
-		h := []byte{typ, byte(len(body) >> 16), byte(len(body) >> 8), byte(len(body))}
-		if last {
-			h[0] |= 0x80
-		}
-		return append(h, body...)
-	}
-	le := binary.LittleEndian.AppendUint32
-	streaminfo := make([]byte, 34)
-	binary.BigEndian.PutUint64(streaminfo[10:18], uint64(44100)<<44|uint64(1)<<41|uint64(15)<<36|88200)
-	data := append([]byte("fLaC"), block(0, len(comments) == 0, streaminfo)...)
-	if len(comments) > 0 {
-		vc := le(nil, 4)
-		vc = append(vc, "test"...)
-		vc = le(vc, uint32(len(comments)))
-		for _, c := range comments {
-			vc = le(vc, uint32(len(c)))
-			vc = append(vc, c...)
-		}
-		data = append(data, block(4, true, vc)...)
-	}
-	data = append(data, audio...)
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, data, 0600); err != nil {
-		t.Fatal(err)
-	}
+	testmedia.WriteFLAC(t, path, audio, comments...)
 }
 
 type trackVersions struct {
@@ -72,19 +37,24 @@ type trackVersions struct {
 	AliasCount     int                 `json:"alias_count"`
 }
 
-// getTrackVersions fetches GET /tracks/{id} as viewer through the real
-// handler, returning its versions and the raw body.
-func getTrackVersions(t *testing.T, ctx context.Context, pool *pgxpool.Pool, lib *library.Store, viewer, id uuid.UUID) (trackVersions, string) {
+func getTrackDetail(t *testing.T, ctx context.Context, pool *pgxpool.Pool, lib *library.Store, viewer, id uuid.UUID) *httptest.ResponseRecorder {
 	t.Helper()
 	sessions := auth.NewSessionStore(pool, "session", false, time.Hour)
 	token := sessionToken(t, ctx, sessions, viewer)
-	router := chi.NewRouter()
-	router.Use(middleware.Authenticate(sessions), middleware.RequireUser)
+	router := authenticatedRouter(sessions)
 	router.Get("/tracks/{id}", (&handlers.Tracks{Library: lib}).Get)
 	req := httptest.NewRequest(http.MethodGet, "/tracks/"+id.String(), nil)
 	req.AddCookie(&http.Cookie{Name: "session", Value: token})
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
+	return rec
+}
+
+// getTrackVersions fetches GET /tracks/{id} as viewer through the real
+// handler, returning its versions and the raw body.
+func getTrackVersions(t *testing.T, ctx context.Context, pool *pgxpool.Pool, lib *library.Store, viewer, id uuid.UUID) (trackVersions, string) {
+	t.Helper()
+	rec := getTrackDetail(t, ctx, pool, lib, viewer, id)
 	var v trackVersions
 	if err := json.Unmarshal(rec.Body.Bytes(), &v); rec.Code != http.StatusOK || err != nil {
 		t.Fatalf("GET track = %d %s: %v", rec.Code, rec.Body, err)
@@ -131,11 +101,7 @@ func TestDuplicateWithFullerMetadataBecomesCanonical(t *testing.T) {
 		pool.Exec(bg, `DELETE FROM albums a WHERE title IN ($1,'Others') AND NOT EXISTS(SELECT 1 FROM tracks t WHERE t.album_id=a.id)`, album)
 		pool.Exec(bg, `DELETE FROM artists WHERE name IN ($1,$2,$3)`, artistA, artistB, producer)
 	})
-	svc := &ingest.Service{
-		DB: pool, Library: lib, Storage: storage.NewLocal(primary), MusicRoot: primary,
-		Roots:  func(context.Context) []string { return []string{primary, extra} },
-		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-	}
+	svc := localIngest(pool, lib, primary, primary, extra)
 	ingestOK := func(path string, owner *uuid.UUID) ingest.Outcome {
 		t.Helper()
 		out := svc.IngestFileAs(ctx, path, owner, owner != nil)
@@ -651,11 +617,7 @@ func TestDuplicateFillsMissingISRC(t *testing.T) {
 		bg := context.Background()
 		pool.Exec(bg, `DELETE FROM tracks WHERE starts_with(file_path,$1) OR starts_with(file_path,$2)`, primary, extra)
 	})
-	svc := &ingest.Service{
-		DB: pool, Library: lib, Storage: storage.NewLocal(primary), MusicRoot: primary,
-		Roots:  func(context.Context) []string { return []string{primary, extra} },
-		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-	}
+	svc := localIngest(pool, lib, primary, primary, extra)
 	isrcOf := func(id uuid.UUID) string {
 		t.Helper()
 		var isrc string

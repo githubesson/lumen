@@ -32,7 +32,7 @@ func (c *Client) resolveHifiStream(ctx context.Context, id string) (resolvedStre
 	}
 	slog.Warn("tidal hifi hls manifest resolve failed; falling back to playbackinfo",
 		"track", id,
-		"quality", defaultQuality(c.cfg.Quality),
+		"quality", c.cfg.Quality,
 		"err", err)
 	fallback, fallbackErr := c.resolveHifiPlaybackInfo(ctx, id)
 	if fallbackErr == nil {
@@ -49,14 +49,15 @@ func (c *Client) resolveHifiTrackManifest(ctx context.Context, id string) (resol
 	q.Set("manifestType", "HLS")
 	q.Set("uriScheme", "HTTPS")
 	q.Set("usage", "PLAYBACK")
-	for _, format := range hifiManifestFormats(c.cfg.Quality) {
+	formats := hifiManifestFormats(c.cfg.Quality)
+	for _, format := range formats {
 		q.Add("formats", format)
 	}
 	u.RawQuery = q.Encode()
 	slog.Debug("tidal hifi track manifest request",
 		"track", id,
-		"quality", defaultQuality(c.cfg.Quality),
-		"formats", strings.Join(hifiManifestFormats(c.cfg.Quality), ","),
+		"quality", c.cfg.Quality,
+		"formats", strings.Join(formats, ","),
 		"url", logSafeURL(u.String()))
 	var out struct {
 		Version string `json:"version"`
@@ -159,14 +160,11 @@ func (c *Client) resolveHifiPlaybackInfo(ctx context.Context, id string) (resolv
 		if i+1 < len(qualities) {
 			slog.Warn("tidal hifi playback attempt failed; retrying lower quality",
 				"track", id,
-				"requested_quality", defaultQuality(c.cfg.Quality),
+				"requested_quality", c.cfg.Quality,
 				"hifi_quality", quality,
 				"attempt", i+1,
 				"err", err)
 		}
-	}
-	if lastErr == nil {
-		lastErr = errors.New("no hifi-api playback qualities configured")
 	}
 	return resolvedStream{}, lastErr
 }
@@ -180,7 +178,7 @@ func (c *Client) resolveHifiPlaybackInfoWithQuality(ctx context.Context, id, qua
 	u.RawQuery = q.Encode()
 	slog.Debug("tidal hifi playback request",
 		"track", id,
-		"requested_quality", defaultQuality(c.cfg.Quality),
+		"requested_quality", c.cfg.Quality,
 		"hifi_quality", quality,
 		"attempt", attempt,
 		"attempts", totalAttempts,
@@ -385,12 +383,12 @@ func extractStreamURL(manifest string) (string, error) {
 				return payload.URL, nil
 			}
 			if len(payload.URLs) > 0 {
-				return pickBestURL(payload.URLs)
+				return pickBestURL(payload.URLs), nil
 			}
 		}
 	}
 	if urls := urlRe.FindAllString(manifest, -1); len(urls) > 0 {
-		return pickBestURL(urls)
+		return pickBestURL(urls), nil
 	}
 	return "", errors.New("tidal manifest did not include a playable URL")
 }
@@ -412,10 +410,7 @@ func decodeManifest(s string) (string, bool) {
 	return s, false
 }
 
-func pickBestURL(urls []string) (string, error) {
-	if len(urls) == 0 {
-		return "", errors.New("tidal manifest did not include a playable URL")
-	}
+func pickBestURL(urls []string) string {
 	best := urls[0]
 	bestScore := scoreURL(best)
 	for _, u := range urls[1:] {
@@ -423,7 +418,7 @@ func pickBestURL(urls []string) (string, error) {
 			best, bestScore = u, s
 		}
 	}
-	return best, nil
+	return best
 }
 
 func scoreURL(u string) int {

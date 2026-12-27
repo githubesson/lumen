@@ -80,13 +80,13 @@ func TestPreviewDurationSignRoundTrip(t *testing.T) {
 // URLs fails loudly here.
 func TestSignatureWireFormat(t *testing.T) {
 	exp := int64(1_700_007_200)
-	if got := computeCoverSig(signKey, "album", "abc-123", exp); got != signMessage(signKey, "album|abc-123|1700007200") {
+	if got := signMessage(signKey, coverSigPayload("album", "abc-123", exp)); got != signMessage(signKey, "album|abc-123|1700007200") {
 		t.Fatalf("cover payload format changed: %q", got)
 	}
-	if got := computeShareSig(signKey, "track-9", 42); got != signMessage(signKey, "share|track|track-9|42") {
+	if got := signMessage(signKey, shareSigPayload("track-9", 42)); got != signMessage(signKey, "share|track|track-9|42") {
 		t.Fatalf("share payload format changed: %q", got)
 	}
-	if got := computePreviewSig(signKey, "track-9", 42, exp); got != signMessage(signKey, "preview|track|track-9|42|1700007200") {
+	if got := signMessage(signKey, previewSigPayload("track-9", 42, exp)); got != signMessage(signKey, "preview|track|track-9|42|1700007200") {
 		t.Fatalf("preview payload format changed: %q", got)
 	}
 	if got := signMessage(signKey, shareDurationSigPayload("track-9", 42, 75)); got != signMessage(signKey, "share|track|track-9|42|75") {

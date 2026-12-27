@@ -225,7 +225,6 @@ func main() {
 	filenScanner := &filen.Scanner{
 		Store:        filenStore,
 		Ingest:       ingestSvc,
-		Library:      libraryStore,
 		Roots:        musicRootsStore,
 		Logger:       logger,
 		PollInterval: cfg.FilenScanPollInterval,

@@ -4,6 +4,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/githubesson/lumen/internal/pinscan"
 )
 
 // Metadata normalization lives separately from scanner orchestration so it can
@@ -43,15 +45,12 @@ func apiTrackerFeatured(entry Entry) []string {
 			out = append(out, splitCreditNames(apiTrackerFeatRe.ReplaceAllString(value, ""))...)
 		}
 	}
-	return dedupeStrings(out)
+	return out
 }
 
 func parseTitleCredits(title string, extraText string) (cleanTitle string, producer string, altTitle string, featured []string) {
 	cleanTitle = strings.TrimSpace(title)
 	for _, m := range apiTrackerCreditGroupRe.FindAllStringSubmatch(title+" "+extraText, -1) {
-		if len(m) < 2 {
-			continue
-		}
 		group := strings.TrimSpace(m[1])
 		if group == "" {
 			continue
@@ -71,7 +70,7 @@ func parseTitleCredits(title string, extraText string) (cleanTitle string, produ
 		}
 	}
 	cleanTitle = strings.Join(strings.Fields(cleanTitle), " ")
-	return cleanTitle, producer, altTitle, dedupeStrings(featured)
+	return cleanTitle, producer, altTitle, featured
 }
 
 func splitCreditNames(raw string) []string {
@@ -99,9 +98,6 @@ func splitCreditNames(raw string) []string {
 }
 
 func fieldStrings(fields map[string]any, key string) []string {
-	if fields == nil {
-		return nil
-	}
 	for k, value := range fields {
 		if strings.EqualFold(strings.TrimSpace(k), key) {
 			return valueStrings(value)
@@ -114,14 +110,6 @@ func valueStrings(value any) []string {
 	switch v := value.(type) {
 	case nil:
 		return nil
-	case []string:
-		out := make([]string, 0, len(v))
-		for _, item := range v {
-			if item = strings.TrimSpace(item); item != "" {
-				out = append(out, item)
-			}
-		}
-		return out
 	case []any:
 		out := make([]string, 0, len(v))
 		for _, item := range v {
@@ -129,7 +117,7 @@ func valueStrings(value any) []string {
 		}
 		return out
 	default:
-		if s := anyString(v); s != "" {
+		if s := pinscan.FieldText(v); s != "" {
 			return []string{s}
 		}
 		return nil
@@ -188,15 +176,12 @@ func firstNonEmpty(values ...string) string {
 }
 
 func fieldString(fields map[string]any, key string) string {
-	if fields == nil {
-		return ""
-	}
-	if value := anyString(fields[key]); value != "" {
+	if value := pinscan.FieldText(fields[key]); value != "" {
 		return value
 	}
 	for k, value := range fields {
 		if strings.EqualFold(k, key) {
-			return anyString(value)
+			return pinscan.FieldText(value)
 		}
 	}
 	return ""

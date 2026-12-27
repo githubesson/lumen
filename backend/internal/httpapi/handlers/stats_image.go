@@ -4,10 +4,8 @@ import (
 	"context"
 	"fmt"
 	"image/png"
-	"io"
 	"log/slog"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
 
@@ -36,14 +34,8 @@ func (h *Stats) ReplayImage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	q := r.URL.Query()
-	from, ok := parseOptionalTime(q.Get("from"))
+	from, to, ok := parseReplayWindow(w, q.Get("from"), q.Get("to"))
 	if !ok {
-		http.Error(w, "bad from", http.StatusBadRequest)
-		return
-	}
-	to, ok := parseOptionalTime(q.Get("to"))
-	if !ok {
-		http.Error(w, "bad to", http.StatusBadRequest)
 		return
 	}
 	title := strings.TrimSpace(q.Get("title"))
@@ -154,21 +146,7 @@ func (h *Stats) replayStorageCoverToTemp(ctx context.Context, key string) (strin
 	}
 	defer body.Close()
 
-	tmp, err := os.CreateTemp("", "lumen-replay-cover-*"+filepath.Ext(key))
-	if err != nil {
-		return "", noop, err
-	}
-	cleanup := func() { _ = os.Remove(tmp.Name()) }
-	if _, err := io.Copy(tmp, body); err != nil {
-		_ = tmp.Close()
-		cleanup()
-		return "", noop, err
-	}
-	if err := tmp.Close(); err != nil {
-		cleanup()
-		return "", noop, err
-	}
-	return tmp.Name(), cleanup, nil
+	return writeTempCover(body, "lumen-replay-cover-*"+filepath.Ext(key))
 }
 
 // formatListeningTime renders a millisecond total the way the mobile Replay

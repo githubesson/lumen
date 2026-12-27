@@ -10,6 +10,8 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
@@ -150,8 +152,21 @@ func TestPlaylistCoverAPI(t *testing.T) {
 	if rec := upload(stranger, pngData.Bytes()); rec.Code != http.StatusNotFound {
 		t.Fatalf("stranger upload: %d %s", rec.Code, rec.Body)
 	}
-	if rec := upload(owner, []byte("not an image")); rec.Code != http.StatusBadRequest {
-		t.Fatalf("non-image upload: %d %s", rec.Code, rec.Body)
+	for _, data := range [][]byte{nil, []byte("not an image"), pngData.Bytes()[:pngData.Len()/2]} {
+		if rec := upload(owner, data); rec.Code != http.StatusBadRequest {
+			t.Fatalf("invalid image (%d bytes): %d %s", len(data), rec.Code, rec.Body)
+		}
+	}
+	// A valid image that cannot be stored is a server error.
+	block := filepath.Join(root, "covers")
+	if err := os.WriteFile(block, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if rec := upload(owner, pngData.Bytes()); rec.Code != http.StatusInternalServerError {
+		t.Fatalf("failed cover write: %d %s", rec.Code, rec.Body)
+	}
+	if err := os.Remove(block); err != nil {
+		t.Fatal(err)
 	}
 
 	rec := upload(owner, pngData.Bytes())

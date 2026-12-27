@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/google/uuid"
 
@@ -23,28 +22,13 @@ type AdminFilen struct {
 }
 
 type filenPinResp struct {
-	ID                  uuid.UUID  `json:"id"`
-	RootID              *uuid.UUID `json:"root_id,omitempty"`
-	RootPath            string     `json:"root_path"`
-	DestinationSubdir   string     `json:"destination_subdir"`
-	DestinationPath     string     `json:"destination_path"`
-	ShareURL            string     `json:"share_url"`
-	PasswordSet         bool       `json:"password_set"`
-	Label               string     `json:"label"`
-	Enabled             bool       `json:"enabled"`
-	ScanIntervalSeconds int        `json:"scan_interval_seconds"`
-	LastScanAt          *time.Time `json:"last_scan_at,omitempty"`
-	LastSuccessAt       *time.Time `json:"last_success_at,omitempty"`
-	LastError           string     `json:"last_error,omitempty"`
-	CreatedAt           time.Time  `json:"created_at"`
-	UpdatedAt           time.Time  `json:"updated_at"`
-	RootExists          bool       `json:"root_exists"`
+	pinFields
+	ShareURL    string `json:"share_url"`
+	PasswordSet bool   `json:"password_set"`
 }
 
 type addFilenPinReq struct {
-	RootID              string `json:"root_id"`
-	RootPath            string `json:"root_path"`
-	DestinationSubdir   string `json:"destination_subdir"`
+	pinDestinationReq
 	ShareURL            string `json:"share_url"`
 	URL                 string `json:"url"`
 	Password            string `json:"password"`
@@ -70,14 +54,8 @@ func (h *AdminFilen) Add(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	rootID, rootPath, err := resolvePinRoot(r, h.MusicRoots, h.PrimaryRoot, req.RootID, req.RootPath)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-	subdir, err := cleanPinSubdir(rootPath, req.DestinationSubdir)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+	rootID, rootPath, subdir, ok := req.resolveDestination(w, r, h.MusicRoots, h.PrimaryRoot)
+	if !ok {
 		return
 	}
 	shareURL := strings.TrimSpace(req.ShareURL)
@@ -88,7 +66,7 @@ func (h *AdminFilen) Add(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "share_url is required", http.StatusBadRequest)
 		return
 	}
-	shareURL, err = filen.ValidateShareURL(shareURL)
+	shareURL, err := filen.ValidateShareURL(shareURL)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -133,13 +111,7 @@ func (h *AdminFilen) Patch(w http.ResponseWriter, r *http.Request) {
 	}
 	cleanStringPtr(req.Password)
 	cleanStringPtr(req.Label)
-	pin, err := h.Store.PatchPin(r.Context(), id, filen.PatchPinInput{
-		DestinationSubdir:   req.DestinationSubdir,
-		Password:            req.Password,
-		Label:               req.Label,
-		Enabled:             req.Enabled,
-		ScanIntervalSeconds: req.ScanIntervalSeconds,
-	})
+	pin, err := h.Store.PatchPin(r.Context(), id, filen.PatchPinInput(req))
 	if err != nil {
 		if errors.Is(err, filen.ErrNotFound) {
 			http.Error(w, "not found", http.StatusNotFound)
@@ -175,21 +147,23 @@ func (h *AdminFilen) pinRootPath(ctx context.Context, id uuid.UUID) (string, err
 func (h *AdminFilen) pinResp(pin filen.Pin) filenPinResp {
 	dest, _ := filepath.Abs(filepath.Join(pin.RootPath, pin.DestinationSubdir))
 	return filenPinResp{
-		ID:                  pin.ID,
-		RootID:              pin.RootID,
-		RootPath:            pin.RootPath,
-		DestinationSubdir:   pin.DestinationSubdir,
-		DestinationPath:     dest,
-		ShareURL:            pin.ShareURL,
-		PasswordSet:         strings.TrimSpace(pin.Password) != "",
-		Label:               pin.Label,
-		Enabled:             pin.Enabled,
-		ScanIntervalSeconds: pin.ScanIntervalSeconds,
-		LastScanAt:          pin.LastScanAt,
-		LastSuccessAt:       pin.LastSuccessAt,
-		LastError:           pin.LastError,
-		CreatedAt:           pin.CreatedAt,
-		UpdatedAt:           pin.UpdatedAt,
-		RootExists:          dirExists(pin.RootPath),
+		pinFields: pinFields{
+			ID:                  pin.ID,
+			RootID:              pin.RootID,
+			RootPath:            pin.RootPath,
+			DestinationSubdir:   pin.DestinationSubdir,
+			DestinationPath:     dest,
+			Label:               pin.Label,
+			Enabled:             pin.Enabled,
+			ScanIntervalSeconds: pin.ScanIntervalSeconds,
+			LastScanAt:          pin.LastScanAt,
+			LastSuccessAt:       pin.LastSuccessAt,
+			LastError:           pin.LastError,
+			CreatedAt:           pin.CreatedAt,
+			UpdatedAt:           pin.UpdatedAt,
+			RootExists:          dirExists(pin.RootPath),
+		},
+		ShareURL:    pin.ShareURL,
+		PasswordSet: strings.TrimSpace(pin.Password) != "",
 	}
 }

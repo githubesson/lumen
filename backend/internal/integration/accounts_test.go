@@ -9,14 +9,22 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 
 	"github.com/githubesson/lumen/internal/auth"
 	"github.com/githubesson/lumen/internal/httpapi"
+	"github.com/githubesson/lumen/internal/httpapi/middleware"
 	"github.com/githubesson/lumen/internal/invites"
 	"github.com/githubesson/lumen/internal/playlists"
 	"github.com/githubesson/lumen/internal/users"
 )
+
+func authenticatedRouter(sessions *auth.SessionStore) *chi.Mux {
+	router := chi.NewRouter()
+	router.Use(middleware.Authenticate(sessions), middleware.RequireUser)
+	return router
+}
 
 func sessionToken(t *testing.T, ctx context.Context, sessions *auth.SessionStore, user uuid.UUID) string {
 	t.Helper()
@@ -55,7 +63,7 @@ func TestAccountRegistrationAndAdminUserAPI(t *testing.T) {
 		router.ServeHTTP(rec, req)
 		return rec
 	}
-	uses := func(id uuid.UUID) int {
+	uses := func(t *testing.T, id uuid.UUID) int {
 		t.Helper()
 		var n int
 		if err := pool.QueryRow(ctx, `SELECT uses FROM invites WHERE id = $1`, id).Scan(&n); err != nil {
@@ -63,12 +71,13 @@ func TestAccountRegistrationAndAdminUserAPI(t *testing.T) {
 		}
 		return n
 	}
-	newInvite := func() invites.Created {
-		t.Helper()
+	newInvite := func(subtest *testing.T) invites.Created {
+		subtest.Helper()
 		created, err := inv.Create(ctx, invites.CreateParams{CreatedBy: admin})
 		if err != nil {
-			t.Fatal(err)
+			subtest.Fatal(err)
 		}
+		// The registered user is deleted by the subtest before we remove the invite.
 		t.Cleanup(func() { pool.Exec(context.Background(), `DELETE FROM invites WHERE id = $1`, created.Invite.ID) })
 		return created
 	}
@@ -81,7 +90,7 @@ func TestAccountRegistrationAndAdminUserAPI(t *testing.T) {
 	t.Run("register", func(t *testing.T) {
 		username := "registered-" + uuid.NewString()
 		t.Cleanup(func() { pool.Exec(context.Background(), `DELETE FROM users WHERE username = $1`, username) })
-		first := newInvite()
+		first := newInvite(t)
 		rec := register(first, username)
 		if rec.Code != http.StatusCreated {
 			t.Fatalf("register: %d %s", rec.Code, rec.Body)
@@ -98,16 +107,16 @@ func TestAccountRegistrationAndAdminUserAPI(t *testing.T) {
 		if err := pool.QueryRow(ctx, `SELECT invite_id FROM users WHERE id = $1 AND username = $2`, got.ID, username).Scan(&inviteID); err != nil {
 			t.Fatalf("registered user %+v not stored: %v", got, err)
 		}
-		if got.Role != "user" || inviteID != first.Invite.ID || uses(first.Invite.ID) != 1 {
-			t.Fatalf("user %+v with invite %s; invite used %d times", got, inviteID, uses(first.Invite.ID))
+		if n := uses(t, first.Invite.ID); got.Role != "user" || inviteID != first.Invite.ID || n != 1 {
+			t.Fatalf("user %+v with invite %s; invite used %d times", got, inviteID, n)
 		}
 
 		// A taken username rolls the invite back.
-		second := newInvite()
+		second := newInvite(t)
 		if rec := register(second, username); rec.Code != http.StatusConflict {
 			t.Fatalf("taken username: %d %s", rec.Code, rec.Body)
 		}
-		if n := uses(second.Invite.ID); n != 0 {
+		if n := uses(t, second.Invite.ID); n != 0 {
 			t.Fatalf("a failed registration used the invite %d times", n)
 		}
 		if rec := register(first, "other-"+uuid.NewString()); rec.Code != http.StatusBadRequest {

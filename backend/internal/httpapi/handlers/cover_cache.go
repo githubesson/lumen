@@ -62,7 +62,7 @@ type coverCacheStore struct {
 	fetches    singleflight.Group
 	fetchSlots *semaphore.Weighted
 	warmOnce   sync.Once
-	warmQueue  chan string
+	warmQueue  chan *url.URL
 }
 
 var coverCache = newCoverCacheStore()
@@ -72,7 +72,7 @@ func newCoverCacheStore() *coverCacheStore {
 		entries:    make(map[string]*list.Element),
 		order:      list.New(),
 		fetchSlots: semaphore.NewWeighted(coverFetchConcurrency),
-		warmQueue:  make(chan string, coverWarmQueueDepth),
+		warmQueue:  make(chan *url.URL, coverWarmQueueDepth),
 	}
 }
 
@@ -163,18 +163,14 @@ func (c *coverCacheStore) fetchCached(u *url.URL) ([]byte, string, error) {
 // warm queues a background fetch of the requested variant. It reports false
 // when the queue is full so long lists can leave later covers to on-demand
 // requests.
-func (c *coverCacheStore) warm(rawURL string, size int) bool {
-	u, err := allowedRemoteCoverURL(rawURL)
-	if err != nil {
-		return true
-	}
-	key := remoteCoverVariant(u, size).String()
-	if _, _, ok := c.get(key); ok {
+func (c *coverCacheStore) warm(source *url.URL, size int) bool {
+	u := remoteCoverVariant(source, size)
+	if _, _, ok := c.get(u.String()); ok {
 		return true
 	}
 	c.warmOnce.Do(c.startWarmWorkers)
 	select {
-	case c.warmQueue <- key:
+	case c.warmQueue <- u:
 		return true
 	default:
 		return false
@@ -186,12 +182,8 @@ func (c *coverCacheStore) startWarmWorkers() {
 		go func() {
 			// Outside chi's Recoverer. Guard per key so one bad cover cannot
 			// kill the worker (let alone the process) and stall the queue.
-			for key := range c.warmQueue {
+			for u := range c.warmQueue {
 				safego.Run("cover warm worker", func() {
-					u, err := url.Parse(key)
-					if err != nil {
-						return
-					}
 					if _, _, err := c.fetchCached(u); err != nil {
 						slog.Default().Debug("cover warm fetch failed", "host", u.Hostname(), "err", err)
 					}

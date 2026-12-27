@@ -225,7 +225,6 @@ func (s *Store) GetTrack(ctx context.Context, id, viewerID uuid.UUID) (*TrackDet
 // for callers that gate access some other way (today: the HMAC signature on a
 // share URL). Personal uploads report ErrNotFound: they are their owner's
 // private files, and a share link must not turn them into a public download.
-// Skips the favorite join.
 func (s *Store) GetTrackPublic(ctx context.Context, id uuid.UUID) (*TrackDetail, error) {
 	return s.getTrackDetail(ctx, trackDetailSelect("NULL")+` AND t.owner_id IS NULL`, id)
 }
@@ -254,13 +253,12 @@ func (s *Store) TrackIsPublic(ctx context.Context, id uuid.UUID) (bool, error) {
 func (s *Store) getTrackDetail(ctx context.Context, query string, args ...any) (*TrackDetail, error) {
 	t := &TrackDetail{}
 	var (
-		albumID  *uuid.UUID
 		albTitle *string
 		coverPth *string
 		replaced bool
 	)
 	err := s.db.QueryRow(ctx, query, args...).Scan(
-		&t.ID, &t.Title, &albumID,
+		&t.ID, &t.Title, &t.AlbumID,
 		&albTitle, &coverPth,
 		&t.TrackNo, &t.DiscNo,
 		&t.DurationMS,
@@ -302,7 +300,6 @@ func (s *Store) getTrackDetail(ctx context.Context, query string, args ...any) (
 	} else {
 		t.Linked = false
 	}
-	t.AlbumID = albumID
 	if albTitle != nil {
 		t.AlbumTitle = *albTitle
 	}
@@ -349,25 +346,13 @@ func (s *Store) AlbumCoverPath(ctx context.Context, albumID uuid.UUID) (string, 
 // artwork, else that user's personal-upload cover) without a visibility
 // check. Only for signed public URLs, whose signature binds the user.
 func (s *Store) AlbumCoverPathForUser(ctx context.Context, albumID, userID uuid.UUID) (string, error) {
-	var p *string
-	err := s.db.QueryRow(ctx, `SELECT `+albumCoverFor("$2")+` FROM albums a WHERE a.id = $1`, albumID, userID).Scan(&p)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return "", ErrNotFound
-		}
-		return "", err
-	}
-	if p == nil || *p == "" {
-		return "", ErrNotFound
-	}
-	return *p, nil
+	return scanCoverPath(s.db.QueryRow(ctx, `SELECT `+albumCoverFor("$2")+` FROM albums a WHERE a.id = $1`, albumID, userID))
 }
 
 // AlbumCoverPathForViewer looks up cover art only when the album has at least
 // one track visible to viewerID. Use this for authenticated cover routes.
 func (s *Store) AlbumCoverPathForViewer(ctx context.Context, albumID, viewerID uuid.UUID) (string, error) {
-	var p *string
-	err := s.db.QueryRow(ctx, `
+	return scanCoverPath(s.db.QueryRow(ctx, `
 		SELECT `+albumCoverFor("$2")+`
 		FROM albums a
 		WHERE a.id = $1
@@ -378,7 +363,12 @@ func (s *Store) AlbumCoverPathForViewer(ctx context.Context, albumID, viewerID u
 		      AND t.deleted_at IS NULL
 		      AND t.library_visible = TRUE
 		      AND `+trackVisibleP2+`
-		  )`, albumID, viewerID).Scan(&p)
+		  )`, albumID, viewerID))
+}
+
+func scanCoverPath(row pgx.Row) (string, error) {
+	var p *string
+	err := row.Scan(&p)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return "", ErrNotFound
@@ -397,26 +387,45 @@ type RemoteCover struct {
 	CoverURL string
 }
 
+const remoteCoverSelect = `
+	SELECT
+		t.source,
+		COALESCE(t.external_meta->>'cover_id', ''),
+		COALESCE(t.external_meta->>'cover_url', '')
+	FROM tracks t
+	WHERE t.album_id = $1
+	  AND t.deleted_at IS NULL
+	  AND t.source <> 'local'
+	  AND (
+	    COALESCE(t.external_meta->>'cover_id', '') <> ''
+	    OR COALESCE(t.external_meta->>'cover_url', '') <> ''
+	  )`
+
+const remoteCoverOrder = `
+	ORDER BY
+		(COALESCE(t.external_meta->>'cover_id', '') <> '') DESC,
+		t.created_at DESC
+	LIMIT 1`
+
+func scanRemoteCover(row pgx.Row) (RemoteCover, error) {
+	var c RemoteCover
+	err := row.Scan(&c.Source, &c.CoverID, &c.CoverURL)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return RemoteCover{}, ErrNotFound
+		}
+		return RemoteCover{}, err
+	}
+	return c, nil
+}
+
 // RemoteAlbumCoverForViewer returns remote artwork for a hidden streamed album
 // when the viewer has encountered one of its tracks through a playlist,
 // favorite, or play history. Local album covers are handled by
 // AlbumCoverPathForViewer; this is the passthrough fallback for sources like
 // TIDAL that store artwork URLs in track external metadata.
 func (s *Store) RemoteAlbumCoverForViewer(ctx context.Context, albumID, viewerID uuid.UUID) (RemoteCover, error) {
-	var c RemoteCover
-	err := s.db.QueryRow(ctx, `
-		SELECT
-			t.source,
-			COALESCE(t.external_meta->>'cover_id', ''),
-			COALESCE(t.external_meta->>'cover_url', '')
-		FROM tracks t
-		WHERE t.album_id = $1
-		  AND t.deleted_at IS NULL
-		  AND t.source <> 'local'
-		  AND (
-		    COALESCE(t.external_meta->>'cover_id', '') <> ''
-		    OR COALESCE(t.external_meta->>'cover_url', '') <> ''
-		  )
+	return scanRemoteCover(s.db.QueryRow(ctx, remoteCoverSelect+`
 		  AND (
 		    EXISTS (
 		      SELECT 1
@@ -438,49 +447,14 @@ func (s *Store) RemoteAlbumCoverForViewer(ctx context.Context, albumID, viewerID
 		      SELECT 1 FROM play_history ph
 		      WHERE ph.track_id = t.id AND ph.user_id = $2
 		    )
-		  )
-		ORDER BY
-			(COALESCE(t.external_meta->>'cover_id', '') <> '') DESC,
-			t.created_at DESC
-		LIMIT 1`, albumID, viewerID).Scan(&c.Source, &c.CoverID, &c.CoverURL)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return RemoteCover{}, ErrNotFound
-		}
-		return RemoteCover{}, err
-	}
-	return c, nil
+		  )`+remoteCoverOrder, albumID, viewerID))
 }
 
 // RemoteAlbumCover is the viewer-less variant of RemoteAlbumCoverForViewer,
 // for signed public endpoints (share pages) where the HMAC signature on the
 // URL is the authorization instead of a session.
 func (s *Store) RemoteAlbumCover(ctx context.Context, albumID uuid.UUID) (RemoteCover, error) {
-	var c RemoteCover
-	err := s.db.QueryRow(ctx, `
-		SELECT
-			t.source,
-			COALESCE(t.external_meta->>'cover_id', ''),
-			COALESCE(t.external_meta->>'cover_url', '')
-		FROM tracks t
-		WHERE t.album_id = $1
-		  AND t.deleted_at IS NULL
-		  AND t.source <> 'local'
-		  AND (
-		    COALESCE(t.external_meta->>'cover_id', '') <> ''
-		    OR COALESCE(t.external_meta->>'cover_url', '') <> ''
-		  )
-		ORDER BY
-			(COALESCE(t.external_meta->>'cover_id', '') <> '') DESC,
-			t.created_at DESC
-		LIMIT 1`, albumID).Scan(&c.Source, &c.CoverID, &c.CoverURL)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return RemoteCover{}, ErrNotFound
-		}
-		return RemoteCover{}, err
-	}
-	return c, nil
+	return scanRemoteCover(s.db.QueryRow(ctx, remoteCoverSelect+remoteCoverOrder, albumID))
 }
 
 type TrackListItem struct {
@@ -627,7 +601,6 @@ func (s *Store) GetAlbum(ctx context.Context, albumID, viewerID uuid.UUID) (*Alb
 		SELECT a.id, a.title, a.album_artist_id, COALESCE(aa.name, ''),
 		       a.is_compilation, COALESCE(a.release_year, 0),
 		       COUNT(t.id)::int, COALESCE(SUM(t.duration_ms), 0)::bigint,
-		       `+albumHasCoverFor("$2")+` AS has_cover,
 		       `+albumCoverFor("$2")+`,
 		       COALESCE(a.tidal_album_id, ''),
 		       `+artistHasPage("a.album_artist_id", artistPageTrackP2)+`
@@ -640,7 +613,7 @@ func (s *Store) GetAlbum(ctx context.Context, albumID, viewerID uuid.UUID) (*Alb
 		WHERE a.id = $1
 		GROUP BY a.id, aa.name`, albumID, viewerID).
 		Scan(&a.ID, &a.Title, &a.ArtistID, &a.ArtistName,
-			&a.IsCompilation, &a.ReleaseYear, &a.TrackCount, &a.DurationMS, &a.HasCover, &cover,
+			&a.IsCompilation, &a.ReleaseYear, &a.TrackCount, &a.DurationMS, &cover,
 			&a.TIDALAlbumID, &a.ArtistHasPage)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -649,37 +622,42 @@ func (s *Store) GetAlbum(ctx context.Context, albumID, viewerID uuid.UUID) (*Alb
 		return nil, err
 	}
 	if cover != nil {
+		a.HasCover = true
 		a.CoverArtPath = *cover
 	}
 	return &a, nil
 }
 
-// Safety backstops on the result sets that take no paging parameters. Set far
-// above any real value — a 5000-track album or a 200k-favorite user does not
-// exist — so they never truncate a genuine response, but a pathological or
-// corrupted row set cannot be materialized into memory unbounded.
+// Bound memory use for queries without pagination.
 const (
 	maxUnpagedTrackRows  = 5000
 	maxReplayBuckets     = 4000
 	maxReplayYearBuckets = 200
 )
 
+// trackListColumns takes the viewer's SQL placeholder. Each list appends
+// its own timestamp and any extra fields after these columns.
+func trackListColumns(viewer string) string {
+	return `
+		t.id, t.title, t.album_id, COALESCE(a.title, ''),
+		COALESCE(t.track_no, 0), t.duration_ms,
+		COALESCE(STRING_AGG(ar.name, ', ' ORDER BY ta.position) FILTER (WHERE ta.role = 'primary'), ''),
+		` + akaSubquery + `,
+		COALESCE(t.owner_id = ` + viewer + `, FALSE) AS owned,
+		t.source, t.external_id, COALESCE(t.external_meta->>'cover_url', '')`
+}
+
+const trackListJoins = `
+	LEFT JOIN albums a ON a.id = t.album_id
+	LEFT JOIN track_artists ta ON ta.track_id = t.id
+	LEFT JOIN artists ar ON ar.id = ta.artist_id`
+
 // ListAlbumTracks returns every track on an album that the viewer can see,
 // sorted by disc/track number.
 func (s *Store) ListAlbumTracks(ctx context.Context, albumID, viewerID uuid.UUID) ([]TrackListItem, error) {
 	rows, err := s.db.Query(ctx, `
-		SELECT
-			t.id, t.title, t.album_id, COALESCE(a.title, ''),
-			COALESCE(t.track_no, 0), t.duration_ms,
-			COALESCE(STRING_AGG(ar.name, ', ' ORDER BY ta.position) FILTER (WHERE ta.role = 'primary'), ''),
-			`+akaSubquery+`,
-			COALESCE(t.owner_id = $2, FALSE) AS owned,
-			t.source, t.external_id, COALESCE(t.external_meta->>'cover_url', ''),
-			t.created_at
-		FROM tracks t
-		LEFT JOIN albums a ON a.id = t.album_id
-		LEFT JOIN track_artists ta ON ta.track_id = t.id
-		LEFT JOIN artists ar ON ar.id = ta.artist_id
+		SELECT `+trackListColumns("$2")+`, t.created_at
+		FROM tracks t`+trackListJoins+`
 		WHERE t.album_id = $1 AND t.deleted_at IS NULL
 		  AND t.library_visible = TRUE
 		  AND `+trackVisibleP2+`
@@ -693,17 +671,8 @@ func (s *Store) ListAlbumTracks(ctx context.Context, albumID, viewerID uuid.UUID
 	return scanTrackListItems(rows, 0)
 }
 
-// trackVisibleP1 and trackVisibleP2 are the viewer-visibility predicate — the
-// sole in-DB gate that stops one user from reading another user's private
-// uploads. A track row is visible when it is global (owner_id IS NULL) or owned
-// by the viewer. The suffix names the positional placeholder the viewer's id is
-// bound to ($1 or $2) in the surrounding query.
-//
-// This invariant was previously copy-pasted inline ~26 times across read.go,
-// stats.go and playlists. Keeping it in exactly one place makes it greppable
-// and means a schema/rule change (or a forgotten copy) can't silently open a
-// cross-user leak. Concatenating these consts back into each query reproduces
-// the identical SQL text the literals produced before.
+// A viewer can see global tracks and their own uploads. The suffix names
+// the viewer ID's positional placeholder ($1 or $2) in each query.
 const (
 	trackVisibleP1 = "(t.owner_id IS NULL OR t.owner_id = $1)"
 	trackVisibleP2 = "(t.owner_id IS NULL OR t.owner_id = $2)"
@@ -847,11 +816,7 @@ func trackSearchHits(query, q, columns, order string) string {
 	return strings.Join(hits, ` UNION `)
 }
 
-// scanTrackListItems drains rows whose projection matches the standard
-// TrackListItem column order (id, title, album_id, album_title, track_no,
-// duration_ms, artist, aka, owned, source, external_id, cover_url, timestamp)
-// shared by the track list
-// queries. It closes rows and always returns a non-nil slice on success.
+// scanTrackListItems reads trackListColumns followed by a creation time.
 func scanTrackListItems(rows pgx.Rows, capHint int) ([]TrackListItem, error) {
 	defer rows.Close()
 	out := make([]TrackListItem, 0, capHint)
@@ -966,20 +931,10 @@ const artistTrackOrder = `(a.title IS NULL), a.title, COALESCE(t.disc_no, 0),
 // role), sorted by album then disc/track number.
 func (s *Store) ListArtistTracks(ctx context.Context, artistID, viewerID uuid.UUID) ([]TrackListItem, error) {
 	rows, err := s.db.Query(ctx, `
-		SELECT
-			t.id, t.title, t.album_id, COALESCE(a.title, ''),
-			COALESCE(t.track_no, 0), t.duration_ms,
-			COALESCE(STRING_AGG(ar2.name, ', ' ORDER BY ta2.position) FILTER (WHERE ta2.role = 'primary'), ''),
-			`+akaSubquery+`,
-			COALESCE(t.owner_id = $2, FALSE) AS owned,
-			t.source, t.external_id, COALESCE(t.external_meta->>'cover_url', ''),
-			t.created_at
+		SELECT `+trackListColumns("$2")+`, t.created_at
 		FROM tracks t
 		INNER JOIN track_artists ta_filter
-		    ON ta_filter.track_id = t.id AND ta_filter.artist_id = $1
-		LEFT JOIN albums a ON a.id = t.album_id
-		LEFT JOIN track_artists ta2 ON ta2.track_id = t.id
-		LEFT JOIN artists ar2 ON ar2.id = ta2.artist_id
+		    ON ta_filter.track_id = t.id AND ta_filter.artist_id = $1`+trackListJoins+`
 		WHERE `+artistPageTrackP2+`
 		GROUP BY t.id, a.title
 		ORDER BY `+artistTrackOrder+`
@@ -1054,18 +1009,7 @@ func (s *Store) ListTracks(ctx context.Context, p ListTracksParams) ([]TrackList
 	if p.Query != "" {
 		args = s.planned(append(args, p.Query)...)
 	}
-	fields := `
-			t.id, t.title, t.album_id, COALESCE(a.title, ''),
-			COALESCE(t.track_no, 0), t.duration_ms,
-			COALESCE(STRING_AGG(ar.name, ', ' ORDER BY ta.position) FILTER (WHERE ta.role = 'primary'), ''),
-			` + akaSubquery + `,
-			COALESCE(t.owner_id = $1, FALSE) AS owned,
-			t.source, t.external_id, COALESCE(t.external_meta->>'cover_url', ''),
-			t.created_at`
-	const joins = `
-		LEFT JOIN albums a ON a.id = t.album_id
-		LEFT JOIN track_artists ta ON ta.track_id = t.id
-		LEFT JOIN artists ar ON ar.id = ta.artist_id`
+	fields := trackListColumns("$1") + `, t.created_at`
 	var sql string
 	if p.Sort == "artist" {
 		filter := artistPageTrackP1
@@ -1078,7 +1022,7 @@ func (s *Store) ListTracks(ctx context.Context, p ListTracksParams) ([]TrackList
 		}
 		sql = `
 		SELECT ` + fields + `
-		FROM tracks t` + joins + `
+		FROM tracks t` + trackListJoins + `
 		WHERE ` + filter + `
 		GROUP BY t.id, a.title
 		ORDER BY ` + order + `
@@ -1108,7 +1052,7 @@ func (s *Store) ListTracks(ctx context.Context, p ListTracksParams) ([]TrackList
 		)
 		SELECT ` + fields + `
 		FROM page
-		JOIN tracks t ON t.id = page.id` + joins + `
+		JOIN tracks t ON t.id = page.id` + trackListJoins + `
 		GROUP BY t.id, a.title
 		ORDER BY ` + order
 	}
@@ -1119,23 +1063,18 @@ func (s *Store) ListTracks(ctx context.Context, p ListTracksParams) ([]TrackList
 	return scanTrackListItems(rows, limit)
 }
 
-// SetFavorite toggles the favorite flag on a user_track_stats row, upserting
-// the row if it doesn't exist yet.
-func (s *Store) SetFavorite(ctx context.Context, userID, trackID uuid.UUID, fav bool) error {
+// SetFavorite marks the track as a favorite and records when it was added.
+func (s *Store) SetFavorite(ctx context.Context, userID, trackID uuid.UUID) error {
 	_, err := s.db.Exec(ctx, `
 		INSERT INTO user_track_stats (user_id, track_id, favorited, favorited_at)
-		VALUES ($1, $2, $3, CASE WHEN $3 THEN NOW() ELSE NULL END)
+		VALUES ($1, $2, TRUE, NOW())
 		ON CONFLICT (user_id, track_id) DO UPDATE
-		SET favorited = $3,
-		    favorited_at = CASE WHEN $3 THEN NOW() ELSE NULL END`,
-		userID, trackID, fav)
+		SET favorited = TRUE, favorited_at = NOW()`, userID, trackID)
 	return err
 }
 
-// ClearFavorite unfavorites trackID for userID if a stats row exists. Unlike
-// SetFavorite(false) it never inserts, so it is safe on a track id the caller
-// can't see: it touches only the caller's existing row and behaves the same
-// for any id, including one that doesn't exist.
+// ClearFavorite only updates the caller's existing row so it also works for
+// tracks the caller can no longer see, including deleted tracks.
 func (s *Store) ClearFavorite(ctx context.Context, userID, trackID uuid.UUID) error {
 	_, err := s.db.Exec(ctx, `
 		UPDATE user_track_stats
@@ -1330,19 +1269,9 @@ func listStatsTracks(ctx context.Context, q statsQueryer, userID uuid.UUID, limi
 	args := append([]any{userID, limit, offset}, extra...)
 	rows, err := q.Query(ctx, `
 		WITH page AS MATERIALIZED (`+pageSQL+`)
-		SELECT
-			t.id, t.title, t.album_id, COALESCE(a.title, ''),
-			COALESCE(t.track_no, 0), t.duration_ms,
-			COALESCE(STRING_AGG(ar.name, ', ' ORDER BY ta.position) FILTER (WHERE ta.role = 'primary'), ''),
-			`+akaSubquery+`,
-			COALESCE(t.owner_id = $1, FALSE) AS owned,
-			t.source, t.external_id, COALESCE(t.external_meta->>'cover_url', ''),
-			p.at, p.favorited
+		SELECT `+trackListColumns("$1")+`, p.at, p.favorited
 		FROM page p
-		JOIN tracks t ON t.id = p.track_id
-		LEFT JOIN albums a ON a.id = t.album_id
-		LEFT JOIN track_artists ta ON ta.track_id = t.id
-		LEFT JOIN artists ar ON ar.id = ta.artist_id
+		JOIN tracks t ON t.id = p.track_id`+trackListJoins+`
 		GROUP BY t.id, a.title, p.at, p.favorited
 		ORDER BY p.at DESC NULLS LAST, t.id`, args...)
 	if err != nil {

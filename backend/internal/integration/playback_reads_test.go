@@ -17,11 +17,9 @@ import (
 
 	"github.com/githubesson/lumen/internal/auth"
 	"github.com/githubesson/lumen/internal/httpapi/handlers"
-	"github.com/githubesson/lumen/internal/httpapi/middleware"
 	"github.com/githubesson/lumen/internal/ingest"
 	"github.com/githubesson/lumen/internal/library"
 	"github.com/githubesson/lumen/internal/musicroots"
-	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 )
 
@@ -76,8 +74,7 @@ func TestPlaybackReads(t *testing.T) {
 	}}
 	sessions := auth.NewSessionStore(pool, "session", false, time.Hour)
 	token := sessionToken(t, ctx, sessions, viewer)
-	router := chi.NewRouter()
-	router.Use(middleware.Authenticate(sessions), middleware.RequireUser)
+	router := authenticatedRouter(sessions)
 	router.Get("/tracks/{id}/stream", stream.Stream)
 	router.Head("/tracks/{id}/stream", stream.Stream)
 	router.Post("/roots", admin.Add)

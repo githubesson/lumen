@@ -120,9 +120,14 @@ func TestTagPanicsBecomeErrors(t *testing.T) {
 	if sum, err := tagSum(panickingReader{}); sum != "" || err == nil {
 		t.Errorf("tagSum with a panicking reader = %q, %v; want an error", sum, err)
 	}
-	for i := 0; i < 3; i++ {
-		if msg := <-logged; msg != "tag parser panicked" {
-			t.Errorf("logged %q, want the panic", msg)
+	for i, source := range []string{"parse", "fromTags", "tagSum"} {
+		select {
+		case msg := <-logged:
+			if msg != "tag parser panicked" {
+				t.Errorf("%s logged %q, want the panic", source, msg)
+			}
+		default:
+			t.Fatalf("missing panic log for %s after %d messages", source, i)
 		}
 	}
 }

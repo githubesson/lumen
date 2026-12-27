@@ -16,7 +16,7 @@ import (
 // brings the track back if it was soft-deleted. The track takes the tags that
 // changed in the file, which taken reports; see follow.
 func MoveTrack(ctx context.Context, q pgx.Tx, trackID uuid.UUID, t TrackInsert) (taken bool, err error) {
-	if err := cleanTrackFilePath(&t); err != nil {
+	if err := validateTrackFilePath(t.FilePath); err != nil {
 		return false, err
 	}
 	st, err := loadShown(ctx, q, trackID)

@@ -23,8 +23,7 @@ var errFileTooLarge = errors.New("file too large")
 
 // JSON API payloads are metadata, never media. Keep a shared upper bound so a
 // forgotten handler-specific limit cannot make the decoder consume an
-// unbounded request. Auth and optional-body endpoints intentionally use their
-// own smaller/custom decode policies.
+// unbounded request. Auth uses a smaller cap.
 const (
 	maxJSONBodyBytes   int64 = 1 << 20
 	maxJSONStringBytes       = 64 << 10
@@ -58,39 +57,21 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-// decodeJSON decodes exactly one JSON value into dst. On failure it writes the
-// response and returns false so the caller can simply `return`. Handlers with
-// a different decode policy (auth's smaller body limit, invites' EOF-tolerant
-// optional body) keep their own logic.
+// decodeJSON requires exactly one JSON value and writes the response on failure.
 func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
-	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
-	decoder := json.NewDecoder(r.Body)
-	if err := decoder.Decode(dst); err != nil {
-		writeJSONDecodeError(w, err)
-		return false
-	}
-	if err := validateJSONValue(reflect.ValueOf(dst)); err != nil {
-		http.Error(w, "bad request", http.StatusBadRequest)
-		return false
-	}
-	// Only whitespace may follow the first value. Decoding into an empty
-	// struct avoids retaining a second, potentially large JSON value.
-	if err := decoder.Decode(&struct{}{}); err != io.EOF {
-		writeJSONDecodeError(w, err)
-		return false
-	}
-	return true
+	return decodeJSONBody(w, r, dst, false)
 }
 
-// decodeOptionalJSON is decodeJSON for endpoints whose body may legitimately be
-// omitted: an empty body succeeds and leaves dst at its zero value. Everything
-// else — the 1 MiB cap, the string-length check, the trailing-value rejection —
-// is identical, so an optional body is never an unbounded read.
+// decodeOptionalJSON also accepts an empty body, leaving dst unchanged.
 func decodeOptionalJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
+	return decodeJSONBody(w, r, dst, true)
+}
+
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any, optional bool) bool {
 	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
 	decoder := json.NewDecoder(r.Body)
 	if err := decoder.Decode(dst); err != nil {
-		if errors.Is(err, io.EOF) {
+		if optional && errors.Is(err, io.EOF) {
 			return true
 		}
 		writeJSONDecodeError(w, err)
@@ -100,7 +81,9 @@ func decodeOptionalJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return false
 	}
-	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+	// Only whitespace may follow the first value. Decoding into an empty
+	// struct avoids retaining a second, potentially large JSON value.
+	if err := decoder.Decode(&struct{}{}); err != io.EOF && !(optional && errors.Is(err, io.EOF)) {
 		writeJSONDecodeError(w, err)
 		return false
 	}
@@ -168,9 +151,8 @@ func pathUUID(w http.ResponseWriter, r *http.Request, name string) (uuid.UUID, b
 	return id, true
 }
 
-// writeStoreError maps a store-layer error to an HTTP response: a not-found
-// sentinel (library, playlists or users) becomes 404, anything else 500. Call
-// it only once the caller has confirmed err != nil.
+// writeStoreError maps non-nil errors to 404 for missing records, 400 for
+// invalid input and 500 for other failures.
 func writeStoreError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, library.ErrNotFound), errors.Is(err, playlists.ErrNotFound), errors.Is(err, users.ErrNotFound):

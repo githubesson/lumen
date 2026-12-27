@@ -99,7 +99,7 @@ func TestPlaylistBatchRequests(t *testing.T) {
 		t.Fatal(err)
 	}
 	request("GET", base, nil, 404, 2)
-	if err := pl.SetCollaboratorStatus(ctx, p.ID, editor, playlists.StatusAccepted); err != nil {
+	if err := pl.AcceptInvite(ctx, p.ID, editor); err != nil {
 		t.Fatal(err)
 	}
 	var info struct {
@@ -443,7 +443,7 @@ func TestPlayHistoryAtomicity(t *testing.T) {
 	viewer := redteamUser(t, ctx, pool)
 	track := redteamTrack(t, ctx, pool, nil, nil)
 	lib := library.NewStore(pool)
-	if err := lib.SetFavorite(ctx, viewer, track, true); err != nil {
+	if err := lib.SetFavorite(ctx, viewer, track); err != nil {
 		t.Fatal(err)
 	}
 	var wg sync.WaitGroup

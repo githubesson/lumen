@@ -24,15 +24,12 @@ type Config struct {
 	APIKey       string
 	SharedSecret string
 	APIURL       string
-	AuthURL      string
-	HTTPClient   *http.Client
 }
 
 type Client struct {
 	apiKey       string
 	sharedSecret string
 	apiURL       string
-	authURL      string
 	http         *http.Client
 }
 
@@ -54,7 +51,6 @@ type Track struct {
 	Artist      string
 	Title       string
 	Album       string
-	AlbumArtist string
 	TrackNumber int
 	DurationSec int
 	StartedAt   time.Time
@@ -65,20 +61,11 @@ func NewClient(cfg Config) *Client {
 	if apiURL == "" {
 		apiURL = DefaultAPIURL
 	}
-	authURL := strings.TrimSpace(cfg.AuthURL)
-	if authURL == "" {
-		authURL = DefaultAuthURL
-	}
-	httpClient := cfg.HTTPClient
-	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 12 * time.Second}
-	}
 	return &Client{
 		apiKey:       strings.TrimSpace(cfg.APIKey),
 		sharedSecret: strings.TrimSpace(cfg.SharedSecret),
 		apiURL:       apiURL,
-		authURL:      authURL,
-		http:         httpClient,
+		http:         &http.Client{Timeout: 12 * time.Second},
 	}
 }
 
@@ -87,7 +74,7 @@ func (c *Client) Configured() bool {
 }
 
 func (c *Client) AuthorizationURL(token string) string {
-	u, _ := url.Parse(c.authURL)
+	u, _ := url.Parse(DefaultAuthURL)
 	q := u.Query()
 	q.Set("api_key", c.apiKey)
 	q.Set("token", token)
@@ -145,9 +132,6 @@ func trackParams(track Track) url.Values {
 	}
 	if track.Album != "" {
 		params.Set("album", track.Album)
-	}
-	if track.AlbumArtist != "" {
-		params.Set("albumArtist", track.AlbumArtist)
 	}
 	if track.TrackNumber > 0 {
 		params.Set("trackNumber", strconv.Itoa(track.TrackNumber))

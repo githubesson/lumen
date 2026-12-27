@@ -125,6 +125,15 @@ func TestExpanderExpandsSharesAndLists(t *testing.T) {
 			t.Errorf("%s: got %+v, %v, want %+v", tc.source, got, err, tc.want)
 		}
 	}
+	urls := []string{" ", " https://pixeldrain.com/l/missing ", list + "#item=3", "", " https://files.test/song.mp3"}
+	want := []Link{
+		{URL: "https://pixeldrain.com/l/missing"},
+		{URL: "https://pixeldrain.com/u/b2"},
+		{URL: "https://files.test/song.mp3"},
+	}
+	if got := expander.ExpandRecord(t.Context(), urls, nil, "test"); !reflect.DeepEqual(got, want) {
+		t.Errorf("expanded row = %+v, want %+v", got, want)
+	}
 	// One scan's expander reads each list once, however many links name it.
 	if fetches["/api/list/ezRuCtHM"] != 1 || fetches["/api/list/missing"] != 1 {
 		t.Fatalf("list fetches = %v", fetches)

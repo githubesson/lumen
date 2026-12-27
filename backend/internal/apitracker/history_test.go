@@ -23,6 +23,7 @@ import (
 	"github.com/githubesson/lumen/internal/library"
 	"github.com/githubesson/lumen/internal/storage"
 	"github.com/githubesson/lumen/internal/testdb"
+	"github.com/githubesson/lumen/internal/testmedia"
 )
 
 func TestCompareEntryMetadata(t *testing.T) {
@@ -276,8 +277,8 @@ func TestScanPinRetriesInitialMetadata(t *testing.T) {
 	f := newRescanFixture(t, 8)
 	fresh, relink := f.sourceURL+"/new.flac", f.sourceURL+"/relink.flac"
 	served, local := filepath.Join(t.TempDir(), "new.flac"), filepath.Join(f.root, "relink.flac")
-	writeTestFLAC(t, served, fresh, "TITLE=Embedded")
-	writeTestFLAC(t, local, relink, "TITLE=Embedded")
+	testmedia.WriteFLAC(t, served, fresh, "TITLE=Embedded")
+	testmedia.WriteFLAC(t, local, relink, "TITLE=Embedded")
 	if err := f.store.RecordDownload(f.ctx, DownloadInput{
 		PinID: f.pin.ID, SourceURL: relink, FilePath: local, Status: StatusDownloaded,
 	}); err != nil {

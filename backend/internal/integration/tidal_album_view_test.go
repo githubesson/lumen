@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/githubesson/lumen/internal/auth"
 	"github.com/githubesson/lumen/internal/httpapi"
@@ -102,23 +103,6 @@ func TestLibraryAlbumShowsFullTIDALRelease(t *testing.T) {
 	if head.ReleaseDate != "2021-05-14" || head.Copyright != "© 2021 Band Records" {
 		t.Fatalf("release facts = %q %q", head.ReleaseDate, head.Copyright)
 	}
-	// An album whose year was set apart from the release's keeps its own
-	// year, so the release's full date would contradict it: left out.
-	if _, err := pool.Exec(ctx, `UPDATE albums SET release_year = 2022 WHERE id = $1`, album); err != nil {
-		t.Fatal(err)
-	}
-	var mismatched struct {
-		ReleaseYear int    `json:"release_year"`
-		ReleaseDate string `json:"release_date"`
-		Copyright   string `json:"copyright"`
-	}
-	get("/api/albums/"+album.String(), &mismatched)
-	if mismatched.ReleaseYear != 2022 || mismatched.ReleaseDate != "" || mismatched.Copyright != "© 2021 Band Records" {
-		t.Fatalf("year-mismatched album = %+v", mismatched)
-	}
-	if _, err := pool.Exec(ctx, `UPDATE albums SET release_year = NULL WHERE id = $1`, album); err != nil {
-		t.Fatal(err)
-	}
 	// An admin edit returns the album as its page shows it, release fields
 	// included, so the page doesn't lose them (or its download control).
 	editor := uuid.New()
@@ -134,13 +118,26 @@ func TestLibraryAlbumShowsFullTIDALRelease(t *testing.T) {
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, patch)
 	var edited struct {
+		ReleaseYear  int    `json:"release_year"`
+		ReleaseDate  string `json:"release_date"`
 		TIDALAlbumID string `json:"tidal_album_id"`
 		SavedCount   int    `json:"saved_count"`
 		TrackCount   int    `json:"track_count"`
 	}
 	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &edited) != nil ||
-		edited.TIDALAlbumID != rel || edited.SavedCount != 3 || edited.TrackCount != 4 {
+		edited.TIDALAlbumID != rel || edited.SavedCount != 3 || edited.TrackCount != 4 ||
+		edited.ReleaseYear != 2022 || edited.ReleaseDate != "" {
 		t.Fatalf("edit response: %d %s", rec.Code, rec.Body)
+	}
+	// A fresh read keeps the edited year and omits the conflicting release date.
+	var mismatched struct {
+		ReleaseYear int    `json:"release_year"`
+		ReleaseDate string `json:"release_date"`
+		Copyright   string `json:"copyright"`
+	}
+	get("/api/albums/"+album.String(), &mismatched)
+	if mismatched.ReleaseYear != 2022 || mismatched.ReleaseDate != "" || mismatched.Copyright != "© 2021 Band Records" {
+		t.Fatalf("year-mismatched album = %+v", mismatched)
 	}
 
 	var tracks []struct {
@@ -156,6 +153,23 @@ func TestLibraryAlbumShowsFullTIDALRelease(t *testing.T) {
 		if tracks[i].ID != id {
 			t.Fatalf("tracks = %+v, want %v", tracks, want)
 		}
+	}
+}
+
+func tidalAlbumGetter(t *testing.T, ctx context.Context, pool *pgxpool.Pool, lib *library.Store, viewer uuid.UUID, proxyURL string) func(string) *httptest.ResponseRecorder {
+	t.Helper()
+	sessions := auth.NewSessionStore(pool, "session", false, time.Hour)
+	router := httpapi.NewRouter(httpapi.Deps{
+		DB: pool, Users: users.NewStore(pool), Sessions: sessions, Library: lib, CoverSignKey: []byte("test-key"),
+		TIDAL: tidal.NewClient(tidal.Config{HifiAPIURL: proxyURL}),
+	})
+	token := sessionToken(t, ctx, sessions, viewer)
+	return func(path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.AddCookie(&http.Cookie{Name: "session", Value: token})
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		return rec
 	}
 }
 
@@ -193,22 +207,14 @@ func testTIDALAlbumPageFallback(t *testing.T, total string) {
 		}
 		items := make([]string, 100)
 		for i := range items {
-			items[i] = `{"type":"track","item":{"id":` + strconv.Itoa(1000+i) + `,"title":"T","trackNumber":` + strconv.Itoa(i+1) + `}}`
+			items[i] = `{"type":"track","item":{"id":` + strconv.Itoa(1000+i) + `,"title":"Live","trackNumber":` + strconv.Itoa(i+1) + `}}`
 		}
 		_, _ = w.Write([]byte(`{"data":{"id":` + rel + `,"title":"Long",` + total + `"copyright":"© 2019 Live Label","items":[` + strings.Join(items, ",") + `]}}`))
 	}))
 	defer proxy.Close()
 
-	sessions := auth.NewSessionStore(pool, "session", false, time.Hour)
-	router := httpapi.NewRouter(httpapi.Deps{
-		DB: pool, Users: users.NewStore(pool), Sessions: sessions, Library: lib, CoverSignKey: []byte("test-key"),
-		TIDAL: tidal.NewClient(tidal.Config{HifiAPIURL: proxy.URL}),
-	})
-	token := sessionToken(t, ctx, sessions, viewer)
-	req := httptest.NewRequest(http.MethodGet, "/api/tidal/albums/"+rel, nil)
-	req.AddCookie(&http.Cookie{Name: "session", Value: token})
-	rec := httptest.NewRecorder()
-	router.ServeHTTP(rec, req)
+	get := tidalAlbumGetter(t, ctx, pool, lib, viewer, proxy.URL)
+	rec := get("/api/tidal/albums/" + rel)
 	var page struct {
 		Tracks      []json.RawMessage `json:"tracks"`
 		ReleaseDate string            `json:"release_date"`
@@ -226,19 +232,26 @@ func testTIDALAlbumPageFallback(t *testing.T, total string) {
 
 	// Explicit pages keep their window: live for the first, the stored
 	// release for the one TIDAL can't serve.
-	for path, want := range map[string]int{
-		"/api/tidal/albums/" + rel + "?limit=100&offset=0":   100,
-		"/api/tidal/albums/" + rel + "?limit=100&offset=100": 50,
+	for _, tc := range []struct {
+		offset, count int
+		firstTitle    string
+	}{
+		{0, 100, "Live"},
+		{100, 50, "T"},
 	} {
-		req := httptest.NewRequest(http.MethodGet, path, nil)
-		req.AddCookie(&http.Cookie{Name: "session", Value: token})
-		rec := httptest.NewRecorder()
-		router.ServeHTTP(rec, req)
+		path := "/api/tidal/albums/" + rel + "?limit=100&offset=" + strconv.Itoa(tc.offset)
+		rec := get(path)
 		var paged struct {
-			Tracks []json.RawMessage `json:"tracks"`
+			Tracks []struct {
+				Title    string `json:"title"`
+				SourceID string `json:"source_id"`
+			} `json:"tracks"`
 		}
-		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &paged) != nil || len(paged.Tracks) != want {
-			t.Fatalf("%s: %d, %d tracks, want %d", path, rec.Code, len(paged.Tracks), want)
+		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &paged) != nil || len(paged.Tracks) != tc.count {
+			t.Fatalf("%s: %d, %d tracks, want %d", path, rec.Code, len(paged.Tracks), tc.count)
+		}
+		if first := paged.Tracks[0]; first.Title != tc.firstTitle || first.SourceID != strconv.Itoa(1000+tc.offset) {
+			t.Fatalf("%s: unexpected first track %+v", path, first)
 		}
 	}
 	cached, _, err := lib.TIDALAlbum(ctx, rel)
@@ -271,17 +284,9 @@ func TestTIDALAlbumPageStoresOnlyReferencedReleases(t *testing.T) {
 		_, _ = w.Write([]byte(`{"data":{"id":` + id + `,"title":"New title","numberOfTracks":1,"items":[{"type":"track","item":{"id":` + id + `9,"title":"T"}}]}}`))
 	}))
 	defer proxy.Close()
-	sessions := auth.NewSessionStore(pool, "session", false, time.Hour)
-	router := httpapi.NewRouter(httpapi.Deps{
-		DB: pool, Users: users.NewStore(pool), Sessions: sessions, Library: lib, CoverSignKey: []byte("test-key"),
-		TIDAL: tidal.NewClient(tidal.Config{HifiAPIURL: proxy.URL}),
-	})
-	token := sessionToken(t, ctx, sessions, viewer)
+	get := tidalAlbumGetter(t, ctx, pool, lib, viewer, proxy.URL)
 	for _, id := range []string{browsed, stored} {
-		req := httptest.NewRequest(http.MethodGet, "/api/tidal/albums/"+id, nil)
-		req.AddCookie(&http.Cookie{Name: "session", Value: token})
-		rec := httptest.NewRecorder()
-		router.ServeHTTP(rec, req)
+		rec := get("/api/tidal/albums/" + id)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("%s: %d %s", id, rec.Code, rec.Body)
 		}

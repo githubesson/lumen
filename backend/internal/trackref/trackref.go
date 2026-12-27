@@ -14,10 +14,9 @@ const (
 )
 
 type Ref struct {
-	Source   string
-	ID       string
-	LocalID  uuid.UUID
-	Original string
+	Source  string
+	ID      string
+	LocalID uuid.UUID
 }
 
 func Parse(raw string) (Ref, error) {
@@ -34,23 +33,20 @@ func Parse(raw string) (Ref, error) {
 		if err != nil {
 			return Ref{}, fmt.Errorf("bad local track id")
 		}
-		return Ref{Source: SourceLocal, ID: id.String(), LocalID: id, Original: raw}, nil
+		return Ref{Source: SourceLocal, ID: id.String(), LocalID: id}, nil
 	}
 	if strings.HasPrefix(lower, SourceTIDAL+":") {
 		id := strings.TrimSpace(orig[len(SourceTIDAL)+1:])
-		if id == "" {
+		if id == "" || strings.ContainsAny(id, "/\\") {
 			return Ref{}, fmt.Errorf("bad tidal track id")
 		}
-		if strings.Contains(id, "/") || strings.Contains(id, "\\") {
-			return Ref{}, fmt.Errorf("bad tidal track id")
-		}
-		return Ref{Source: SourceTIDAL, ID: id, Original: raw}, nil
+		return Ref{Source: SourceTIDAL, ID: id}, nil
 	}
 	id, err := uuid.Parse(orig)
 	if err != nil {
 		return Ref{}, fmt.Errorf("bad track id")
 	}
-	return Ref{Source: SourceLocal, ID: id.String(), LocalID: id, Original: raw}, nil
+	return Ref{Source: SourceLocal, ID: id.String(), LocalID: id}, nil
 }
 
 func Local(id uuid.UUID) string {

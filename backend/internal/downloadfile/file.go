@@ -40,9 +40,6 @@ func pathExists(p string) bool {
 }
 
 func isReadOnlyDestinationError(err error) bool {
-	if err == nil {
-		return false
-	}
 	if os.IsPermission(err) {
 		return true
 	}

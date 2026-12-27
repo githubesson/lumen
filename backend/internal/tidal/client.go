@@ -155,7 +155,7 @@ func (c *Client) Configured() bool {
 	return c != nil && c.cfg.HifiAPIURL != ""
 }
 
-func (c *Client) Status(ctx context.Context) (Status, error) {
+func (c *Client) Status(ctx context.Context) Status {
 	status := Status{
 		Connected:   false,
 		ProxyURL:    c.cfg.HifiAPIURL,
@@ -164,7 +164,7 @@ func (c *Client) Status(ctx context.Context) (Status, error) {
 	}
 	if !c.Configured() {
 		status.Error = ErrNotConfigured.Error()
-		return status, nil
+		return status
 	}
 	var out struct {
 		Version string `json:"version"`
@@ -172,12 +172,12 @@ func (c *Client) Status(ctx context.Context) (Status, error) {
 	}
 	if err := c.doHifiJSON(ctx, c.hifiURL("/").String(), &out); err != nil {
 		status.Error = err.Error()
-		return status, nil
+		return status
 	}
 	status.Connected = true
 	status.Version = out.Version
 	status.Repo = out.Repo
-	return status, nil
+	return status
 }
 
 type Track struct {
@@ -341,7 +341,7 @@ func (c *Client) Album(ctx context.Context, id string, limit, offset int) (Album
 		return Album{}, ErrNotConfigured
 	}
 	if limit <= 0 || limit > 500 {
-		limit = 100
+		limit = albumPageSize
 	}
 	if offset < 0 {
 		offset = 0
@@ -372,6 +372,7 @@ func (c *Client) Album(ctx context.Context, id string, limit, offset int) (Album
 // maxFullAlbumTracks and maxFullAlbumPages bound FullAlbum's paging; no
 // real release comes close.
 const (
+	albumPageSize      = 100
 	maxFullAlbumTracks = 1000
 	maxFullAlbumPages  = 20
 )
@@ -380,11 +381,16 @@ const (
 // raw item count, not the tracks kept from them, so filtered items (videos)
 // can't make pages overlap; a track listed twice is kept once.
 func (c *Client) FullAlbum(ctx context.Context, id string) (Album, error) {
-	const page = 100
-	album, err := c.Album(ctx, id, page, 0)
+	album, err := c.Album(ctx, id, albumPageSize, 0)
 	if err != nil {
 		return Album{}, err
 	}
+	return c.CompleteAlbum(ctx, id, album)
+}
+
+// CompleteAlbum continues FullAlbum from a first page fetched with Album's
+// default limit. The caller can still use the original page on a later error.
+func (c *Client) CompleteAlbum(ctx context.Context, id string, album Album) (Album, error) {
 	seen := map[string]bool{}
 	tracks := make([]Track, 0, len(album.Tracks))
 	keep := func(ts []Track) (added int) {
@@ -404,13 +410,13 @@ func (c *Client) FullAlbum(ctx context.Context, id string) (Album, error) {
 	// tells us we've reached the end.
 	unknownTotal := album.TrackCount <= 0
 	cutShort := false
-	for pages := 1; got > 0 && (unknownTotal || got >= page || len(tracks) < album.TrackCount) &&
+	for pages := 1; got > 0 && (unknownTotal || got >= albumPageSize || len(tracks) < album.TrackCount) &&
 		len(tracks) < maxFullAlbumTracks; pages++ {
 		if pages >= maxFullAlbumPages {
 			cutShort = true
 			break
 		}
-		next, err := c.Album(ctx, id, page, offset)
+		next, err := c.Album(ctx, id, albumPageSize, offset)
 		if err != nil {
 			return Album{}, err
 		}
@@ -533,7 +539,7 @@ func (c *Client) hlsResponse(ctx context.Context, rawURL string, incoming *http.
 		"content_type", contentType,
 		"playlist", isPlaylist,
 		"duration_ms", time.Since(start).Milliseconds())
-	if !isHLSResponse(resp, rawURL) || resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	if !isPlaylist || resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return resp, nil
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
@@ -719,13 +725,13 @@ func (c *Client) streamURL(ctx context.Context, id string) (string, bool, error)
 	if cached, ok := c.cachedStreamURL(key, time.Now()); ok {
 		slog.Debug("tidal hifi stream cache hit",
 			"track", id,
-			"quality", defaultQuality(c.cfg.Quality),
+			"quality", c.cfg.Quality,
 			"url", logSafeURL(cached.URL),
 			"refused", cached.Err != nil,
 			"expires_in_sec", int(time.Until(cached.ExpiresAt).Seconds()))
 		return cached.URL, true, cached.Err
 	}
-	slog.Debug("tidal hifi stream cache miss", "track", id, "quality", defaultQuality(c.cfg.Quality))
+	slog.Debug("tidal hifi stream cache miss", "track", id, "quality", c.cfg.Quality)
 	result := c.streamGroup.DoChan(key, func() (any, error) {
 		// DoChan re-raises a panic on a goroutine nothing can recover, which
 		// would take the whole process down with this one resolution.
@@ -741,7 +747,7 @@ func (c *Client) streamURL(ctx context.Context, id string) (string, bool, error)
 			defer cancel()
 			stream, err := c.resolveHifiStream(resolveCtx, id)
 			if err != nil {
-				slog.Warn("tidal hifi stream manifest resolve failed", "track", id, "quality", defaultQuality(c.cfg.Quality), "err", err)
+				slog.Warn("tidal hifi stream manifest resolve failed", "track", id, "quality", c.cfg.Quality, "err", err)
 				err = fmt.Errorf("hifi-api playback failed: %w", err)
 				if errors.Is(err, ErrRefused) {
 					c.storeCachedStream(key, cachedStream{Err: err}, streamRefusalTTL, time.Now())
@@ -749,7 +755,7 @@ func (c *Client) streamURL(ctx context.Context, id string) (string, bool, error)
 				return "", err
 			}
 			c.storeCachedStream(key, cachedStream{URL: stream.URL, Quality: stream.Quality}, streamCacheTTL, time.Now())
-			slog.Debug("tidal hifi stream cached", "track", id, "quality", defaultQuality(c.cfg.Quality), "served", stream.Quality, "url", logSafeURL(stream.URL))
+			slog.Debug("tidal hifi stream cached", "track", id, "quality", c.cfg.Quality, "served", stream.Quality, "url", logSafeURL(stream.URL))
 			return stream.URL, nil
 		})
 	})
@@ -877,7 +883,7 @@ func (c *Client) storeCachedStreamLocked(key string, entry cachedStream, ttl tim
 }
 
 func (c *Client) cacheKey(id string) string {
-	return "hifi:" + strings.TrimSpace(id) + ":" + defaultQuality(c.cfg.Quality)
+	return "hifi:" + strings.TrimSpace(id) + ":" + c.cfg.Quality
 }
 
 func logSafeURL(rawURL string) string {
@@ -1084,19 +1090,7 @@ func albumArtists(primary string, all []apiArtist) []string {
 }
 
 func (t apiTrack) track() Track {
-	artists := make([]string, 0, len(t.Artists))
-	seen := map[string]struct{}{}
-	for _, a := range t.Artists {
-		name := strings.TrimSpace(a.Name)
-		if name == "" {
-			continue
-		}
-		if _, ok := seen[strings.ToLower(name)]; ok {
-			continue
-		}
-		seen[strings.ToLower(name)] = struct{}{}
-		artists = append(artists, name)
-	}
+	artists := albumArtists("", t.Artists)
 	if len(artists) == 0 && strings.TrimSpace(t.Artist.Name) != "" {
 		artists = append(artists, strings.TrimSpace(t.Artist.Name))
 	}
@@ -1127,9 +1121,6 @@ func CoverURL(id string, size int) string {
 	}
 	if strings.HasPrefix(id, "http://") || strings.HasPrefix(id, "https://") {
 		return id
-	}
-	if size <= 0 {
-		size = 640
 	}
 	formatted := strings.ReplaceAll(id, "-", "/")
 	return fmt.Sprintf("https://resources.tidal.com/images/%s/%dx%d.jpg", formatted, size, size)

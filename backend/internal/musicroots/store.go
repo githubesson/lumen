@@ -46,16 +46,13 @@ func (s *Store) List(ctx context.Context) ([]Root, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := []Root{}
-	for rows.Next() {
-		var r Root
-		if err := rows.Scan(&r.ID, &r.Path, &r.Label, &r.Enabled, &r.CreatedAt); err != nil {
-			return nil, err
-		}
-		out = append(out, r)
-	}
-	return out, rows.Err()
+	return pgx.CollectRows(rows, scanRoot)
+}
+
+func scanRoot(row pgx.CollectableRow) (Root, error) {
+	var r Root
+	err := row.Scan(&r.ID, &r.Path, &r.Label, &r.Enabled, &r.CreatedAt)
+	return r, err
 }
 
 // EnabledPaths returns just the paths of enabled rows. Used to extend the
@@ -71,16 +68,8 @@ func (s *Store) EnabledPaths(ctx context.Context) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := []string{}
-	for rows.Next() {
-		var p string
-		if err := rows.Scan(&p); err != nil {
-			return nil, err
-		}
-		out = append(out, p)
-	}
-	if err := rows.Err(); err != nil {
+	out, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
 		return nil, err
 	}
 	s.enabledPaths = out
@@ -138,11 +127,7 @@ func (s *Store) DeleteWith(ctx context.Context, id uuid.UUID, also func(tx pgx.T
 			if err != nil {
 				return err
 			}
-			others, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (Root, error) {
-				var r Root
-				err := row.Scan(&r.ID, &r.Path, &r.Label, &r.Enabled, &r.CreatedAt)
-				return r, err
-			})
+			others, err := pgx.CollectRows(rows, scanRoot)
 			if err != nil {
 				return err
 			}

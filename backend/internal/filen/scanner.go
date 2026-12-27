@@ -22,22 +22,18 @@ import (
 	"github.com/githubesson/lumen/internal/downloadfile"
 	"github.com/githubesson/lumen/internal/ffsafe"
 	"github.com/githubesson/lumen/internal/ingest"
-	"github.com/githubesson/lumen/internal/library"
 	"github.com/githubesson/lumen/internal/musicroots"
 	"github.com/githubesson/lumen/internal/pathsafe"
 	"github.com/githubesson/lumen/internal/pinscan"
 )
 
 type ScanSummary struct {
-	PinID      uuid.UUID `json:"pin_id"`
-	Seen       int       `json:"seen"`
-	Downloaded int       `json:"downloaded"`
-	Existing   int       `json:"existing"`
-	Skipped    int       `json:"skipped"`
-	Failed     int       `json:"failed"`
-	Ingested   int       `json:"ingested"`
-	StartedAt  time.Time `json:"started_at"`
-	FinishedAt time.Time `json:"finished_at"`
+	Seen       int `json:"seen"`
+	Downloaded int `json:"downloaded"`
+	Existing   int `json:"existing"`
+	Skipped    int `json:"skipped"`
+	Failed     int `json:"failed"`
+	Ingested   int `json:"ingested"`
 }
 
 // Fallback per-file download deadline when *_FILE_TIMEOUT is unset or <= 0.
@@ -57,7 +53,6 @@ var (
 type Scanner struct {
 	Store        *Store
 	Ingest       *ingest.Service
-	Library      *library.Store
 	Roots        *musicroots.Store
 	Logger       *slog.Logger
 	PollInterval time.Duration
@@ -93,7 +88,7 @@ func (s *Scanner) StartPinScan(ctx context.Context, id uuid.UUID) (bool, error) 
 }
 
 func (s *Scanner) scanDue(ctx context.Context) {
-	pins, err := s.Store.DuePins(ctx, pinscan.DefaultScanBatch)
+	pins, err := s.Store.DuePins(ctx)
 	if err != nil {
 		if s.Logger != nil {
 			s.Logger.Warn("filen due pins fetch failed", "err", err)
@@ -101,7 +96,6 @@ func (s *Scanner) scanDue(ctx context.Context) {
 		return
 	}
 	for _, pin := range pins {
-		pin := pin
 		if !s.scans.TryBegin(pin.ID) {
 			continue
 		}
@@ -118,7 +112,7 @@ func (s *Scanner) scanDue(ctx context.Context) {
 func (s *Scanner) Wait() { s.scans.Wait() }
 
 func (s *Scanner) ScanPin(ctx context.Context, pin Pin) (ScanSummary, error) {
-	summary := ScanSummary{PinID: pin.ID, StartedAt: time.Now().UTC()}
+	var summary ScanSummary
 	if err := s.Store.MarkScanStarted(ctx, pin.ID); err != nil {
 		return summary, err
 	}
@@ -126,7 +120,6 @@ func (s *Scanner) ScanPin(ctx context.Context, pin Pin) (ScanSummary, error) {
 	if err := s.Store.MarkScanFinished(ctx, pin.ID, scanErr); err != nil && scanErr == nil {
 		scanErr = err
 	}
-	summary.FinishedAt = time.Now().UTC()
 	return summary, scanErr
 }
 
@@ -340,7 +333,7 @@ func (s *Scanner) readEvents(ctx context.Context, pin Pin, destBase string, r io
 					ev.Error = err.Error()
 				}
 			} else {
-				trackID, inserted = s.ingestPath(ctx, ev.Path, status == StatusDownloaded)
+				trackID, inserted = s.Ingest.IngestDownload(ctx, ev.Path, status == StatusDownloaded)
 				if inserted {
 					summary.Ingested++
 				}
@@ -422,19 +415,6 @@ func eventMetadata(pin Pin, ev helperEvent) json.RawMessage {
 		return json.RawMessage(`{}`)
 	}
 	return b
-}
-
-// ingestPath ingests a file of the library. written says that this scan saved
-// it, so that nothing else uses it yet.
-func (s *Scanner) ingestPath(ctx context.Context, p string, written bool) (*uuid.UUID, bool) {
-	if s.Ingest == nil || !ingest.IsSupported(p) {
-		return nil, false
-	}
-	out := s.Ingest.IngestFileAs(ctx, p, nil, written)
-	if out.Err != nil || out.TrackID == uuid.Nil {
-		return nil, false
-	}
-	return &out.TrackID, out.Inserted
 }
 
 func resolveScriptPath(configured string) (string, error) {

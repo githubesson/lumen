@@ -209,7 +209,7 @@ func TestAlbumSaysWhetherItsArtistHasAPage(t *testing.T) {
 	ctx, pool := openRedteamDB(t)
 	lib := library.NewStore(pool)
 	viewer, other := redteamUser(t, ctx, pool), redteamUser(t, ctx, pool)
-	album := func(artist *uuid.UUID, credits ...uuid.UUID) uuid.UUID {
+	album := func(t *testing.T, artist *uuid.UUID, credits ...uuid.UUID) uuid.UUID {
 		t.Helper()
 		id := redteamAlbum(t, ctx, pool, "", nil)
 		if _, err := pool.Exec(ctx, `UPDATE albums SET album_artist_id=$2 WHERE id=$1`, id, artist); err != nil {
@@ -245,7 +245,7 @@ func TestAlbumSaysWhetherItsArtistHasAPage(t *testing.T) {
 			if tc.artist != nil && *tc.artist == band {
 				credits = []uuid.UUID{band}
 			}
-			id := album(tc.artist, credits...)
+			id := album(t, tc.artist, credits...)
 			a, err := lib.GetAlbum(ctx, id, tc.viewer)
 			if err != nil {
 				t.Fatal(err)

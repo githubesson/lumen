@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/githubesson/lumen/internal/auth"
 	"github.com/githubesson/lumen/internal/httpapi"
@@ -104,7 +105,6 @@ func TestAlbumDownloadAPI(t *testing.T) {
 	if queued.Queued != 2 || queued.Saved != 1 || queued.Unavailable != 1 {
 		t.Fatalf("download = %+v", queued)
 	}
-	var requested []string
 	rows, err := pool.Query(ctx, `
 		SELECT r.tidal_id FROM tidal_download_requests r
 		JOIN tracks t ON t.external_id = r.tidal_id AND t.source = 'tidal'
@@ -112,12 +112,10 @@ func TestAlbumDownloadAPI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for rows.Next() {
-		var id string
-		_ = rows.Scan(&id)
-		requested = append(requested, id)
+	requested, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		t.Fatal(err)
 	}
-	rows.Close()
 	sort.Strings(requested)
 	if len(requested) != 2 || requested[0] != tid("3") || requested[1] != tid("4") {
 		t.Fatalf("requested (with remote rows) = %v", requested)

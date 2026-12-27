@@ -102,14 +102,8 @@ func (h *Stats) Replay(w http.ResponseWriter, r *http.Request) {
 	}
 
 	q := r.URL.Query()
-	from, ok := parseOptionalTime(q.Get("from"))
+	from, to, ok := parseReplayWindow(w, q.Get("from"), q.Get("to"))
 	if !ok {
-		http.Error(w, "bad from", http.StatusBadRequest)
-		return
-	}
-	to, ok := parseOptionalTime(q.Get("to"))
-	if !ok {
-		http.Error(w, "bad to", http.StatusBadRequest)
 		return
 	}
 	var bucket library.ReplayBucket
@@ -165,18 +159,9 @@ func (h *Stats) GeneratePlaylist(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "name required", http.StatusBadRequest)
 		return
 	}
-	from, ok := parseOptionalTime(req.From)
+	from, to, ok := parseReplayWindow(w, req.From, req.To)
 	if !ok {
-		http.Error(w, "bad from", http.StatusBadRequest)
 		return
-	}
-	to, ok := parseOptionalTime(req.To)
-	if !ok {
-		http.Error(w, "bad to", http.StatusBadRequest)
-		return
-	}
-	if req.Limit <= 0 {
-		req.Limit = 50
 	}
 
 	ids, err := h.Library.ReplayTopTrackIDs(r.Context(), library.ReplayStatsParams{
@@ -202,6 +187,20 @@ func (h *Stats) GeneratePlaylist(w http.ResponseWriter, r *http.Request) {
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
+
+func parseReplayWindow(w http.ResponseWriter, rawFrom, rawTo string) (*time.Time, *time.Time, bool) {
+	from, ok := parseOptionalTime(rawFrom)
+	if !ok {
+		http.Error(w, "bad from", http.StatusBadRequest)
+		return nil, nil, false
+	}
+	to, ok := parseOptionalTime(rawTo)
+	if !ok {
+		http.Error(w, "bad to", http.StatusBadRequest)
+		return nil, nil, false
+	}
+	return from, to, true
+}
 
 // parseOptionalTime returns (nil, true) for empty input, (&t, true) for a valid
 // RFC3339 timestamp, and (nil, false) otherwise.

@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"image"
+	"io"
 	"math"
 
 	xdraw "golang.org/x/image/draw"
@@ -13,12 +14,6 @@ import (
 	"github.com/githubesson/lumen/internal/imagesafe"
 	"github.com/githubesson/lumen/internal/library"
 )
-
-type accentOKLCH struct {
-	l float64
-	c float64
-	h float64
-}
 
 // accentColorForTrack picks the accent from local cover storage when the
 // track has a stored cover, falling back to the remote CDN artwork for
@@ -38,16 +33,7 @@ func (h *Share) accentColorForTrack(ctx context.Context, t *library.TrackDetail)
 	if err != nil {
 		return ""
 	}
-	src, release, err := imagesafe.Decode(ctx, bytes.NewReader(data))
-	if err != nil {
-		return ""
-	}
-	defer release()
-	raw, ok := extractAccentFromImage(src)
-	if !ok {
-		return ""
-	}
-	return oklchToHex(clampAccentDark(raw))
+	return decodeAccent(ctx, bytes.NewReader(data))
 }
 
 func (h *Share) accentColorForCover(ctx context.Context, coverKey string) string {
@@ -60,6 +46,10 @@ func (h *Share) accentColorForCover(ctx context.Context, coverKey string) string
 	}
 	defer body.Close()
 
+	return decodeAccent(ctx, body)
+}
+
+func decodeAccent(ctx context.Context, body io.Reader) string {
 	src, release, err := imagesafe.Decode(ctx, body)
 	if err != nil {
 		return ""
@@ -69,17 +59,16 @@ func (h *Share) accentColorForCover(ctx context.Context, coverKey string) string
 	if !ok {
 		return ""
 	}
-	accent := clampAccentDark(raw)
-	return oklchToHex(accent)
+	return oklchToHex(clampAccentDark(raw))
 }
 
-func extractAccentFromImage(src image.Image) (accentOKLCH, bool) {
+func extractAccentFromImage(src image.Image) (colormath.OKLCH, bool) {
 	const size = 32
 	dst := image.NewRGBA(image.Rect(0, 0, size, size))
 	xdraw.ApproxBiLinear.Scale(dst, dst.Bounds(), src, src.Bounds(), xdraw.Src, nil)
 
-	var best accentOKLCH
-	var fallback accentOKLCH
+	var best colormath.OKLCH
+	var fallback colormath.OKLCH
 	bestScore := math.Inf(-1)
 	fallbackScore := math.Inf(-1)
 	hasBest := false
@@ -93,12 +82,12 @@ func extractAccentFromImage(src image.Image) (accentOKLCH, bool) {
 			if a < 200 {
 				continue
 			}
-			c := rgbToOklch(float64(dst.Pix[i]), float64(dst.Pix[i+1]), float64(dst.Pix[i+2]))
-			if c.l < 0.15 || c.l > 0.92 {
+			c := colormath.FromSRGB(float64(dst.Pix[i]), float64(dst.Pix[i+1]), float64(dst.Pix[i+2]))
+			if c.L < 0.15 || c.L > 0.92 {
 				continue
 			}
-			score := c.c * (1 - math.Abs(c.l-0.55))
-			if c.c >= 0.08 && score > bestScore {
+			score := c.C * (1 - math.Abs(c.L-0.55))
+			if c.C >= 0.08 && score > bestScore {
 				bestScore = score
 				best = c
 				hasBest = true
@@ -116,20 +105,15 @@ func extractAccentFromImage(src image.Image) (accentOKLCH, bool) {
 	return fallback, hasFallback
 }
 
-func rgbToOklch(r, g, b float64) accentOKLCH {
-	c := colormath.FromSRGB(r, g, b)
-	return accentOKLCH{l: c.L, c: c.C, h: c.H}
-}
-
-func clampAccentDark(raw accentOKLCH) accentOKLCH {
+func clampAccentDark(raw colormath.OKLCH) colormath.OKLCH {
 	const targetL = 0.72
 	const targetC = 0.17
-	l := math.Max(targetL-0.04, math.Min(targetL+0.04, raw.l))
-	c := math.Max(0.08, math.Min(targetC+0.04, raw.c))
-	return accentOKLCH{l: l, c: c, h: raw.h}
+	l := math.Max(targetL-0.04, math.Min(targetL+0.04, raw.L))
+	c := math.Max(0.08, math.Min(targetC+0.04, raw.C))
+	return colormath.OKLCH{L: l, C: c, H: raw.H}
 }
 
-func oklchToHex(c accentOKLCH) string {
-	rgb := colormath.ToSRGB(colormath.OKLCH{L: c.l, C: c.c, H: c.h})
+func oklchToHex(c colormath.OKLCH) string {
+	rgb := colormath.ToSRGB(c)
 	return fmt.Sprintf("#%02x%02x%02x", byte(math.Round(rgb.R)), byte(math.Round(rgb.G)), byte(math.Round(rgb.B)))
 }

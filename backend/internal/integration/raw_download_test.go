@@ -15,12 +15,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 
 	"github.com/githubesson/lumen/internal/auth"
 	"github.com/githubesson/lumen/internal/httpapi/handlers"
-	"github.com/githubesson/lumen/internal/httpapi/middleware"
 	"github.com/githubesson/lumen/internal/ingest"
 	"github.com/githubesson/lumen/internal/library"
 )
@@ -53,8 +51,7 @@ func TestRawDownloadResumesTheStoredFile(t *testing.T) {
 		Roots:  func(context.Context) []string { return []string{root} },
 		Logger: slog.New(slog.DiscardHandler),
 	}}
-	router := chi.NewRouter()
-	router.Use(middleware.Authenticate(sessions), middleware.RequireUser)
+	router := authenticatedRouter(sessions)
 	router.Get("/tracks/{id}/stream", h.Stream)
 	// A real connection, with buffers too small for the rest of a long file.
 	server := httptest.NewUnstartedServer(router)

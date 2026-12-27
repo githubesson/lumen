@@ -48,7 +48,7 @@ func TestAdoptKeepsFirstListenerWriteDuringStatsMove(t *testing.T) {
 	// as that statement finishes, before the old separate DELETE could run.
 	cfg := pool.Config()
 	cfg.ConnConfig.Tracer = afterInsert(func() {
-		if err := w.Library.SetFavorite(ctx, listener, remote, true); err != nil {
+		if err := w.Library.SetFavorite(ctx, listener, remote); err != nil {
 			t.Fatal(err)
 		}
 		if err := w.Library.RecordPlay(ctx, listener, remote, 0.5); err != nil {

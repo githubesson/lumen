@@ -1,8 +1,11 @@
 import assert from "node:assert/strict"
 import { spawn } from "node:child_process"
+import { once } from "node:events"
+import { writeFileSync } from "node:fs"
 import fs, { mkdtemp, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
+import { createInterface } from "node:readline"
 import test from "node:test"
 import { fileURLToPath, pathToFileURL } from "node:url"
 
@@ -313,7 +316,7 @@ test("a download past the per-file timeout is aborted and its temp file removed"
       return { name: "slow.mp3", size: 5, uuid: "file-id", chunks: 1 }
     },
     async downloadFileToLocal({ to, abortSignal }) {
-      await writeFile(to, "par")
+      writeFileSync(to, "par")
       await new Promise((_, reject) => abortSignal.addEventListener("abort", () => {
         aborted = true
         reject(new Error("Aborted"))
@@ -392,15 +395,15 @@ const cloud = {
 await downloadSingleFile(cloud, "link", "key", "", process.argv[2])
 `)
   const child = spawn(process.execPath, [script, outDir], { stdio: ["ignore", "pipe", "inherit"] })
-  const exited = new Promise(resolve => child.on("exit", (code, signal) => resolve({ code, signal })))
-  await new Promise((resolve, reject) => {
-    child.stdout.on("data", chunk => {
-      if (String(chunk).includes("started")) resolve()
-    })
-    child.on("exit", () => reject(new Error("helper exited before the download started")))
+  t.after(() => {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL")
   })
+  const exited = once(child, "exit", { signal: AbortSignal.timeout(10_000) })
+  const lines = createInterface({ input: child.stdout })
+  const [first] = await Promise.race([once(lines, "line"), exited])
+  assert.equal(first, "started", "helper exited before the download started")
   assert.equal((await readdir(outDir)).length, 1)
   child.kill("SIGTERM")
-  assert.deepEqual(await exited, { code: 143, signal: null })
+  assert.deepEqual(await exited, [143, null])
   assert.deepEqual(await readdir(outDir), [])
 })

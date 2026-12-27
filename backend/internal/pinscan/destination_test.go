@@ -9,7 +9,6 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/githubesson/lumen/internal/db"
 	"github.com/githubesson/lumen/internal/musicroots"
 	"github.com/githubesson/lumen/internal/testdb"
 )
@@ -68,26 +67,8 @@ func TestDestinationWithoutRootIDUsesRootPath(t *testing.T) {
 }
 
 func TestDestinationChecksRegisteredRoot(t *testing.T) {
-	base := os.Getenv("LUMEN_REVIEW_TEST_DATABASE_URL")
-	if base == "" {
-		t.Skip("set LUMEN_REVIEW_TEST_DATABASE_URL to an isolated PostgreSQL database")
-	}
-	ctx := context.Background()
-	// Own database: an extra enabled root would show up in other packages'
-	// scans while this test runs.
-	dsn, err := testdb.Sibling(ctx, base, "_pinscan")
-	if err != nil {
-		t.Logf("using the shared test database: %v", err)
-		dsn = base
-	}
-	if err := db.Migrate(dsn); err != nil {
-		t.Fatal(err)
-	}
-	pool, err := db.Open(ctx, dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
+	// Prefer a sibling database to keep this root out of concurrent scans.
+	ctx, pool := testdb.Open(t, "_pinscan")
 	roots := musicroots.NewStore(pool)
 	dir := t.TempDir()
 	root, err := roots.Add(ctx, dir, "extra")

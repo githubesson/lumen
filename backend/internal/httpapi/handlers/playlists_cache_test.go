@@ -43,7 +43,7 @@ func checkPlaylistValidator(t *testing.T, write func(http.ResponseWriter, *http.
 		if got := len(coverCache.warmQueue); got != 1 {
 			t.Fatalf("queued %d covers, want one", got)
 		}
-		if got := <-coverCache.warmQueue; got != "https://resources.tidal.com/images/aa/80x80.jpg" {
+		if got := (<-coverCache.warmQueue).String(); got != "https://resources.tidal.com/images/aa/80x80.jpg" {
 			t.Fatalf("warmed %q, want row thumbnail", got)
 		}
 	}

@@ -170,17 +170,14 @@ func retryAfterSeconds(now, reset time.Time) int {
 // limits, but a home connection often holds 256 /64s (a /56), so a budget
 // meant to confine one guesser to its own network needs the wider prefix.
 func ClientNetwork(r *http.Request) string {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil || host == "" {
-		host = r.RemoteAddr
-	}
-	if ip := net.ParseIP(host); ip != nil && ip.To4() == nil {
-		return ip.Mask(net.CIDRMask(48, 128)).String() + "/48"
-	}
-	return clientKey(r)
+	return clientAddressKey(r, 48)
 }
 
 func clientKey(r *http.Request) string {
+	return clientAddressKey(r, 64)
+}
+
+func clientAddressKey(r *http.Request, ipv6Bits int) string {
 	if r == nil {
 		return "unknown"
 	}
@@ -194,7 +191,7 @@ func clientKey(r *http.Request) string {
 		}
 		// One IPv6 subscriber is routinely handed a whole /64; keying on
 		// the full address would let them rotate through 2^64 buckets.
-		return ip.Mask(net.CIDRMask(64, 128)).String() + "/64"
+		return ip.Mask(net.CIDRMask(ipv6Bits, 128)).String() + "/" + strconv.Itoa(ipv6Bits)
 	}
 	if r.RemoteAddr != "" {
 		return r.RemoteAddr

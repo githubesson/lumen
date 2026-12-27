@@ -285,7 +285,7 @@ func (s *Service) readAhead(ctx context.Context, root string, p *RescanProgress,
 		return normalizeCoverBytes(ctx, data)
 	}
 
-	var supportedFound int64
+	before := p.Total.Load()
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			s.log().Warn("rescan walk error", "root", root, "path", path, "err", err)
@@ -302,7 +302,6 @@ func (s *Service) readAhead(ctx context.Context, root string, p *RescanProgress,
 		if !IsSupported(path) {
 			return nil
 		}
-		supportedFound++
 		p.Total.Add(1)
 		select {
 		case <-ctx.Done():
@@ -327,7 +326,7 @@ func (s *Service) readAhead(ctx context.Context, root string, p *RescanProgress,
 			}
 		}
 		if src := file.src; src != nil && src.err == nil && src.md.Picture != nil {
-			held := min(int64(len(src.md.Picture.Data)), scanAheadPictures)
+			held := min(int64(len(src.md.Picture)), scanAheadPictures)
 			if err := pictures.Acquire(ctx, held); err != nil {
 				return err
 			}
@@ -349,7 +348,7 @@ func (s *Service) readAhead(ctx context.Context, root string, p *RescanProgress,
 			return ctx.Err()
 		}
 	})
-	s.log().Info("rescan walk finished", "root", root, "supported_files_found", supportedFound)
+	s.log().Info("rescan walk finished", "root", root, "supported_files_found", p.Total.Load()-before)
 	return err
 }
 

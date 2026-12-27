@@ -208,7 +208,7 @@ func (s *heldStore) Put(ctx context.Context, key string, r io.Reader, size int64
 // coverKey is where a scan stores the cover made from picture.
 func coverKey(t *testing.T, picture []byte) string {
 	t.Helper()
-	key, err := (&ingest.Service{Storage: storage.NewLocal(t.TempDir())}).StoreCoverImage(context.Background(), picture, "")
+	key, err := (&ingest.Service{Storage: storage.NewLocal(t.TempDir())}).StoreCoverImage(context.Background(), picture)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -225,7 +225,7 @@ func (h *Search) searchStream(ctx context.Context, viewer uuid.UUID, query strin
 		case "album":
 			items, err := h.Library.ListAlbums(ctx, viewer, limit, stream.offset, query)
 			for _, item := range items {
-				out.Albums = append(out.Albums, searchAlbumResp{albumListResp: makeAlbumResp(&library.AlbumDetail{AlbumListItem: item}), Source: trackref.SourceLocal})
+				out.Albums = append(out.Albums, searchAlbumResp{albumListResp: makeAlbumListResp(item), Source: trackref.SourceLocal})
 			}
 			return out, len(items), err
 		case "artist":

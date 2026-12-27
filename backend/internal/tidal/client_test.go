@@ -7,12 +7,14 @@ import (
 	"crypto/cipher"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -98,7 +100,9 @@ func TestHifiTrackManifestReturnsHLSURI(t *testing.T) {
 		switch r.URL.Path {
 		case "/trackManifests/":
 			if r.URL.Query().Get("id") != "123" {
-				t.Fatalf("id = %q, want 123", r.URL.Query().Get("id"))
+				t.Errorf("id = %q, want 123", r.URL.Query().Get("id"))
+				http.Error(w, "unexpected track id", http.StatusBadRequest)
+				return
 			}
 			gotManifestType = r.URL.Query().Get("manifestType")
 			gotFormats = r.URL.Query()["formats"]
@@ -108,7 +112,8 @@ func TestHifiTrackManifestReturnsHLSURI(t *testing.T) {
 			trackCalled = true
 			http.Error(w, "should not fallback", http.StatusInternalServerError)
 		default:
-			t.Fatalf("unexpected path: %s", r.URL.Path)
+			t.Errorf("unexpected path: %s", r.URL.Path)
+			http.NotFound(w, r)
 		}
 	}))
 	defer srv.Close()
@@ -200,10 +205,14 @@ func TestHifiResolverExtractsStreamURL(t *testing.T) {
 			return
 		}
 		if r.URL.Path != "/track/" {
-			t.Fatalf("path = %q, want /track/", r.URL.Path)
+			t.Errorf("path = %q, want /track/", r.URL.Path)
+			http.NotFound(w, r)
+			return
 		}
 		if r.URL.Query().Get("id") != "123" {
-			t.Fatalf("id = %q, want 123", r.URL.Query().Get("id"))
+			t.Errorf("id = %q, want 123", r.URL.Query().Get("id"))
+			http.Error(w, "unexpected track id", http.StatusBadRequest)
+			return
 		}
 		gotQuality = r.URL.Query().Get("quality")
 		w.Header().Set("Content-Type", "application/json")
@@ -234,7 +243,7 @@ func TestHifiResolverExtractsStreamURL(t *testing.T) {
 		upstream := &segmentTestBody{read: input.Read}
 		c.stream = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			if r.URL.String() != wantURL || r.Header.Get("Range") != "" || r.Header.Get("If-Range") != "" {
-				t.Fatalf("unexpected media request: %s %v", r.URL, r.Header)
+				return nil, fmt.Errorf("unexpected media request: %s %v", r.URL, r.Header)
 			}
 			return &http.Response{
 				StatusCode: http.StatusOK, Body: upstream, ContentLength: int64(len(audio)),
@@ -273,7 +282,9 @@ func TestHifiSearchTracks(t *testing.T) {
 	var gotQuery string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/search/" {
-			t.Fatalf("path = %q, want /search/", r.URL.Path)
+			t.Errorf("path = %q, want /search/", r.URL.Path)
+			http.NotFound(w, r)
+			return
 		}
 		gotQuery = r.URL.Query().Get("s")
 		w.Header().Set("Content-Type", "application/json")
@@ -301,7 +312,9 @@ func TestHifiAlbum(t *testing.T) {
 	var gotID, gotLimit string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/album/" {
-			t.Fatalf("path = %q, want /album/", r.URL.Path)
+			t.Errorf("path = %q, want /album/", r.URL.Path)
+			http.NotFound(w, r)
+			return
 		}
 		gotID = r.URL.Query().Get("id")
 		gotLimit = r.URL.Query().Get("limit")
@@ -332,7 +345,9 @@ func TestHifiAlbum(t *testing.T) {
 func TestHifiStatus(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {
-			t.Fatalf("path = %q, want /", r.URL.Path)
+			t.Errorf("path = %q, want /", r.URL.Path)
+			http.NotFound(w, r)
+			return
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"version":"2.10","Repo":"https://github.com/binimum/hifi-api"}`))
@@ -340,10 +355,7 @@ func TestHifiStatus(t *testing.T) {
 	defer srv.Close()
 
 	c := NewClient(Config{HifiAPIURL: srv.URL, CountryCode: "PL", Quality: "LOSSLESS"})
-	status, err := c.Status(context.Background())
-	if err != nil {
-		t.Fatalf("Status returned error: %v", err)
-	}
+	status := c.Status(context.Background())
 	if !status.Connected {
 		t.Fatal("status.Connected = false, want true")
 	}
@@ -352,34 +364,54 @@ func TestHifiStatus(t *testing.T) {
 	}
 }
 
-// hifiMediaServer stands up a fake hifi-api plus a TIDAL-like media origin
-// that serves playlists, segments, and keys. The hifi-api's /trackManifests/
-// returns attributes.uri pointing at the media server's root playlist.
-func hifiMediaServer(t *testing.T, playlistBody string) *httptest.Server {
+type hifiMediaFile struct {
+	contentType string
+	body        []byte
+}
+
+// hifiMediaServer serves a hifi-api manifest, its playlist and the files
+// referenced by that playlist. An omitted formats list stays absent.
+func hifiMediaServer(t *testing.T, playlist string, files map[string]hifiMediaFile, formats ...string) *httptest.Server {
 	t.Helper()
-	var srv *httptest.Server
-	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.URL.Path == "/trackManifests/":
-			mediaURL := srv.URL + "/media/playlist.m3u8"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/trackManifests/":
+			attrs := map[string]any{"trackPresentation": "FULL", "uri": "http://" + r.Host + "/media/playlist.m3u8"}
+			if len(formats) > 0 {
+				attrs["formats"] = formats
+			}
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"version":"2.10","data":{"data":{"attributes":{"trackPresentation":"FULL","uri":"` + mediaURL + `","formats":["FLAC"]}}}}`))
-		case r.URL.Path == "/media/playlist.m3u8":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"version": "2.10",
+				"data":    map[string]any{"data": map[string]any{"attributes": attrs}},
+			})
+		case "/media/playlist.m3u8":
 			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
-			_, _ = w.Write([]byte(playlistBody))
-		case strings.HasPrefix(r.URL.Path, "/media/seg"):
-			w.Header().Set("Content-Type", "audio/mp4")
-			_, _ = w.Write([]byte(r.URL.Path[len("/media/"):])) // payload = "seg1.aac" etc.
-		case r.URL.Path == "/media/keys/1.key":
-			w.Header().Set("Content-Type", "application/octet-stream")
-			_, _ = w.Write(aesKeyFixture)
-		case r.URL.Path == "/track/":
+			_, _ = io.WriteString(w, playlist)
+		case "/track/":
 			http.Error(w, "should not fallback", http.StatusInternalServerError)
 		default:
-			t.Fatalf("unexpected path: %s", r.URL.Path)
+			file, ok := files[r.URL.Path]
+			if !ok {
+				t.Errorf("unexpected path: %s", r.URL.Path)
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", file.contentType)
+			_, _ = w.Write(file.body)
 		}
 	}))
+	t.Cleanup(srv.Close)
 	return srv
+}
+
+func readMediaBody(t *testing.T, resp *http.Response) []byte {
+	t.Helper()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read media after %d bytes: %v", len(body), err)
+	}
+	return body
 }
 
 var aesKeyFixture = []byte("0123456789abcdef") // 16 bytes
@@ -415,8 +447,10 @@ func TestFileResponseConcatenatesSegments(t *testing.T) {
 		"#EXT-X-ENDLIST",
 		"",
 	}, "\n")
-	srv := hifiMediaServer(t, playlist)
-	defer srv.Close()
+	srv := hifiMediaServer(t, playlist, map[string]hifiMediaFile{
+		"/media/seg1.aac": {"audio/mp4", []byte("seg1.aac")},
+		"/media/seg2.aac": {"audio/mp4", []byte("seg2.aac")},
+	}, "FLAC")
 
 	c := NewClient(Config{HifiAPIURL: srv.URL, Quality: "LOSSLESS"})
 	c.stream = streamClient
@@ -434,7 +468,7 @@ func TestFileResponseConcatenatesSegments(t *testing.T) {
 	if ar := resp.Header.Get("Accept-Ranges"); ar != "none" {
 		t.Fatalf("Accept-Ranges = %q, want none", ar)
 	}
-	body, _ := io.ReadAll(resp.Body)
+	body := readMediaBody(t, resp)
 	want := "seg1.aacseg2.aac"
 	if string(body) != want {
 		t.Fatalf("body = %q, want %q", string(body), want)
@@ -445,8 +479,6 @@ func TestFileResponseMasterPlaylistPicksHighestBandwidth(t *testing.T) {
 	streamClient, restore := allowLoopbackMedia()
 	defer restore()
 
-	// Override: serve a master playlist at /media/playlist.m3u8 whose
-	// variants point at /media/low.m3u8 and /media/high.m3u8.
 	master := strings.Join([]string{
 		"#EXTM3U",
 		"#EXT-X-STREAM-INF:BANDWIDTH=1000",
@@ -458,32 +490,12 @@ func TestFileResponseMasterPlaylistPicksHighestBandwidth(t *testing.T) {
 	lowMedia := strings.Join([]string{"#EXTM3U", "#EXTINF:1.0,", "lowseg.aac", "#EXT-X-ENDLIST", ""}, "\n")
 	highMedia := strings.Join([]string{"#EXTM3U", "#EXTINF:1.0,", "highseg.aac", "#EXT-X-ENDLIST", ""}, "\n")
 
-	var srv *httptest.Server
-	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.URL.Path == "/trackManifests/":
-			mediaURL := srv.URL + "/media/playlist.m3u8"
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"version":"2.10","data":{"data":{"attributes":{"trackPresentation":"FULL","uri":"` + mediaURL + `"}}}}`))
-		case r.URL.Path == "/media/playlist.m3u8":
-			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
-			_, _ = w.Write([]byte(master))
-		case r.URL.Path == "/media/low.m3u8":
-			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
-			_, _ = w.Write([]byte(lowMedia))
-		case r.URL.Path == "/media/high.m3u8":
-			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
-			_, _ = w.Write([]byte(highMedia))
-		case strings.HasPrefix(r.URL.Path, "/media/"):
-			w.Header().Set("Content-Type", "audio/mp4")
-			_, _ = w.Write([]byte(r.URL.Path[len("/media/"):]))
-		case r.URL.Path == "/track/":
-			http.Error(w, "no fallback", http.StatusInternalServerError)
-		default:
-			t.Fatalf("unexpected path: %s", r.URL.Path)
-		}
-	}))
-	defer srv.Close()
+	srv := hifiMediaServer(t, master, map[string]hifiMediaFile{
+		"/media/low.m3u8":    {"application/vnd.apple.mpegurl", []byte(lowMedia)},
+		"/media/high.m3u8":   {"application/vnd.apple.mpegurl", []byte(highMedia)},
+		"/media/lowseg.aac":  {"audio/mp4", []byte("lowseg.aac")},
+		"/media/highseg.aac": {"audio/mp4", []byte("highseg.aac")},
+	})
 
 	c := NewClient(Config{HifiAPIURL: srv.URL, Quality: "LOSSLESS"})
 	c.stream = streamClient
@@ -492,7 +504,7 @@ func TestFileResponseMasterPlaylistPicksHighestBandwidth(t *testing.T) {
 		t.Fatalf("FileResponse returned error: %v", err)
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
+	body := readMediaBody(t, resp)
 	if string(body) != "highseg.aac" {
 		t.Fatalf("body = %q, want highseg.aac (highest bandwidth)", string(body))
 	}
@@ -522,32 +534,11 @@ func TestFileResponseAES128Decrypts(t *testing.T) {
 		"",
 	}, "\n")
 
-	var srv *httptest.Server
-	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.URL.Path == "/trackManifests/":
-			mediaURL := srv.URL + "/media/playlist.m3u8"
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"version":"2.10","data":{"data":{"attributes":{"trackPresentation":"FULL","uri":"` + mediaURL + `"}}}}`))
-		case r.URL.Path == "/media/playlist.m3u8":
-			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
-			_, _ = w.Write([]byte(playlist))
-		case r.URL.Path == "/media/seg1.aac":
-			w.Header().Set("Content-Type", "audio/mp4")
-			_, _ = w.Write(enc1)
-		case r.URL.Path == "/media/seg2.aac":
-			w.Header().Set("Content-Type", "audio/mp4")
-			_, _ = w.Write(enc2)
-		case r.URL.Path == "/media/keys/1.key":
-			w.Header().Set("Content-Type", "application/octet-stream")
-			_, _ = w.Write(key)
-		case r.URL.Path == "/track/":
-			http.Error(w, "no fallback", http.StatusInternalServerError)
-		default:
-			t.Fatalf("unexpected path: %s", r.URL.Path)
-		}
-	}))
-	defer srv.Close()
+	srv := hifiMediaServer(t, playlist, map[string]hifiMediaFile{
+		"/media/seg1.aac":   {"audio/mp4", enc1},
+		"/media/seg2.aac":   {"audio/mp4", enc2},
+		"/media/keys/1.key": {"application/octet-stream", key},
+	})
 
 	c := NewClient(Config{HifiAPIURL: srv.URL, Quality: "LOSSLESS"})
 	c.stream = streamClient
@@ -556,7 +547,7 @@ func TestFileResponseAES128Decrypts(t *testing.T) {
 		t.Fatalf("FileResponse returned error: %v", err)
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
+	body := readMediaBody(t, resp)
 	want := append(append([]byte{}, plain1...), plain2...)
 	if !bytes.Equal(body, want) {
 		t.Fatalf("decrypted body = %q, want %q", string(body), string(want))
@@ -573,7 +564,8 @@ func TestFileResponsePreviewRejected(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"version":"2.10","data":{"assetPresentation":"PREVIEW","manifest":""}}`))
 		default:
-			t.Fatalf("unexpected path: %s", r.URL.Path)
+			t.Errorf("unexpected path: %s", r.URL.Path)
+			http.NotFound(w, r)
 		}
 	}))
 	defer srv.Close()
@@ -619,32 +611,11 @@ func TestFileResponseFMP4InitSegment(t *testing.T) {
 		"",
 	}, "\n")
 
-	var srv *httptest.Server
-	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.URL.Path == "/trackManifests/":
-			mediaURL := srv.URL + "/media/playlist.m3u8"
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"version":"2.10","data":{"data":{"attributes":{"trackPresentation":"FULL","uri":"` + mediaURL + `"}}}}`))
-		case r.URL.Path == "/media/playlist.m3u8":
-			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
-			_, _ = w.Write([]byte(playlist))
-		case r.URL.Path == "/media/init.mp4":
-			w.Header().Set("Content-Type", "audio/mp4")
-			_, _ = w.Write(initBytes)
-		case r.URL.Path == "/media/seg1.m4s":
-			w.Header().Set("Content-Type", "audio/mp4")
-			_, _ = w.Write(seg1)
-		case r.URL.Path == "/media/seg2.m4s":
-			w.Header().Set("Content-Type", "audio/mp4")
-			_, _ = w.Write(seg2)
-		case r.URL.Path == "/track/":
-			http.Error(w, "no fallback", http.StatusInternalServerError)
-		default:
-			t.Fatalf("unexpected path: %s", r.URL.Path)
-		}
-	}))
-	defer srv.Close()
+	srv := hifiMediaServer(t, playlist, map[string]hifiMediaFile{
+		"/media/init.mp4": {"audio/mp4", initBytes},
+		"/media/seg1.m4s": {"audio/mp4", seg1},
+		"/media/seg2.m4s": {"audio/mp4", seg2},
+	})
 
 	c := NewClient(Config{HifiAPIURL: srv.URL, Quality: "LOSSLESS"})
 	c.stream = streamClient
@@ -653,16 +624,11 @@ func TestFileResponseFMP4InitSegment(t *testing.T) {
 		t.Fatalf("FileResponse returned error: %v", err)
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
+	body := readMediaBody(t, resp)
 
 	want := append(append(append([]byte{}, initBytes...), seg1...), seg2...)
 	if !bytes.Equal(body, want) {
 		t.Fatalf("body = %q, want init+seg1+seg2 = %q", string(body), string(want))
-	}
-	// The init bytes must come first — a corrupted file (missing init) would
-	// start with "moof" instead of the ftyp header.
-	if !bytes.HasPrefix(body, initBytes) {
-		t.Fatalf("body does not start with init segment (ftyp)")
 	}
 }
 
@@ -675,25 +641,37 @@ func TestFullAlbumPagesByRawItems(t *testing.T) {
 		`{"type":"track","item":{"id":2,"title":"Two","trackNumber":2}}`,
 		`{"type":"track","item":{"id":3,"title":"Three","trackNumber":3}}`,
 	}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
-		page := []string{}
-		for i := offset; i < len(items) && i < offset+2; i++ {
-			page = append(page, items[i])
-		}
-		w.Header().Set("Content-Type", "application/json")
-		total := `"numberOfTracks":3,`
-		if r.URL.Query().Get("id") == "8" {
-			total = ""
-		}
-		_, _ = fmt.Fprintf(w, `{"data":{"id":%s,"title":"Record",%s"items":[%s]}}`, r.URL.Query().Get("id"), total, strings.Join(page, ","))
-	}))
-	defer srv.Close()
-
-	for _, id := range []string{"7", "8"} {
+	for id, want := range map[string][]int{
+		"7": {0, 2},
+		"8": {0, 2, 4}, // no total, so fetch a final empty page
+	} {
+		var offsets []int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			offset, err := strconv.Atoi(r.URL.Query().Get("offset"))
+			if err != nil || offset < 0 {
+				t.Errorf("invalid offset %q", r.URL.Query().Get("offset"))
+				http.Error(w, "invalid offset", http.StatusBadRequest)
+				return
+			}
+			offsets = append(offsets, offset)
+			page := []string{}
+			for i := offset; i < len(items) && i < offset+2; i++ {
+				page = append(page, items[i])
+			}
+			w.Header().Set("Content-Type", "application/json")
+			total := `"numberOfTracks":3,`
+			if r.URL.Query().Get("id") == "8" {
+				total = ""
+			}
+			_, _ = fmt.Fprintf(w, `{"data":{"id":%s,"title":"Record",%s"items":[%s]}}`, r.URL.Query().Get("id"), total, strings.Join(page, ","))
+		}))
 		album, err := NewClient(Config{HifiAPIURL: srv.URL}).FullAlbum(context.Background(), id)
+		srv.Close()
 		if err != nil {
 			t.Fatal(err)
+		}
+		if !slices.Equal(offsets, want) {
+			t.Errorf("album %s requested offsets %v, want %v", id, offsets, want)
 		}
 		var ids []string
 		for _, tr := range album.Tracks {

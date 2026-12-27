@@ -234,7 +234,7 @@ func assertNoCommand(t *testing.T, ch <-chan Command) {
 	select {
 	case command := <-ch:
 		t.Fatalf("unexpected command: %+v", command)
-	case <-time.After(20 * time.Millisecond):
+	default:
 	}
 }
 
@@ -253,7 +253,6 @@ func TestQueueSnapshotsBelongToUserAndConnection(t *testing.T) {
 	h := NewHub()
 	user := uuid.New()
 	old, cancelOld := h.Register(user, "desktop")
-	defer cancelOld()
 	h.Announce(old, "Desktop", []string{"queue"}, true, "")
 	queue := json.RawMessage(`{"revision":"v1"}`)
 	if !h.UpdateQueue(old, queue) {
@@ -273,7 +272,11 @@ func TestQueueSnapshotsBelongToUserAndConnection(t *testing.T) {
 	}
 	replacement, cancelReplacement := h.Register(user, "desktop")
 	defer cancelReplacement()
-	h.Announce(replacement, "Desktop", []string{"queue"}, true, "")
+	assertClosed(t, old.Done)
+	cancelOld()
+	if !h.Announce(replacement, "Desktop", []string{"queue"}, true, "") {
+		t.Fatal("cancelling the old subscription removed its replacement")
+	}
 	if h.UpdateQueue(old, json.RawMessage(`{}`)) {
 		t.Fatal("stale connection updated queue")
 	}

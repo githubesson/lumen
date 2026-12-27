@@ -52,29 +52,13 @@ func generateSilentMP4(t *testing.T) []byte {
 	return data
 }
 
-// tempPath creates a unique temp file path with the given extension. The
-// caller is responsible for cleaning up the file at this path.
 func tempPath(t *testing.T, ext string) string {
 	t.Helper()
-	f, err := os.CreateTemp("", "mediaembed-test-*"+ext)
-	if err != nil {
-		t.Fatalf("create temp: %v", err)
-	}
-	name := f.Name()
-	f.Close()
-	os.Remove(name) // remove the empty file so ffmpeg can create it fresh
-	t.Cleanup(func() { os.Remove(name) })
-	return name
+	return filepath.Join(t.TempDir(), "sample"+ext)
 }
 
 func TestEmbedMP4Metadata(t *testing.T) {
-	if !Available() {
-		t.Skip("ffmpeg not available")
-	}
-
 	audio := generateSilentMP4(t)
-
-	// Minimal 1x1 JPEG for cover art.
 	cover := minimalJPEG(t)
 
 	meta := Metadata{
@@ -94,9 +78,6 @@ func TestEmbedMP4Metadata(t *testing.T) {
 	}
 	defer result.Cleanup()
 
-	if result.Size == 0 {
-		t.Fatal("result file is 0 bytes")
-	}
 	if result.Size < int64(len(audio)) {
 		t.Fatalf("result size %d smaller than input %d — metadata not embedded?", result.Size, len(audio))
 	}
@@ -114,11 +95,12 @@ func TestEmbedMP4Metadata(t *testing.T) {
 		t.Fatalf("output does not start with ftyp box (got %q) — not a valid MP4", boxType)
 	}
 
-	// Verify metadata was embedded by probing with ffprobe.
-	probeOutput := ffprobeTags(t, result.File.Name())
-	for _, want := range []string{"Test Title", "Test Artist", "Test Album"} {
-		if !strings.Contains(probeOutput, want) {
-			t.Errorf("ffprobe output missing %q in:\n%s", want, probeOutput)
+	tags, _ := probe(t, result.File.Name(), false)
+	for key, want := range map[string]string{
+		"title": meta.Title, "artist": meta.Artist, "album": meta.Album, "album_artist": meta.AlbumArtist,
+	} {
+		if tags[key] != want {
+			t.Errorf("%s = %q, want %q", key, tags[key], want)
 		}
 	}
 }
@@ -183,48 +165,20 @@ func TestEmbedFLACMetadata(t *testing.T) {
 		t.Fatalf("output does not start with fLaC magic (got %q)", string(header[:n]))
 	}
 
-	probeOutput := ffprobeTags(t, result.File.Name())
-	if !strings.Contains(probeOutput, "FLAC Test") {
-		t.Errorf("ffprobe missing FLAC Test title in:\n%s", probeOutput)
+	tags, _ := probe(t, result.File.Name(), false)
+	if tags["title"] != meta.Title {
+		t.Errorf("title = %q, want %q", tags["title"], meta.Title)
 	}
-}
-
-// ffprobeTags runs ffprobe -show_format and returns the output.
-func ffprobeTags(t *testing.T, path string) string {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "ffprobe", "-v", "error", "-show_format", path)
-	out, err := cmd.Output()
-	if err != nil {
-		t.Logf("ffprobe failed: %v (path: %s)", err, path)
-		return ""
-	}
-	return string(out)
 }
 
 // minimalJPEG returns a valid 2x2 JPEG file.
 func minimalJPEG(t *testing.T) []byte {
 	t.Helper()
-	jpgPath := tempPath(t, ".jpg")
-	cmd := exec.CommandContext(context.Background(), "ffmpeg",
-		"-nostdin", "-v", "error",
-		"-f", "lavfi", "-i", "color=c=red:s=2x2:d=1",
-		"-frames:v", "1",
-		"-y",
-		jpgPath,
-	)
-	if err := cmd.Run(); err != nil {
-		t.Fatalf("generate JPEG: %v", err)
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 2, 2)), nil); err != nil {
+		t.Fatal(err)
 	}
-	data, err := os.ReadFile(jpgPath)
-	if err != nil {
-		t.Fatalf("read JPEG: %v", err)
-	}
-	if len(data) == 0 {
-		t.Fatal("generated JPEG is empty")
-	}
-	return data
+	return buf.Bytes()
 }
 
 func TestOutputFormat(t *testing.T) {
@@ -255,12 +209,17 @@ func TestHintFromContentType(t *testing.T) {
 	}
 }
 
-// probe returns a file's tags (container and first audio stream, merged,
-// keys lower-cased) and its picture streams' codecs, via ffprobe.
-func probe(t *testing.T, path string) (map[string]string, []string) {
+// probe returns lowercase container tags and, when requested, merges in
+// audio stream tags and collects attached pictures' codecs.
+func probe(t *testing.T, path string, includeStreams bool) (map[string]string, []string) {
 	t.Helper()
-	out, err := exec.Command("ffprobe", "-v", "error", "-print_format", "json",
-		"-show_format", "-show_streams", path).Output()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	args := []string{"-v", "error", "-print_format", "json", "-show_format"}
+	if includeStreams {
+		args = append(args, "-show_streams")
+	}
+	out, err := exec.CommandContext(ctx, "ffprobe", append(args, path)...).Output()
 	if err != nil {
 		t.Fatalf("ffprobe %s: %v", path, err)
 	}
@@ -300,7 +259,7 @@ func probe(t *testing.T, path string) (map[string]string, []string) {
 // libraryFile writes a 1-second tone in format ext with tags the library
 // will override, one it won't (genre), and a PNG picture where the
 // container holds one.
-func libraryFile(t *testing.T, ext string) string {
+func libraryFile(t *testing.T, ext string, withPicture bool) string {
 	t.Helper()
 	if !Available() {
 		t.Skip("ffmpeg not available")
@@ -311,8 +270,7 @@ func libraryFile(t *testing.T, ext string) string {
 	codec := map[string]string{".flac": "flac", ".mp3": "libmp3lame", ".m4a": "aac", ".ogg": "libvorbis", ".opus": "libopus"}[ext]
 	path := tempPath(t, ext)
 	args := []string{"-nostdin", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=1"}
-	hint, _ := HintFromPath(path)
-	if pictures(hint) {
+	if withPicture {
 		pic := tempPath(t, ".png")
 		if out, err := exec.Command("ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi",
 			"-i", "color=c=red:s=16x16", "-frames:v", "1", pic).CombinedOutput(); err != nil {
@@ -338,12 +296,17 @@ func TestEmbedFileRetagsLibraryFiles(t *testing.T) {
 		Title: "Library Title", Artist: "Main; Guest", Album: "Library Album", AlbumArtist: "Main",
 		Year: 2001, TrackNo: 4, DiscNo: 2, ISRC: "GBAYE0601498", Composer: "Writer",
 	}
-	for _, ext := range []string{".flac", ".mp3", ".m4a", ".ogg", ".opus"} {
-		t.Run(ext, func(t *testing.T) {
-			path := libraryFile(t, ext)
+	for _, tc := range []struct {
+		ext     string
+		picture bool
+	}{
+		{".flac", true}, {".mp3", true}, {".m4a", true}, {".ogg", false}, {".opus", false},
+	} {
+		t.Run(tc.ext, func(t *testing.T) {
+			path := libraryFile(t, tc.ext, tc.picture)
 			hint, ok := HintFromPath(path)
 			if !ok {
-				t.Fatalf("no hint for %s", ext)
+				t.Fatalf("no hint for %s", tc.ext)
 			}
 			before, _ := os.ReadFile(path)
 			for _, cover := range [][]byte{minimalJPEG(t), nil} {
@@ -351,23 +314,23 @@ func TestEmbedFileRetagsLibraryFiles(t *testing.T) {
 				if err != nil {
 					t.Fatalf("EmbedFile(cover %v): %v", cover != nil, err)
 				}
+				t.Cleanup(res.Cleanup)
 				// A download is built anew for each request, and resumes only
 				// when it comes out the same.
 				again, err := EmbedFile(context.Background(), path, cover, meta, hint)
 				if err != nil {
 					t.Fatal(err)
 				}
+				t.Cleanup(again.Cleanup)
 				first, _ := os.ReadFile(res.File.Name())
 				second, _ := os.ReadFile(again.File.Name())
-				again.Cleanup()
 				if !bytes.Equal(first, second) {
 					t.Errorf("cover %v: a second copy differs", cover != nil)
 				}
 				if res.Size < 1000 {
 					t.Fatalf("output is %d bytes; no audio?", res.Size)
 				}
-				tags, pics := probe(t, res.File.Name())
-				res.Cleanup()
+				tags, pics := probe(t, res.File.Name(), true)
 				for k, want := range map[string]string{
 					"title": "Library Title", "artist": "Main; Guest", "album": "Library Album",
 					"genre": "Rock", "composer": "Writer",
@@ -380,9 +343,9 @@ func TestEmbedFileRetagsLibraryFiles(t *testing.T) {
 					t.Errorf("cover %v: date %q, track %q", cover != nil, tags["date"], tags["track"])
 				}
 				switch {
-				case !pictures(hint):
+				case !tc.picture:
 					if len(pics) != 0 {
-						t.Errorf("pictures in %s: %v", ext, pics)
+						t.Errorf("pictures in %s: %v", tc.ext, pics)
 					}
 				case cover != nil:
 					if len(pics) != 1 || pics[0] != "mjpeg" {
@@ -489,7 +452,7 @@ func TestEmbedCapsInputSize(t *testing.T) {
 	prev := downloadfile.MaxFileBytes
 	downloadfile.MaxFileBytes = 1 << 10
 	t.Cleanup(func() { downloadfile.MaxFileBytes = prev })
-	body := io.NopCloser(io.LimitReader(zeroReader{}, 4<<10))
+	body := io.NopCloser(bytes.NewReader(make([]byte, 4<<10)))
 	if res, err := Embed(context.Background(), body, nil, Metadata{}, FormatFLAC); !errors.Is(err, downloadfile.ErrTooLarge) {
 		if res != nil {
 			res.Cleanup()
@@ -498,18 +461,11 @@ func TestEmbedCapsInputSize(t *testing.T) {
 	}
 }
 
-type zeroReader struct{}
-
-func (zeroReader) Read(p []byte) (int, error) {
-	clear(p)
-	return len(p), nil
-}
-
 // The cover input is restricted to image demuxers; covers as they are stored
 // or fetched must still get through. ffmpeg sniffs PNG (and small JPEGs),
 // but takes a cover-sized JPEG by its extension.
 func TestEmbedFileTakesStoredCoverFormats(t *testing.T) {
-	path := libraryFile(t, ".flac")
+	path := libraryFile(t, ".flac", true)
 	noise := image.NewRGBA(image.Rect(0, 0, 256, 256))
 	_, _ = rand.NewChaCha8([32]byte{}).Read(noise.Pix)
 	for codec, encode := range map[string]func(io.Writer) error{
@@ -524,8 +480,8 @@ func TestEmbedFileTakesStoredCoverFormats(t *testing.T) {
 		if err != nil {
 			t.Fatalf("EmbedFile with a %s cover: %v", codec, err)
 		}
-		_, pics := probe(t, res.File.Name())
-		res.Cleanup()
+		t.Cleanup(res.Cleanup)
+		_, pics := probe(t, res.File.Name(), true)
 		if len(pics) != 1 || pics[0] != codec {
 			t.Fatalf("pictures %v, want the given %s", pics, codec)
 		}

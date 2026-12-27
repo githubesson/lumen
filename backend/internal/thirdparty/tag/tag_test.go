@@ -72,27 +72,38 @@ func TestReadFrom(t *testing.T) {
 	}
 
 	for path, metadata := range testdata {
-		if err := test(t, path, metadata); err != nil {
-
-			// mp3 id3v11 returns an err if it doesn't find any tags
-			if err != ErrNoTagsFound && path != "without_tags/sample.mp3" {
-				t.Error(err)
+		t.Run(path, func(t *testing.T) {
+			m, err := ReadFrom(bytes.NewReader(fixture(t, path)))
+			if path == "without_tags/sample.mp3" {
+				if err != ErrNoTagsFound {
+					t.Fatalf("ReadFrom returned %v, want ErrNoTagsFound", err)
+				}
+				return
 			}
-
-		}
+			if err != nil {
+				t.Fatal(err)
+			}
+			compareMetadata(t, m, metadata)
+		})
 	}
 }
 
-func test(t *testing.T, path string, metadata testMetadata) error {
-	t.Log("testing " + path)
-	// Lumen's fork builds the samples in fixtures_test.go rather than
-	// vendoring upstream's 2 MB testdata directory.
-	m, err := ReadFrom(bytes.NewReader(fixture(t, path)))
-	if err != nil {
-		return err
+// Use FFmpeg's bitexact Opus identification page so the expected checksum
+// is independent of the demuxer's checksum code used by oggPage.
+func TestOggPageChecksum(t *testing.T) {
+	page := []byte{
+		0x4f, 0x67, 0x67, 0x53, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+		0, 0, 0, 0, 0, 0, 0x1c, 0xd5, 0xc5, 0xf7, 1, 19,
+		'O', 'p', 'u', 's', 'H', 'e', 'a', 'd', 1, 2, 0x38, 1, 0x80, 0xbb, 0, 0, 0, 0, 0,
 	}
-	compareMetadata(t, m, metadata)
-	return nil
+	packets, err := (&oggDemuxer{}).Read(bytes.NewReader(page))
+	if err != nil || len(packets) != 1 || !bytes.Equal(packets[0], page[28:]) {
+		t.Fatalf("Opus identification page returned %x, %v", packets, err)
+	}
+	page[22] ^= 1 // change only the stored CRC
+	if _, err := (&oggDemuxer{}).Read(bytes.NewReader(page)); err == nil {
+		t.Fatal("accepted a page with an incorrect checksum")
+	}
 }
 
 func compareMetadata(t *testing.T, m Metadata, tt testMetadata) {

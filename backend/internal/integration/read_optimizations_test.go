@@ -57,6 +57,18 @@ func TestReadOptimizations(t *testing.T) {
 	}
 	lib := library.NewStore(pool)
 	pl := playlists.NewStore(pool)
+	listPlaylists := func(t *testing.T, containing *uuid.UUID) []playlists.PlaylistForUser {
+		t.Helper()
+		counter.queries.Store(0)
+		rows, err := pl.ListForUser(ctx, viewer, containing)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := counter.queries.Load(); n != 1 {
+			t.Fatalf("playlist list with track %v used %d queries", containing, n)
+		}
+		return rows
+	}
 
 	t.Run("playlist roles and visibility in one query", func(t *testing.T) {
 		want := map[uuid.UUID]string{}
@@ -87,23 +99,10 @@ func TestReadOptimizations(t *testing.T) {
 				want[p.ID] = tc.want
 			}
 		}
-		counter.queries.Store(0)
-		rows, err := pl.ListForUser(ctx, viewer, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if n := counter.queries.Load(); n != 1 {
-			t.Fatalf("playlist list used %d queries", n)
-		}
+		rows := listPlaylists(t, nil)
 		// Asking which playlists hold a track stays the same one query.
-		counter.queries.Store(0)
 		containing := uuid.New()
-		if _, err := pl.ListForUser(ctx, viewer, &containing); err != nil {
-			t.Fatal(err)
-		}
-		if n := counter.queries.Load(); n != 1 {
-			t.Fatalf("playlist list with a track used %d queries", n)
-		}
+		listPlaylists(t, &containing)
 		got := map[uuid.UUID]string{}
 		for _, row := range rows {
 			got[row.ID] = row.EffectiveRole
@@ -130,13 +129,13 @@ func TestReadOptimizations(t *testing.T) {
 	mustExec(t, pool, `UPDATE tracks SET deleted_at=NOW() WHERE id=$1`, tracks[4])
 
 	for _, id := range tracks[:2] {
-		if err := lib.SetFavorite(ctx, viewer, id, true); err != nil {
+		if err := lib.SetFavorite(ctx, viewer, id); err != nil {
 			t.Fatal(err)
 		}
 	}
 
 	t.Run("favorites only include requested IDs for the viewer", func(t *testing.T) {
-		if err := lib.SetFavorite(ctx, owner, tracks[2], true); err != nil {
+		if err := lib.SetFavorite(ctx, owner, tracks[2]); err != nil {
 			t.Fatal(err)
 		}
 		for _, ids := range [][]uuid.UUID{nil, {}, {tracks[0]}, {tracks[0], tracks[0], tracks[2], uuid.New()}} {
@@ -219,40 +218,30 @@ func TestReadOptimizations(t *testing.T) {
 	t.Run("playlist cover is the first visible track with an album", func(t *testing.T) {
 		album := uuid.New()
 		mustExec(t, pool, `INSERT INTO albums(id,title) VALUES($1,'cover test')`, album)
-		defer pool.Exec(ctx, `DELETE FROM albums WHERE id=$1`, album)
+		t.Cleanup(func() { pool.Exec(ctx, `DELETE FROM albums WHERE id=$1`, album) })
 		// The deleted track and the owner's personal track come first and
 		// both have the album, but the viewer can't see either.
 		mustExec(t, pool, `UPDATE tracks SET album_id=$2 WHERE id=ANY($1::uuid[])`, []uuid.UUID{tracks[1], tracks[3], tracks[4]}, album)
-		defer pool.Exec(ctx, `UPDATE tracks SET album_id=NULL WHERE id=ANY($1::uuid[])`, tracks)
+		t.Cleanup(func() { pool.Exec(ctx, `UPDATE tracks SET album_id=NULL WHERE id=ANY($1::uuid[])`, tracks) })
 
-		mixed, err := pl.Create(ctx, viewer, "mixed", "", playlists.VisibilityPrivate)
-		if err != nil {
-			t.Fatal(err)
+		create := func(name string) *playlists.Playlist {
+			t.Helper()
+			p, err := pl.Create(ctx, viewer, name, "", playlists.VisibilityPrivate)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { pl.Delete(ctx, p.ID) })
+			return p
 		}
-		defer pl.Delete(ctx, mixed.ID)
-		noAlbum, err := pl.Create(ctx, viewer, "no album", "", playlists.VisibilityPrivate)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer pl.Delete(ctx, noAlbum.ID)
-		empty, err := pl.Create(ctx, viewer, "empty", "", playlists.VisibilityPrivate)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer pl.Delete(ctx, empty.ID)
+		mixed := create("mixed")
+		noAlbum := create("no album")
+		empty := create("empty")
 		for i, id := range []uuid.UUID{tracks[4], tracks[3], tracks[0], tracks[1]} {
 			mustExec(t, pool, `INSERT INTO playlist_tracks(playlist_id,position,track_id) VALUES($1,$2,$3)`, mixed.ID, i, id)
 		}
 		mustExec(t, pool, `INSERT INTO playlist_tracks(playlist_id,position,track_id) VALUES($1,0,$2)`, noAlbum.ID, tracks[0])
 
-		counter.queries.Store(0)
-		rows, err := pl.ListForUser(ctx, viewer, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if n := counter.queries.Load(); n != 1 {
-			t.Fatalf("playlist list used %d queries", n)
-		}
+		rows := listPlaylists(t, nil)
 		covers := map[uuid.UUID]*playlists.PlaylistCover{}
 		for _, row := range rows {
 			covers[row.ID] = row.Cover
@@ -263,8 +252,8 @@ func TestReadOptimizations(t *testing.T) {
 		if c := covers[noAlbum.ID]; c == nil || c.TrackID != tracks[0] || c.AlbumID != nil {
 			t.Fatalf("no-album cover = %+v, want track %s without album", c, tracks[0])
 		}
-		if c := covers[empty.ID]; c != nil {
-			t.Fatalf("empty cover = %+v, want nil", c)
+		if c, ok := covers[empty.ID]; !ok || c != nil {
+			t.Fatalf("empty playlist present=%t cover=%+v, want present with nil cover", ok, c)
 		}
 	})
 }

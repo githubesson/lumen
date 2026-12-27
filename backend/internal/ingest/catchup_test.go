@@ -216,6 +216,30 @@ func TestCatchUpReadsWhatARescanWould(t *testing.T) {
 	}
 }
 
+func TestRefreshWalksNewSubtreesOnce(t *testing.T) {
+	l := newCatchUpLibrary(t)
+	w := l.watcher()
+	l.write("album/disc/song.flac", "song")
+	l.write("album/.extra/other.flac", "other")
+	album := filepath.Join(l.root, "album")
+	hidden := filepath.Join(album, ".extra")
+	l.svc.Roots = func(context.Context) []string { return []string{l.root, hidden} }
+
+	add := w.add
+	visits := map[string]int{}
+	w.add = func(fw *fsnotify.Watcher, dir string) error {
+		visits[dir]++
+		return add(fw, dir)
+	}
+	w.Refresh(t.Context())
+	if visits[filepath.Join(album, "disc")] > visits[album] {
+		t.Errorf("a child was visited again after walking its parent: %v", visits)
+	}
+	if got, want := l.scheduled(w), []string{filepath.Join("album", ".extra", "other.flac"), filepath.Join("album", "disc", "song.flac")}; !slices.Equal(got, want) {
+		t.Fatalf("scheduled %q, want %q", got, want)
+	}
+}
+
 // A folder that is watched again, such as a paused root an admin turns back
 // on, only has its new and changed files read.
 func TestRewatchedFolderSkipsKnownFiles(t *testing.T) {

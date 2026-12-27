@@ -165,9 +165,6 @@ func (s *SessionStore) SetKnownDeviceCookie(w http.ResponseWriter, token string)
 // the trusted-proxy middleware is responsible for setting that to the real
 // client address (and stripping spoofed XFF/X-Real-IP from untrusted peers).
 func clientIP(r *http.Request) string {
-	if r == nil {
-		return ""
-	}
 	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
 		if ip := net.ParseIP(host); ip != nil {
 			return ip.String()

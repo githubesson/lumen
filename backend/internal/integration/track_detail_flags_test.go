@@ -4,16 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"testing"
-	"time"
 
-	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 
-	"github.com/githubesson/lumen/internal/auth"
-	"github.com/githubesson/lumen/internal/httpapi/handlers"
-	"github.com/githubesson/lumen/internal/httpapi/middleware"
 	"github.com/githubesson/lumen/internal/library"
 	"github.com/githubesson/lumen/internal/tidal"
 )
@@ -55,10 +49,6 @@ func TestTrackDetailOwnedAndUnavailable(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	sessions := auth.NewSessionStore(pool, "session", false, time.Hour)
-	router := chi.NewRouter()
-	router.Use(middleware.Authenticate(sessions), middleware.RequireUser)
-	router.Get("/tracks/{id}", (&handlers.Tracks{Library: lib}).Get)
 	type flags struct {
 		Source      string `json:"source"`
 		Owned       bool   `json:"owned"`
@@ -66,11 +56,7 @@ func TestTrackDetailOwnedAndUnavailable(t *testing.T) {
 	}
 	get := func(viewer, id uuid.UUID) (flags, int) {
 		t.Helper()
-		token := sessionToken(t, ctx, sessions, viewer)
-		req := httptest.NewRequest(http.MethodGet, "/tracks/"+id.String(), nil)
-		req.AddCookie(&http.Cookie{Name: "session", Value: token})
-		rec := httptest.NewRecorder()
-		router.ServeHTTP(rec, req)
+		rec := getTrackDetail(t, ctx, pool, lib, viewer, id)
 		var f flags
 		if rec.Code == http.StatusOK {
 			if err := json.Unmarshal(rec.Body.Bytes(), &f); err != nil {
@@ -134,15 +120,7 @@ func TestTrackDetailWithTracklessRelease(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	sessions := auth.NewSessionStore(pool, "session", false, time.Hour)
-	token := sessionToken(t, ctx, sessions, viewer)
-	router := chi.NewRouter()
-	router.Use(middleware.Authenticate(sessions), middleware.RequireUser)
-	router.Get("/tracks/{id}", (&handlers.Tracks{Library: lib}).Get)
-	req := httptest.NewRequest(http.MethodGet, "/tracks/"+row.String(), nil)
-	req.AddCookie(&http.Cookie{Name: "session", Value: token})
-	rec := httptest.NewRecorder()
-	router.ServeHTTP(rec, req)
+	rec := getTrackDetail(t, ctx, pool, lib, viewer, row)
 	var got struct {
 		Source      string `json:"source"`
 		Unavailable *bool  `json:"unavailable"`

@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/google/uuid"
 
@@ -23,30 +22,15 @@ type AdminArtistGrid struct {
 }
 
 type artistGridPinResp struct {
-	ID                  uuid.UUID  `json:"id"`
-	RootID              *uuid.UUID `json:"root_id,omitempty"`
-	RootPath            string     `json:"root_path"`
-	DestinationSubdir   string     `json:"destination_subdir"`
-	DestinationPath     string     `json:"destination_path"`
-	TrackerID           string     `json:"tracker_id"`
-	TrackerURL          string     `json:"tracker_url"`
-	Tab                 string     `json:"tab"`
-	Label               string     `json:"label"`
-	PrimaryArtist       string     `json:"primary_artist"`
-	Enabled             bool       `json:"enabled"`
-	ScanIntervalSeconds int        `json:"scan_interval_seconds"`
-	LastScanAt          *time.Time `json:"last_scan_at,omitempty"`
-	LastSuccessAt       *time.Time `json:"last_success_at,omitempty"`
-	LastError           string     `json:"last_error,omitempty"`
-	CreatedAt           time.Time  `json:"created_at"`
-	UpdatedAt           time.Time  `json:"updated_at"`
-	RootExists          bool       `json:"root_exists"`
+	pinFields
+	TrackerID     string `json:"tracker_id"`
+	TrackerURL    string `json:"tracker_url"`
+	Tab           string `json:"tab"`
+	PrimaryArtist string `json:"primary_artist"`
 }
 
 type addArtistGridPinReq struct {
-	RootID              string `json:"root_id"`
-	RootPath            string `json:"root_path"`
-	DestinationSubdir   string `json:"destination_subdir"`
+	pinDestinationReq
 	Tracker             string `json:"tracker"`
 	TrackerID           string `json:"tracker_id"`
 	TrackerURL          string `json:"tracker_url"`
@@ -55,15 +39,6 @@ type addArtistGridPinReq struct {
 	PrimaryArtist       string `json:"primary_artist"`
 	Enabled             *bool  `json:"enabled"`
 	ScanIntervalSeconds int    `json:"scan_interval_seconds"`
-}
-
-type patchArtistGridPinReq struct {
-	DestinationSubdir   *string `json:"destination_subdir"`
-	Tab                 *string `json:"tab"`
-	Label               *string `json:"label"`
-	PrimaryArtist       *string `json:"primary_artist"`
-	Enabled             *bool   `json:"enabled"`
-	ScanIntervalSeconds *int    `json:"scan_interval_seconds"`
 }
 
 func (h *AdminArtistGrid) List(w http.ResponseWriter, r *http.Request) {
@@ -75,14 +50,8 @@ func (h *AdminArtistGrid) Add(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	rootID, rootPath, err := resolvePinRoot(r, h.MusicRoots, h.PrimaryRoot, req.RootID, req.RootPath)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-	subdir, err := cleanPinSubdir(rootPath, req.DestinationSubdir)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+	rootID, rootPath, subdir, ok := req.resolveDestination(w, r, h.MusicRoots, h.PrimaryRoot)
+	if !ok {
 		return
 	}
 	trackerRaw := strings.TrimSpace(req.Tracker)
@@ -125,33 +94,11 @@ func (h *AdminArtistGrid) Add(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *AdminArtistGrid) Patch(w http.ResponseWriter, r *http.Request) {
-	id, ok := pathPinID(w, r)
+	id, req, ok := readTrackerPinPatch(w, r, artistgrid.ErrNotFound, h.pinRootPath)
 	if !ok {
 		return
 	}
-	var req patchArtistGridPinReq
-	if !decodeJSON(w, r, &req) {
-		return
-	}
-	if req.DestinationSubdir == nil && req.Tab == nil && req.Label == nil &&
-		req.PrimaryArtist == nil && req.Enabled == nil && req.ScanIntervalSeconds == nil {
-		http.Error(w, "nothing to update", http.StatusBadRequest)
-		return
-	}
-	if !resolvePatchSubdir(w, r, id, artistgrid.ErrNotFound, h.pinRootPath, &req.DestinationSubdir) {
-		return
-	}
-	cleanStringPtr(req.Tab)
-	cleanStringPtr(req.Label)
-	cleanStringPtr(req.PrimaryArtist)
-	pin, err := h.Store.PatchPin(r.Context(), id, artistgrid.PatchPinInput{
-		DestinationSubdir:   req.DestinationSubdir,
-		Tab:                 req.Tab,
-		Label:               req.Label,
-		PrimaryArtist:       req.PrimaryArtist,
-		Enabled:             req.Enabled,
-		ScanIntervalSeconds: req.ScanIntervalSeconds,
-	})
+	pin, err := h.Store.PatchPin(r.Context(), id, artistgrid.PatchPinInput(req))
 	if err != nil {
 		if errors.Is(err, artistgrid.ErrNotFound) {
 			http.Error(w, "not found", http.StatusNotFound)
@@ -187,23 +134,25 @@ func (h *AdminArtistGrid) pinRootPath(ctx context.Context, id uuid.UUID) (string
 func (h *AdminArtistGrid) pinResp(pin artistgrid.Pin) artistGridPinResp {
 	dest, _ := filepath.Abs(filepath.Join(pin.RootPath, pin.DestinationSubdir))
 	return artistGridPinResp{
-		ID:                  pin.ID,
-		RootID:              pin.RootID,
-		RootPath:            pin.RootPath,
-		DestinationSubdir:   pin.DestinationSubdir,
-		DestinationPath:     dest,
-		TrackerID:           pin.TrackerID,
-		TrackerURL:          pin.TrackerURL,
-		Tab:                 pin.Tab,
-		Label:               pin.Label,
-		PrimaryArtist:       pin.PrimaryArtist,
-		Enabled:             pin.Enabled,
-		ScanIntervalSeconds: pin.ScanIntervalSeconds,
-		LastScanAt:          pin.LastScanAt,
-		LastSuccessAt:       pin.LastSuccessAt,
-		LastError:           pin.LastError,
-		CreatedAt:           pin.CreatedAt,
-		UpdatedAt:           pin.UpdatedAt,
-		RootExists:          dirExists(pin.RootPath),
+		pinFields: pinFields{
+			ID:                  pin.ID,
+			RootID:              pin.RootID,
+			RootPath:            pin.RootPath,
+			DestinationSubdir:   pin.DestinationSubdir,
+			DestinationPath:     dest,
+			Label:               pin.Label,
+			Enabled:             pin.Enabled,
+			ScanIntervalSeconds: pin.ScanIntervalSeconds,
+			LastScanAt:          pin.LastScanAt,
+			LastSuccessAt:       pin.LastSuccessAt,
+			LastError:           pin.LastError,
+			CreatedAt:           pin.CreatedAt,
+			UpdatedAt:           pin.UpdatedAt,
+			RootExists:          dirExists(pin.RootPath),
+		},
+		TrackerID:     pin.TrackerID,
+		TrackerURL:    pin.TrackerURL,
+		Tab:           pin.Tab,
+		PrimaryArtist: pin.PrimaryArtist,
 	}
 }

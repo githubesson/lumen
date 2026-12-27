@@ -44,7 +44,7 @@ func TestFavoriteSummarySnapshot(t *testing.T) {
 	}
 	defer pool.Exec(ctx, `DELETE FROM tracks WHERE id=$1`, remote)
 	for _, id := range []uuid.UUID{local, private, deleted, remote} {
-		if err := writer.SetFavorite(ctx, viewer, id, true); err != nil {
+		if err := writer.SetFavorite(ctx, viewer, id); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -2,7 +2,6 @@ package handlers
 
 import (
 	"net/http"
-	"strings"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -16,7 +15,7 @@ type trackLinkReq struct {
 
 // localTrackID parses a library track id, bare or "local:"-prefixed.
 func localTrackID(raw string) (uuid.UUID, bool) {
-	ref, err := trackref.Parse(strings.TrimSpace(raw))
+	ref, err := trackref.Parse(raw)
 	if err != nil || ref.Source != trackref.SourceLocal || ref.LocalID == uuid.Nil {
 		return uuid.Nil, false
 	}

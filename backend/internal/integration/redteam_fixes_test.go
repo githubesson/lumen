@@ -275,7 +275,7 @@ func TestClearFavoriteNeverInserts(t *testing.T) {
 	}
 
 	removed := redteamTrack(t, ctx, pool, nil, nil)
-	if err := lib.SetFavorite(ctx, attacker, removed, true); err != nil {
+	if err := lib.SetFavorite(ctx, attacker, removed); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := pool.Exec(ctx, `UPDATE tracks SET deleted_at = NOW() WHERE id = $1`, removed); err != nil {

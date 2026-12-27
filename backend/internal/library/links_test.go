@@ -28,9 +28,9 @@ func TestComparePlaybackPrefersTheBetterFile(t *testing.T) {
 		{"the higher bitrate among lossy files",
 			file("x.mp3", 320_000, 44_100), file("x.m4a", 256_000, 44_100)},
 		{"an M4A at an ALAC bitrate is lossless",
-			file("x.m4a", 900_000, 44_100), file("x.mp3", 320_000, 44_100)},
+			file("x.m4a", 900_000, 44_100), file("x.mp3", 999_000, 44_100)},
 		{"extensions are matched however the path is written",
-			file(`C:\Music\X.WAV`, 1_411_200, 44_100), file("x.mp3", 320_000, 44_100)},
+			file(`C:\Music\X.WAV`, 1_411_200, 44_100), file("x.mp3", 1_500_000, 44_100)},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

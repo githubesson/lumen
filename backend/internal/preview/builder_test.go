@@ -23,18 +23,32 @@ import (
 )
 
 func TestBuildArgsUseSelectedDuration(t *testing.T) {
-	args := buildArgs(Input{
-		AudioPath:   "/music/track.flac",
-		StartSec:    12,
-		DurationSec: 75,
-	}, "/cache/out.mp4")
-
-	if !slices.Contains(args, "75") {
-		t.Fatalf("build args do not contain selected duration: %#v", args)
-	}
-	for i, arg := range args {
-		if arg == "-t" && (i+1 >= len(args) || args[i+1] != "75") {
-			t.Fatalf("-t does not use selected duration: %#v", args)
+	for _, cover := range []string{"", "/artwork.jpg"} {
+		in := Input{CoverPath: cover, AudioPath: "/music/track.flac", StartSec: 12, DurationSec: 75}
+		args := buildArgs(in, "/cache/out.mp4")
+		audio := slices.Index(args, in.AudioPath)
+		if audio < 1 || args[audio-1] != "-i" {
+			t.Fatalf("missing audio input in %q", args)
+		}
+		// Each -i consumes the preceding input options. The bare preview
+		// places a generated video input after the audio input.
+		start, output := 0, audio+1
+		for i, arg := range args {
+			if arg == "-i" && i < audio-1 {
+				start = i + 2
+			}
+			if arg == "-i" && i > audio {
+				output = i + 2
+			}
+		}
+		for scope, flags := range map[string][]string{
+			"audio input": args[start : audio-1],
+			"output":      args[output:],
+		} {
+			i := slices.Index(flags, "-t")
+			if i < 0 || i+1 >= len(flags) || flags[i+1] != "75" || slices.Contains(flags[i+2:], "-t") {
+				t.Errorf("%s flags = %q, want one -t 75", scope, flags)
+			}
 		}
 	}
 }

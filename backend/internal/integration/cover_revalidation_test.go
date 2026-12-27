@@ -9,6 +9,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 	"time"
 
@@ -125,7 +126,7 @@ func TestCoverRevalidation(t *testing.T) {
 	upload(owner, playlistCover)
 	upload(admin, albumCover)
 	exp, sig := auth.SignCoverURL([]byte("test-key"), "album", album.String(), time.Now())
-	signed := "/api/public/covers/album/" + album.String() + "?exp=" + auth.FormatExp(exp) + "&sig=" + sig
+	signed := "/api/public/covers/album/" + album.String() + "?exp=" + strconv.FormatInt(exp, 10) + "&sig=" + sig
 	for path, replace := range map[string]string{
 		albumCover:              albumCover,
 		albumCover + "?size=64": albumCover,

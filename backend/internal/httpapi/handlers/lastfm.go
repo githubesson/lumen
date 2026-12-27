@@ -23,22 +23,12 @@ func (h *LastFM) Status(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if h.Service == nil {
-		writeJSON(w, http.StatusOK, lastFMStatusResp{})
-		return
-	}
 	status, err := h.Service.Status(r.Context(), u.ID)
 	if err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, http.StatusOK, lastFMStatusResp{
-		Configured: status.Configured,
-		Connected:  status.Connected,
-		Pending:    status.Pending,
-		Username:   status.Username,
-		LastError:  status.LastError,
-	})
+	writeJSON(w, http.StatusOK, lastFMStatusResp(status))
 }
 
 func (h *LastFM) Connect(w http.ResponseWriter, r *http.Request) {

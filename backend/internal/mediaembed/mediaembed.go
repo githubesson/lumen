@@ -117,8 +117,7 @@ func HintFromContentType(ct string) FormatHint {
 	}
 }
 
-// Result is the tagged file ready for streaming. Call Close (and ideally
-// Cleanup) when done to release the temp file.
+// Result holds the tagged file. Call Cleanup when done to close and remove it.
 type Result struct {
 	File    *os.File
 	Size    int64
@@ -128,8 +127,8 @@ type Result struct {
 }
 
 // Embed reads audio from r, embeds the given metadata and optional cover art
-// (raw JPEG/PNG bytes), and returns a tagged file. The audio stream is
-// closed when ffmpeg finishes. If cover is nil/empty, no cover art is added.
+// (raw JPEG/PNG bytes), and returns a tagged file. Embed closes r after
+// spooling the input, before ffmpeg runs. An empty cover adds no artwork.
 //
 // The audio is first written to a temp file (ffmpeg's fMP4 demuxer can't
 // reliably read fragmented MP4 from a non-seekable stdin pipe), then
@@ -212,9 +211,9 @@ func embedPath(ctx context.Context, inPath string, cover []byte, meta Metadata, 
 			return nil, fmt.Errorf("create cover temp: %w", cerr)
 		}
 		coverPath = cf.Name()
+		defer os.Remove(coverPath)
 		if _, werr := cf.Write(cover); werr != nil {
 			cf.Close()
-			os.Remove(coverPath)
 			os.Remove(outPath)
 			return nil, fmt.Errorf("write cover temp: %w", werr)
 		}
@@ -232,16 +231,10 @@ func embedPath(ctx context.Context, inPath string, cover []byte, meta Metadata, 
 
 	if err := cmd.Run(); err != nil {
 		os.Remove(outPath)
-		if coverPath != "" {
-			os.Remove(coverPath)
-		}
 		if embedCtx.Err() != nil {
 			return nil, fmt.Errorf("ffmpeg timed out: %w", embedCtx.Err())
 		}
 		return nil, fmt.Errorf("ffmpeg failed: %w (stderr: %s)", err, strings.TrimSpace(stderr.String()))
-	}
-	if coverPath != "" {
-		os.Remove(coverPath)
 	}
 
 	tagged, err := os.Open(outPath)
@@ -274,20 +267,11 @@ func embedPath(ctx context.Context, inPath string, cover []byte, meta Metadata, 
 }
 
 func inputExt(hint FormatHint) string {
-	switch hint {
-	case FormatFLAC:
-		return ".flac"
-	case FormatTS:
+	if hint == FormatTS {
 		return ".ts"
-	case FormatMP3:
-		return ".mp3"
-	case FormatOgg:
-		return ".ogg"
-	case FormatOpus:
-		return ".opus"
-	default:
-		return ".m4a"
 	}
+	ext, _ := outputFormat(hint)
+	return ext
 }
 
 func outputFormat(hint FormatHint) (ext, format string) {
@@ -338,10 +322,6 @@ func buildArgs(inPath, outPath, coverPath string, meta Metadata, outFormat strin
 
 	// Stream copy — no re-encode
 	args = append(args, "-c", "copy")
-	// Cover art: copy as-is (JPEG stays JPEG inside MP4 covr box)
-	if coverPath != "" {
-		args = append(args, "-c:v:0", "copy")
-	}
 
 	// Metadata tags. Ogg keeps its tags on the audio stream rather than the
 	// container. The input's other tags are copied as they are.

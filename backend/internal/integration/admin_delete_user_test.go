@@ -13,11 +13,9 @@ import (
 
 	"github.com/githubesson/lumen/internal/auth"
 	"github.com/githubesson/lumen/internal/httpapi/handlers"
-	"github.com/githubesson/lumen/internal/httpapi/middleware"
 	"github.com/githubesson/lumen/internal/library"
 	"github.com/githubesson/lumen/internal/playlists"
 	"github.com/githubesson/lumen/internal/users"
-	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 )
 
@@ -85,8 +83,7 @@ func TestAdminDeleteUserRemovesUploads(t *testing.T) {
 		Library:   library.NewStore(pool),
 		MusicRoot: root,
 	}
-	router := chi.NewRouter()
-	router.Use(middleware.Authenticate(sessions), middleware.RequireUser)
+	router := authenticatedRouter(sessions)
 	router.Delete("/admin/users/{id}", h.Delete)
 	del := func(body string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodDelete, "/admin/users/"+target.String(), strings.NewReader(body))

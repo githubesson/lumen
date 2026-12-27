@@ -355,7 +355,7 @@ func durationCacheSuffix(durationSec int) string {
 // run invokes ffmpeg. Uses a temp file next to the output so readers never
 // see a truncated MP4 if ffmpeg is killed mid-write.
 func (b *Builder) run(parent context.Context, in Input, outPath string) error {
-	err := b.runFFmpeg(parent, buildArgs(in, outPath), outPath)
+	err := b.runFFmpeg(parent, buildArgs(in, outPath))
 	// If ffmpeg gave up by itself (an exit code, not a signal), try without the
 	// cover, in case that is what it can't read.
 	var exit *exec.ExitError
@@ -363,7 +363,7 @@ func (b *Builder) run(parent context.Context, in Input, outPath string) error {
 		return err
 	}
 	in.CoverPath = ""
-	if b.runFFmpeg(parent, buildArgs(in, outPath), outPath) != nil {
+	if b.runFFmpeg(parent, buildArgs(in, outPath)) != nil {
 		return err
 	}
 	slog.Warn("preview built without its unreadable cover", "track_id", in.TrackID, "err", err)
@@ -371,18 +371,18 @@ func (b *Builder) run(parent context.Context, in Input, outPath string) error {
 }
 
 func (b *Builder) runAudio(parent context.Context, in Input, outPath string) error {
-	return b.runFFmpeg(parent, buildAudioArgs(in.AudioPath, outPath), outPath)
+	return b.runFFmpeg(parent, buildAudioArgs(in.AudioPath, outPath))
 }
 
 func (b *Builder) runStory(parent context.Context, in Input, outPath string) error {
 	return b.runFrame(parent, in, outPath, func() (*image.RGBA, error) {
-		return buildStoryFrame(parent, in)
+		return buildStoryFrame(parent, in, true), nil
 	})
 }
 
 func (b *Builder) runStoryBackground(parent context.Context, in Input, outPath string) error {
 	return b.runFrame(parent, in, outPath, func() (*image.RGBA, error) {
-		return buildStoryBackgroundFrame(parent, in)
+		return buildStoryFrame(parent, in, false), nil
 	})
 }
 
@@ -413,16 +413,16 @@ func (b *Builder) runFrame(parent context.Context, in Input, outPath string, dra
 		}
 		gopPath := outPath + ".gop.mp4"
 		defer os.Remove(gopPath)
-		if err := b.ffmpeg(parent, buildStoryGOPArgs(img.Bounds(), in.DurationSec, gopPath), bytes.NewReader(img.Pix), gopPath); err != nil {
+		if err := b.ffmpeg(parent, buildStoryGOPArgs(img.Bounds(), in.DurationSec, gopPath), bytes.NewReader(img.Pix)); err != nil {
 			return err
 		}
-		return b.ffmpeg(parent, buildStoryArgs(in, gopPath, outPath), nil, outPath)
+		return b.ffmpeg(parent, buildStoryArgs(in, gopPath, outPath), nil)
 	})
 }
 
-func (b *Builder) runFFmpeg(parent context.Context, args []string, outPath string) error {
+func (b *Builder) runFFmpeg(parent context.Context, args []string) error {
 	return withFFmpegSlot(parent, func() error {
-		return b.ffmpeg(parent, args, nil, outPath)
+		return b.ffmpeg(parent, args, nil)
 	})
 }
 
@@ -435,18 +435,19 @@ func withFFmpegSlot(ctx context.Context, run func() error) error {
 	return run()
 }
 
-// ffmpeg runs one ffmpeg command writing outPath, feeding it stdin if that
-// isn't nil. Callers hold an ffmpeg slot.
-func (b *Builder) ffmpeg(parent context.Context, args []string, stdin io.Reader, outPath string) error {
+// ffmpeg takes ownership of args and replaces its last argument, the output
+// path, with a temporary path. Callers hold an ffmpeg slot.
+func (b *Builder) ffmpeg(parent context.Context, args []string, stdin io.Reader) error {
 	ctx, cancel := context.WithTimeout(parent, buildTimeout)
 	defer cancel()
 
+	outPath := args[len(args)-1]
 	tmp := outPath + ".part"
 	// In case a previous run was killed and left a .part behind.
 	_ = os.Remove(tmp)
 	// Once renamed it is gone; after a failure nothing else would remove it.
 	defer os.Remove(tmp)
-	args = rewriteOutputPath(args, outPath, tmp)
+	args[len(args)-1] = tmp
 
 	bin := b.FFmpegPath
 	if bin == "" {
@@ -474,14 +475,6 @@ func (b *Builder) ffmpeg(parent context.Context, args []string, stdin io.Reader,
 		return fmt.Errorf("publish preview: %w", err)
 	}
 	return nil
-}
-
-func rewriteOutputPath(args []string, oldOutPath string, tmp string) []string {
-	if len(args) == 0 || args[len(args)-1] != oldOutPath {
-		return args
-	}
-	next := append([]string(nil), args[:len(args)-1]...)
-	return append(next, tmp)
 }
 
 func defaultPreviewFFmpegSemaphore() *semaphore.Weighted {
@@ -515,15 +508,10 @@ func buildArgs(in Input, outPath string) []string {
 		args = append(args,
 			"-map", "0:v:0",
 			"-map", "1:a:0",
-			"-c:v", "libx264",
-			"-pix_fmt", "yuv420p",
-			"-tune", "stillimage",
-			"-preset", "veryfast",
 			"-vf", "scale=720:720:force_original_aspect_ratio=decrease,pad=720:720:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,"+
 				// Repeating the decoded picture, not the input: ffmpeg would
 				// read one it can't decode over and over until buildTimeout.
 				"loop=loop=-1:size=1:start=0",
-			"-r", "1",
 		)
 	} else {
 		// Audio-only (no cover available). Produce a tiny black frame so
@@ -533,14 +521,14 @@ func buildArgs(in Input, outPath string) []string {
 			"-i", "color=c=black:s=720x720:r=1",
 			"-map", "1:v:0",
 			"-map", "0:a:0",
-			"-c:v", "libx264",
-			"-pix_fmt", "yuv420p",
-			"-tune", "stillimage",
-			"-preset", "veryfast",
-			"-r", "1",
 		)
 	}
 	args = append(args,
+		"-c:v", "libx264",
+		"-pix_fmt", "yuv420p",
+		"-tune", "stillimage",
+		"-preset", "veryfast",
+		"-r", "1",
 		"-c:a", "aac",
 		"-b:a", "128k",
 		"-ac", "2",
@@ -649,29 +637,19 @@ func buildStoryArgs(in Input, gopPath, outPath string) []string {
 	}
 }
 
-func buildStoryFrame(ctx context.Context, in Input) (*image.RGBA, error) {
-	img, err := buildStoryBackgroundFrame(ctx, in)
-	if err != nil {
-		return nil, err
-	}
-	drawStoryCard(ctx, img, in)
-	return img, nil
-}
-
-func buildStoryBackgroundFrame(ctx context.Context, in Input) (*image.RGBA, error) {
-	const (
-		w = 1080
-		h = 1920
-	)
-	img := image.NewRGBA(image.Rect(0, 0, w, h))
-
-	if !withImageFile(ctx, in.CoverPath, func(cover image.Image) {
-		drawSampledStoryBackground(ctx, img, cover)
-	}) {
+func buildStoryFrame(ctx context.Context, in Input, withCard bool) *image.RGBA {
+	img := image.NewRGBA(image.Rect(0, 0, 1080, 1920))
+	cover, release, err := decodeImageFile(ctx, in.CoverPath)
+	defer release()
+	if err == nil {
+		drawBGGenBackground(img, cover, 7)
+	} else {
 		drawStoryGradientBackground(img, in)
 	}
-
-	return img, nil
+	if withCard {
+		drawStoryCard(img, in, cover)
+	}
+	return img
 }
 
 func buildCustomStoryBackgroundFrame(ctx context.Context, bg CustomBackground) (*image.RGBA, error) {
@@ -748,10 +726,6 @@ func centerAspectCrop(bounds image.Rectangle, aspect float64) image.Rectangle {
 	return image.Rect(bounds.Min.X, y0, bounds.Max.X, y0+nextH)
 }
 
-func drawSampledStoryBackground(ctx context.Context, dst *image.RGBA, cover image.Image) {
-	drawBGGenBackground(ctx, dst, cover, 7)
-}
-
 func drawStoryGradientBackground(dst *image.RGBA, in Input) {
 	bounds := dst.Bounds()
 	w := bounds.Dx()
@@ -777,7 +751,7 @@ func drawStoryGradientBackground(dst *image.RGBA, in Input) {
 	}
 }
 
-func drawStoryCard(ctx context.Context, dst *image.RGBA, in Input) {
+func drawStoryCard(dst *image.RGBA, in Input, cover image.Image) {
 	scale := max(1, dst.Bounds().Dx()/1080)
 	sc := func(v int) int { return v * scale }
 
@@ -799,27 +773,15 @@ func drawStoryCard(ctx context.Context, dst *image.RGBA, in Input) {
 
 	drawRoundedRect(dst, cardX, cardY, cardW, cardH, cardR, color.RGBA{255, 255, 255, 255})
 
-	if !withImageFile(ctx, in.CoverPath, func(cover image.Image) {
+	if cover != nil {
 		drawRoundedImage(dst, cover, coverX, coverY, coverSize, coverSize, coverR)
-	}) {
+	} else {
 		drawRoundedRect(dst, coverX, coverY, coverSize, coverSize, coverR, color.RGBA{232, 233, 238, 255})
 	}
 
-	titleFace, titleErr := storyFontFace([]string{
-		"SF-Pro-Display-Bold.otf",
-		"SF-Pro-Text-Bold.otf",
-		"DejaVuSans-Bold.ttf",
-	}, float64(sc(50)))
-	artistFace, artistErr := storyFontFace([]string{
-		"SF-Pro-Text-Regular.otf",
-		"SF-Pro-Display-Regular.otf",
-		"DejaVuSans.ttf",
-	}, float64(sc(44)))
-	brandFace, brandErr := storyFontFace([]string{
-		"SF-Pro-Text-Semibold.otf",
-		"SF-Pro-Display-Semibold.otf",
-		"DejaVuSans-Bold.ttf",
-	}, float64(sc(36)))
+	titleFace, titleErr := storyFontFace(replayDisplayFonts, float64(sc(50)))
+	artistFace, artistErr := storyFontFace(replayRegularFonts, float64(sc(44)))
+	brandFace, brandErr := storyFontFace(replaySemiboldFonts, float64(sc(36)))
 	if titleErr != nil || artistErr != nil || brandErr != nil {
 		return
 	}
