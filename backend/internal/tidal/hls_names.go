@@ -164,7 +164,8 @@ func (c *Client) lookUpHLSNames(id, variant string) <-chan singleflight.Result {
 // HLSEntryResponse fetches an entry. If that's a playlist, its entries go by
 // name too.
 func (c *Client) HLSEntryResponse(ctx context.Context, from HLSEntry, incoming *http.Request, links HLSLinks) (*http.Response, error) {
-	return c.hlsResponse(ctx, from.url, incoming, func(playlist string) string {
+	return c.hlsResponse(ctx, from.url, incoming, func(playlist, baseURL string) string {
+		from.url = baseURL
 		entries, ok := c.nameHLSEntries(playlist, from)
 		if !ok {
 			return rewriteHLSPlaylist(playlist, from.url, links.Raw)

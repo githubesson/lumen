@@ -124,8 +124,8 @@ func managementStatus(err error) int {
 }
 
 func (c *Client) doManagementJSON(ctx context.Context, method, path string, dst any) error {
-	if strings.TrimSpace(c.cfg.HifiAPIURL) == "" {
-		return ErrNotConfigured
+	if err := c.configError(); err != nil {
+		return err
 	}
 	req, err := http.NewRequestWithContext(ctx, method, c.hifiURL(path).String(), nil)
 	if err != nil {

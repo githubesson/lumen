@@ -33,13 +33,12 @@ func (c *Client) assembleHLSFile(ctx context.Context, rawURL string, head bool, 
 	if err != nil || audio != nil {
 		return audio, err
 	}
-	base, _ := url.Parse(rawURL)
 	if parsed.isMaster {
 		if len(parsed.variants) == 0 {
 			return nil, errors.New("tidal master playlist had no variants")
 		}
 		variant := pickBestVariant(parsed.variants)
-		variantURL := resolveHLSURI(base, variant.uri)
+		variantURL := resolveHLSURI(parsed.base, variant.uri)
 		if err := validateTIDALMediaURL(variantURL); err != nil {
 			slog.Warn("tidal hls variant url rejected", "url", logSafeURL(variantURL), "err", err)
 			return nil, err
@@ -51,7 +50,6 @@ func (c *Client) assembleHLSFile(ctx context.Context, rawURL string, head bool, 
 		if err != nil || audio != nil {
 			return audio, err
 		}
-		base, _ = url.Parse(variantURL)
 		if parsed.isMaster {
 			return nil, errors.New("tidal variant playlist was itself a master playlist")
 		}
@@ -60,6 +58,7 @@ func (c *Client) assembleHLSFile(ctx context.Context, rawURL string, head bool, 
 		return nil, errors.New("tidal media playlist had no segments")
 	}
 	trim(&parsed)
+	base := parsed.base
 
 	// Fetch keys up front so resolution errors surface before streaming. A
 	// playlist may repeat one #EXT-X-KEY line before every segment, so each
@@ -157,7 +156,8 @@ func (c *Client) fetchPlaylistOrAudio(ctx context.Context, rawURL string, head b
 		}
 		return parsedPlaylist{}, nil, fmt.Errorf("tidal hls playlist fetch failed: %s", resp.Status)
 	}
-	if !isHLSResponse(resp, rawURL) {
+	base := hlsPlaylistURL(resp, rawURL)
+	if base == nil {
 		resp.Header.Set("Accept-Ranges", "none")
 		resp.Header.Set("Cache-Control", "private, max-age=0")
 		if head {
@@ -166,16 +166,16 @@ func (c *Client) fetchPlaylistOrAudio(ctx context.Context, rawURL string, head b
 		}
 		return parsedPlaylist{}, resp, nil
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	resp.Body.Close()
+	body, err := readHLSPlaylist(resp)
 	if err != nil {
 		slog.Warn("tidal hls playlist read failed", "url", logSafeURL(rawURL), "err", err)
 		return parsedPlaylist{}, nil, err
 	}
-	parsed, perr := parseHLSPlaylist(string(body))
+	parsed, perr := parseHLSPlaylist(body)
 	if perr != nil {
 		return parsedPlaylist{}, nil, fmt.Errorf("tidal hls playlist parse failed: %w", perr)
 	}
+	parsed.base = base
 	return parsed, nil, nil
 }
 
@@ -278,13 +278,36 @@ func writeHLSSegment(resp *http.Response, w io.Writer, keyIndex int, keys [][]by
 	return err
 }
 
-func isHLSResponse(resp *http.Response, rawURL string) bool {
-	ct := strings.ToLower(resp.Header.Get("Content-Type"))
-	if strings.Contains(ct, "mpegurl") || strings.Contains(ct, "application/vnd.apple") {
-		return true
+// hlsPlaylistURL returns the base for relative entries, or nil for audio.
+// Either URL may identify the playlist, but only the final URL locates it.
+func hlsPlaylistURL(resp *http.Response, rawURL string) *url.URL {
+	requested, err := url.Parse(rawURL)
+	if err != nil {
+		return nil
 	}
-	u, err := url.Parse(rawURL)
-	return err == nil && strings.HasSuffix(strings.ToLower(u.Path), ".m3u8")
+	base := requested
+	if resp.Request != nil && resp.Request.URL != nil {
+		base = resp.Request.URL
+	}
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	if strings.Contains(ct, "mpegurl") || strings.Contains(ct, "application/vnd.apple") ||
+		strings.HasSuffix(strings.ToLower(requested.Path), ".m3u8") || strings.HasSuffix(strings.ToLower(base.Path), ".m3u8") {
+		return base
+	}
+	return nil
+}
+
+func readHLSPlaylist(resp *http.Response) (string, error) {
+	defer resp.Body.Close()
+	const maxPlaylistBytes = 4 << 20
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxPlaylistBytes+1))
+	if err != nil {
+		return "", err
+	}
+	if len(body) > maxPlaylistBytes {
+		return "", errors.New("tidal hls playlist exceeds 4 MiB")
+	}
+	return string(body), nil
 }
 
 func rewriteHLSPlaylist(playlist, baseRawURL string, proxyURL func(string) string) string {
@@ -365,6 +388,7 @@ const maxHLSSegments = 30000
 const maxHLSKeys = maxHLSSegments
 
 type parsedPlaylist struct {
+	base          *url.URL
 	isMaster      bool
 	variants      []hlsVariant
 	segments      []hlsSegment
@@ -414,11 +438,23 @@ func parseHLSPlaylist(body string) (parsedPlaylist, error) {
 					p.keys = append(p.keys, k)
 					curKeyIndex = len(p.keys) - 1
 				}
+			case strings.HasPrefix(line, "#EXT-X-BYTERANGE:"):
+				return p, errors.New("hls segment byte ranges are unsupported")
 			case strings.HasPrefix(line, "#EXT-X-MAP:"):
-				if u := mapURI(line); u != "" {
-					p.initURI = u
-					p.initKey = curKeyIndex
+				attrs := hlsAttributes(line)
+				if _, ranged := attrs["BYTERANGE"]; ranged {
+					return p, errors.New("hls initialization byte ranges are unsupported")
 				}
+				u := strings.TrimSpace(attrs["URI"])
+				if u == "" {
+					return p, errors.New("hls initialization section has no URI")
+				}
+				// Assembly writes one initialization section before all media.
+				if len(p.segments) > 0 && (u != p.initURI || p.initKey != curKeyIndex) {
+					return p, errors.New("changing hls initialization sections is unsupported")
+				}
+				p.initURI = u
+				p.initKey = curKeyIndex
 			case strings.HasPrefix(line, "#EXTINF:"):
 				// Next non-comment line is a segment URI; handled below.
 				curLength = segmentLength(strings.TrimPrefix(line, "#EXTINF:"))
@@ -540,14 +576,6 @@ func pkcs7Unpad(in []byte) []byte {
 	return in[:len(in)-pad]
 }
 
-// mapURI extracts the URI attribute from an #EXT-X-MAP tag.
-func mapURI(line string) string {
-	if m := hlsURIAttrRe.FindStringSubmatch(line); len(m) == 2 {
-		return strings.TrimSpace(m[1])
-	}
-	return ""
-}
-
 func parseKeyAttrs(line string) (hlsKeyRef, error) {
 	var k hlsKeyRef
 	attrs := hlsAttributes(line)
@@ -613,15 +641,11 @@ func hlsAttributes(line string) map[string]string {
 }
 
 func bandwidthFromAttrs(line string) int64 {
-	if m := hlsBandwidthRe.FindStringSubmatch(line); len(m) == 2 {
-		n, _ := strconv.ParseInt(m[1], 10, 64)
-		return n
-	}
-	return 0
+	n, _ := strconv.ParseInt(hlsAttributes(line)["BANDWIDTH"], 10, 64)
+	return n
 }
 
 var (
-	hlsBandwidthRe = regexp.MustCompile(`BANDWIDTH=(\d+)`)
-	urlRe          = regexp.MustCompile(`https?://[^\s"'<>()]+`)
-	hlsURIAttrRe   = regexp.MustCompile(`URI="([^"]+)"`)
+	urlRe        = regexp.MustCompile(`https?://[^\s"'<>()]+`)
+	hlsURIAttrRe = regexp.MustCompile(`URI="([^"]+)"`)
 )

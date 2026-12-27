@@ -89,3 +89,19 @@ func TestAudioAnalysisConcurrency(t *testing.T) {
 		}
 	}
 }
+
+func TestTIDALHifiAPIURL(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://localhost/test")
+	for _, raw := range []string{"http://[", "localhost:8080", "ftp://host", "https:///no-host"} {
+		t.Setenv("TIDAL_HIFI_API_URL", raw)
+		if _, err := FromEnv(); err == nil || !strings.Contains(err.Error(), "TIDAL_HIFI_API_URL") {
+			t.Errorf("TIDAL_HIFI_API_URL=%q returned %v", raw, err)
+		}
+	}
+	for _, raw := range []string{"", " http://hifi-api:8000/ ", "https://example.test"} {
+		t.Setenv("TIDAL_HIFI_API_URL", raw)
+		if _, err := FromEnv(); err != nil {
+			t.Errorf("TIDAL_HIFI_API_URL=%q returned %v", raw, err)
+		}
+	}
+}

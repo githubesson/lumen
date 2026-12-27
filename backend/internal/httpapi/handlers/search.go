@@ -244,11 +244,11 @@ func (h *Search) searchStream(ctx context.Context, viewer uuid.UUID, query strin
 	}
 	switch stream.kind {
 	case "track":
-		items, err := h.TIDAL.SearchTracks(ctx, query, limit, stream.offset)
+		items, count, err := h.TIDAL.SearchTracksPage(ctx, query, limit, stream.offset)
 		for _, item := range items {
 			out.Tracks = append(out.Tracks, makeTIDALTrackResp(item))
 		}
-		return out, len(items), err
+		return out, count, err
 	case "album":
 		items, count, err := h.TIDAL.SearchAlbums(ctx, query, limit, stream.offset)
 		for _, item := range items {

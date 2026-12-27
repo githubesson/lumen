@@ -102,11 +102,13 @@ type Status struct {
 }
 
 type Client struct {
-	cfg    Config
-	api    *http.Client
-	stream *http.Client
-	ctx    context.Context
-	names  hlsNames
+	cfg      Config
+	hifiBase url.URL
+	hifiErr  error
+	api      *http.Client
+	stream   *http.Client
+	ctx      context.Context
+	names    hlsNames
 
 	mu          sync.Mutex
 	streamCache map[string]cachedStream
@@ -136,12 +138,15 @@ const (
 func NewClient(cfg Config) *Client {
 	cfg.CountryCode = defaultCountry(cfg.CountryCode)
 	cfg.Quality = defaultQuality(cfg.Quality)
+	base, err := ParseHifiAPIURL(cfg.HifiAPIURL)
 	cfg.HifiAPIURL = strings.TrimRight(strings.TrimSpace(cfg.HifiAPIURL), "/")
 	if cfg.MediaClient == nil {
 		cfg.MediaClient = httpx.DefaultDownloadClient()
 	}
 	return &Client{
 		cfg:         cfg,
+		hifiBase:    base,
+		hifiErr:     err,
 		api:         &http.Client{Timeout: 30 * time.Second},
 		stream:      cfg.MediaClient,
 		ctx:         backgroundContext(cfg.Background),
@@ -150,9 +155,19 @@ func NewClient(cfg Config) *Client {
 	}
 }
 
-// Configured reports whether the proxy URL is set without probing the service.
+func (c *Client) configError() error {
+	if c != nil && c.hifiErr != nil {
+		return c.hifiErr
+	}
+	if c == nil || c.hifiBase.Host == "" {
+		return ErrNotConfigured
+	}
+	return nil
+}
+
+// Configured reports whether the proxy URL is valid without probing the service.
 func (c *Client) Configured() bool {
-	return c != nil && c.cfg.HifiAPIURL != ""
+	return c.configError() == nil
 }
 
 func (c *Client) Status(ctx context.Context) Status {
@@ -162,8 +177,8 @@ func (c *Client) Status(ctx context.Context) Status {
 		CountryCode: c.cfg.CountryCode,
 		Quality:     c.cfg.Quality,
 	}
-	if !c.Configured() {
-		status.Error = ErrNotConfigured.Error()
+	if err := c.configError(); err != nil {
+		status.Error = err.Error()
 		return status
 	}
 	var out struct {
@@ -291,12 +306,19 @@ func (t Track) Metadata() map[string]any {
 }
 
 func (c *Client) SearchTracks(ctx context.Context, query string, limit, offset int) ([]Track, error) {
+	tracks, _, err := c.SearchTracksPage(ctx, query, limit, offset)
+	return tracks, err
+}
+
+// SearchTracksPage also reports how many hits the provider returned, including
+// incomplete ones, so the next page starts after all of them.
+func (c *Client) SearchTracksPage(ctx context.Context, query string, limit, offset int) ([]Track, int, error) {
 	query = strings.TrimSpace(query)
 	if query == "" {
-		return nil, nil
+		return nil, 0, nil
 	}
-	if strings.TrimSpace(c.cfg.HifiAPIURL) == "" {
-		return nil, ErrNotConfigured
+	if err := c.configError(); err != nil {
+		return nil, 0, err
 	}
 	if limit <= 0 || limit > 50 {
 		limit = 25
@@ -318,7 +340,7 @@ func (c *Client) SearchTracks(ctx context.Context, query string, limit, offset i
 	}
 	slog.Debug("tidal hifi search request", "query", query, "limit", limit, "offset", offset, "url", logSafeURL(u.String()))
 	if err := c.doHifiJSON(ctx, u.String(), &out); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	tracks := make([]Track, 0, len(out.Data.Items))
 	for _, item := range out.Data.Items {
@@ -329,7 +351,7 @@ func (c *Client) SearchTracks(ctx context.Context, query string, limit, offset i
 	}
 	c.remember(tracks)
 	slog.Debug("tidal hifi search response", "query", query, "count", len(tracks), "version", out.Version)
-	return tracks, nil
+	return tracks, len(out.Data.Items), nil
 }
 
 func (c *Client) Album(ctx context.Context, id string, limit, offset int) (Album, error) {
@@ -337,8 +359,8 @@ func (c *Client) Album(ctx context.Context, id string, limit, offset int) (Album
 	if id == "" {
 		return Album{}, errors.New("tidal album id is required")
 	}
-	if strings.TrimSpace(c.cfg.HifiAPIURL) == "" {
-		return Album{}, ErrNotConfigured
+	if err := c.configError(); err != nil {
+		return Album{}, err
 	}
 	if limit <= 0 || limit > 500 {
 		limit = albumPageSize
@@ -471,8 +493,8 @@ func (c *Client) Track(ctx context.Context, id string) (Track, error) {
 	if !validID(id) {
 		return Track{}, ErrInvalidID
 	}
-	if strings.TrimSpace(c.cfg.HifiAPIURL) == "" {
-		return Track{}, ErrNotConfigured
+	if err := c.configError(); err != nil {
+		return Track{}, err
 	}
 	u := c.hifiURL("/info/")
 	q := u.Query()
@@ -526,14 +548,14 @@ func (c *Client) trackPlaylist(ctx context.Context, id string, open func(streamU
 }
 
 func (c *Client) HLSProxyResponse(ctx context.Context, rawURL string, incoming *http.Request, proxyURL func(string) string) (*http.Response, error) {
-	return c.hlsResponse(ctx, rawURL, incoming, func(playlist string) string {
-		return rewriteHLSPlaylist(playlist, rawURL, proxyURL)
+	return c.hlsResponse(ctx, rawURL, incoming, func(playlist, baseURL string) string {
+		return rewriteHLSPlaylist(playlist, baseURL, proxyURL)
 	})
 }
 
 // hlsResponse fetches rawURL, a playlist or something a playlist points at,
 // and rewrites the first.
-func (c *Client) hlsResponse(ctx context.Context, rawURL string, incoming *http.Request, rewrite func(playlist string) string) (*http.Response, error) {
+func (c *Client) hlsResponse(ctx context.Context, rawURL string, incoming *http.Request, rewrite func(playlist, baseURL string) string) (*http.Response, error) {
 	start := time.Now()
 	if err := validateTIDALMediaURL(rawURL); err != nil {
 		slog.Warn("tidal hls proxy url rejected", "url", logSafeURL(rawURL), "err", err)
@@ -548,23 +570,22 @@ func (c *Client) hlsResponse(ctx context.Context, rawURL string, incoming *http.
 		return nil, err
 	}
 	contentType := resp.Header.Get("Content-Type")
-	isPlaylist := isHLSResponse(resp, rawURL)
+	base := hlsPlaylistURL(resp, rawURL)
 	slog.Debug("tidal hls proxy fetch",
 		"url", logSafeURL(rawURL),
 		"status", resp.StatusCode,
 		"content_type", contentType,
-		"playlist", isPlaylist,
+		"playlist", base != nil,
 		"duration_ms", time.Since(start).Milliseconds())
-	if !isPlaylist || resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	if base == nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return resp, nil
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	resp.Body.Close()
+	body, err := readHLSPlaylist(resp)
 	if err != nil {
 		slog.Warn("tidal hls playlist read failed", "url", logSafeURL(rawURL), "err", err)
 		return nil, err
 	}
-	rewritten := rewrite(string(body))
+	rewritten := rewrite(body, base.String())
 	slog.Debug("tidal hls playlist rewritten",
 		"url", logSafeURL(rawURL),
 		"bytes_in", len(body),
@@ -663,7 +684,9 @@ func (c *Client) fileResponse(ctx context.Context, id string, win trackWindow, h
 	trim := func(p *parsedPlaylist) { cut = p.cut(win) }
 	resp, err := c.withStreamURL(ctx, id, func(streamURL string) (*http.Response, error) {
 		slog.Debug("tidal hifi file resolved", "track", id, "url", logSafeURL(streamURL))
-		return c.assembleHLSFile(ctx, streamURL, head, trim, func() { c.ForgetStreamURL(id) })
+		return c.assembleHLSFile(ctx, streamURL, head, trim, func() {
+			c.replaceCachedStream(c.cacheKey(id), streamURL, nil)
+		})
 	})
 	if err != nil {
 		slog.Warn("tidal hifi file resolve failed", "track", id, "err", err)
@@ -734,8 +757,8 @@ func (c *Client) streamURL(ctx context.Context, id string) (string, bool, error)
 	if id == "" {
 		return "", false, errors.New("tidal track id is required")
 	}
-	if strings.TrimSpace(c.cfg.HifiAPIURL) == "" {
-		return "", false, ErrNotConfigured
+	if err := c.configError(); err != nil {
+		return "", false, err
 	}
 	key := c.cacheKey(id)
 	if cached, ok := c.cachedStreamURL(key, time.Now()); ok {

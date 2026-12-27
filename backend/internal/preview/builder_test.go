@@ -488,3 +488,14 @@ func TestPreviewWithUnreadableCover(t *testing.T) {
 		})
 	}
 }
+
+func TestCenterSquareOddDimensions(t *testing.T) {
+	for bounds, want := range map[image.Rectangle]image.Rectangle{
+		image.Rect(40, 50, 141, 150): image.Rect(40, 50, 140, 150),
+		image.Rect(40, 50, 140, 153): image.Rect(40, 51, 140, 151),
+	} {
+		if got := centerSquare(bounds); got != want {
+			t.Errorf("centerSquare(%v) = %v, want %v", bounds, got, want)
+		}
+	}
+}

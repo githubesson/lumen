@@ -329,7 +329,7 @@ func isReplayEmojiRune(r rune) bool {
 }
 
 // wrapReplayText greedily word-wraps text into at most maxLines lines that
-// each fit maxWidth; the final line is ellipsized when text remains.
+// each fit maxWidth. Ellipsize overlong words and the final line as needed.
 func wrapReplayText(face font.Face, text string, maxWidth, maxLines int) []string {
 	if maxLines <= 1 || textWidth(face, text) <= maxWidth {
 		return []string{ellipsizeText(face, text, maxWidth)}
@@ -343,7 +343,7 @@ func wrapReplayText(face font.Face, text string, maxWidth, maxLines int) []strin
 			next = cur + " " + word
 		}
 		if cur != "" && textWidth(face, next) > maxWidth {
-			lines = append(lines, cur)
+			lines = append(lines, ellipsizeText(face, cur, maxWidth))
 			if len(lines) == maxLines-1 {
 				rest := strings.Join(words[i:], " ")
 				return append(lines, ellipsizeText(face, rest, maxWidth))

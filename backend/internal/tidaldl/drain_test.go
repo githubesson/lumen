@@ -1078,6 +1078,10 @@ func TestDrainRetriesInterruptedAdoption(t *testing.T) {
 	t.Cleanup(func() { pool.Exec(context.Background(), `DELETE FROM tracks WHERE file_path LIKE $1`, root+"%") })
 	w := testWorker(t, pool, root, &fakeSource{tracks: map[string]tidal.Track{tid: {ID: tid, Title: "Retry " + tid}}})
 
+	if err := w.Store.RecordFailure(ctx, tid, "", "", errors.New("temporary failure")); err != nil {
+		t.Fatal(err)
+	}
+
 	// Only the download store uses this connection pool. Its first INSERT is
 	// RecordSaved. Interrupt the attempt after that commit, before adoption.
 	attempt, cancel := context.WithCancel(ctx)
@@ -1114,7 +1118,7 @@ func TestDrainRetriesInterruptedAdoption(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d := findDownload(recent, tid); d == nil || d.Status != StatusDownloaded || d.LocalTrackID == nil || *d.LocalTrackID != local {
+	if d := findDownload(recent, tid); d == nil || d.Status != StatusDownloaded || d.LocalTrackID == nil || *d.LocalTrackID != local || d.Attempts != 0 || d.NextAttemptAt != nil || d.Error != "" {
 		t.Fatalf("provenance after retry = %+v, want downloaded → %v", d, local)
 	}
 }
@@ -1457,5 +1461,22 @@ func TestFailedFilingIsRetriedByBackfill(t *testing.T) {
 	w.drain(ctx)
 	if m := downloadAlbumMarker(t, pool, tid); m != rel {
 		t.Fatalf("marker = %q after the backfill, want %q", m, rel)
+	}
+}
+
+func TestDrainDefersWhenStillWantedFails(t *testing.T) {
+	pool := testPool(t)
+	id := "recheck" + uuid.NewString()[:8]
+	_, _, rows := optedInPlaylist(t, pool, id)
+	src := &fakeSource{
+		onTrack: func(id string) { t.Errorf("started processing %q without confirming it was still wanted", id) },
+		errs:    map[string]error{id: errors.New("unexpected download")},
+	}
+	w := testWorker(t, pool, t.TempDir(), src)
+	w.Store = NewStore(testdb.FailOnce(t, pool, "SELECT 1 FROM playlist_tracks pt"))
+	w.drain(t.Context())
+	pending, err := w.Store.Pending(t.Context(), batchSize)
+	if err != nil || !containsRow(pending, rows[0]) {
+		t.Fatalf("deferred track missing from pending = %+v, err = %v", pending, err)
 	}
 }

@@ -16,8 +16,8 @@ type Artist struct {
 const ArtistPictureSize = 750
 
 func (c *Client) searchCatalog(ctx context.Context, kind, query string, limit, offset int, out any) error {
-	if strings.TrimSpace(c.cfg.HifiAPIURL) == "" {
-		return ErrNotConfigured
+	if err := c.configError(); err != nil {
+		return err
 	}
 	u := c.hifiURL("/lumen/search/" + kind)
 	q := u.Query()
@@ -83,8 +83,8 @@ func (c *Client) ReleasesOnly(ctx context.Context, id string) (ArtistReleases, e
 }
 
 func (c *Client) artist(ctx context.Context, id string, releasesOnly bool) (ArtistReleases, error) {
-	if strings.TrimSpace(c.cfg.HifiAPIURL) == "" {
-		return ArtistReleases{}, ErrNotConfigured
+	if err := c.configError(); err != nil {
+		return ArtistReleases{}, err
 	}
 	u := c.hifiURL("/lumen/artist")
 	q := u.Query()

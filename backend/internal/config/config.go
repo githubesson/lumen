@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/githubesson/lumen/internal/tidal"
 )
 
 type Config struct {
@@ -164,7 +166,7 @@ func FromEnv() (*Config, error) {
 		FilenDownloaderScript:      getenv("FILEN_DOWNLOADER_SCRIPT", ""),
 		TIDALCountryCode:           strings.ToUpper(getenv("TIDAL_COUNTRY_CODE", "US")),
 		TIDALQuality:               strings.ToUpper(getenv("TIDAL_QUALITY", "LOSSLESS")),
-		TIDALHifiAPIURL:            getenv("TIDAL_HIFI_API_URL", ""),
+		TIDALHifiAPIURL:            strings.TrimSpace(os.Getenv("TIDAL_HIFI_API_URL")),
 		TIDALDownloadPollInterval:  tidalDownloadPoll,
 		TIDALDownloadFileTimeout:   tidalDownloadFileTimeout,
 		TIDALDownloadMinFreeBytes:  tidalDownloadMinFreeMB << 20,
@@ -177,6 +179,9 @@ func FromEnv() (*Config, error) {
 	}
 	if c.DatabaseURL == "" {
 		return nil, fmt.Errorf("DATABASE_URL is required")
+	}
+	if _, err := tidal.ParseHifiAPIURL(c.TIDALHifiAPIURL); err != nil {
+		return nil, err
 	}
 	key, ephemeral, err := loadCoverSignKey()
 	if err != nil {

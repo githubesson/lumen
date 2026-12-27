@@ -883,3 +883,13 @@ func TestTrackDisplayTitle(t *testing.T) {
 		}
 	}
 }
+
+func TestMalformedHifiAPIURL(t *testing.T) {
+	c := NewClient(Config{HifiAPIURL: "http://["})
+	if status := c.Status(t.Context()); c.Configured() || status.Connected || !strings.Contains(status.Error, "TIDAL_HIFI_API_URL") {
+		t.Errorf("status = %+v", status)
+	}
+	if _, err := c.SearchTracks(t.Context(), "song", 25, 0); err == nil || !strings.Contains(err.Error(), "TIDAL_HIFI_API_URL") {
+		t.Errorf("track search returned %v", err)
+	}
+}
