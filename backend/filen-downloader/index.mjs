@@ -2,8 +2,8 @@
 import { FilenSDK } from "@filen/sdk"
 import path from "node:path"
 import fs from "node:fs/promises"
-import { constants as fsConstants, rmSync } from "node:fs"
-import { randomUUID } from "node:crypto"
+import { constants as fsConstants, createReadStream, rmSync } from "node:fs"
+import { createHash, randomUUID } from "node:crypto"
 import { constants as osConstants } from "node:os"
 import { pathToFileURL } from "node:url"
 
@@ -145,29 +145,6 @@ function anonymousSdk() {
   })
 }
 
-async function statOrNull(p) {
-  try {
-    return await fs.stat(p)
-  } catch {
-    return null
-  }
-}
-
-async function nextAvailablePath(outDir, target) {
-  if (!(await statOrNull(target))) return target
-  const ext = path.extname(target)
-  const base = target.slice(0, target.length - ext.length)
-  for (let i = 1; i < 10000; i++) {
-    const cand = resolveInside(outDir, `${base}-${i}${ext}`)
-    if (!(await statOrNull(cand))) return cand
-  }
-  return resolveInside(outDir, `${base}-${Date.now()}${ext}`)
-}
-
-function isExistError(err) {
-  return err?.code === "EEXIST"
-}
-
 async function tempPathForTarget(outDir, target) {
   return resolveInside(outDir, path.join(path.dirname(target), `.${path.basename(target)}.${randomUUID()}.part`))
 }
@@ -175,8 +152,6 @@ async function tempPathForTarget(outDir, target) {
 // A temp file from tempPathForTarget; the group is the name it was for.
 const PART_NAME = /^\.(.+)\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.part$/
 
-// isNameFor reports whether name is target's file name, or a "-N" name
-// nextAvailablePath could have moved target to.
 function isNameFor(name, target) {
   const base = path.basename(target)
   if (name === base) return true
@@ -261,24 +236,17 @@ export async function downloadWithTimeout(cloud, params, timeoutMs = FILE_TIMEOU
   }
 }
 
-// fetchInto downloads one file to a temp name beside target, checks it, and
-// installs it without overwriting, returning the installed path. target is
-// initial or a "-N" name for it (prepareTarget); a run killed earlier may
-// have used any of those, so temp files it left go first. This one goes on
-// failure, on timeout, and when the helper is stopped.
-async function fetchInto(cloud, params, outDir, initial, target, size) {
+async function fetchInto(cloud, params, outDir, target) {
   await fs.mkdir(path.dirname(target), { recursive: true })
-  await removeStaleParts(initial)
+  await removeStaleParts(target)
   const tmpPath = await tempPathForTarget(outDir, target)
   activeTempFiles.add(tmpPath)
   try {
     await downloadWithTimeout(cloud, { ...params, to: tmpPath })
-    await assertCompleteDownload(tmpPath, size)
-    return await installNoOverwrite(outDir, tmpPath, target)
-  } catch (err) {
-    await fs.rm(tmpPath, { force: true }).catch(() => {})
-    throw err
+    const size = await assertCompleteDownload(tmpPath, params.size)
+    return await installNoOverwrite(outDir, tmpPath, target, size)
   } finally {
+    await fs.rm(tmpPath, { force: true }).catch(() => {})
     activeTempFiles.delete(tmpPath)
   }
 }
@@ -294,46 +262,45 @@ export async function assertCompleteDownload(tmpPath, expectedSize) {
   if (st.size <= 0) {
     throw new Error("download produced an empty file")
   }
+  return st.size
 }
 
-async function installNoOverwrite(outDir, tmpPath, target) {
-  target = resolveInside(outDir, target)
+async function fileDigest(file) {
+  const hash = createHash("sha256")
+  for await (const chunk of createReadStream(file)) hash.update(chunk)
+  return hash.digest("hex")
+}
+
+async function installNoOverwrite(outDir, tmpPath, initial, size) {
+  const ext = path.extname(initial)
+  const stem = initial.slice(0, initial.length - ext.length)
+  let digest
   for (let i = 0; i < 10000; i++) {
+    const target = i === 0 ? initial : resolveInside(outDir, `${stem}-${i}${ext}`)
     try {
       await fs.link(tmpPath, target)
-      await fs.rm(tmpPath, { force: true })
-      return target
+      return { status: "downloaded", path: target }
     } catch (err) {
-      if (isExistError(err)) {
-        target = await nextAvailablePath(outDir, target)
-        continue
+      if (err.code !== "EEXIST") {
+        try {
+          await fs.copyFile(tmpPath, target, fsConstants.COPYFILE_EXCL)
+          return { status: "downloaded", path: target }
+        } catch (copyErr) {
+          if (copyErr.code !== "EEXIST") throw copyErr
+        }
       }
     }
 
-    try {
-      await fs.copyFile(tmpPath, target, fsConstants.COPYFILE_EXCL)
-      await fs.rm(tmpPath, { force: true })
-      return target
-    } catch (err) {
-      if (isExistError(err)) {
-        target = await nextAvailablePath(outDir, target)
-        continue
-      }
-      await fs.rm(target, { force: true }).catch(() => {})
-      throw err
+    // Without a retained source mapping, different share names can sanitize
+    // to the same path. Only reuse the occupant if all its bytes match.
+    const st = await fs.lstat(target).catch(() => null)
+    if (!st?.isFile() || st.size !== size) continue
+    digest ??= await fileDigest(tmpPath)
+    if (digest === await fileDigest(target).catch(() => null)) {
+      return { status: "existing", path: target }
     }
   }
   throw new Error("could not find an available target path")
-}
-
-async function prepareTarget(outDir, target, size) {
-  target = resolveInside(outDir, target)
-  const st = await statOrNull(target)
-  if (!st) return { status: "downloaded", path: target }
-  if (st.isFile() && st.size === size && st.size > 0) {
-    return { status: "existing", path: target }
-  }
-  return { status: "downloaded", path: await nextAvailablePath(outDir, target) }
 }
 
 function readOnlyError(err) {
@@ -381,11 +348,6 @@ export async function downloadSingleFile(cloud, linkUuid, linkKey, password, out
     return
   }
   if (await reuseRetained(retained, relPath, info.size)) return
-  const target = await prepareTarget(outDir, initial, info.size)
-  if (target.status === "existing") {
-    emit({ event: "file", status: "existing", relPath, path: target.path, size: info.size })
-    return
-  }
   try {
     const params = {
       uuid: info.uuid,
@@ -396,15 +358,15 @@ export async function downloadSingleFile(cloud, linkUuid, linkKey, password, out
       key: linkKey,
       size: info.size
     }
-    target.path = await fetchInto(cloud, params, outDir, initial, target.path, info.size)
-    emit({ event: "file", status: "downloaded", relPath, path: target.path, size: info.size })
+    const target = await fetchInto(cloud, params, outDir, initial)
+    emit({ event: "file", ...target, relPath, size: info.size })
   } catch (err) {
     if (readOnlyError(err)) {
       emit({
         event: "file",
         status: "skipped",
         relPath,
-        path: target.path,
+        path: initial,
         size: info.size,
         error: "destination is read-only"
       })
@@ -506,21 +468,16 @@ export async function downloadFolderLink(cloud, linkUuid, linkKey, password, out
       continue
     }
     if (await reuseRetained(retained, job.relPath, job.size)) continue
-    const target = await prepareTarget(outDir, job.localPath, job.size)
-    if (target.status === "existing") {
-      emit({ event: "file", status: "existing", relPath: job.relPath, path: target.path, size: job.size })
-      continue
-    }
     try {
-      target.path = await fetchInto(cloud, job.params, outDir, job.localPath, target.path, job.size)
-      emit({ event: "file", status: "downloaded", relPath: job.relPath, path: target.path, size: job.size })
+      const target = await fetchInto(cloud, job.params, outDir, job.localPath)
+      emit({ event: "file", ...target, relPath: job.relPath, size: job.size })
     } catch (err) {
       if (readOnlyError(err)) {
         emit({
           event: "file",
           status: "skipped",
           relPath: job.relPath,
-          path: target.path,
+          path: job.localPath,
           size: job.size,
           error: "destination is read-only"
         })

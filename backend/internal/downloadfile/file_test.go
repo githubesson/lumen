@@ -55,20 +55,41 @@ func TestIsReadOnlyDestinationError(t *testing.T) {
 	}
 }
 
-func TestSaveReusesExistingAndPreservesEmptyTargets(t *testing.T) {
+func TestSaveRequiresMatchingBytesBeforeReuse(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "track.mp3")
 	if err := os.WriteFile(target, []byte("existing"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	path, existing, err := Save(iotest.ErrReader(errors.New("must not read body")), target)
+	wantErr := errors.New("stream interrupted")
+	if _, existing, err := Save(iotest.ErrReader(wantErr), target); existing || !errors.Is(err, wantErr) {
+		t.Fatalf("reused target without reading body: existing=%v err=%v", existing, err)
+	}
+	path, existing, err := Save(strings.NewReader("existing"), target)
 	if err != nil || !existing || path != target {
 		t.Fatalf("did not reuse target: %q %v %v", path, existing, err)
 	}
+	// A second recording with the same size and name needs its own file.
+	other := filepath.Join(dir, "track-1.mp3")
+	for attempt := 0; attempt < 2; attempt++ {
+		path, existing, err = Save(strings.NewReader("new song"), target)
+		if err != nil || existing != (attempt == 1) || path != other {
+			t.Fatalf("save %d: %q existing=%v err=%v", attempt, path, existing, err)
+		}
+	}
+	for path, want := range map[string]string{target: "existing", other: "new song"} {
+		if b, err := os.ReadFile(path); err != nil || string(b) != want {
+			t.Fatalf("%s = %q, %v; want %q", path, b, err, want)
+		}
+	}
+}
+
+func TestSavePreservesEmptyTargets(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "track.mp3")
 	if err := os.WriteFile(target, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	path, existing, err = Save(strings.NewReader("new"), target)
+	path, existing, err := Save(strings.NewReader("new"), target)
 	if err != nil || existing || path == target {
 		t.Fatalf("did not preserve empty target: %q %v %v", path, existing, err)
 	}
@@ -224,7 +245,7 @@ func TestSaveDoesNotReuseAPageThatAppearsMidDownload(t *testing.T) {
 	}
 }
 
-func TestSaveReusesAFileItCannotRead(t *testing.T) {
+func TestSavePreservesAFileItCannotVerify(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root reads any file")
 	}
@@ -232,7 +253,26 @@ func TestSaveReusesAFileItCannotRead(t *testing.T) {
 	if err := os.WriteFile(target, []byte("ID3 audio"), 0o000); err != nil {
 		t.Fatal(err)
 	}
-	if got, existing, err := Save(strings.NewReader("ID3 audio"), target); err != nil || !existing || got != target {
+	if got, existing, err := Save(strings.NewReader("ID3 audio"), target); err != nil || existing || filepath.Base(got) != "Song-1.mp3" {
+		t.Fatalf("got %q existing=%v %v", got, existing, err)
+	}
+}
+
+func TestSaveStepsPastSymlinks(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "Song.mp3")
+	if err := os.Symlink(filepath.Join(dir, "missing"), target); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	other := filepath.Join(dir, "other.mp3")
+	if err := os.WriteFile(other, []byte("audio"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(other, filepath.Join(dir, "Song-1.mp3")); err != nil {
+		t.Fatal(err)
+	}
+	got, existing, err := Save(strings.NewReader("audio"), target)
+	if err != nil || existing || filepath.Base(got) != "Song-2.mp3" {
 		t.Fatalf("got %q existing=%v %v", got, existing, err)
 	}
 }
@@ -431,6 +471,17 @@ func TestSaveReusesAFileThatAppearsAtTheTargetMidDownload(t *testing.T) {
 	got, existing, err := Save(&copyOnRead{path: target, content: "ID3 audio", body: strings.NewReader("ID3 audio")}, target)
 	if err != nil || !existing || got != target {
 		t.Fatalf("got %q existing=%v %v", got, existing, err)
+	}
+}
+
+func TestSaveKeepsAnotherSongThatAppearsAtTheTargetMidDownload(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "Song.mp3")
+	got, existing, err := Save(&copyOnRead{path: target, content: "other", body: strings.NewReader("audio")}, target)
+	if err != nil || existing || filepath.Base(got) != "Song-1.mp3" {
+		t.Fatalf("got %q existing=%v %v", got, existing, err)
+	}
+	if b, err := os.ReadFile(target); err != nil || string(b) != "other" {
+		t.Fatalf("the other song now holds %q, %v", b, err)
 	}
 }
 

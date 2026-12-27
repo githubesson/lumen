@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
+	"sync"
 	"testing"
 )
 
@@ -78,6 +80,62 @@ func TestFixInvalidUTF8PathAvoidsCollision(t *testing.T) {
 	}
 	if b, err := os.ReadFile(filepath.Join(root, "Sder.wav")); err != nil || string(b) != "a" {
 		t.Fatalf("existing file clobbered: %q, err %v", b, err)
+	}
+}
+
+func TestFixInvalidUTF8PathConcurrentCollisions(t *testing.T) {
+	root := t.TempDir()
+	s := &Service{MusicRoot: root}
+	// Each watcher callback starts with a different name, but all of them
+	// clean to the same file. Each must return the path to its own audio.
+	var sources, fixed [16]string
+	for i := range sources {
+		sources[i] = filepath.Join(root, "S"+strings.Repeat("\xff", i+1)+"der.wav")
+		if err := os.WriteFile(sources[i], []byte(fmt.Sprint(i)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range sources {
+		wg.Go(func() {
+			<-start
+			fixed[i] = s.fixInvalidUTF8Path(t.Context(), sources[i])
+		})
+	}
+	close(start)
+	wg.Wait()
+	for i, path := range fixed {
+		if got, err := os.ReadFile(path); err != nil || string(got) != fmt.Sprint(i) {
+			t.Errorf("recording %d at %q = %q, err %v", i, path, got, err)
+		}
+		if _, err := os.Lstat(sources[i]); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("old path %q still present, err %v", sources[i], err)
+		}
+	}
+}
+
+func TestFixInvalidUTF8PathKeepsExistingEmptyDirectory(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{"Album", "Alb\xffum"} {
+		if err := os.Mkdir(filepath.Join(root, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bad := filepath.Join(root, "Alb\xffum", "track.wav")
+	if err := os.WriteFile(bad, []byte("audio"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s := &Service{MusicRoot: root}
+	want := filepath.Join(root, "Album (1)", "track.wav")
+	if got := s.fixInvalidUTF8Path(t.Context(), bad); got != want {
+		t.Fatalf("fixed path = %q, want %q", got, want)
+	}
+	if got, err := os.ReadFile(want); err != nil || string(got) != "audio" {
+		t.Fatalf("recording in renamed directory = %q, err %v", got, err)
+	}
+	if entries, err := os.ReadDir(filepath.Join(root, "Album")); err != nil || len(entries) != 0 {
+		t.Fatalf("original directory changed: %v, err %v", entries, err)
 	}
 }
 

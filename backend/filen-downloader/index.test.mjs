@@ -28,7 +28,7 @@ test("parses the public-link id and fragment key", () => {
   )
 })
 
-test("authenticates a file link, validates bytes, and reuses a complete download", async t => {
+test("authenticates a file link and reuses a retained download", async t => {
   const outDir = await temporaryDirectory(t)
   let downloads = 0
   const cloud = {
@@ -51,10 +51,55 @@ test("authenticates a file link, validates bytes, and reuses a complete download
   }
 
   await downloadSingleFile(cloud, "link-id", "link-key", "link-password", outDir)
-  await downloadSingleFile(cloud, "link-id", "link-key", "link-password", outDir)
+  await downloadSingleFile(cloud, "link-id", "link-key", "link-password", outDir, {
+    "song.mp3": { path: path.join(outDir, "song.mp3"), size: 5, fileSize: 5 }
+  })
 
   assert.equal(downloads, 1)
   assert.equal(await readFile(path.join(outDir, "song.mp3"), "utf8"), "audio")
+})
+
+test("a file arriving mid-download is preserved even if its size matches", async t => {
+  const outDir = await temporaryDirectory(t)
+  const cloud = {
+    async filePublicLinkInfo() {
+      return { name: "song.mp3", size: 5, uuid: "file-id" }
+    },
+    async downloadFileToLocal({ to }) {
+      await writeFile(path.join(outDir, "song.mp3"), "other")
+      await writeFile(to, "audio")
+    }
+  }
+  for (let i = 0; i < 2; i++) await downloadSingleFile(cloud, "link", "key", "", outDir)
+  assert.deepEqual((await readdir(outDir)).sort(), ["song-1.mp3", "song.mp3"])
+  assert.equal(await readFile(path.join(outDir, "song.mp3"), "utf8"), "other")
+  assert.equal(await readFile(path.join(outDir, "song-1.mp3"), "utf8"), "audio")
+})
+
+test("equal-size folder entries with the same sanitized name survive a rescan", async t => {
+  const outDir = await temporaryDirectory(t)
+  const album = path.join(outDir, "Album")
+  const prefix = "x".repeat(128 * 1024)
+  const cloud = {
+    async directoryPublicLinkInfo() {
+      return { metadata: { name: "Album" }, parent: "root" }
+    },
+    async directoryPublicLinkContent() {
+      return {
+        files: ["A:B.mp3", "A?B.mp3"].map((name, i) => ({
+          uuid: String(i), size: prefix.length + 1, metadata: { name, key: "key" }
+        })),
+        folders: []
+      }
+    },
+    async downloadFileToLocal({ to, uuid }) {
+      await writeFile(to, prefix + uuid)
+    }
+  }
+  for (let i = 0; i < 2; i++) await downloadFolderLink(cloud, "link", "key", "", outDir)
+  assert.deepEqual((await readdir(album)).sort(), ["A_B-1.mp3", "A_B.mp3"])
+  assert.equal(await readFile(path.join(album, "A_B.mp3"), "utf8"), prefix + "0")
+  assert.equal(await readFile(path.join(album, "A_B-1.mp3"), "utf8"), prefix + "1")
 })
 
 test("lists an authenticated folder and downloads its supported files", async t => {

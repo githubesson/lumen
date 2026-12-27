@@ -54,10 +54,7 @@ func (s *Service) fixInvalidUTF8Path(ctx context.Context, path string) string {
 // its cleaned, collision-free variant and clears any stale ingest_errors row
 // recorded under the old path.
 func (s *Service) renameInvalid(ctx context.Context, from, dir, name string) (string, error) {
-	to, err := uniquePath(filepath.Join(dir, cleanPathSegment(name)))
-	if err == nil {
-		err = os.Rename(from, to)
-	}
+	to, err := renameUnique(from, filepath.Join(dir, cleanPathSegment(name)))
 	if err != nil {
 		s.log().Warn("rename of non-UTF-8 path failed",
 			"path", dbtext.Clean(from), "err", err)
@@ -125,23 +122,21 @@ func cleanPathSegment(seg string) string {
 	return cleaned
 }
 
-// uniquePath returns p, or the first "p (n)" variant (before the extension)
-// that does not exist yet. Fail closed if all candidates are occupied or a
-// filesystem error prevents checking whether a candidate exists.
-func uniquePath(p string) (string, error) {
-	if _, err := os.Lstat(p); errors.Is(err, os.ErrNotExist) {
-		return p, nil
-	} else if err != nil {
-		return "", err
-	}
+// renameUnique tries the cleaned name, then numbered variants before the
+// extension. A watcher callback or rescan can be repairing another path to
+// the same name, so the move itself must refuse an occupied destination.
+func renameUnique(from, p string) (string, error) {
 	ext := filepath.Ext(p)
 	stem := strings.TrimSuffix(p, ext)
-	for i := 1; i <= 99; i++ {
-		cand := fmt.Sprintf("%s (%d)%s", stem, i, ext)
-		if _, err := os.Lstat(cand); errors.Is(err, os.ErrNotExist) {
+	for i := 0; i <= 99; i++ {
+		cand := p
+		if i > 0 {
+			cand = fmt.Sprintf("%s (%d)%s", stem, i, ext)
+		}
+		if err := renameNoReplace(from, cand); err == nil {
 			return cand, nil
-		} else if err != nil {
-			return "", err
+		} else if !errors.Is(err, os.ErrExist) {
+			return "", &os.LinkError{Op: "rename", Old: from, New: cand, Err: err}
 		}
 	}
 	return "", fmt.Errorf("no unused sanitized path for %q: %w", p, os.ErrExist)
