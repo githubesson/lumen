@@ -1,4 +1,5 @@
 import { requireOptionalNativeModule } from "expo-modules-core";
+import { Platform } from "react-native";
 
 declare const require: (id: string) => unknown;
 
@@ -9,7 +10,8 @@ let cachedSwiftUI: SwiftUIComponents | null | undefined;
 export function getOptionalSwiftUI(): SwiftUIComponents | null {
   if (cachedSwiftUI !== undefined) return cachedSwiftUI;
 
-  if (!requireOptionalNativeModule("ExpoUI")) {
+  // Android registers ExpoUI for Compose, without SwiftUI menu views.
+  if (Platform.OS !== "ios" || !requireOptionalNativeModule("ExpoUI")) {
     cachedSwiftUI = null;
     return cachedSwiftUI;
   }

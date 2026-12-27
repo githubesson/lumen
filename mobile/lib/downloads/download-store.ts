@@ -106,6 +106,9 @@ export class DownloadStore {
   private queued = new Map<string, TrackListItem>();
   /** Other accounts' transfers, to stop once this account is confirmed. */
   private foreign: Task[] = [];
+  /** Keep cancellation markers and legacy ownership until native lookup succeeds. */
+  private retryOwners?: Map<string, DownloadOwner[]>;
+  private retrying?: Promise<void>;
   private index = new DownloadIndex();
   readonly catalog = new DownloadCatalog();
 
@@ -123,6 +126,7 @@ export class DownloadStore {
     for (const task of this.tasks.values()) void task.stop().catch(() => {});
     this.tasks.clear();
     this.foreign = [];
+    this.retryOwners = undefined;
     this.records.clear();
     this.catalog.restore([]);
     this.ownerCounts.clear();
@@ -292,8 +296,9 @@ export class DownloadStore {
     return uri;
   }
 
-  isDownloaded(trackId: string): boolean {
-    return this.records.has(trackId);
+  isDownloaded(trackId: string, owner?: DownloadOwner): boolean {
+    if (owner === undefined) return this.records.has(trackId);
+    return this.records.get(trackId)?.owners.includes(owner) ?? false;
   }
 
   /** Whether any downloaded track is owned by `owner` (e.g. a playlist). */
@@ -415,53 +420,7 @@ export class DownloadStore {
 
       this.indexUnreadable = false;
 
-      // Re-attach to native transfers that survived a process death so their
-      // completion still lands in the store. Isolated: a re-attach failure
-      // must not break hydration.
-      try {
-        const tasks = await getExistingDownloadTasks();
-        if (!this.enabled) return;
-        for (const task of tasks) {
-          const meta = (task.metadata ?? {}) as TaskMeta;
-          // Legacy/unowned transfers cannot safely be attributed to this account.
-          // They may still belong to the one the server is about to confirm:
-          // `resumePending` stops them once it has.
-          if (meta.accountKey !== this.accountKey || !meta.track?.id) {
-            this.foreign.push(task);
-            continue;
-          }
-          const trackId = meta.track.id;
-          if (this.records.has(trackId)) {
-            // Already stored: this transfer is redundant. Left alone it would
-            // keep downloading into a stray .part file, and iOS would never
-            // hear that the background session finished.
-            void task.stop().catch(() => {});
-            void completeHandler(task.id);
-            continue;
-          }
-          const owners = restoredOwners.get(trackId) ?? (meta.owners?.length ? meta.owners : ["track"]);
-          if (!owners.length) {
-            void task.stop().catch(() => {});
-            void completeHandler(task.id);
-            continue;
-          }
-          this.active.add(trackId);
-          this.replacePendingOwners(trackId, owners);
-          this.queued.set(trackId, meta.track);
-          this.observe(task, meta.track, meta);
-        }
-        // Only advertise restored work as active once we can safely submit
-        // missing tasks. A failed native lookup must leave manual retry usable.
-        for (const id of this.queued.keys()) this.active.add(id);
-      } catch (error) {
-        // Best effort — an unfinished task is simply re-downloaded later.
-        diagnosticsLog.append({
-          scope: "store",
-          level: "warn",
-          event: "reattach-failed",
-          message: `Could not re-attach native download tasks: ${describeError(error)}`,
-        });
-      }
+      await this.reattach(restoredOwners);
       if (mutated) await this.persist();
     } catch (error) {
       // The session starts empty but the stored index is left alone (see
@@ -476,9 +435,65 @@ export class DownloadStore {
     } finally {
       this.hydrated = true;
       this.hydrating = null;
-      if (!this.indexUnreadable) void this.resumePending();
+      if (!this.indexUnreadable) void this.resumeKnownWork();
       this.catalog.changed();
       this.emit(true);
+    }
+  }
+
+  /** Reconnect to native transfers that survived a process death. */
+  private async reattach(restoredOwners: Map<string, DownloadOwner[]>) {
+    try {
+      const tasks = await getExistingDownloadTasks();
+      if (!this.enabled) return;
+      for (const task of tasks) {
+        const meta = (task.metadata ?? {}) as TaskMeta;
+        // Legacy/unowned transfers cannot safely be attributed to this account.
+        // They may still belong to the one the server is about to confirm:
+        // `resumePending` stops them once it has.
+        if (meta.accountKey !== this.accountKey || !meta.track?.id) {
+          this.foreign.push(task);
+          continue;
+        }
+        const trackId = meta.track.id;
+        // A manual retry may already be observing a task with this id.
+        if (this.tasks.has(trackId)) continue;
+        if (this.records.has(trackId)) {
+          // Already stored: this transfer is redundant. Left alone it would
+          // keep downloading into a stray .part file, and iOS would never
+          // hear that the background session finished.
+          void task.stop().catch(() => {});
+          void completeHandler(task.id);
+          continue;
+        }
+        // A removal or a shared download since hydration supersedes the journal.
+        const current = this.pendingOwners.get(trackId);
+        const owners = current
+          ? [...current]
+          : restoredOwners.get(trackId) ?? (meta.owners?.length ? meta.owners : ["track"]);
+        if (!owners.length) {
+          void task.stop().catch(() => {});
+          void completeHandler(task.id);
+          continue;
+        }
+        this.active.add(trackId);
+        this.replacePendingOwners(trackId, owners);
+        this.queued.set(trackId, meta.track);
+        this.observe(task, meta.track, meta);
+      }
+      // Only advertise restored work as active once we can safely submit
+      // missing tasks. A failed native lookup must leave manual retry usable.
+      for (const id of this.queued.keys()) this.active.add(id);
+      this.retryOwners = undefined;
+    } catch (error) {
+      if (!this.enabled) return;
+      this.retryOwners = restoredOwners;
+      diagnosticsLog.append({
+        scope: "store",
+        level: "warn",
+        event: "reattach-failed",
+        message: `Could not re-attach native download tasks: ${describeError(error)}`,
+      });
     }
   }
 
@@ -553,6 +568,7 @@ export class DownloadStore {
     try {
       await this.persist();
       if (!this.enabled) return;
+      if (this.retryOwners) return this.resumePending();
       const headers = await this.authHeaders();
       if (!this.enabled || this.isOffline()) return;
       this.ensureDir();
@@ -975,12 +991,27 @@ export class DownloadStore {
       await this.persist();
       this.emit();
     }
-    await this.submit(toStart);
+    // Record owners before a slow lookup. Removing a playlist during the
+    // lookup must cancel its retry along with the rest of the batch.
+    if (this.retryOwners && toStart.length) await this.resumePending();
+    else await this.submit(toStart);
   }
 
   /** Re-submit durable work that had not reached the OS before suspension. */
   async resumePending() {
     if (this.hydrating) return; // hydration resumes the inventory once complete
+    if (this.retryOwners && this.enabled && !this.isOffline()) {
+      // Foreground, reconnect and a playlist sync can arrive together.
+      this.retrying ??= this.reattach(this.retryOwners).then(() => {
+        this.retrying = undefined;
+        if (this.enabled && !this.retryOwners) this.emit(true);
+      });
+      await this.retrying;
+    }
+    await this.resumeKnownWork();
+  }
+
+  private async resumeKnownWork() {
     if (this.awaitingAck.size) await this.persist();
     if (!this.enabled || this.isOffline()) return;
     for (const task of this.foreign.splice(0)) void task.stop().catch(() => {});

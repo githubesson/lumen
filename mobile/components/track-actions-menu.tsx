@@ -1,4 +1,5 @@
 import {
+  cloneElement,
   memo,
   useCallback,
   useEffect,
@@ -13,6 +14,7 @@ import {
   StyleSheet,
   View,
   type GestureResponderEvent,
+  type PressableProps,
 } from "react-native";
 import { useNavigationContainerRef, useRouter } from "expo-router";
 import { Directory, File } from "expo-file-system";
@@ -35,7 +37,8 @@ import { useCanPlayNext, usePlayNext, usePlayTrack } from "../context/player";
 import { offlineStore, useTrackUnavailableOffline } from "../lib/offline-mode";
 import { AdaptiveGlass } from "./adaptive-glass";
 import { setPlaylistPickerTrack } from "./playlist-picker/subject";
-import { useTheme } from "../theme/theme";
+import { useTheme, type ThemeTokens } from "../theme/theme";
+import { showActionMenu, type ActionMenuItem } from "../lib/action-menu";
 import { downloadStreamToFile } from "../lib/track-download";
 import { trackMenuTab } from "../lib/track-info";
 import {
@@ -69,18 +72,25 @@ interface ContextMenuHostOptions extends RowActions {
   backgroundColor?: string;
 }
 
+/** Rows render a Pressable or a ListRow, both of which accept a long press. */
+export type TrackRowTrigger = ReactElement<Pick<PressableProps, "onLongPress">>;
+
 export function TrackActionsContextMenu({
   track,
   children,
   ...options
 }: {
   track: TrackListItem;
-  children: ReactElement;
+  children: TrackRowTrigger;
 } & ContextMenuHostOptions) {
   const swiftUI = getOptionalSwiftUI();
 
   if (!swiftUI) {
-    return children;
+    return (
+      <FallbackRowMenu track={track} {...options}>
+        {children}
+      </FallbackRowMenu>
+    );
   }
 
   return (
@@ -88,6 +98,22 @@ export function TrackActionsContextMenu({
       {children}
     </TrackActionsContextMenuHost>
   );
+}
+
+function FallbackRowMenu({
+  track,
+  children,
+  presentation,
+  ...state
+}: { track: TrackListItem; children: TrackRowTrigger } & ContextMenuHostOptions) {
+  const theme = useTheme();
+  const actions = useResolvedTrackActionModel(track, { ...state, dimmed: presentation.dimmed });
+  return cloneElement(children, {
+    onLongPress: (event) => {
+      void Haptics.selectionAsync();
+      showTrackActionMenu(track, actions, theme, Number(event.nativeEvent.target) || undefined);
+    },
+  });
 }
 
 function TrackActionsContextMenuHost({
@@ -283,7 +309,10 @@ export function TrackActionsMenuButton({
   if (!swiftUI) {
     return (
       <Pressable
-        onPress={notifyMissingNativeMenu}
+        onPress={(event) => {
+          void Haptics.selectionAsync();
+          showTrackActionMenu(track, actions, theme, Number(event.nativeEvent.target) || undefined);
+        }}
         accessibilityRole="button"
         accessibilityLabel={accessibilityLabel}
         style={({ pressed }) => ({
@@ -702,11 +731,67 @@ function useResolvedTrackActionModel(
   };
 }
 
-function notifyMissingNativeMenu() {
-  void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-  console.warn(
-    "Track actions require the ExpoUI native module. Rebuild the iOS app to enable anchored Liquid Glass context menus.",
-  );
+/** The iPad dock and devices without SwiftUI share the same native sheet. */
+export function showTrackActionMenu(
+  track: TrackListItem,
+  actions: TrackActionModel,
+  theme: ThemeTokens,
+  anchor?: number,
+) {
+  const items: ActionMenuItem[] = [
+    { label: "Play", onPress: actions.play, disabled: !actions.available },
+    {
+      label: actions.favorite
+        ? "Remove from favorites"
+        : "Add to favorites",
+      onPress: actions.toggleFavorite,
+    },
+    { label: "Track info", onPress: actions.openInfo },
+    ...(actions.canShare ? [{ label: "Share…", onPress: actions.openShare }] : []),
+    ...(actions.available ? [{ label: "Go to song radio", onPress: actions.openRadio }] : []),
+    ...(actions.showPlayNext
+      ? [{ label: "Play next", onPress: actions.playNext, disabled: !actions.canPlayNext }]
+      : []),
+    { label: "Add to playlist…", onPress: actions.openPlaylistPicker },
+    {
+      label: actions.downloading ? "Downloading…" : "Download file…",
+      onPress: actions.download,
+      disabled: actions.downloading || !actions.available,
+    },
+  ];
+
+  if (actions.hasAlbum) {
+    items.push({ label: "View album", onPress: actions.openAlbum });
+  }
+  if (actions.canEditMetadata) {
+    items.push({
+      label: "Edit metadata",
+      onPress: actions.openEditMetadata,
+    });
+  }
+  if (actions.hasEditableAlbum) {
+    items.push({
+      label: "Edit album & cover",
+      onPress: actions.openEditAlbum,
+    });
+  }
+  if (actions.owned) {
+    items.push({
+      label: actions.deleting ? "Deleting…" : "Delete from my library",
+      onPress: actions.deleteTrack,
+      destructive: true,
+      disabled: actions.deleting,
+    });
+  }
+
+  showActionMenu({
+    title: track.title,
+    message: track.artist ?? undefined,
+    items,
+    tintColor: theme.color.accent,
+    userInterfaceStyle: theme.scheme,
+    anchor,
+  });
 }
 
 const styles = StyleSheet.create({

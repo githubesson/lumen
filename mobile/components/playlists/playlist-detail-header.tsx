@@ -32,6 +32,7 @@ import {
   usePlaylistDownload,
 } from "../../lib/downloads";
 import { coverCollage } from "../../lib/cover-collage";
+import { showActionMenu, type ActionMenuItem } from "../../lib/action-menu";
 import { useIsOffline } from "../../lib/offline-mode";
 import { useImageFailure } from "../../lib/use-image-failure";
 import type { ThemeTokens } from "../../theme/theme";
@@ -247,13 +248,14 @@ export function SortMenuButton({
       accessibilityRole="button"
       accessibilityLabel={accessibilityLabel}
       onPress={() =>
-        Alert.alert("Sort by", undefined, [
-          ...options.map((option) => ({
-            text: option.label,
+        showActionMenu({
+          title: "Sort by",
+          items: options.map((option) => ({
+            label: option.label,
             onPress: () => onSelect(option.key),
           })),
-          { text: "Cancel", style: "cancel" as const },
-        ])
+          userInterfaceStyle: theme.scheme,
+        })
       }
       style={({ pressed }) => ({ opacity: pressed ? 0.8 : 1 })}
     >
@@ -300,7 +302,7 @@ export function PlaylistStatusGlyphs({
   playlistId: string;
   tracks: TrackListItem[];
 }) {
-  const { status, downloaded, total } = usePlaylistDownload(tracks);
+  const { status, downloaded, total } = usePlaylistDownload(tracks, playlistId);
   const auto = useAutoDownload(playlistId);
 
   if (status !== "downloading" && status !== "downloaded" && !auto) {
@@ -396,11 +398,12 @@ export function PlaylistMoreMenu({
   trigger: ReactElement;
 }) {
   const swiftUI = getOptionalSwiftUI();
-  const { status, total, downloaded } = usePlaylistDownload(tracks);
+  const { status, total, downloaded, retained } = usePlaylistDownload(tracks, playlistId);
   const autoEnabled = useAutoDownload(playlistId);
   const offline = useIsOffline();
   const hasTracks = tracks.length > 0;
   const isDownloaded = status === "downloaded";
+  const isRetained = hasTracks && retained === total;
   const isDownloading = status === "downloading";
 
   const onDownloadPress = useCallback(() => {
@@ -411,10 +414,11 @@ export function PlaylistMoreMenu({
       return;
     }
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-    if (isDownloaded) {
+    if (isRetained) {
       Alert.alert(
         "Remove download?",
-        "The offline copies for this playlist will be deleted from this device.",
+        (autoEnabled ? "Auto-download will turn off. " : "") +
+          "Songs saved elsewhere on this device will stay downloaded.",
         [
           { text: "Cancel", style: "cancel" },
           {
@@ -422,14 +426,14 @@ export function PlaylistMoreMenu({
             style: "destructive",
             // Every track the playlist owns, not just the ones it lists now:
             // a track removed from it since keeps its download otherwise.
-            onPress: () => void downloadStore.removePlaylist(playlistId),
+            onPress: () => void autoDownloadStore.removePlaylist(playlistId),
           },
         ],
       );
       return;
     }
     void downloadStore.downloadPlaylist(playlistId, tracks, { playlistName });
-  }, [isDownloaded, isDownloading, offline, playlistId, playlistName, tracks]);
+  }, [autoEnabled, isDownloaded, isDownloading, isRetained, offline, playlistId, playlistName, tracks]);
 
   const onAutoPress = useCallback(() => {
     if (offline && !autoEnabled) {
@@ -449,73 +453,43 @@ export function PlaylistMoreMenu({
 
   const downloadLabel = isDownloading
     ? `Downloading ${downloaded}/${total}…`
-    : isDownloaded
+    : isRetained
       ? "Remove download…"
       : "Download playlist";
   const downloadDisabled =
     !hasTracks || isDownloading || (offline && !isDownloaded);
-  const autoDisabled = !hasTracks || (offline && !autoEnabled);
+  const autoDisabled = !autoEnabled && (!hasTracks || offline);
 
   if (!swiftUI) {
+    const items: ActionMenuItem[] = [];
+    if (canEditDetails) items.push({ label: "Edit playlist", onPress: onEdit });
+    if (canEdit) items.push({
+      label: reorderActive ? "Done reordering" : "Reorder tracks",
+      onPress: onToggleReorder,
+    });
+    if (hasTracks) items.push({ label: downloadLabel, onPress: onDownloadPress, disabled: downloadDisabled });
+    if (hasTracks || autoEnabled) items.push({
+      label: autoEnabled ? "Turn off auto-download" : "Auto-download new tracks",
+      onPress: onAutoPress,
+      disabled: autoDisabled,
+    });
+    if (canSeeCollaborators) items.push({ label: "Collaborators", onPress: onOpenCollaborators });
+    if (serverSave?.enabled && !serverSave.pending && !serverSave.checking) {
+      items.push({ label: "Check for TIDAL upgrades", onPress: serverSave.onCheck });
+    }
+    if (serverSave && !serverSave.pending) items.push({
+      label: serverSave.enabled ? "Stop saving TIDAL to server" : "Save TIDAL to server",
+      onPress: serverSave.onToggle,
+    });
+    if (canDelete) items.push({
+      label: "Delete playlist", destructive: true, disabled: deletePending, onPress: onDelete,
+    });
     return (
       <Pressable
         accessibilityRole="button"
         accessibilityLabel="More playlist actions"
         hitSlop={10}
-        onPress={() =>
-          Alert.alert(playlistName, undefined, [
-            ...(canEditDetails
-              ? [{ text: "Edit playlist", onPress: onEdit }]
-              : []),
-            ...(canEdit
-              ? [
-                  {
-                    text: reorderActive ? "Done reordering" : "Reorder tracks",
-                    onPress: onToggleReorder,
-                  },
-                ]
-              : []),
-            ...(hasTracks
-              ? [{ text: downloadLabel, onPress: onDownloadPress }]
-              : []),
-            ...(hasTracks
-              ? [
-                  {
-                    text: autoEnabled
-                      ? "Turn off auto-download"
-                      : "Auto-download new tracks",
-                    onPress: onAutoPress,
-                  },
-                ]
-              : []),
-            ...(canSeeCollaborators
-              ? [{ text: "Collaborators", onPress: onOpenCollaborators }]
-              : []),
-            ...(serverSave?.enabled && !serverSave.pending && !serverSave.checking
-              ? [{ text: "Check for TIDAL upgrades", onPress: serverSave.onCheck }]
-              : []),
-            ...(serverSave && !serverSave.pending
-              ? [
-                  {
-                    text: serverSave.enabled
-                      ? "Stop saving TIDAL to server"
-                      : "Save TIDAL to server",
-                    onPress: serverSave.onToggle,
-                  },
-                ]
-              : []),
-            ...(canDelete
-              ? [
-                  {
-                    text: "Delete playlist",
-                    style: "destructive" as const,
-                    onPress: onDelete,
-                  },
-                ]
-              : []),
-            { text: "Cancel", style: "cancel" as const },
-          ])
-        }
+        onPress={() => showActionMenu({ title: playlistName, items, userInterfaceStyle: theme.scheme })}
         style={({ pressed }) => ({ opacity: pressed ? 0.8 : 1 })}
       >
         {trigger}
@@ -550,7 +524,7 @@ export function PlaylistMoreMenu({
         {canEditDetails || canEdit ? <swiftUI.Divider /> : null}
         <swiftUI.Button
           label={downloadLabel}
-          systemImage={isDownloaded ? "minus.circle" : "arrow.down.circle"}
+          systemImage={isRetained ? "minus.circle" : "arrow.down.circle"}
           modifiers={[swiftDisabled(downloadDisabled)]}
           onPress={onDownloadPress}
         />

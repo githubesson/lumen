@@ -115,7 +115,11 @@ export const downloadLiveActivity = {
     if (Platform.OS !== "ios" || tracks.length === 0) return;
     if (session) {
       for (const track of tracks) {
-        if (!session.tracks.has(track.id)) session.tracks.set(track.id, track.title);
+        // The store excludes saved files. A settled id here is transferring
+        // again, while a shared in-flight id keeps its byte progress.
+        session.failed.delete(track.id);
+        session.completed.delete(track.id);
+        session.tracks.set(track.id, track.title);
       }
       if (!session.playlistNames.includes(playlistName)) {
         session.playlistNames.push(playlistName);
