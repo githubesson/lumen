@@ -20,7 +20,7 @@ import {
   type Playlist,
 } from "@music-library/core";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { EmptyState } from "../../../components/empty-state";
+import { EmptyState, retryAction } from "../../../components/empty-state";
 import { PlaylistTile } from "../../../components/playlist-tile";
 import { Card, SectionLabel } from "../../../components/primitives";
 import { HeaderIconButton } from "../../../components/header-buttons";
@@ -184,6 +184,10 @@ export default function PlaylistsScreen() {
         ListEmptyComponent={
           playlistsQuery.isLoading ? (
             <EmptyState loading />
+          ) : !playlistsQuery.data && playlistsQuery.isError ? (
+            <EmptyState message="Couldn't load playlists" action={retryAction(playlistsQuery)} />
+          ) : !playlistsQuery.data && playlistsQuery.fetchStatus === "paused" ? (
+            <EmptyState message="Reconnect to load playlists." />
           ) : (
             <EmptyState message="No playlists yet. Tap + to create one." />
           )

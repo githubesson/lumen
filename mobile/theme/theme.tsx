@@ -160,7 +160,8 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     // Keep native UIKit materials and React tokens on the same update.
     Appearance.setColorScheme(m === "system" ? "unspecified" : m);
     setModeState(m);
-    void AsyncStorage.setItem(MODE_KEY, m);
+    // Keep the new appearance for this session even if persistence fails.
+    AsyncStorage.setItem(MODE_KEY, m).catch(() => {});
   }, []);
 
   const resolvedMode = mode ?? "system";

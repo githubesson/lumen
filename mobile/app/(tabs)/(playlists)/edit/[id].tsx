@@ -1,4 +1,3 @@
-import { ActivityIndicator, View } from "react-native";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -13,14 +12,13 @@ import {
   useEditDraft,
   type Playlist,
 } from "@music-library/core";
-import { EmptyState } from "../../../../components/empty-state";
+import { EmptyState, retryAction } from "../../../../components/empty-state";
 import { FormError } from "../../../../components/form-field";
 import { FormScreen } from "../../../../components/form-screen";
 import { FormHeader } from "../../../../components/header-buttons";
 import { PlaylistFields } from "../../../../components/playlist-fields";
 import { PlaylistCoverField } from "../../../../components/playlists/playlist-cover-field";
 import { qk } from "../../../../lib/query-keys";
-import { useTheme } from "../../../../theme/theme";
 
 /**
  * Edit an existing playlist's metadata and cover, which only its owner may
@@ -28,7 +26,6 @@ import { useTheme } from "../../../../theme/theme";
  * query.
  */
 export default function EditPlaylistScreen() {
-  const theme = useTheme();
   const { id } = useLocalSearchParams<{ id: string }>();
   const { me } = useAuth();
   const userId = me?.id;
@@ -47,9 +44,13 @@ export default function EditPlaylistScreen() {
       <>
         <FormHeader submitLabel="Save" canSubmit={false} onSubmit={() => {}} />
         <FormScreen>
-          <View style={{ paddingVertical: 48, alignItems: "center" }}>
-            <ActivityIndicator color={theme.color.fgMuted} />
-          </View>
+          {playlistQuery.isError || !id ? (
+            <EmptyState message="Couldn't load playlist" action={id ? retryAction(playlistQuery) : undefined} />
+          ) : playlistQuery.fetchStatus === "paused" ? (
+            <EmptyState message="Reconnect to load the playlist." />
+          ) : (
+            <EmptyState loading style={{ paddingVertical: 48 }} />
+          )}
         </FormScreen>
       </>
     );

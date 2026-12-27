@@ -1,18 +1,20 @@
 import { useCallback, useMemo, useState } from "react";
 import {
   Alert,
+  Platform,
   RefreshControl,
   ScrollView,
   Share as NativeShare,
   View,
 } from "react-native";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import RNShare from "react-native-share";
+import { useQueryClient } from "@tanstack/react-query";
 import { Directory, File, Paths } from "expo-file-system";
-import { useRouter } from "expo-router";
+import { useLocalSearchParams, useRouter } from "expo-router";
 import * as Haptics from "expo-haptics";
 import { startListPlayback } from "@music-library/core/player/play-list";
+import { parsePeriodKey } from "@music-library/core/replay/period";
 import {
-  ApiError,
   api,
   artistImageUrl,
   buildPeriodOptions,
@@ -25,14 +27,12 @@ import {
   replayImageFilename,
   replayImageRequest,
   replayPlaylistRequest,
-  replayRequest,
   topArtistAction,
   topArtistTracks,
   useAuth,
   useLocalDay,
   type Period,
   type ReplayAlbum,
-  type ReplayData,
 } from "@music-library/core";
 import { EmptyState } from "../../../components/empty-state";
 import {
@@ -51,7 +51,7 @@ import { RankedShelfTile, RANKED_TILE_SIZE } from "../../../components/replay/ra
 import { SummaryGrid } from "../../../components/replay/summary-grid";
 import { TopTrackList } from "../../../components/replay/top-track-list";
 import { qk } from "../../../lib/query-keys";
-import { QUERY_STALE_TIME } from "../../../lib/query-policy";
+import { useReplayQuery } from "../../../lib/use-replay-query";
 import { listPlaybackQueue, usePlayQueue } from "../../../lib/use-play-queue";
 import { usePlayTrack } from "../../../context/player";
 import { usePullToRefresh } from "../../../lib/use-pull-to-refresh";
@@ -66,25 +66,15 @@ export default function ReplayScreen() {
   const router = useRouter();
   const queryClient = useQueryClient();
   const userId = useAuth().me?.id;
-  const [period, setPeriod] = useState<Period>({ kind: "this-year" });
+  const { period: initialPeriod } = useLocalSearchParams<{ period?: string }>();
+  const [period, setPeriod] = useState<Period>(
+    () => parsePeriodKey(initialPeriod) ?? { kind: "this-year" },
+  );
   const [generating, setGenerating] = useState(false);
   const [sharingImage, setSharingImage] = useState(false);
 
-  // Rolling periods ("this month", "last 30 days") move with the date: the
-  // range is recomputed when the local day changes, and the cache (persisted
-  // to disk) keys on the days it covers, so a previous window's answer never
-  // comes back under the current one.
   const today = useLocalDay(subscribeAppActive);
-  const request = useMemo(
-    () => ({ ...replayRequest(period), asOf: today }),
-    [period, today],
-  );
-  const { range } = request;
-  const replayQuery = useQuery<ReplayData, ApiError>({
-    queryKey: qk.replay(request.cacheKey),
-    queryFn: ({ signal }) => api.getReplay(range, { signal }),
-    staleTime: QUERY_STALE_TIME.replay,
-  });
+  const { query: replayQuery, range } = useReplayQuery(period, today);
   const { refreshing, onRefresh } = usePullToRefresh(replayQuery.refetch);
 
   const data = replayQuery.data;
@@ -158,7 +148,11 @@ export default function ReplayScreen() {
       file.create({ intermediates: true, overwrite: true });
       file.write(bytes);
 
-      await NativeShare.share({ url: file.uri });
+      if (Platform.OS === "android") {
+        await RNShare.open({ url: file.uri, type: "image/png", failOnCancel: false });
+      } else {
+        await NativeShare.share({ url: file.uri });
+      }
     } catch (err) {
       if (!isShareDismissal(err)) {
         Alert.alert(

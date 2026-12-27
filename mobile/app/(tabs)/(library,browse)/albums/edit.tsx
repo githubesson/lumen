@@ -12,7 +12,7 @@ import {
 import { Stack, useLocalSearchParams, useRouter } from "expo-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { CachedArtwork as Image } from "../../../../components/cached-artwork";
-import { updateAlbumCover } from "../../../../lib/album-cover-revisions";
+import { updateAlbumCover, useAlbumCoverRevision } from "../../../../lib/album-cover-revisions";
 import { pickCover } from "../../../../lib/pick-cover";
 import * as Haptics from "expo-haptics";
 import {
@@ -86,9 +86,7 @@ function AlbumEditor({ id, album }: { id: string; album: Album }) {
   // album can be older than the server's, and a refetch landing mid-edit must
   // not turn the fields the user left alone into changes.
   const { base, draft, setField } = useEditDraft(album, albumEditForm);
-  // Cache-busts the cover preview <img> — the cover URL is stable even when
-  // the underlying image is replaced.
-  const [coverNonce, setCoverNonce] = useState(0);
+  const coverRevision = useAlbumCoverRevision(id);
   const [saving, setSaving] = useState(false);
   const [coverBusy, setCoverBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -98,7 +96,7 @@ function AlbumEditor({ id, album }: { id: string; album: Album }) {
 
   const applyAlbumUpdate = useCallback(
     (updated: Album, coverChanged = false) => {
-      if (coverChanged) setCoverNonce(updateAlbumCover(id));
+      if (coverChanged) updateAlbumCover(id);
       // Update this album + its cover-bust nonce immediately so the album
       // screen underneath reflects the change without a flash; the
       // libraryChanged subscriber handles refreshing the album list and the
@@ -179,7 +177,7 @@ function AlbumEditor({ id, album }: { id: string; album: Album }) {
   };
 
   const coverUri = hasCover
-    ? albumCoverUrl(id, COVER_PREVIEW_SIZE * 3, coverNonce)
+    ? albumCoverUrl(id, COVER_PREVIEW_SIZE * 3, coverRevision)
     : null;
 
   return (

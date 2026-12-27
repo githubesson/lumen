@@ -210,6 +210,14 @@ describe("PlaylistPickerScreen", () => {
     expect(html).not.toContain("disabled");
   });
 
+  it("shows a reconnect message when no playlists are cached offline", () => {
+    mock.query = { isPlaceholderData: false, fetchStatus: "paused" };
+    mock.playlists = undefined;
+    const html = renderToStaticMarkup(<PlaylistPickerScreen />);
+    expect(html).toContain("Reconnect");
+    expect(html).not.toContain("loading");
+  });
+
   it("lets offline picks through, where the add's alert explains", () => {
     mock.query = { isPlaceholderData: true, fetchStatus: "paused" };
     mock.playlists = [playlist("p1", "late night")];

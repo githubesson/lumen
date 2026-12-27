@@ -183,6 +183,23 @@ describe("removing with Undo", () => {
     expect(ids()).toEqual(["a", "b"]);
   });
 
+  it("only lets a swipe confirm a removal reversal while undo is available", async () => {
+    let finish!: () => void;
+    state.unfavorite.mockReturnValueOnce(new Promise<void>((resolve) => (finish = resolve)));
+    const { removeWithUndo, toggle, canToggle } = useFavoriteActions();
+    removeWithUndo(track);
+    expect(canToggle(track)).toBe(true);
+    await vi.advanceTimersByTimeAsync(FAVORITE_UNDO_MS + FAVORITE_REMOVAL_CLOSE_MS);
+    expect(state.unfavorite).toHaveBeenCalledOnce();
+    const canReverse = canToggle(track);
+    const reversed = await toggle(track);
+    finish();
+    await settle();
+    expect(canReverse).toBe(false);
+    expect(reversed).toBe(false);
+    expect(canToggle(track)).toBe(true);
+  });
+
   it("sends nothing after Undo, or after a toggle that keeps it", async () => {
     const { removeWithUndo, undoRemoval, toggle } = useFavoriteActions();
     removeWithUndo(track);

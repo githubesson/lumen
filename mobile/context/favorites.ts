@@ -521,7 +521,7 @@ export function useFavoriteActions() {
       if (!userId || !key) return false;
       // A removal still waiting on Undo reads as not a favorite, so this
       // toggle means "keep it": cancel the removal, and it stays in place.
-      if (cancelPendingRemoval(key)) return true;
+      if (pendingRemovals.has(key)) return cancelPendingRemoval(key);
       if (!onlineManager.isOnline()) return false;
       let started = false;
       try {
@@ -546,7 +546,8 @@ export function useFavoriteActions() {
     (track: TrackListItem) => {
       const key = favoriteKey(userId, track.id);
       if (!key) return false;
-      return pendingRemovals.has(key) || (onlineManager.isOnline() && !inFlight.has(key));
+      const removal = pendingRemovals.get(key);
+      return removal ? !removal.committing : onlineManager.isOnline() && !inFlight.has(key);
     },
     [userId],
   );

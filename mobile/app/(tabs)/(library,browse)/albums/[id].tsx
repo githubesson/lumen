@@ -41,6 +41,7 @@ import {
 import { useScreenPoll } from "../../../../lib/use-screen-poll";
 import { useAlbumCoverRevision } from "../../../../lib/album-cover-revisions";
 import { qk } from "../../../../lib/query-keys";
+import { isRefusal } from "../../../../lib/query-policy";
 import { listPlaybackQueue, usePlayQueue } from "../../../../lib/use-play-queue";
 import { useAlbumDownloadAction } from "../../../../lib/album-download";
 import { albumTrackNumbers } from "../../../../lib/album-track-numbers";
@@ -273,7 +274,10 @@ export default function AlbumDetailScreen() {
   }, [router, id]);
 
   if (albumQuery.isLoading || tracksQuery.isLoading) return <EmptyState fill loading />;
-  if (albumQuery.isError || !albumQuery.data) {
+  if (
+    !albumQuery.data || isRefusal(albumQuery.error) ||
+    (tracksQuery.isError && (!tracksQuery.data || isRefusal(tracksQuery.error)))
+  ) {
     return (
       <EmptyState
         fill

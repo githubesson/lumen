@@ -1,6 +1,8 @@
 import { type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { replayRequest, type Period } from "@music-library/core";
+import { qk } from "../lib/query-keys";
 import ReplayScreen from "../app/(tabs)/(settings)/replay";
 
 interface Tile {
@@ -15,28 +17,54 @@ const mock = vi.hoisted(() => ({
   play: vi.fn(() => true),
   tiles: [] as Tile[],
   data: undefined as unknown,
+  period: undefined as string | undefined,
+  selected: undefined as Period | undefined,
+  query: undefined as { queryKey: unknown[]; queryFn: (context: { signal: AbortSignal }) => Promise<unknown> } | undefined,
+  fetch: vi.fn(),
+  generate: vi.fn(),
+  image: vi.fn(),
+  open: vi.fn(),
+  actions: {} as Record<string, () => void>,
 }));
 
 vi.mock("react-native", () => ({
   Alert: { alert: vi.fn() },
+  Platform: { OS: "android" },
   RefreshControl: () => null,
   ScrollView: ({ children }: { children: ReactNode }) => <main>{children}</main>,
   Share: { share: vi.fn() },
   View: ({ children }: { children: ReactNode }) => <div>{children}</div>,
 }));
 vi.mock("@tanstack/react-query", () => ({
-  useQuery: () => ({ data: mock.data, isLoading: false, isError: false, refetch: vi.fn() }),
+  useQuery: (query: typeof mock.query) => {
+    mock.query = query;
+    return { data: mock.data, isLoading: false, isError: false, refetch: vi.fn() };
+  },
   useQueryClient: () => ({ invalidateQueries: vi.fn() }),
 }));
-vi.mock("expo-file-system", () => ({ Directory: vi.fn(), File: vi.fn(), Paths: {} }));
-vi.mock("expo-router", () => ({ useRouter: () => ({ push: mock.push }) }));
+vi.mock("expo-file-system", () => ({
+  Directory: class { create() {} },
+  File: class {
+    uri: string;
+    constructor(_: unknown, name: string) { this.uri = "file:///cache/" + name; }
+    create() {}
+    write() {}
+  },
+  Paths: {},
+}));
+vi.mock("react-native-share", () => ({ default: { open: mock.open } }));
+vi.mock("expo-router", () => ({
+  useRouter: () => ({ push: mock.push }),
+  useLocalSearchParams: () => ({ period: mock.period }),
+}));
 vi.mock("expo-haptics", () => ({
+  selectionAsync: vi.fn(),
   notificationAsync: vi.fn(),
   NotificationFeedbackType: {},
 }));
 vi.mock("@music-library/core", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@music-library/core")>()),
-  api: {},
+  api: { getReplay: mock.fetch, generateReplayPlaylist: mock.generate, getReplayImage: mock.image },
   useAuth: () => ({ me: { id: "me" } }),
   useLocalDay: () => "2026-11-03",
 }));
@@ -72,9 +100,14 @@ vi.mock("../components/section", () => ({
 }));
 vi.mock("../components/replay/activity-chart", () => ({ ActivityChart: () => null }));
 vi.mock("../components/replay/genre-list", () => ({ GenreList: () => null }));
-vi.mock("../components/replay/period-picker", () => ({ PeriodPicker: () => null }));
+vi.mock("../components/replay/period-picker", () => ({
+  PeriodPicker: ({ selected }: { selected: Period }) => { mock.selected = selected; return null; },
+}));
 vi.mock("../components/replay/replay-action-button", () => ({
-  ReplayActionButton: () => null,
+  ReplayActionButton: ({ label, onPress }: { label: string; onPress: () => void }) => {
+    mock.actions[label] = onPress;
+    return null;
+  },
 }));
 vi.mock("../components/replay/replay-empty-state", () => ({ ReplayEmptyState: () => null }));
 vi.mock("../components/replay/replay-hero", () => ({ ReplayHero: () => null }));
@@ -116,8 +149,50 @@ function render(topArtists: { id: string; name: string; plays: number; has_page?
 }
 
 beforeEach(() => {
+  mock.period = undefined;
   mock.push.mockClear();
   mock.play.mockClear();
+});
+afterEach(() => { vi.useRealTimers(); });
+
+it("opens Replay on the Home shelf's period and defaults Settings to this year", () => {
+  render([]);
+  expect(mock.selected).toEqual({ kind: "this-year" });
+  mock.period = "last-30";
+  render([]);
+  expect(mock.selected).toEqual({ kind: "last-30" });
+  expect(mock.query!.queryKey).toEqual(qk.replay(replayRequest({ kind: "last-30" }).cacheKey));
+});
+
+it("moves the rolling window on refetch and shares and generates from the fetched range", async () => {
+  vi.useFakeTimers({ now: new Date("2026-02-02T10:00:00Z") });
+  mock.period = "last-30";
+  render([]);
+  mock.fetch.mockResolvedValue(mock.data);
+  const { queryFn } = mock.query!;
+  const signal = new AbortController().signal;
+  await queryFn({ signal });
+  vi.setSystemTime(new Date("2026-02-02T11:00:00Z"));
+  const { from, to } = replayRequest({ kind: "last-30" }).range;
+  mock.data = await queryFn({ signal });
+  expect(mock.fetch).toHaveBeenLastCalledWith({ from, to, bucket: "day" }, { signal });
+  vi.setSystemTime(new Date("2026-02-02T12:00:00Z"));
+  renderToStaticMarkup(<ReplayScreen />);
+  mock.generate.mockResolvedValue({ id: "p1" });
+  mock.actions["Generate playlist"]();
+  mock.actions["Share image"]();
+  expect(mock.generate).toHaveBeenCalledWith(expect.objectContaining({ from, to }));
+  expect(mock.image).toHaveBeenCalledWith(expect.objectContaining({ from, to }));
+});
+
+it("attaches the Replay PNG to the Android share sheet", async () => {
+  mock.open.mockClear();
+  render([]);
+  mock.actions["Share image"]();
+  await Promise.resolve();
+  expect(mock.open).toHaveBeenCalledWith(expect.objectContaining({
+    url: "file:///cache/replay-this-year.png", type: "image/png", failOnCancel: false,
+  }));
 });
 
 it("opens the artist's page when the server says there is one", () => {

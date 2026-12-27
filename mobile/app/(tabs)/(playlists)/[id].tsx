@@ -314,7 +314,7 @@ export default function PlaylistDetailScreen() {
     }));
   }, [localTracks, serverData, serverTracks]);
   // What the list actually shows; the play queue follows this order too.
-  const displayModels = useSortedTrackRows(rowModels, sortKey, sortAsc, entryOf);
+  const displayModels = useSortedTrackRows(rowModels, showReorderMode ? "custom" : sortKey, sortAsc, entryOf);
   const tracks = useMemo<TrackListItem[]>(
     () => displayModels.map((model) => model.track),
     [displayModels],
@@ -510,6 +510,7 @@ export default function PlaylistDetailScreen() {
               theme={theme}
               trackCount={tracks.length}
               playAccessibilityLabel="Play playlist"
+              showSort={!showReorderMode}
               sortKey={sortKey}
               sortAsc={sortAsc}
               onSelectSort={onSelectSort}
@@ -531,6 +532,7 @@ export default function PlaylistDetailScreen() {
     play,
     shuffle,
     onShuffle,
+    showReorderMode,
     sortKey,
     sortAsc,
     onSelectSort,
