@@ -37,10 +37,22 @@ export async function downloadStreamToFile(url: string, destination: File) {
     } finally {
       reader.close();
     }
-    await temp.copy(destination, { overwrite: true });
-    return destination;
+    const target = availableDestination(destination);
+    // Another writer may claim the name between the check and the native copy.
+    await temp.copy(target, { overwrite: false });
+    return target;
   } finally {
     try { temp?.delete(); } catch { /* The cache sweeper will retry. */ }
+  }
+}
+
+function availableDestination(destination: File) {
+  if (!destination.exists) return destination;
+  const { parentDirectory, name, extension } = destination;
+  const stem = name.slice(0, name.length - extension.length);
+  for (let suffix = 1; ; suffix += 1) {
+    const candidate = new File(parentDirectory, `${stem} (${suffix})${extension}`);
+    if (!candidate.exists) return candidate;
   }
 }
 

@@ -121,8 +121,14 @@ const FIELDS = [
     label: "App Store Connect app ID for `eas submit` (blank to skip)",
     get: () => easJson.submit?.production?.ios?.ascAppId ?? "",
     set: (v) => {
-      if (v) easJson.submit = { production: { ios: { ascAppId: v } } };
-      else delete easJson.submit;
+      if (v) {
+        easJson.submit ??= {};
+        easJson.submit.production ??= {};
+        easJson.submit.production.ios ??= {};
+        easJson.submit.production.ios.ascAppId = v;
+      } else {
+        delete easJson.submit?.production?.ios?.ascAppId;
+      }
     },
   },
 ];
