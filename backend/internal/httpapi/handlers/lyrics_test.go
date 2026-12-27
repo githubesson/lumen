@@ -216,6 +216,18 @@ func TestGeniusTitleMatchAllowsAliasesButPrefersExact(t *testing.T) {
 	}
 }
 
+func TestSelectLRCLibCandidateRequiresRequestedArtist(t *testing.T) {
+	body := []byte(`[
+		{"trackName":"Song","artistName":"Artist","plainLyrics":"Correct result"},
+		{"trackName":"Song","artistName":"","syncedLyrics":"[00:03.00] Unknown"},
+		{"trackName":"Song","artistName":"...","syncedLyrics":"[00:03.00] Unknown"}
+	]`)
+	query := url.Values{"track_name": {"Song"}, "artist_name": {"Artist"}}
+	if got, ok := selectLRCLibCandidate(body, query); !ok || !strings.Contains(string(got), "Correct result") {
+		t.Fatalf("selected %s, want the requested artist's plain lyrics", got)
+	}
+}
+
 func TestSelectLRCLibCandidatePrefersTimestampedSyncedLyrics(t *testing.T) {
 	t.Parallel()
 

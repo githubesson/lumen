@@ -230,11 +230,11 @@ func (h *Share) Create(w http.ResponseWriter, r *http.Request) {
 		// long-lived, so the row must outlive this request.
 		id, err = materializeTIDALTrack(r.Context(), h.Library, h.TIDAL, ref.ID)
 		if err != nil {
-			if !errors.Is(err, tidal.ErrNotConfigured) {
+			if errors.Is(err, errTIDALLookup) && !errors.Is(err, tidal.ErrNotConfigured) {
 				slog.Warn("share create: tidal track materialize failed",
 					"tidal_track", ref.ID, "user", u.ID, "err", err)
 			}
-			writeTIDALError(w, err, "TIDAL refused this track", "tidal track lookup failed")
+			writeTrackResolveError(w, err)
 			return
 		}
 	default:
@@ -377,8 +377,7 @@ func (h *Share) loadPublicShare(w http.ResponseWriter, r *http.Request) (*public
 	}
 	t, err := h.Library.GetTrackPublic(r.Context(), id)
 	if err != nil {
-		// Personal uploads are private even when the owner opens the link.
-		http.Error(w, "not found", http.StatusNotFound)
+		writeStoreError(w, err)
 		return nil, false
 	}
 	share := &publicShare{
@@ -544,7 +543,7 @@ func (h *Share) loadPublicTrack(w http.ResponseWriter, r *http.Request, id uuid.
 	if err != nil {
 		slog.Warn(logLabel+": track lookup failed",
 			"track_id", id.String(), "err", err)
-		http.Error(w, "not found", http.StatusNotFound)
+		writeStoreError(w, err)
 		return nil, false
 	}
 	if !isTIDALTrack(t) && !pathsafe.WithinAnyRoot(h.Ingest.AllRoots(r.Context()), t.FilePath) {

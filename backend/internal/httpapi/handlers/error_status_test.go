@@ -6,16 +6,23 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/githubesson/lumen/internal/auth"
+	"github.com/githubesson/lumen/internal/httpapi/middleware"
 	"github.com/githubesson/lumen/internal/library"
 	"github.com/githubesson/lumen/internal/playlists"
+	"github.com/githubesson/lumen/internal/testdb"
 	"github.com/githubesson/lumen/internal/tidal"
+	"github.com/githubesson/lumen/internal/tidaldl"
+	"github.com/githubesson/lumen/internal/users"
 )
 
 // closedPool is a pool every query on fails, as when the database is
@@ -56,6 +63,120 @@ func TestPublicAlbumCoverReportsLookupFailure(t *testing.T) {
 			t.Errorf("%s: status %d, want 500", path, rec.Code)
 		}
 	}
+}
+
+func TestCoverAndShareEndpointsReportLookupFailures(t *testing.T) {
+	key := []byte("test-signing-key")
+	lib := library.NewStore(closedPool(t))
+	tracks := &Tracks{Library: lib, CoverSignKey: key}
+	share := &Share{Library: lib, ShareSignKey: key}
+	id := uuid.New()
+	for _, tc := range []struct {
+		name, path string
+		handler    http.HandlerFunc
+	}{
+		{"track cover", id.String(), tracks.TrackCover},
+		{"personal cover", id.String(), tracks.PutTrackCover},
+		{"sign cover", "sign?album_id=" + id.String(), tracks.SignCover},
+		{"share a TIDAL track", "tidal:1?t=0", share.Create},
+	} {
+		rec := serveAuthenticated(t, "/{id}", tc.handler, "/"+tc.path)
+		if rec.Code != http.StatusInternalServerError {
+			t.Errorf("%s returned %d, want 500", tc.name, rec.Code)
+		}
+	}
+	path := "/share?t=0&sig=" + auth.SignShareURL(key, id.String(), 0)
+	for name, handler := range map[string]http.HandlerFunc{
+		"page": share.Page, "info": share.PublicInfo, "embed": share.Embed,
+		"media": func(w http.ResponseWriter, r *http.Request) {
+			share.loadPublicTrack(w, r, id, "test")
+		},
+	} {
+		req := withURLParams(httptest.NewRequest(http.MethodGet, path, nil), "id", id.String())
+		rec := httptest.NewRecorder()
+		handler(rec, req)
+		if rec.Code != http.StatusInternalServerError {
+			t.Errorf("%s returned %d, want 500", name, rec.Code)
+		}
+	}
+}
+
+// Fail only the indicated lookup, leaving the rest of each request healthy.
+type failLookup string
+
+func (f failLookup) TraceQueryStart(ctx context.Context, _ *pgx.Conn, q pgx.TraceQueryStartData) context.Context {
+	if strings.Contains(q.SQL, string(f)) {
+		canceled, cancel := context.WithCancel(ctx)
+		cancel()
+		return canceled
+	}
+	return ctx
+}
+
+func (failLookup) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+func TestSecondaryLookupFailures(t *testing.T) {
+	ctx, pool := testdb.Open(t, "")
+	failing := func(t *testing.T, lookup failLookup) *pgxpool.Pool {
+		t.Helper()
+		cfg := pool.Config()
+		cfg.ConnConfig.Tracer = lookup
+		broken, err := pgxpool.NewWithConfig(ctx, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(broken.Close)
+		return broken
+	}
+	t.Run("album download", func(t *testing.T) {
+		id := uuid.NewString()
+		if err := library.NewStore(pool).SaveTIDALAlbum(ctx, tidal.Album{ID: id, Title: "Record"}); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { pool.Exec(ctx, "DELETE FROM tidal_albums WHERE tidal_id=$1", id) })
+		h := &AdminTIDALDownloads{Library: library.NewStore(failing(t, "a.tidal_album_id = $1")), Store: tidaldl.NewStore(pool)}
+		if rec := serveAuthenticated(t, "/{id}", h.DownloadAlbum, "/"+id); rec.Code != http.StatusInternalServerError {
+			t.Fatalf("download returned %d, want 500", rec.Code)
+		}
+	})
+	t.Run("remote cover", func(t *testing.T) {
+		id := uuid.New()
+		h := &Tracks{Library: library.NewStore(failing(t, "t.external_meta->>'cover_id'")), CoverSignKey: []byte("test-signing-key")}
+		if rec := serveAuthenticated(t, "/{id}", h.AlbumCover, "/"+id.String()); rec.Code != http.StatusInternalServerError {
+			t.Errorf("album cover returned %d, want 500", rec.Code)
+		}
+		path, _ := signedAlbumCoverPath(h.CoverSignKey, id, nil, time.Now())
+		req := withURLParams(httptest.NewRequest(http.MethodGet, path, nil), "id", id.String())
+		rec := httptest.NewRecorder()
+		h.PublicAlbumCover(rec, req)
+		if rec.Code != http.StatusInternalServerError {
+			t.Errorf("public album cover returned %d, want 500", rec.Code)
+		}
+	})
+	t.Run("collaborator", func(t *testing.T) {
+		owner := uuid.New()
+		if _, err := pool.Exec(ctx, "INSERT INTO users(id,username,password_hash,role) VALUES($1,$2,'test','user')", owner, owner.String()); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { pool.Exec(ctx, "DELETE FROM users WHERE id=$1", owner) })
+		store := playlists.NewStore(pool)
+		p, err := store.Create(ctx, owner, "Test", "", playlists.VisibilityCollaborative)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { store.Delete(ctx, p.ID) })
+		for db, want := range map[*pgxpool.Pool]int{pool: http.StatusNotFound, closedPool(t): http.StatusInternalServerError} {
+			h := &Playlists{Store: store, Users: users.NewStore(db)}
+			body := strings.NewReader(`{"username":"` + uuid.NewString() + `","role":"editor"}`)
+			req := withURLParams(httptest.NewRequest(http.MethodPost, "/", body), "id", p.ID.String())
+			req.AddCookie(&http.Cookie{Name: "session", Value: owner.String()})
+			rec := httptest.NewRecorder()
+			middleware.Authenticate(userSessions{})(http.HandlerFunc(h.InviteCollaborator)).ServeHTTP(rec, req)
+			if rec.Code != want {
+				t.Errorf("invite returned %d, want %d", rec.Code, want)
+			}
+		}
+	})
 }
 
 // Only a malformed id is the caller's mistake. A missing track, TIDAL

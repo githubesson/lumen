@@ -791,7 +791,11 @@ func (h *Playlists) InviteCollaborator(w http.ResponseWriter, r *http.Request) {
 	}
 	target, err := h.Users.ByUsername(r.Context(), req.Username)
 	if err != nil {
-		http.Error(w, "user not found", http.StatusNotFound)
+		if errors.Is(err, users.ErrNotFound) {
+			http.Error(w, "user not found", http.StatusNotFound)
+		} else {
+			writeStoreError(w, err)
+		}
 		return
 	}
 	if target.ID == actor.ID {

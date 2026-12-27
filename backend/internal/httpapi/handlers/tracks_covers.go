@@ -61,12 +61,12 @@ func (h *Tracks) TrackCover(w http.ResponseWriter, r *http.Request) {
 	}
 	id, err := resolveTrackRowID(r.Context(), h.Library, h.TIDAL, u.ID, chi.URLParam(r, "id"), false)
 	if err != nil {
-		http.Error(w, "not found", http.StatusNotFound)
+		writeTrackResolveError(w, err)
 		return
 	}
 	t, err := h.Library.GetTrack(r.Context(), id, u.ID)
 	if err != nil {
-		http.Error(w, "not found", http.StatusNotFound)
+		writeStoreError(w, err)
 		return
 	}
 	maxSize := parseCoverMaxSize(r)
@@ -101,7 +101,7 @@ func (h *Tracks) AlbumCover(w http.ResponseWriter, r *http.Request) {
 	}
 	cover, err := h.Library.RemoteAlbumCoverForViewer(r.Context(), id, u.ID)
 	if err != nil {
-		http.Error(w, "not found", http.StatusNotFound)
+		writeStoreError(w, err)
 		return
 	}
 	h.serveRemoteCover(w, r, remoteCoverURLForSize(cover, maxSize))
@@ -152,7 +152,12 @@ func (h *Tracks) PutTrackCover(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Check ownership before anything reaches storage.
-	if t, err := h.Library.GetTrack(r.Context(), id, u.ID); err != nil || t.OwnerID == nil || *t.OwnerID != u.ID {
+	t, err := h.Library.GetTrack(r.Context(), id, u.ID)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	if t.OwnerID == nil || *t.OwnerID != u.ID {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
@@ -271,7 +276,11 @@ func (h *Tracks) SignCover(w http.ResponseWriter, r *http.Request) {
 	// a URL that will resolve to 404 on Discord (which then caches the
 	// failure).
 	if _, err := h.Library.AlbumCoverPathForViewer(r.Context(), id, u.ID); err != nil {
-		http.Error(w, "no cover", http.StatusNotFound)
+		if errors.Is(err, library.ErrNotFound) {
+			http.Error(w, "no cover", http.StatusNotFound)
+		} else {
+			writeStoreError(w, err)
+		}
 		return
 	}
 	// Bind the viewer: their personal-upload cover may be the only one.
@@ -365,7 +374,7 @@ func (h *Tracks) PublicAlbumCover(w http.ResponseWriter, r *http.Request) {
 	// to the remote CDN artwork referenced by their tracks' metadata.
 	cover, err := h.Library.RemoteAlbumCover(r.Context(), id)
 	if err != nil {
-		http.Error(w, "not found", http.StatusNotFound)
+		writeStoreError(w, err)
 		return
 	}
 	u, err := allowedRemoteCoverURL(remoteCoverURLForSize(cover, maxServedCoverDimension))

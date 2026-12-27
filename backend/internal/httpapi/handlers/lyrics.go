@@ -424,7 +424,7 @@ func selectLRCLibCandidate(body []byte, query url.Values) ([]byte, bool) {
 		}
 		if requestedArtist != "" {
 			actualArtist := comparableLyricsMetadata(candidate.ArtistName)
-			if !strings.Contains(actualArtist, requestedArtist) && !strings.Contains(requestedArtist, actualArtist) {
+			if actualArtist == "" || (!strings.Contains(actualArtist, requestedArtist) && !strings.Contains(requestedArtist, actualArtist)) {
 				continue
 			}
 		}
