@@ -14,6 +14,7 @@ import (
 
 	"github.com/githubesson/lumen/internal/audiofile"
 	"github.com/githubesson/lumen/internal/dbtext"
+	"github.com/githubesson/lumen/internal/dbutil"
 )
 
 var (
@@ -25,6 +26,12 @@ type rootCopy struct {
 	ID                    uuid.UUID
 	Path, Original, Audio string
 	OriginalSize          int64
+	WholeFile             bool
+}
+
+type verifiedRetag struct {
+	rootCopy
+	recording audiofile.Identity
 }
 
 // RootPurge holds the results of reading copies before locking the roots or
@@ -36,6 +43,7 @@ type RootPurge struct {
 	copies      []rootCopy
 	files       map[string]os.FileInfo
 	promotions  []rootCopy
+	retagged    []verifiedRetag
 }
 
 // Inside the removed root, only a watched root nested within it counts.
@@ -55,7 +63,9 @@ var purgeCandidates = `
 	AND NOT ` + watchedPath("t.file_path")
 
 var purgeCopies = `
-	SELECT a.track_id, a.file_path, t.file_path, COALESCE(encode(t.audio_sha256, 'hex'), ''), t.file_size
+	SELECT a.track_id, a.file_path, t.file_path, COALESCE(encode(t.audio_sha256, 'hex'), ''), t.file_size,
+	       EXISTS (SELECT 1 FROM track_audio_files f
+	               WHERE f.track_id = t.id AND f.file_sha256 = t.audio_sha256 AND f.audio_sha256 = t.audio_sha256)
 	FROM track_aliases a JOIN tracks t ON t.id = a.track_id
 	WHERE ` + purgeCandidates + ` AND ` + watchedPath("a.file_path") + `
 	ORDER BY a.track_id, a.id`
@@ -91,15 +101,11 @@ func (s *Store) PrepareRootPurge(ctx context.Context, prefix string, inner, live
 		if info == nil || info.Size() == 0 {
 			continue
 		}
-		if len(c.Audio) == 40 {
-			// A legacy tag.Sum may cover only the first M4A media block.
-			// Verifying it can also require the original file.
-			if _, err := p.observe(c.Original); err != nil {
-				failed = append(failed, c.Original)
-				continue
-			}
+		id, err := audiofile.Identify(ctx, c.Path)
+		var match bool
+		if err == nil {
+			match, err = p.aliasMatchesAudio(ctx, s.db, c, id)
 		}
-		match, err := aliasMatchesAudio(ctx, s.db, c.Path, c.Original, c.Audio, c.OriginalSize)
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
@@ -109,6 +115,9 @@ func (s *Store) PrepareRootPurge(ctx context.Context, prefix string, inner, live
 		}
 		if match && (len(p.promotions) == 0 || p.promotions[len(p.promotions)-1].ID != c.ID) {
 			p.promotions = append(p.promotions, c)
+			if c.WholeFile && id.File != c.Audio {
+				p.retagged = append(p.retagged, verifiedRetag{c, id})
+			}
 		}
 	}
 	if len(failed) != 0 {
@@ -197,6 +206,12 @@ func (p *RootPurge) Apply(ctx context.Context, tx pgx.Tx) (int64, error) {
 		return 0, unverifiedCopies(changed)
 	}
 
+	if len(p.retagged) > 0 {
+		if err := p.upgradeRetagged(ctx, tx); err != nil {
+			return 0, err
+		}
+	}
+
 	// Promote all verified copies together so the time under lock doesn't
 	// include two round trips per track on a large drive.
 	keep := make([]uuid.UUID, 0, len(p.promotions))
@@ -245,4 +260,49 @@ func (p *RootPurge) Apply(ctx context.Context, tx pgx.Tx) (int64, error) {
 		return 0, err
 	}
 	return tag.RowsAffected(), nil
+}
+
+// A retagged copy was verified against the original stream. Save that stream
+// for both sets of bytes, so either file still resolves to this track even
+// if FFmpeg goes away again. Never take over another track's recording.
+func (p *RootPurge) upgradeRetagged(ctx context.Context, tx pgx.Tx) error {
+	var ids []uuid.UUID
+	var paths, streams, originals, files, media []string
+	for _, c := range p.retagged {
+		ids = append(ids, c.ID)
+		paths = append(paths, c.Path)
+		streams = append(streams, c.recording.Audio)
+		originals = append(originals, c.Audio)
+		files = append(files, c.recording.File)
+		media = append(media, c.recording.Media)
+	}
+	tag, err := tx.Exec(ctx, `
+		WITH upgraded AS (
+			UPDATE tracks t SET audio_sha256 = decode(c.stream, 'hex')
+			FROM unnest($1::uuid[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[])
+			    AS c(id, path, stream, original, file_hash, media)
+			WHERE t.id = c.id AND NOT EXISTS (
+				SELECT 1 FROM tracks other
+				WHERE other.id <> t.id AND other.owner_id IS NOT DISTINCT FROM t.owner_id
+				  AND (other.audio_sha256 = decode(c.stream, 'hex')
+				    OR (other.file_path = c.path AND other.deleted_at IS NULL))
+			)
+			RETURNING t.id, t.audio_sha256, c.original, c.file_hash, c.media
+		), copies AS (
+			INSERT INTO track_audio_files(track_id, file_sha256, media_sha256, audio_sha256)
+			SELECT id, decode(file_hash, 'hex'), decode(NULLIF(media, ''), 'hex'), audio_sha256
+			FROM upgraded WHERE file_hash <> ''
+			ON CONFLICT (track_id, file_sha256) DO UPDATE
+			SET audio_sha256 = excluded.audio_sha256, media_sha256 = excluded.media_sha256
+		)
+		UPDATE track_audio_files f SET audio_sha256 = u.audio_sha256
+		FROM upgraded u WHERE f.track_id = u.id AND f.file_sha256 = decode(u.original, 'hex')`,
+		ids, paths, streams, originals, files, media)
+	if err != nil && !dbutil.IsUniqueViolation(err) {
+		return err
+	}
+	if err != nil || tag.RowsAffected() != int64(len(ids)) {
+		return unverifiedCopies(paths)
+	}
+	return nil
 }

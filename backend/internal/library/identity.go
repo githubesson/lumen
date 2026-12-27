@@ -44,25 +44,45 @@ func FileAudio(ctx context.Context, q audioQuery, path string) (string, error) {
 
 // A failed comparison must stop a purge. Only a verified mismatch allows the
 // caller to disregard an existing copy.
-func aliasMatchesAudio(ctx context.Context, q audioQuery, path, original, audio string, originalSize int64) (bool, error) {
-	if len(audio) != 40 && len(audio) != 64 {
+func (p *RootPurge) aliasMatchesAudio(ctx context.Context, q audioQuery, c rootCopy, id audiofile.Identity) (bool, error) {
+	if len(c.Audio) != 40 && len(c.Audio) != 64 {
 		return false, errors.New("unknown recording checksum")
 	}
-	id, err := audiofile.Identify(ctx, path)
-	if err != nil {
-		return false, err
+	if len(c.Audio) == 40 {
+		if _, err := p.observe(c.Original); err != nil {
+			return false, err
+		}
+		return legacyAliasMatches(ctx, id, c.Path, c.Original, c.Audio, c.OriginalSize)
 	}
-	if len(audio) == 40 {
-		return legacyAliasMatches(ctx, id, path, original, audio, originalSize)
+	if c.WholeFile {
+		if id.File == c.Audio {
+			return true, nil
+		}
+		// Different file bytes can be a tag edit. Only compare streams if
+		// the original still has the bytes that established this track.
+		if id.Fallback {
+			return false, ErrUnverifiedAudio
+		}
+		if _, err := p.observe(c.Original); err != nil {
+			return false, err
+		}
+		src, err := audiofile.Identify(ctx, c.Original)
+		if err != nil {
+			return false, err
+		}
+		if src.File != c.Audio || src.Fallback {
+			return false, ErrUnverifiedAudio
+		}
+		return src.Audio == id.Audio, nil
 	}
-	if id.Audio == audio || id.File != "" && id.File == audio || id.Media != "" && id.Media == audio {
+	if id.Audio == c.Audio || id.File == c.Audio || id.Media == c.Audio {
 		return true, nil
 	}
 	if !id.Fallback {
 		return false, nil
 	}
-	sum, err := resolveFileAudio(ctx, q, original, id)
-	return sum == audio, err
+	sum, err := resolveFileAudio(ctx, q, c.Original, id)
+	return sum == c.Audio, err
 }
 
 // tag.Sum may cover just the first fragment. Verify the original against

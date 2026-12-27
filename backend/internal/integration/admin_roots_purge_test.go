@@ -440,6 +440,95 @@ func TestRemoveRootVerifiesOldRecordingsAndKeepsHistory(t *testing.T) {
 	}
 }
 
+func TestRemoveRootRetaggedWholeFileCopy(t *testing.T) {
+	if runtime.GOOS == "windows" || !ffsafe.HasFFmpeg() {
+		t.Skip("requires a POSIX ffmpeg stand-in")
+	}
+	for _, scenario := range []string{"retagged", "missing original", "changed original", "another track at copy", "changed during verification"} {
+		t.Run(scenario, func(t *testing.T) {
+			m := newMovedLibrary(t)
+			remove := removalRequest(t, m)
+			bin := t.TempDir()
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			write := func(path, contents string) {
+				t.Helper()
+				if err := os.WriteFile(path, []byte(contents), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			command := filepath.Join(bin, "ffmpeg")
+			write(command, "#!/bin/sh\nexit 1\n")
+			original, copyPath := filepath.Join(m.extra, "song.ogg"), filepath.Join(m.primary, "copy.ogg")
+			data := strings.Repeat(m.sfx, 128)
+			write(original, data)
+			id := m.ingest(original)
+			m.love(id)
+			write(copyPath, data)
+			if m.ingest(copyPath) != id {
+				t.Fatal("duplicate did not record an alias")
+			}
+			write(copyPath, data+"new title")
+
+			checkConflict := func() {
+				t.Helper()
+				if body := remove(http.StatusConflict); !strings.Contains(body, copyPath) || m.live()[id] != original {
+					t.Fatalf("unverified copy omitted or original lost: %s", body)
+				}
+				m.wantRefs(id, loved)
+			}
+			checkConflict()
+			if scenario == "another track at copy" {
+				m.ingest(copyPath)
+			}
+			stream := strings.ReplaceAll(uuid.NewString()+uuid.NewString(), "-", "")
+			write(command, "#!/bin/sh\necho SHA256="+stream+"\n")
+			switch scenario {
+			case "missing original":
+				m.move(original, original+".gone")
+			case "changed original":
+				write(original, data+"different bytes")
+			case "changed during verification":
+				sep := string(filepath.Separator)
+				plan, err := m.lib.PrepareRootPurge(m.ctx, m.extra+sep, nil, []string{m.primary + sep})
+				if err != nil {
+					t.Fatal(err)
+				}
+				write(original, data+"changed after the comparison")
+				tx, err := m.pool.Begin(m.ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer tx.Rollback(m.ctx)
+				if _, err := plan.Apply(m.ctx, tx); !errors.Is(err, library.ErrUnverifiedCopies) {
+					t.Fatalf("outdated comparison returned %v", err)
+				}
+				return
+			case "retagged":
+				remove(http.StatusOK)
+				m.wantOnly(id, copyPath)
+				for _, offline := range []bool{false, true} {
+					if offline {
+						write(command, "#!/bin/sh\nexit 1\n")
+					}
+					p := &ingest.RescanProgress{}
+					if err := m.svc.RescanWithOptions(m.ctx, p, ingest.RescanOptions{Force: true}); err != nil || p.Errored.Load() != 0 || p.Inserted.Load() != 0 {
+						t.Fatalf("forced scan inserted %d with %d errors, %v", p.Inserted.Load(), p.Errored.Load(), err)
+					}
+					m.wantOnly(id, copyPath)
+				}
+				// The old bytes can also come back while FFmpeg is down.
+				returned := filepath.Join(m.primary, "returned.ogg")
+				write(returned, data)
+				if m.ingest(returned) != id {
+					t.Fatal("original bytes lost their association with the recording")
+				}
+				return
+			}
+			checkConflict()
+		})
+	}
+}
+
 func TestRemoveRootNeedsAnAccessibleDriveAndComparableAudio(t *testing.T) {
 	m := newMovedLibrary(t)
 	remove := removalRequest(t, m)
