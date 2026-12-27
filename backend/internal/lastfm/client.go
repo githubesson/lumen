@@ -122,7 +122,59 @@ func (c *Client) Scrobble(ctx context.Context, sessionKey string, track Track) e
 	params.Set("sk", sessionKey)
 	params.Set("timestamp", strconv.FormatInt(track.StartedAt.UTC().Unix(), 10))
 	params.Set("chosenByUser", "1")
-	return c.call(ctx, params, &struct{}{})
+	var out struct {
+		Scrobbles struct {
+			Counts struct {
+				Accepted json.Number `json:"accepted"`
+				Ignored  json.Number `json:"ignored"`
+			} `json:"@attr"`
+			Scrobble json.RawMessage `json:"scrobble"`
+		} `json:"scrobbles"`
+	}
+	if err := c.call(ctx, params, &out); err != nil {
+		return err
+	}
+	// Each request submits exactly one play. Last.fm can decline it in an
+	// otherwise successful HTTP response.
+	counts := out.Scrobbles.Counts
+	if counts.Ignored != "" && counts.Ignored != "0" {
+		if reason := ignoredReason(out.Scrobbles.Scrobble); reason != "" {
+			return fmt.Errorf("last.fm ignored the scrobble: %s", reason)
+		}
+		return fmt.Errorf("last.fm ignored the scrobble")
+	}
+	if counts.Accepted != "1" {
+		return fmt.Errorf("last.fm did not confirm the scrobble")
+	}
+	return nil
+}
+
+// Read the optional explanation separately so a missing or unexpected
+// detail cannot override the accepted and ignored counters.
+func ignoredReason(raw json.RawMessage) string {
+	var result struct {
+		Message struct {
+			Text string      `json:"#text"`
+			Code json.Number `json:"code"`
+		} `json:"ignoredMessage"`
+	}
+	if len(raw) > 0 && raw[0] == '[' {
+		var entries []json.RawMessage
+		if json.Unmarshal(raw, &entries) != nil || len(entries) == 0 {
+			return ""
+		}
+		raw = entries[0]
+	}
+	if json.Unmarshal(raw, &result) != nil {
+		return ""
+	}
+	if text := strings.TrimSpace(result.Message.Text); text != "" {
+		return text
+	}
+	if code := result.Message.Code; code != "" && code != "0" {
+		return "code " + code.String()
+	}
+	return ""
 }
 
 func trackParams(track Track) url.Values {

@@ -56,6 +56,9 @@ func TestReplayBreakdownsShareOneCount(t *testing.T) {
 	mustExec(t, pool, `UPDATE tracks SET genre='' WHERE id=$1`, b)
 	local, remoteMixed := song(&mixed, first), remote(mixed, "111")
 	mustExec(t, pool, `UPDATE tracks SET genre='Jazz' WHERE id IN ($1,$2)`, local, remoteMixed)
+	// Deliberately reverse title and id order for a pair tied on plays.
+	mustExec(t, pool, `UPDATE tracks SET title=CASE WHEN id=LEAST($1::uuid,$2::uuid) THEN 'Z' ELSE 'A' END
+		WHERE id IN ($1,$2)`, local, remoteMixed)
 	remotes := []uuid.UUID{remote(remoteOnly, ""), remote(remoteOnly, "222")}
 	linked := song(nil, first)
 	mustExec(t, pool, `UPDATE tracks SET linked_to=$2, library_visible=FALSE WHERE id=$1`, linked, a)
@@ -76,8 +79,9 @@ func TestReplayBreakdownsShareOneCount(t *testing.T) {
 	play(remotes[0], "2024-03-04 00:00:00+00", 0.0005)
 	play(remotes[1], "2024-03-04 00:00:00+00", 1)
 	play(linked, "2024-03-04 01:00:00+00", 0.5)
-	// Counted nowhere, except as years to pick.
+	// Neither the newest nor an older year qualifies on these plays alone.
 	for _, id := range []uuid.UUID{deleted, private} {
+		play(id, "2025-01-02 12:00:00+00", 1)
 		play(id, "2024-03-03 00:00:00+00", 1)
 		play(id, "2021-12-31 23:59:59+00", 1)
 	}
@@ -138,7 +142,7 @@ func TestReplayBreakdownsShareOneCount(t *testing.T) {
 	if want := map[string]int{"2024-03-01": 2, "2024-03-02": 4, "2024-03-04": 3}; data.Bucket != library.BucketDay || !reflect.DeepEqual(days, want) {
 		t.Fatalf("activity by %s = %v", data.Bucket, days)
 	}
-	if !slices.Equal(data.AvailableYears, []int{2024, 2021, 2019}) {
+	if !slices.Equal(data.AvailableYears, []int{2024, 2019}) {
 		t.Fatalf("years = %v", data.AvailableYears)
 	}
 
@@ -151,6 +155,11 @@ func TestReplayBreakdownsShareOneCount(t *testing.T) {
 	want := append(byID(a, b), byID(local, remoteMixed, remotes[0], remotes[1], linked)...)
 	if err != nil || !slices.Equal(ids, want) {
 		t.Fatalf("ranked ids = %v, %v, want %v", ids, err, want)
+	}
+	for i, track := range data.TopTracks {
+		if track.ID != ids[i] {
+			t.Errorf("Replay track %d = %s, playlist has %s", i, track.ID, ids[i])
+		}
 	}
 	all, err := lib.ReplayStats(ctx, library.ReplayStatsParams{ViewerID: viewer})
 	if err != nil || all.Summary.TotalPlays != 12 || all.Bucket != library.BucketMonth || len(all.Activity) != 3 {

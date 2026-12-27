@@ -59,6 +59,11 @@ func (s *Store) SaveTIDALAlbum(ctx context.Context, a tidal.Album) error {
 			old                     cachedRelease
 			artistsJSON, tracksJSON []byte
 		)
+		// FOR UPDATE cannot lock an absent row. Serialize even the first
+		// saves of a release before taking the snapshot used for the merge.
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('tidal_album:' || $1, 0))`, a.ID); err != nil {
+			return err
+		}
 		err := tx.QueryRow(ctx, `
 			SELECT title, artist, artists, release_year, release_date, copyright, cover_id, cover_url,
 			       duration_ms, tracks
@@ -91,12 +96,7 @@ func (s *Store) SaveTIDALAlbum(ctx context.Context, a tidal.Album) error {
 			ON CONFLICT (tidal_id) DO UPDATE SET
 				title = EXCLUDED.title, artist = EXCLUDED.artist, artists = EXCLUDED.artists,
 				release_year = EXCLUDED.release_year,
-				-- Two first writes can race past the row lock (there's no row yet):
-				-- the one without these facts mustn't blank the other's.
-				release_date = CASE WHEN EXCLUDED.release_date <> '' THEN EXCLUDED.release_date
-				                    WHEN tidal_albums.release_year = EXCLUDED.release_year THEN tidal_albums.release_date
-				                    ELSE '' END,
-				copyright = COALESCE(NULLIF(EXCLUDED.copyright, ''), tidal_albums.copyright),
+				release_date = EXCLUDED.release_date, copyright = EXCLUDED.copyright,
 				cover_id = EXCLUDED.cover_id,
 				cover_url = EXCLUDED.cover_url, track_count = EXCLUDED.track_count,
 				duration_ms = EXCLUDED.duration_ms, tracks = EXCLUDED.tracks, fetched_at = NOW()`,

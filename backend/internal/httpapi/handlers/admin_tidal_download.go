@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -156,6 +157,9 @@ func (h *AdminTIDALDownloads) DownloadAlbum(w http.ResponseWriter, r *http.Reque
 	var localAlbum *uuid.UUID
 	if id, err := h.Library.LocalAlbumForTIDAL(r.Context(), release.ID, u.ID); err == nil {
 		localAlbum = &id
+	} else if !errors.Is(err, library.ErrNotFound) {
+		writeStoreError(w, err)
+		return
 	}
 	view, err := mergeWithLibrary(r.Context(), h.Library, release, localAlbum, u.ID, false)
 	if err != nil {

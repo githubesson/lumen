@@ -932,10 +932,9 @@ const artistTrackOrder = `(a.title IS NULL), a.title, COALESCE(t.disc_no, 0),
 func (s *Store) ListArtistTracks(ctx context.Context, artistID, viewerID uuid.UUID) ([]TrackListItem, error) {
 	rows, err := s.db.Query(ctx, `
 		SELECT `+trackListColumns("$2")+`, t.created_at
-		FROM tracks t
-		INNER JOIN track_artists ta_filter
-		    ON ta_filter.track_id = t.id AND ta_filter.artist_id = $1`+trackListJoins+`
+		FROM tracks t`+trackListJoins+`
 		WHERE `+artistPageTrackP2+`
+		  AND EXISTS (SELECT 1 FROM track_artists credit WHERE credit.track_id = t.id AND credit.artist_id = $1)
 		GROUP BY t.id, a.title
 		ORDER BY `+artistTrackOrder+`
 		LIMIT $3`,

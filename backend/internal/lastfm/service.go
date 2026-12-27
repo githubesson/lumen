@@ -83,9 +83,8 @@ func (s *Service) NowPlaying(ctx context.Context, userID, trackID uuid.UUID) err
 	if err != nil {
 		return err
 	}
-	return s.submit(ctx, userID, func() error {
-		return s.Client.UpdateNowPlaying(ctx, connection.SessionKey, track)
-	})
+	err = s.Client.UpdateNowPlaying(ctx, connection.SessionKey, track)
+	return s.recordSubmission(ctx, userID, err, s.Store.setNowPlayingError)
 }
 
 func (s *Service) Scrobble(
@@ -106,14 +105,16 @@ func (s *Service) Scrobble(
 		return ErrIneligible
 	}
 	track.StartedAt = startedAt
-	return s.submit(ctx, userID, func() error {
-		return s.Client.Scrobble(ctx, connection.SessionKey, track)
-	})
+	err = s.Client.Scrobble(ctx, connection.SessionKey, track)
+	return s.recordSubmission(ctx, userID, err, s.Store.setScrobbleError)
 }
 
 func (s *Service) connectionAndTrack(ctx context.Context, userID, trackID uuid.UUID) (*Connection, Track, error) {
 	connection, err := s.Store.Get(ctx, userID)
-	if err != nil || connection.SessionKey == "" {
+	if err != nil {
+		return nil, Track{}, err
+	}
+	if connection.SessionKey == "" {
 		return nil, Track{}, ErrNotConnected
 	}
 	detail, err := s.Library.GetTrack(ctx, trackID, userID)
@@ -142,17 +143,21 @@ func (s *Service) connectionAndTrack(ctx context.Context, userID, trackID uuid.U
 	}, nil
 }
 
-func (s *Service) submit(ctx context.Context, userID uuid.UUID, call func() error) error {
-	err := call()
-	if err == nil {
-		_ = s.Store.SetError(ctx, userID, "")
-		return nil
-	}
+func (s *Service) recordSubmission(
+	ctx context.Context,
+	userID uuid.UUID,
+	err error,
+	setError func(context.Context, uuid.UUID, string) error,
+) error {
 	var apiErr *APIError
 	if errors.As(err, &apiErr) && apiErr.Code == 9 {
 		_ = s.Store.InvalidateSession(ctx, userID, apiErr.Error())
-	} else {
-		_ = s.Store.SetError(ctx, userID, err.Error())
+		return err
 	}
+	var message string
+	if err != nil {
+		message = err.Error()
+	}
+	_ = setError(ctx, userID, message)
 	return err
 }

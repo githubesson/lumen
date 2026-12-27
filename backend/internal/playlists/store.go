@@ -794,20 +794,17 @@ func (s *Store) ReplaceOrder(ctx context.Context, id, viewerID uuid.UUID, trackI
 
 // --- Collaborators ---
 
-// InviteCollaborator creates a pending collaborator row. Only callable on
-// collaborative playlists. Re-invites (after decline / removal) replace the
-// old row.
+// InviteCollaborator creates or refreshes a pending invitation. A repeat
+// invite leaves accepted membership intact, including its role and dates.
 func (s *Store) InviteCollaborator(ctx context.Context, playlistID, userID uuid.UUID, role CollaboratorRole) error {
 	tag, err := s.db.Exec(ctx, `
-		INSERT INTO playlist_collaborators (playlist_id, user_id, role, status)
+		INSERT INTO playlist_collaborators AS pc (playlist_id, user_id, role, status)
 		SELECT $1, $2, $3, 'pending'
 		FROM playlists
 		WHERE id = $1 AND visibility = 'collaborative'
 		ON CONFLICT (playlist_id, user_id) DO UPDATE
-		SET role = EXCLUDED.role,
-		    status = 'pending',
-		    invited_at = NOW(),
-		    accepted_at = NULL`, playlistID, userID, role)
+		SET role = CASE WHEN pc.status = 'pending' THEN EXCLUDED.role ELSE pc.role END,
+		    invited_at = CASE WHEN pc.status = 'pending' THEN NOW() ELSE pc.invited_at END`, playlistID, userID, role)
 	if err != nil {
 		return err
 	}

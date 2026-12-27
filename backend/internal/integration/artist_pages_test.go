@@ -78,6 +78,18 @@ func artistName(t *testing.T, ctx context.Context, pool *pgxpool.Pool, id uuid.U
 	return name
 }
 
+func TestArtistTrackDisplaysPrimaryOnceAcrossRoles(t *testing.T) {
+	ctx, pool := openRedteamDB(t)
+	viewer := redteamUser(t, ctx, pool)
+	performer := pageArtist(t, ctx, pool, "Performer")
+	track := redteamTrack(t, ctx, pool, nil, nil)
+	credit(t, ctx, pool, track, performer, performer)
+	rows, err := library.NewStore(pool).ListArtistTracks(ctx, performer, viewer)
+	if err != nil || len(rows) != 1 || rows[0].ID != track || rows[0].Artist != artistName(t, ctx, pool, performer) {
+		t.Fatalf("tracks with two roles = %+v, %v", rows, err)
+	}
+}
+
 // Replay counts plays of every track, TIDAL copies included, but only an
 // artist with a library track the viewer can see has a page. Each top
 // artist, and each top track's artist, says which, by the page's own test.
