@@ -419,6 +419,21 @@ func TestCatalogQueriesNeverScanTheLibrary(t *testing.T) {
 		   AND h.ingested_file_size = s.ingested_file_size + 1 AND s.ingested_file_size IN (500, 600, 700)`,
 	)
 
+	// A snapshot older than the seed can keep VACUUM from marking its pages
+	// all-visible. Both totals below rely on index-only scans of tracks.
+	if err := waitFor(t, "the tracks visibility map to cover the seed", func() bool {
+		var ready bool
+		if err := pool.QueryRow(ctx, `SELECT relallvisible = relpages FROM pg_class WHERE oid = 'tracks'::regclass`).Scan(&ready); err != nil {
+			t.Fatal(err)
+		}
+		if !ready {
+			mustExec(t, pool, `VACUUM (ANALYZE, INDEX_CLEANUP ON) tracks`)
+		}
+		return ready
+	}); err != nil {
+		t.FailNow()
+	}
+
 	lib := library.NewStore(pool)
 	// read is how many rows of the big tables have been read so far, and how
 	// many blocks of them and their indexes that took.
