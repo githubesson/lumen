@@ -258,7 +258,7 @@ type Album struct {
 	// one; Copyright is its copyright line.
 	ReleaseDate string
 	Copyright   string
-	TrackCount  int
+	TrackCount  int // zero when a page doesn't report a total
 	DurationMS  int
 	CoverID     string
 	CoverURL    string
@@ -273,6 +273,12 @@ type Album struct {
 	// listed is Tracks without what album filled in, as a lookup of each
 	// track would describe it.
 	listed []Track
+}
+
+// HasAllTracks reports whether a listing can replace the cached release.
+// Without a total even a short page may be a proxy's own page limit.
+func (a Album) HasAllTracks() bool {
+	return a.TrackCount > 0 && len(a.Tracks) >= a.TrackCount && a.incompleteItems == 0
 }
 
 func (t Track) Metadata() map[string]any {
@@ -394,10 +400,11 @@ func (c *Client) FullAlbum(ctx context.Context, id string) (Album, error) {
 	keep(album.Tracks)
 	incomplete := album.incompleteItems
 	offset, got := album.pageItems, album.pageItems
-	// Keep going while pages come back full, or short (a proxy may cap the
-	// page size) while tracks are still missing.
+	// A proxy may cap the page size. Without a total only an empty page
+	// tells us we've reached the end.
+	unknownTotal := album.TrackCount <= 0
 	cutShort := false
-	for pages := 1; got > 0 && (got >= page || len(tracks) < album.TrackCount) &&
+	for pages := 1; got > 0 && (unknownTotal || got >= page || len(tracks) < album.TrackCount) &&
 		len(tracks) < maxFullAlbumTracks; pages++ {
 		if pages >= maxFullAlbumPages {
 			cutShort = true
@@ -422,7 +429,7 @@ func (c *Client) FullAlbum(ctx context.Context, id string) (Album, error) {
 	if len(tracks) >= maxFullAlbumTracks {
 		cutShort = true
 	}
-	if cutShort && len(tracks) < album.TrackCount {
+	if cutShort && (unknownTotal || len(tracks) < album.TrackCount) {
 		return Album{}, ErrIncompleteAlbum
 	}
 	// A track TIDAL listed without its title (a transient glitch) would read
@@ -431,6 +438,9 @@ func (c *Client) FullAlbum(ctx context.Context, id string) (Album, error) {
 		return Album{}, ErrIncompleteAlbum
 	}
 	album.Tracks = tracks
+	if unknownTotal {
+		album.TrackCount = len(tracks)
+	}
 	return album, nil
 }
 
@@ -608,8 +618,8 @@ func tidalMediaClient(base *http.Client) *http.Client {
 // FileResponse resolves a TIDAL track to a single, contiguous audio file
 // response suitable for download. It mirrors the playback resolution path
 // (manifest-first, playback-info fallback, same 10-minute stream-URL cache)
-// but instead of returning a rewritten HLS playlist, it descends into the
-// playlist (picking the highest-bandwidth variant when the manifest is a
+// and streams a direct audio response unchanged. For HLS it descends into
+// the playlist (picking the highest-bandwidth variant when the manifest is a
 // master playlist), fetches every segment, decrypts AES-128-CBC segments per
 // #EXT-X-KEY, and concatenates the decrypted bytes into one streamed body.
 //
@@ -1051,9 +1061,6 @@ func (a apiAlbum) album() Album {
 			track.CoverURL = album.CoverURL
 		}
 		album.Tracks = append(album.Tracks, track)
-	}
-	if album.TrackCount == 0 {
-		album.TrackCount = len(album.Tracks)
 	}
 	return album
 }

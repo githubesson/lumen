@@ -19,8 +19,8 @@ import (
 	"time"
 )
 
-// assembleHLSFile fetches the playlist at rawURL, descends into a master
-// playlist if present, then streams a concatenated, decrypted body of all
+// assembleHLSFile streams a direct file at rawURL as is. For HLS it descends
+// into a master playlist if present, then streams a decrypted body of all
 // media segments, less any that trim drops from the media playlist. onRefused
 // runs when TIDAL's media host refuses a segment after the response has
 // started, too late to report as an error.
@@ -29,10 +29,11 @@ func (c *Client) assembleHLSFile(ctx context.Context, rawURL string, head bool, 
 		slog.Warn("tidal hls file url rejected", "url", logSafeURL(rawURL), "err", err)
 		return nil, err
 	}
-	parsed, base, err := c.fetchAndParsePlaylist(ctx, rawURL)
-	if err != nil {
-		return nil, err
+	parsed, audio, err := c.fetchPlaylistOrAudio(ctx, rawURL, head)
+	if err != nil || audio != nil {
+		return audio, err
 	}
+	base, _ := url.Parse(rawURL)
 	if parsed.isMaster {
 		if len(parsed.variants) == 0 {
 			return nil, errors.New("tidal master playlist had no variants")
@@ -46,10 +47,11 @@ func (c *Client) assembleHLSFile(ctx context.Context, rawURL string, head bool, 
 		slog.Debug("tidal hls master picked variant",
 			"bandwidth", variant.bandwidth,
 			"url", logSafeURL(variantURL))
-		parsed, base, err = c.fetchAndParsePlaylist(ctx, variantURL)
-		if err != nil {
-			return nil, err
+		parsed, audio, err = c.fetchPlaylistOrAudio(ctx, variantURL, head)
+		if err != nil || audio != nil {
+			return audio, err
 		}
+		base, _ = url.Parse(variantURL)
 		if parsed.isMaster {
 			return nil, errors.New("tidal variant playlist was itself a master playlist")
 		}
@@ -140,13 +142,29 @@ func (c *Client) assembleHLSFile(ctx context.Context, rawURL string, head bool, 
 	return resp, nil
 }
 
-// fetchAndParsePlaylist GETs rawURL and parses the body as an HLS playlist.
-// The returned base URL is the playlist URL used to resolve relative URIs.
-func (c *Client) fetchAndParsePlaylist(ctx context.Context, rawURL string) (parsedPlaylist, *url.URL, error) {
+// fetchPlaylistOrAudio leaves a direct audio response open for the caller.
+// Only playlists need to be buffered and parsed.
+func (c *Client) fetchPlaylistOrAudio(ctx context.Context, rawURL string, head bool) (parsedPlaylist, *http.Response, error) {
 	resp, err := c.openStream(ctx, rawURL, nil)
 	if err != nil {
 		slog.Warn("tidal hls playlist fetch failed", "url", logSafeURL(rawURL), "err", err)
 		return parsedPlaylist{}, nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusForbidden {
+			return parsedPlaylist{}, nil, mediaRefusal(rawURL, resp.Status)
+		}
+		return parsedPlaylist{}, nil, fmt.Errorf("tidal hls playlist fetch failed: %s", resp.Status)
+	}
+	if !isHLSResponse(resp, rawURL) {
+		resp.Header.Set("Accept-Ranges", "none")
+		resp.Header.Set("Cache-Control", "private, max-age=0")
+		if head {
+			resp.Body.Close()
+			resp.Body = http.NoBody
+		}
+		return parsedPlaylist{}, resp, nil
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	resp.Body.Close()
@@ -154,18 +172,11 @@ func (c *Client) fetchAndParsePlaylist(ctx context.Context, rawURL string) (pars
 		slog.Warn("tidal hls playlist read failed", "url", logSafeURL(rawURL), "err", err)
 		return parsedPlaylist{}, nil, err
 	}
-	if resp.StatusCode == http.StatusForbidden {
-		return parsedPlaylist{}, nil, mediaRefusal(rawURL, resp.Status)
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return parsedPlaylist{}, nil, fmt.Errorf("tidal hls playlist fetch failed: %s", resp.Status)
-	}
-	base, _ := url.Parse(rawURL)
 	parsed, perr := parseHLSPlaylist(string(body))
 	if perr != nil {
 		return parsedPlaylist{}, nil, fmt.Errorf("tidal hls playlist parse failed: %w", perr)
 	}
-	return parsed, base, nil
+	return parsed, nil, nil
 }
 
 // fetchKey downloads an AES-128 key (16 bytes) from keyURL.
