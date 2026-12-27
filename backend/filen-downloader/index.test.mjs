@@ -169,6 +169,41 @@ test("rejects truncated downloads and removes partial files", async t => {
 })
 
 for (const kind of ["file", "folder"]) {
+  test(`${kind} links retry ingest of only the recorded source and size`, async t => {
+    const outDir = await temporaryDirectory(t)
+    const events = []
+    t.mock.method(console, "log", line => events.push(JSON.parse(line)))
+    let downloads = 0
+    const file = { name: "a:b.flac", uuid: "id", size: 4 }
+    const cloud = {
+      async filePublicLinkInfo() { return file },
+      async directoryPublicLinkInfo() { return { metadata: { name: "Album" }, parent: "root" } },
+      async directoryPublicLinkContent() {
+        return { files: [{ ...file, metadata: { name: file.name, key: "key" } }], folders: [] }
+      },
+      async downloadFileToLocal({ to, size }) {
+        downloads++
+        await writeFile(to, Buffer.alloc(size, downloads))
+      }
+    }
+    const download = kind === "file" ? downloadSingleFile : downloadFolderLink
+    const retained = {}
+    const scan = () => download(cloud, "link", "key", "", outDir, retained)
+    await scan()
+    const original = events[0].path
+    retained[file.name] = { path: original, size: 4, fileSize: 4, retryIngest: true }
+    await scan()
+    assert.equal(downloads, 1)
+    assert.deepEqual(events[1], { event: "file", status: "existing", path: original, relPath: file.name, size: 4 })
+    file.name = "a?b.flac" // same sanitized name
+    await scan()
+    file.name = "a:b.flac"
+    file.size = 5
+    await scan()
+    assert.equal(downloads, 3)
+    assert.deepEqual(await readFile(original), Buffer.alloc(4, 1))
+  })
+
   test(`${kind} links reuse deduplicated audio and recover when it goes missing`, async t => {
     const outDir = await temporaryDirectory(t)
     const canonicalDir = await temporaryDirectory(t)

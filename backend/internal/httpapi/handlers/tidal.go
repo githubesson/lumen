@@ -115,6 +115,11 @@ func (h *TIDAL) Album(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out := makeTIDALAlbumResp(album)
+	// A nonempty page sets a lower bound even when the proxy omits the
+	// total. Keep the client's unknown total intact for paging and caching.
+	if n := len(album.Tracks); n > 0 {
+		out.TrackCount = max(out.TrackCount, n, offset+n)
+	}
 	if h.Library != nil {
 		h.withLibrary(r.Context(), &out, album, u.ID)
 	}

@@ -52,7 +52,7 @@ func TestRetainedDownloadHistory(t *testing.T) {
 	if err := store.RecordDownload(ctx, DownloadInput{PinID: pin.ID, SourcePath: "duplicate.mp3", FilePath: original, SizeBytes: 5, Status: StatusDownloaded, TrackID: &id}); err != nil {
 		t.Fatal(err)
 	}
-	retained, err := store.retainedFiles(ctx, pin.ID)
+	retained, err := store.retainedFiles(ctx, pin.ID, pin.RootPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,7 +95,7 @@ console.log(JSON.stringify({event:"file",status:"existing",retained:true,relPath
 		}
 	})
 
-	files, err := store.retainedFiles(ctx, uuid.New())
+	files, err := store.retainedFiles(ctx, uuid.New(), pin.RootPath)
 	if err != nil || len(files) != 0 {
 		t.Fatalf("different pin: files=%v err=%v", files, err)
 	}
@@ -103,7 +103,7 @@ console.log(JSON.stringify({event:"file",status:"existing",retained:true,relPath
 		if _, err := pool.Exec(ctx, `UPDATE filen_downloads SET status=$2 WHERE pin_id=$1`, pin.ID, status); err != nil {
 			t.Fatal(err)
 		}
-		files, err := store.retainedFiles(ctx, pin.ID)
+		files, err := store.retainedFiles(ctx, pin.ID, pin.RootPath)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -115,7 +115,7 @@ console.log(JSON.stringify({event:"file",status:"existing",retained:true,relPath
 	if _, err := pool.Exec(ctx, `UPDATE tracks SET deleted_at=NOW() WHERE id=$1`, id); err != nil {
 		t.Fatal(err)
 	}
-	files, err = store.retainedFiles(ctx, pin.ID)
+	files, err = store.retainedFiles(ctx, pin.ID, pin.RootPath)
 	if err != nil || len(files) != 0 {
 		t.Fatalf("deleted track: files=%v err=%v", files, err)
 	}
@@ -125,7 +125,7 @@ console.log(JSON.stringify({event:"file",status:"existing",retained:true,relPath
 	if err := os.Remove(canonical); err != nil {
 		t.Fatal(err)
 	}
-	files, err = store.retainedFiles(ctx, pin.ID)
+	files, err = store.retainedFiles(ctx, pin.ID, pin.RootPath)
 	if err != nil || len(files) != 0 {
 		t.Fatalf("missing track: files=%v err=%v", files, err)
 	}
@@ -136,9 +136,13 @@ func TestReadEventsRejectsInvalidRetainedFiles(t *testing.T) {
 	if err := os.WriteFile(canonical, []byte("audio"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	retained := map[string]retainedFile{"song.mp3": {Path: canonical, Size: 10, FileSize: 5}}
+	retained := map[string]retainedFile{
+		"song.mp3":  {Path: canonical, Size: 10, FileSize: 5},
+		"retry.mp3": {Path: canonical, Size: 5, FileSize: 5, RetryIngest: true},
+	}
 	for _, event := range []string{
 		`{"event":"file","retained":true,"relPath":"unknown.mp3","status":"existing","size":10}`,
+		`{"event":"file","retained":true,"relPath":"retry.mp3","status":"existing","size":5}`,
 		`{"event":"file","retained":true,"relPath":"song.mp3","status":"downloaded","size":10}`,
 		`{"event":"file","retained":true,"relPath":"song.mp3","status":"existing","size":11}`,
 	} {
@@ -149,6 +153,54 @@ func TestReadEventsRejectsInvalidRetainedFiles(t *testing.T) {
 		if summary.Existing != 0 {
 			t.Fatal("counted invalid retained event")
 		}
+	}
+}
+
+// A successful transfer can still fail ingest. A later scan should retry
+// ingest on disk, unless the destination changed or the file is incomplete.
+func TestScanRetriesUnlinkedDownloadFromDisk(t *testing.T) {
+	scanner, pin := helperScanner(t, `
+import { writeFile } from "node:fs/promises"
+import path from "node:path"
+const chunks = []
+for await (const chunk of process.stdin) chunks.push(chunk)
+const relPath = "broken.flac"
+const prev = JSON.parse(Buffer.concat(chunks).toString("utf8"))[relPath]
+const file = path.join(process.argv.at(-1), "broken-1.flac")
+if (prev) {
+  if (!prev.retryIngest || prev.path !== file || prev.size !== 4 || prev.fileSize !== 4) throw Error("wrong retry file")
+} else {
+  await writeFile(file, "fLaC", { flag: "wx" })
+}
+console.log(JSON.stringify({event:"file",status:prev ? "existing" : "downloaded",relPath,path:file,size:4}))
+`)
+	ctx, pool := t.Context(), scanner.Store.db
+	scanner.Ingest = &ingest.Service{
+		DB: pool, Library: library.NewStore(pool), Storage: storage.NewLocal(pin.RootPath), MusicRoot: pin.RootPath,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	file := filepath.Join(pin.RootPath, "broken-1.flac")
+	t.Cleanup(func() { pool.Exec(context.Background(), "DELETE FROM ingest_errors WHERE file_path=$1", file) })
+	for i := 0; i < 3; i++ {
+		summary, err := scanner.ScanPin(ctx, pin)
+		if err != nil || summary.Seen != 1 || summary.Ingested != 0 || summary.Failed != 0 ||
+			(i == 0 && summary.Downloaded != 1) || (i > 0 && summary.Existing != 1) {
+			t.Fatalf("scan %d: %+v, %v", i, summary, err)
+		}
+		// Deleting the error each time lets us verify that ingest ran again.
+		result, err := pool.Exec(ctx, "DELETE FROM ingest_errors WHERE file_path=$1", file)
+		if err != nil || result.RowsAffected() != 1 {
+			t.Fatalf("scan %d: no fresh ingest error: %v", i, err)
+		}
+	}
+	if files, err := scanner.Store.retainedFiles(ctx, pin.ID, t.TempDir()); err != nil || len(files) != 0 {
+		t.Fatalf("retry outside new destination: %v, %v", files, err)
+	}
+	if err := os.Truncate(file, 2); err != nil {
+		t.Fatal(err)
+	}
+	if files, err := scanner.Store.retainedFiles(ctx, pin.ID, pin.RootPath); err != nil || len(files) != 0 {
+		t.Fatalf("retry of truncated download: %v, %v", files, err)
 	}
 }
 
