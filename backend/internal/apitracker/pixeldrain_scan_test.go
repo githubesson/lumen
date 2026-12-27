@@ -2,7 +2,6 @@ package apitracker
 
 import (
 	"context"
-	"encoding/binary"
 	"fmt"
 	"io"
 	"log/slog"
@@ -17,12 +16,13 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/githubesson/lumen/internal/db"
 	"github.com/githubesson/lumen/internal/downloadfile"
 	"github.com/githubesson/lumen/internal/ingest"
 	"github.com/githubesson/lumen/internal/library"
 	"github.com/githubesson/lumen/internal/sourceurl"
 	"github.com/githubesson/lumen/internal/storage"
+	"github.com/githubesson/lumen/internal/testdb"
+	"github.com/githubesson/lumen/internal/testmedia"
 )
 
 // fakePixeldrain serves pixeldrain lists from pixeldrain's API and their
@@ -83,19 +83,7 @@ func (f *fakePixeldrain) RoundTrip(r *http.Request) (*http.Response, error) {
 // pixeldrain support, whose records describe the file's page, are fetched
 // once more, after which their new records settle them.
 func TestScanPinDownloadsPixeldrainLinks(t *testing.T) {
-	url := os.Getenv("LUMEN_REVIEW_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("set LUMEN_REVIEW_TEST_DATABASE_URL to an isolated PostgreSQL database")
-	}
-	if err := db.Migrate(url); err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	pool, err := db.Open(ctx, url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
+	ctx, pool := testdb.Open(t, "")
 	lib := library.NewStore(pool)
 	store := NewStore(pool)
 	root := t.TempDir()
@@ -119,15 +107,15 @@ func TestScanPinDownloadsPixeldrainLinks(t *testing.T) {
 		// and length must keep separate files and tracks on every scan.
 		name := map[string]string{"a1": "one.flac", "b2": "one.flac", "x1": "solo.flac"}[id]
 		files[id] = filepath.Join(served, id, name)
-		writeTestFLAC(t, files[id], "pd-"+id+"-"+sfx, tags...)
+		testmedia.WriteFLAC(t, files[id], "pd-"+id+"-"+sfx, tags...)
 	}
 	// The real file behind "Old Page.mp3" has the name the page was saved
 	// under.
 	files["old1"], files["zip1"] = filepath.Join(served, "old.flac"), filepath.Join(served, "pack.zip")
 	files["page1"], files["clip1"] = filepath.Join(served, "Old Page.mp3"), filepath.Join(served, "clip.flac")
-	writeTestFLAC(t, files["old1"], "pd-old1-"+sfx, "TITLE=Old Tag")
-	writeTestFLAC(t, files["page1"], "pd-page1-"+sfx, "TITLE=Page Tag")
-	writeTestFLAC(t, files["clip1"], "pd-clip1-"+sfx, "TITLE=Clip Tag")
+	testmedia.WriteFLAC(t, files["old1"], "pd-old1-"+sfx, "TITLE=Old Tag")
+	testmedia.WriteFLAC(t, files["page1"], "pd-page1-"+sfx, "TITLE=Page Tag")
+	testmedia.WriteFLAC(t, files["clip1"], "pd-clip1-"+sfx, "TITLE=Clip Tag")
 	if err := os.WriteFile(files["zip1"], []byte("PK"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -175,7 +163,7 @@ func TestScanPinDownloadsPixeldrainLinks(t *testing.T) {
 	}
 	songs := filepath.Join(root, downloadfile.SanitizeName(era), "Unreleased") // the rows' type
 	pageTrack := recordPagesFromBeforeSupport(t, songs, func(path string) *uuid.UUID {
-		id, _ := scanner.ingestPath(ctx, path, false)
+		id, _ := scanner.Ingest.IngestDownload(ctx, path, false)
 		return id
 	}, func(in DownloadInput) error {
 		in.PinID = pin.ID
@@ -335,70 +323,23 @@ func checkOldLinksFetchedOnce(t *testing.T, pd *fakePixeldrain, songs string) {
 // A download of a song the library has goes again. A file that a scan finds
 // on disk may be anyone's.
 func TestOnlyADuplicateDownloadIsRemoved(t *testing.T) {
-	url := os.Getenv("LUMEN_REVIEW_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("set LUMEN_REVIEW_TEST_DATABASE_URL to an isolated PostgreSQL database")
-	}
-	if err := db.Migrate(url); err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	pool, err := db.Open(ctx, url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
+	ctx, pool := testdb.Open(t, "")
 	root := t.TempDir()
 	t.Cleanup(func() { pool.Exec(context.Background(), `DELETE FROM tracks WHERE starts_with(file_path,$1)`, root) })
-	lib := library.NewStore(pool)
-	scanner := Scanner{Library: lib, Ingest: &ingest.Service{
-		DB: pool, Library: lib, Storage: storage.NewLocal(root), MusicRoot: root,
+	svc := &ingest.Service{
+		DB: pool, Library: library.NewStore(pool), Storage: storage.NewLocal(root), MusicRoot: root,
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-	}}
+	}
 	song, again, audio := filepath.Join(root, "song.flac"), filepath.Join(root, "again.flac"), "again-"+uuid.NewString()
-	writeTestFLAC(t, song, audio)
-	first, _ := scanner.ingestPath(ctx, song, true)
+	testmedia.WriteFLAC(t, song, audio)
+	first, _ := svc.IngestDownload(ctx, song, true)
 	for _, written := range []bool{false, true} {
-		writeTestFLAC(t, again, audio)
-		if id, inserted := scanner.ingestPath(ctx, again, written); id == nil || first == nil || *id != *first || inserted {
+		testmedia.WriteFLAC(t, again, audio)
+		if id, inserted := svc.IngestDownload(ctx, again, written); id == nil || first == nil || *id != *first || inserted {
 			t.Fatalf("duplicate = %v, %v; want %v", id, inserted, first)
 		}
 		if _, err := os.Stat(again); os.IsNotExist(err) != written {
 			t.Errorf("written by this scan: %v; the duplicate: %v", written, err)
 		}
-	}
-}
-
-// writeTestFLAC writes a minimal FLAC carrying audio, tagged with Vorbis
-// comments ("KEY=value"). Files sharing audio dedup into one track.
-func writeTestFLAC(t *testing.T, path, audio string, comments ...string) {
-	t.Helper()
-	block := func(typ byte, last bool, body []byte) []byte {
-		h := []byte{typ, byte(len(body) >> 16), byte(len(body) >> 8), byte(len(body))}
-		if last {
-			h[0] |= 0x80
-		}
-		return append(h, body...)
-	}
-	le := binary.LittleEndian.AppendUint32
-	streaminfo := make([]byte, 34)
-	binary.BigEndian.PutUint64(streaminfo[10:18], uint64(44100)<<44|uint64(1)<<41|uint64(15)<<36|88200)
-	data := append([]byte("fLaC"), block(0, len(comments) == 0, streaminfo)...)
-	if len(comments) > 0 {
-		vc := le(nil, 4)
-		vc = append(vc, "test"...)
-		vc = le(vc, uint32(len(comments)))
-		for _, c := range comments {
-			vc = le(vc, uint32(len(c)))
-			vc = append(vc, c...)
-		}
-		data = append(data, block(4, true, vc)...)
-	}
-	data = append(data, audio...)
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, data, 0600); err != nil {
-		t.Fatal(err)
 	}
 }

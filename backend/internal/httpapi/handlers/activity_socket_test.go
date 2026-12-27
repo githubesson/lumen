@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -21,33 +22,37 @@ import (
 	"github.com/githubesson/lumen/internal/models"
 )
 
-func TestActivitySocketBroadcastsPersonalizedSnapshots(t *testing.T) {
-	userID := uuid.New()
+func activitySocketServer(t *testing.T, username string) (context.Context, *activitySocketStore, func(string) *websocket.Conn) {
+	t.Helper()
 	sessions := &activitySocketSessions{
 		cookieName: "test_session",
-		user:       &models.User{ID: userID, Username: "listener"},
+		user:       &models.User{ID: uuid.New(), Username: username},
 	}
 	store := &activitySocketStore{rows: make(map[string]activity.Activity)}
-	background, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	h := &Activity{
 		Store:      store,
 		Hub:        activity.NewHub(),
 		Sessions:   sessions,
-		Background: background,
+		Background: t.Context(),
 	}
-	handler := middleware.Authenticate(sessions)(
+	server := httptest.NewServer(middleware.Authenticate(sessions)(
 		middleware.RequireUser(http.HandlerFunc(h.Socket)),
-	)
-	server := httptest.NewServer(handler)
-	defer server.Close()
+	))
+	t.Cleanup(server.Close)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	t.Cleanup(cancel)
+	return ctx, store, func(id string) *websocket.Conn {
+		t.Helper()
+		conn := dialActivitySocket(t, ctx, server.URL, sessions.cookieName, id)
+		t.Cleanup(func() { conn.CloseNow() })
+		return conn
+	}
+}
 
-	ctx, cancelDial := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancelDial()
-	deviceA := dialActivitySocket(t, ctx, server.URL, sessions.cookieName, "a")
-	defer deviceA.CloseNow()
-	deviceB := dialActivitySocket(t, ctx, server.URL, sessions.cookieName, "b")
-	defer deviceB.CloseNow()
+func TestActivitySocketBroadcastsPersonalizedSnapshots(t *testing.T) {
+	ctx, store, dial := activitySocketServer(t, "listener")
+	deviceA := dial("a")
+	deviceB := dial("b")
 
 	if initial := readActivitySocketMessage(t, ctx, deviceA); initial.Activity != nil {
 		t.Fatalf("device A initial activity = %+v, want nil", initial.Activity)
@@ -106,32 +111,9 @@ func TestActivitySocketBroadcastsPersonalizedSnapshots(t *testing.T) {
 }
 
 func TestActivitySocketRoutesRemoteControlCommands(t *testing.T) {
-	userID := uuid.New()
-	sessions := &activitySocketSessions{
-		cookieName: "test_session",
-		user:       &models.User{ID: userID, Username: "controller"},
-	}
-	store := &activitySocketStore{rows: make(map[string]activity.Activity)}
-	background, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	h := &Activity{
-		Store:      store,
-		Hub:        activity.NewHub(),
-		Sessions:   sessions,
-		Background: background,
-	}
-	handler := middleware.Authenticate(sessions)(
-		middleware.RequireUser(http.HandlerFunc(h.Socket)),
-	)
-	server := httptest.NewServer(handler)
-	defer server.Close()
-
-	ctx, cancelDial := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancelDial()
-	controller := dialActivitySocket(t, ctx, server.URL, sessions.cookieName, "phone")
-	defer controller.CloseNow()
-	target := dialActivitySocket(t, ctx, server.URL, sessions.cookieName, "desktop")
-	defer target.CloseNow()
+	ctx, _, dial := activitySocketServer(t, "controller")
+	controller := dial("phone")
+	target := dial("desktop")
 	readActivitySocketMessage(t, ctx, controller)
 	readActivitySocketMessage(t, ctx, target)
 
@@ -184,8 +166,7 @@ func TestActivitySocketRoutesRemoteControlCommands(t *testing.T) {
 		}
 	}
 	// A controller connecting after playback began receives the existing queue.
-	late := dialActivitySocket(t, ctx, server.URL, sessions.cookieName, "late-phone")
-	defer late.CloseNow()
+	late := dial("late-phone")
 	writeSocketMessage(t, ctx, late, playbackSocketClientMessage{
 		Type: "device.hello", Protocol: playbackSocketProtocolVersion, Revision: 1,
 		DeviceName: "Late phone", Capabilities: []string{"queue"}, ControlEnabled: true,
@@ -263,38 +244,17 @@ func TestActivitySocketRoutesRemoteControlCommands(t *testing.T) {
 // The number of frames per update isn't fixed, so this reads until a position
 // arrives and looks at every device snapshot on the way.
 func TestActivitySocketSendsEachQueueOnce(t *testing.T) {
-	sessions := &activitySocketSessions{
-		cookieName: "test_session",
-		user:       &models.User{ID: uuid.New(), Username: "listener"},
-	}
-	background, stop := context.WithCancel(context.Background())
-	defer stop()
-	h := &Activity{
-		Store:      &activitySocketStore{rows: make(map[string]activity.Activity)},
-		Hub:        activity.NewHub(),
-		Sessions:   sessions,
-		Background: background,
-	}
-	server := httptest.NewServer(middleware.Authenticate(sessions)(
-		middleware.RequireUser(http.HandlerFunc(h.Socket)),
-	))
-	defer server.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
+	ctx, _, dial := activitySocketServer(t, "listener")
 	connect := func(query, name string) *websocket.Conn {
-		conn := dialActivitySocket(t, ctx, server.URL, sessions.cookieName, query)
+		conn := dial(query)
 		writeSocketMessage(t, ctx, conn, playbackSocketClientMessage{
 			Type: "device.hello", Protocol: playbackSocketProtocolVersion, Revision: 1, DeviceName: name, ControlEnabled: true,
 		})
 		return conn
 	}
 	player := connect("player&queue_delta=1", "Player")
-	defer player.CloseNow()
 	current := connect("current&queue_delta=1", "Current")
-	defer current.CloseNow()
 	older := connect("older", "Older")
-	defer older.CloseNow()
 
 	revision := uint64(1)
 	publish := func(position int, queue string) {
@@ -364,7 +324,6 @@ func TestActivitySocketSendsEachQueueOnce(t *testing.T) {
 	// A new connection starts from nothing, so its first snapshot has the queue.
 	current.CloseNow()
 	current = connect("current&queue_delta=1", "Current")
-	defer current.CloseNow()
 	received = until(current, 8)
 	publish(9, "")
 	received = append(received, until(current, 9)...)
@@ -448,26 +407,9 @@ func TestDeviceListHasOneRowPerBrowser(t *testing.T) {
 }
 
 func TestActivitySocketFoldsBrowserTabs(t *testing.T) {
-	sessions := &activitySocketSessions{
-		cookieName: "test_session",
-		user:       &models.User{ID: uuid.New(), Username: "listener"},
-	}
-	background, stop := context.WithCancel(context.Background())
-	defer stop()
-	h := &Activity{
-		Store:      &activitySocketStore{rows: make(map[string]activity.Activity)},
-		Hub:        activity.NewHub(),
-		Sessions:   sessions,
-		Background: background,
-	}
-	server := httptest.NewServer(middleware.Authenticate(sessions)(
-		middleware.RequireUser(http.HandlerFunc(h.Socket)),
-	))
-	defer server.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
+	ctx, _, dial := activitySocketServer(t, "listener")
 	connect := func(id, browser string) *websocket.Conn {
-		conn := dialActivitySocket(t, ctx, server.URL, sessions.cookieName, id)
+		conn := dial(id)
 		writeSocketMessage(t, ctx, conn, playbackSocketClientMessage{
 			Type: "device.hello", Protocol: playbackSocketProtocolVersion, Revision: 1,
 			DeviceName: id, BrowserID: browser, Capabilities: []string{"playback"}, ControlEnabled: true,
@@ -488,12 +430,9 @@ func TestActivitySocketFoldsBrowserTabs(t *testing.T) {
 	}
 
 	phone := connect("phone", "")
-	defer phone.CloseNow()
 	first := connect("tab1", "browser")
-	defer first.CloseNow()
 	sees(phone, "phone", "tab1")
 	second := connect("tab2", "browser")
-	defer second.CloseNow()
 	sees(second, "phone", "tab2")
 
 	// A tab without a row still controls others, and answers commands.
@@ -659,27 +598,11 @@ func (s *activitySocketStore) Upsert(
 	return &row, nil
 }
 
-func (s *activitySocketStore) Current(
-	_ context.Context,
-	userID uuid.UUID,
-	excludeDeviceID string,
-	maxAge time.Duration,
-) (*activity.Activity, error) {
+func (s *activitySocketStore) Current(context.Context, uuid.UUID, string, time.Duration) (*activity.Activity, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.currentReads++
-	cutoff := time.Now().Add(-maxAge)
-	var latest *activity.Activity
-	for _, row := range s.rows {
-		if row.UserID != userID || row.DeviceID == excludeDeviceID || row.UpdatedAt.Before(cutoff) {
-			continue
-		}
-		copy := row
-		if latest == nil || copy.UpdatedAt.After(latest.UpdatedAt) {
-			latest = &copy
-		}
-	}
-	return latest, nil
+	return nil, errors.New("socket snapshots should use ListRecent")
 }
 
 func (s *activitySocketStore) ListRecent(

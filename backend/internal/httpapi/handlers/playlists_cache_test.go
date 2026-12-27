@@ -27,9 +27,7 @@ func TestPlaylistTracksValidator(t *testing.T) {
 
 func checkPlaylistValidator(t *testing.T, write func(http.ResponseWriter, *http.Request, []playlists.TrackDetail)) {
 	t.Helper()
-	resetCoverCache(t)
-	// Leave jobs in the queue so even a single speculative fetch is visible.
-	coverCache.warmOnce.Do(func() {})
+	queueCoverWarms(t)
 	const cover = "https://resources.tidal.com/images/aa/640x640.jpg"
 	rows := []playlists.TrackDetail{{Title: "Original", CoverURL: cover}, {Position: 1, CoverURL: "/local"}}
 	request := httptest.NewRequest(http.MethodGet, "/", nil)
@@ -45,7 +43,7 @@ func checkPlaylistValidator(t *testing.T, write func(http.ResponseWriter, *http.
 		if got := len(coverCache.warmQueue); got != 1 {
 			t.Fatalf("queued %d covers, want one", got)
 		}
-		if got := <-coverCache.warmQueue; got != "https://resources.tidal.com/images/aa/80x80.jpg" {
+		if got := (<-coverCache.warmQueue).String(); got != "https://resources.tidal.com/images/aa/80x80.jpg" {
 			t.Fatalf("warmed %q, want row thumbnail", got)
 		}
 	}
@@ -69,8 +67,7 @@ func checkPlaylistValidator(t *testing.T, write func(http.ResponseWriter, *http.
 }
 
 func TestPlaylistRemovalTagsSkipCoverWarming(t *testing.T) {
-	resetCoverCache(t)
-	coverCache.warmOnce.Do(func() {})
+	queueCoverWarms(t)
 	rows := []playlists.TrackDetail{
 		{CoverURL: "https://resources.tidal.com/images/aa/640x640.jpg"},
 		{Position: 1, CoverURL: "https://resources.tidal.com/images/bb/640x640.jpg"},
@@ -98,8 +95,7 @@ type failedPlaylistWriter struct{ *httptest.ResponseRecorder }
 func (failedPlaylistWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
 
 func TestPlaylistTracksSkipWarmingOnDisconnect(t *testing.T) {
-	resetCoverCache(t)
-	coverCache.warmOnce.Do(func() {})
+	queueCoverWarms(t)
 	rows := []playlists.TrackDetail{{CoverURL: "https://resources.tidal.com/images/aa/640x640.jpg"}}
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	writePlaylistTracks(failedPlaylistWriter{httptest.NewRecorder()}, req, rows, playlists.TIDALQueue{})

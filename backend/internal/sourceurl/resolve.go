@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -37,7 +38,7 @@ func Resolve(ctx context.Context, rawURL string, resolveImgur func(context.Conte
 	case pixeldrainID != "":
 		return pixeldrain.DownloadURL(pixeldrainID), nil
 	case host == "pillows.su" || strings.HasSuffix(host, ".pillows.su"):
-		parts := PathParts(u.Path)
+		parts := httpx.PathParts(u.Path)
 		if len(parts) >= 2 && parts[0] == "f" {
 			return "https://api.pillows.su/api/download/" + url.PathEscape(parts[1]), nil
 		}
@@ -80,6 +81,28 @@ type Expander struct {
 type listResult struct {
 	list pixeldrain.List
 	err  error
+}
+
+// ExpandRecord expands a tracker row's nonblank links in order. Keep a
+// failed link so the downloader records the failure in the usual way.
+func (e *Expander) ExpandRecord(ctx context.Context, urls []string, logger *slog.Logger, source string) []Link {
+	out := make([]Link, 0, len(urls))
+	for _, raw := range urls {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		links, err := e.Expand(ctx, raw)
+		if err != nil {
+			if logger != nil {
+				logger.Warn(source+" source url expansion failed", "url", raw, "err", err)
+			}
+			out = append(out, Link{URL: raw})
+			continue
+		}
+		out = append(out, links...)
+	}
+	return out
 }
 
 // Expand returns the files rawURL stands for: one Link per audio file of a
@@ -235,19 +258,8 @@ func imgurGGHeaders(id string) map[string]string {
 	}
 }
 
-func PathParts(p string) []string {
-	raw := strings.Split(strings.Trim(p, "/"), "/")
-	out := raw[:0]
-	for _, part := range raw {
-		if part != "" {
-			out = append(out, part)
-		}
-	}
-	return out
-}
-
 func imgurGGFileID(u *url.URL) string {
-	parts := PathParts(u.Path)
+	parts := httpx.PathParts(u.Path)
 	if len(parts) >= 2 && parts[0] == "f" {
 		return parts[1]
 	}

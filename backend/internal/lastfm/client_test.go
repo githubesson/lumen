@@ -25,7 +25,9 @@ func TestScrobbleSendsSignedMetadata(t *testing.T) {
 	var form url.Values
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if err := r.ParseForm(); err != nil {
-			t.Fatal(err)
+			t.Error(err)
+			http.Error(w, "bad form", http.StatusBadRequest)
+			return
 		}
 		form = r.PostForm
 		w.Header().Set("Content-Type", "application/json")
@@ -62,18 +64,11 @@ func TestScrobbleSendsSignedMetadata(t *testing.T) {
 		"api_key":      "key",
 		"sk":           "session",
 		"format":       "json",
+		"api_sig":      "6576309f64320786128d1abed591af77",
 	} {
 		if got := form.Get(key); got != want {
 			t.Errorf("%s = %q, want %q", key, got, want)
 		}
 	}
-	signed := url.Values{}
-	for key, values := range form {
-		if key != "api_sig" {
-			signed[key] = append([]string(nil), values...)
-		}
-	}
-	if got, want := form.Get("api_sig"), signature(signed, "secret"); got != want {
-		t.Fatalf("api_sig = %q, want %q", got, want)
-	}
+
 }

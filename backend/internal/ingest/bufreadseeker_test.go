@@ -69,9 +69,9 @@ func TestBufferedReadSeekerBatchesSmallReads(t *testing.T) {
 	file := &countingReadSeeker{ReadSeeker: bytes.NewReader(data)}
 	r := newBufferedReadSeeker(file)
 	buf := make([]byte, 4)
-	for {
+	for i := range len(data) / 8 {
 		if _, err := io.ReadFull(r, buf); err != nil {
-			break
+			t.Fatalf("read %d failed before the end of the file: %v", i, err)
 		}
 		if _, err := r.Seek(0, io.SeekCurrent); err != nil {
 			t.Fatal(err)
@@ -79,6 +79,9 @@ func TestBufferedReadSeekerBatchesSmallReads(t *testing.T) {
 		if _, err := r.Seek(4, io.SeekCurrent); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if n, err := io.ReadFull(r, buf); n != 0 || err != io.EOF {
+		t.Fatalf("final read = %d, %v, want 0 and EOF", n, err)
 	}
 	if limit := len(data)/4096 + 2; file.reads > limit || file.seeks > limit {
 		t.Fatalf("%d reads and %d seeks reached a %d-byte file", file.reads, file.seeks, len(data))

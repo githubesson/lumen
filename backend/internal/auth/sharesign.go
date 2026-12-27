@@ -18,7 +18,7 @@ import (
 // SignShareURL returns the HMAC signature for a (track, start_sec) share
 // link.
 func SignShareURL(key []byte, trackID string, startSec int) string {
-	return computeShareSig(key, trackID, startSec)
+	return signMessage(key, shareSigPayload(trackID, startSec))
 }
 
 // VerifyShareURL returns nil iff the signature matches. No expiry check —
@@ -53,10 +53,6 @@ func VerifyShareURLWithDuration(key []byte, trackID string, startSec, durationSe
 	return nil
 }
 
-func computeShareSig(key []byte, trackID string, startSec int) string {
-	return signMessage(key, shareSigPayload(trackID, startSec))
-}
-
 func shareSigPayload(trackID string, startSec int) string {
 	return fmt.Sprintf("share|track|%s|%d", trackID, startSec)
 }
@@ -75,7 +71,7 @@ const PreviewSignValidity = 2 * time.Hour
 // signature binds track + startSec + exp, matching the cover-sign pattern.
 func SignPreviewURL(key []byte, trackID string, startSec int, now time.Time) (exp int64, sig string) {
 	exp = expiryBucket(now, PreviewSignValidity)
-	sig = computePreviewSig(key, trackID, startSec, exp)
+	sig = signMessage(key, previewSigPayload(trackID, startSec, exp))
 	return exp, sig
 }
 
@@ -107,10 +103,6 @@ func VerifyPreviewURLWithDuration(key []byte, trackID string, startSec, duration
 		return errors.New("signature mismatch")
 	}
 	return nil
-}
-
-func computePreviewSig(key []byte, trackID string, startSec int, exp int64) string {
-	return signMessage(key, previewSigPayload(trackID, startSec, exp))
 }
 
 func previewSigPayload(trackID string, startSec int, exp int64) string {

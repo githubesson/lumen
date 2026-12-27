@@ -32,7 +32,6 @@ func TestDownloadOneSkipsUnsupportedExtensionBeforeWriting(t *testing.T) {
 	}
 	status, resolved, filePath, _, _, err := scanner.downloadOne(
 		context.Background(),
-		Pin{},
 		t.TempDir(),
 		Record{EraName: "era", Category: "category"},
 		"fallback",
@@ -74,7 +73,6 @@ func TestDownloadOneRejectsLoopbackByDefaultBeforeRequest(t *testing.T) {
 	scanner := Scanner{Client: NewClient(), FileTimeout: time.Second}
 	status, resolved, filePath, _, _, err := scanner.downloadOne(
 		context.Background(),
-		Pin{},
 		t.TempDir(),
 		Record{EraName: "era", Category: "category"},
 		"fallback.mp3",
@@ -109,7 +107,6 @@ func TestDownloadOneRejectsUnsafeRedirect(t *testing.T) {
 	}
 	_, _, _, _, _, err := scanner.downloadOne(
 		context.Background(),
-		Pin{},
 		t.TempDir(),
 		Record{EraName: "era", Category: "category"},
 		"fallback.mp3",
@@ -138,7 +135,6 @@ func TestDownloadOneRedactsNon2xxResponseBody(t *testing.T) {
 	}
 	_, _, _, _, _, err := scanner.downloadOne(
 		context.Background(),
-		Pin{},
 		t.TempDir(),
 		Record{EraName: "era", Category: "category"},
 		"fallback.mp3",
@@ -160,7 +156,6 @@ func TestDownloadOneFetchesPixeldrainThroughAMirror(t *testing.T) {
 	scanner := Scanner{Client: NewClient(), FileTimeout: time.Second, downloadHTTP: pixeldrainMirrorClient(t)}
 	status, resolved, filePath, _, _, err := scanner.downloadOne(
 		context.Background(),
-		Pin{},
 		t.TempDir(),
 		Record{EraName: "era", Category: "category"},
 		"fallback",

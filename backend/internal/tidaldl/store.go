@@ -69,14 +69,14 @@ func (s *Store) SaveSettings(ctx context.Context, in Settings) error {
 	return err
 }
 
-// Candidate is a remote TIDAL row sitting in at least one opted-in playlist.
+// Candidate is a remote track requested through a playlist or an album download.
 type Candidate struct {
 	RowID   uuid.UUID
 	TIDALID string
 }
 
-// Pending lists TIDAL tracks in opted-in playlists that still need a local
-// copy, oldest addition first. Failures stay out until their backoff expires.
+// Pending lists tracks from opted-in playlists and album requests, oldest
+// first. Failures stay out until their backoff expires.
 func (s *Store) Pending(ctx context.Context, limit int) ([]Candidate, error) {
 	rows, err := s.db.Query(ctx, `
 		WITH wanted AS (
@@ -103,16 +103,7 @@ func (s *Store) Pending(ctx context.Context, limit int) ([]Candidate, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []Candidate
-	for rows.Next() {
-		var c Candidate
-		if err := rows.Scan(&c.RowID, &c.TIDALID); err != nil {
-			return nil, err
-		}
-		out = append(out, c)
-	}
-	return out, rows.Err()
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[Candidate])
 }
 
 // StillWanted reports whether a remote row is still in an opted-in playlist
@@ -154,16 +145,7 @@ func (s *Store) LocalByISRC(ctx context.Context, isrc string) ([]LocalTrack, err
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []LocalTrack
-	for rows.Next() {
-		var t LocalTrack
-		if err := rows.Scan(&t.ID, &t.FilePath); err != nil {
-			return nil, err
-		}
-		out = append(out, t)
-	}
-	return out, rows.Err()
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[LocalTrack])
 }
 
 // TrackFilePath returns a track's file path.
@@ -355,16 +337,7 @@ func (s *Store) RetiredWithHistory(ctx context.Context, limit int) ([]Retired, e
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []Retired
-	for rows.Next() {
-		var r Retired
-		if err := rows.Scan(&r.RowID, &r.TIDALID, &r.LocalID, &r.LocalPath); err != nil {
-			return nil, err
-		}
-		out = append(out, r)
-	}
-	return out, rows.Err()
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[Retired])
 }
 
 // RequestTracks queues TIDAL tracks of a release for download, returning how
@@ -430,16 +403,7 @@ func (s *Store) DownloadsMissingAlbum(ctx context.Context, limit int) ([]SavedTr
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []SavedTrack
-	for rows.Next() {
-		var t SavedTrack
-		if err := rows.Scan(&t.TIDALID, &t.LocalID); err != nil {
-			return nil, err
-		}
-		out = append(out, t)
-	}
-	return out, rows.Err()
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[SavedTrack])
 }
 
 // RecordFailure stores the error and schedules a retry with exponential
@@ -531,15 +495,5 @@ func (s *Store) Recent(ctx context.Context, limit int) ([]Download, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := []Download{}
-	for rows.Next() {
-		var d Download
-		if err := rows.Scan(&d.TIDALID, &d.Status, &d.LocalTrackID, &d.FilePath, &d.Title,
-			&d.Artist, &d.Error, &d.Attempts, &d.NextAttemptAt, &d.UpdatedAt); err != nil {
-			return nil, err
-		}
-		out = append(out, d)
-	}
-	return out, rows.Err()
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[Download])
 }

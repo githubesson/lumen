@@ -45,10 +45,7 @@ func countedAPIWithTIDAL(t *testing.T, pool *pgxpool.Pool, user uuid.UUID, clien
 	}
 	t.Cleanup(traced.Close)
 	sessions := auth.NewSessionStore(traced, "session", false, time.Hour)
-	token, _, err := sessions.Create(t.Context(), user, httptest.NewRequest("GET", "/", nil))
-	if err != nil {
-		t.Fatal(err)
-	}
+	token := sessionToken(t, t.Context(), sessions, user)
 	lib := library.NewStore(traced)
 	router := httpapi.NewRouter(httpapi.Deps{
 		DB: traced, Sessions: sessions, Library: lib, Users: users.NewStore(traced),
@@ -102,7 +99,7 @@ func TestPlaylistBatchRequests(t *testing.T) {
 		t.Fatal(err)
 	}
 	request("GET", base, nil, 404, 2)
-	if err := pl.SetCollaboratorStatus(ctx, p.ID, editor, playlists.StatusAccepted); err != nil {
+	if err := pl.AcceptInvite(ctx, p.ID, editor); err != nil {
 		t.Fatal(err)
 	}
 	var info struct {
@@ -446,7 +443,7 @@ func TestPlayHistoryAtomicity(t *testing.T) {
 	viewer := redteamUser(t, ctx, pool)
 	track := redteamTrack(t, ctx, pool, nil, nil)
 	lib := library.NewStore(pool)
-	if err := lib.SetFavorite(ctx, viewer, track, true); err != nil {
+	if err := lib.SetFavorite(ctx, viewer, track); err != nil {
 		t.Fatal(err)
 	}
 	var wg sync.WaitGroup

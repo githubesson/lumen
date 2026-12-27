@@ -97,25 +97,15 @@ func TestNormalizeISRC(t *testing.T) {
 // com.apple.iTunes, name ISRC); the tag library reports it under its
 // name, ISRC.
 func TestISRCTagM4A(t *testing.T) {
-	atom := func(name string, parts ...[]byte) []byte {
-		body := []byte{}
-		for _, p := range parts {
-			body = append(body, p...)
-		}
-		return append(binary.BigEndian.AppendUint32(nil, uint32(8+len(body))), append([]byte(name), body...)...)
-	}
 	zero4 := []byte{0, 0, 0, 0}
-	freeform := atom("----",
-		atom("mean", zero4, []byte("com.apple.iTunes")),
-		atom("name", zero4, []byte("ISRC")),
-		atom("data", []byte{0, 0, 0, 1}, zero4, []byte("USUM71703861")))
-	title := atom("\xa9nam", atom("data", []byte{0, 0, 0, 1}, zero4, []byte("Song")))
-	file := append(atom("ftyp", []byte("M4A "), zero4, []byte("M4A mp42isom")),
-		atom("moov", atom("udta", atom("meta", zero4, atom("ilst", title, freeform))))...)
-	path := filepath.Join(t.TempDir(), "tagged.m4a")
-	if err := os.WriteFile(path, file, 0600); err != nil {
-		t.Fatal(err)
-	}
+	freeform := mp4Atom("----",
+		mp4Atom("mean", zero4, []byte("com.apple.iTunes")),
+		mp4Atom("name", zero4, []byte("ISRC")),
+		mp4Atom("data", []byte{0, 0, 0, 1}, zero4, []byte("USUM71703861")))
+	title := mp4Atom("\xa9nam", mp4Atom("data", []byte{0, 0, 0, 1}, zero4, []byte("Song")))
+	file := append(mp4Atom("ftyp", []byte("M4A "), zero4, []byte("M4A mp42isom")),
+		mp4Atom("moov", mp4Atom("udta", mp4Atom("meta", zero4, mp4Atom("ilst", title, freeform))))...)
+	path := writeTestFile(t, "tagged.m4a", file)
 	md, err := ParseFile(path)
 	if err != nil {
 		t.Fatal(err)

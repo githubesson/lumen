@@ -72,10 +72,11 @@ func mergeAlbumTracks(
 		out.DurationMS += int64(it.DurationMS)
 	}
 	for _, t := range album.Tracks {
-		it, ok := take(saved[t.ID], hasKey(saved, t.ID))
+		savedHit, found := saved[t.ID]
+		it, ok := take(savedHit, found)
 		if !ok {
 			isrcHit, found := byISRC[strings.ToUpper(strings.TrimSpace(t.ISRC))]
-			it, ok = take(isrcHit, found && strings.TrimSpace(t.ISRC) != "")
+			it, ok = take(isrcHit, found)
 		}
 		if !ok && t.TrackNo > 0 {
 			posHit, found := byPosition[positionKey(t.DiscNo, t.TrackNo, t.Title)]
@@ -100,11 +101,6 @@ func mergeAlbumTracks(
 		out.Tracks = []trackListItemResp{}
 	}
 	return out
-}
-
-func hasKey(m map[string]library.TrackListItem, k string) bool {
-	_, ok := m[k]
-	return ok
 }
 
 // positionKey identifies a track by disc, number and title; a missing disc

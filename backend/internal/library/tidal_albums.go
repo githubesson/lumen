@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
@@ -209,7 +210,7 @@ func mergeCachedRelease(old, fresh cachedRelease) cachedRelease {
 				}
 			}
 		}
-		tracks = append(tracks[:at], append([]cachedTIDALTrack{r}, tracks[at:]...)...)
+		tracks = slices.Insert(tracks, at, r)
 	}
 	out.Tracks = tracks
 	return out
@@ -311,15 +312,9 @@ func (s *Store) ApplyTIDALAlbum(ctx context.Context, trackID uuid.UUID, in TIDAL
 	if err != nil {
 		return err
 	}
-	artist := strings.TrimSpace(in.Artist)
-	isComp := artist == "" || strings.EqualFold(artist, "Various Artists")
-	var artistID *uuid.UUID
-	if !isComp {
-		id, err := UpsertArtist(ctx, tx, artist)
-		if err != nil {
-			return err
-		}
-		artistID = &id
+	artistID, isComp, err := resolveAlbumArtist(ctx, tx, strings.TrimSpace(in.Artist))
+	if err != nil {
+		return err
 	}
 	cover := ""
 	if oldCover != nil {
@@ -410,19 +405,9 @@ func (s *Store) SavedTIDALCopies(ctx context.Context, tidalIDs []string, viewerI
 	}
 	rows, err := s.db.Query(ctx, `
 		SELECT
-			d.tidal_id, t.file_path,
-			t.id, t.title, t.album_id, COALESCE(a.title, ''),
-			COALESCE(t.track_no, 0), t.duration_ms,
-			COALESCE(STRING_AGG(ar.name, ', ' ORDER BY ta.position) FILTER (WHERE ta.role = 'primary'), ''),
-			`+akaSubquery+`,
-			COALESCE(t.owner_id = $2, FALSE) AS owned,
-			t.source, t.external_id, COALESCE(t.external_meta->>'cover_url', ''),
-			t.created_at
+			d.tidal_id, t.file_path, `+trackListColumns("$2")+`, t.created_at
 		FROM tidal_downloads d
-		JOIN tracks t ON t.id = d.local_track_id AND t.deleted_at IS NULL
-		LEFT JOIN albums a ON a.id = t.album_id
-		LEFT JOIN track_artists ta ON ta.track_id = t.id
-		LEFT JOIN artists ar ON ar.id = ta.artist_id
+		JOIN tracks t ON t.id = d.local_track_id AND t.deleted_at IS NULL`+trackListJoins+`
 		WHERE d.tidal_id = ANY($1) AND d.status IN ('downloaded', 'existing')
 		  AND `+trackVisibleP2+`
 		GROUP BY d.tidal_id, t.id, a.title`, tidalIDs, viewerID)

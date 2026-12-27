@@ -77,10 +77,7 @@ func TestPlaylistListContainsTrack(t *testing.T) {
 	hidden := playlist(friend, playlists.VisibilityPrivate, track)
 	collaborate(hidden, "accepted")
 
-	token, _, err := sessions.Create(ctx, viewer, httptest.NewRequest(http.MethodGet, "/", nil))
-	if err != nil {
-		t.Fatal(err)
-	}
+	token := sessionToken(t, ctx, sessions, viewer)
 	list := func(trackID string) (int, map[uuid.UUID]map[string]any) {
 		t.Helper()
 		path := "/api/playlists"

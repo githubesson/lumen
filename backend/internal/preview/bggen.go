@@ -5,7 +5,6 @@ package preview
 // that paint the story-card background. Split out of builder.go.
 
 import (
-	"context"
 	"image"
 	"image/color"
 	"math"
@@ -23,11 +22,10 @@ type bgGenCluster struct {
 	sat   float64
 	lum   float64
 	hue   float64
-	value float64
 	score float64
 }
 
-func drawBGGenBackground(ctx context.Context, dst *image.RGBA, cover image.Image, seed uint32) {
+func drawBGGenBackground(dst *image.RGBA, cover image.Image, seed uint32) {
 	bounds := dst.Bounds()
 	w := bounds.Dx()
 	h := bounds.Dy()
@@ -43,25 +41,6 @@ func drawBGGenBackground(ctx context.Context, dst *image.RGBA, cover image.Image
 	accentColor := bgGenAdjustColor(accent.rgb, 1.06, 0.90)
 	secondaryColor := bgGenAdjustColor(secondary.rgb, 1.02, 0.82)
 	darkColor := bgGenAdjustColor(dark.rgb, 0.95, 0.48)
-	var neutralColor rgbf
-	if hasNeutral {
-		neutralColor = bgGenSoftenNeutral(neutral.rgb)
-	} else {
-		sum := rgbf{}
-		count := min(4, len(colors))
-		for i := 0; i < count; i++ {
-			sum.r += colors[i].rgb.r
-			sum.g += colors[i].rgb.g
-			sum.b += colors[i].rgb.b
-		}
-		avg := rgbf{sum.r / float64(count), sum.g / float64(count), sum.b / float64(count)}
-		lum := bgGenLuma(avg) * 255
-		neutralColor = rgbf{
-			r: math.Max(130, math.Min(205, lum)),
-			g: math.Max(130, math.Min(205, lum)),
-			b: math.Max(130, math.Min(205, lum)),
-		}
-	}
 	baseColor := rgbf{
 		r: primaryColor.r*0.36 + secondaryColor.r*0.22 + darkColor.r*0.42,
 		g: primaryColor.g*0.36 + secondaryColor.g*0.22 + darkColor.g*0.42,
@@ -80,6 +59,7 @@ func drawBGGenBackground(ctx context.Context, dst *image.RGBA, cover image.Image
 	bgGenCompositeRadial(buf, w, h, int(float64(w)*0.52), int(float64(h)*0.50), int(float64(max(w, h))*1.02), 0.26, 1.35, mixRGB(secondaryColor, accentColor, 0.45, 1))
 
 	if hasNeutral && neutral.area > 0.015 {
+		neutralColor := bgGenSoftenNeutral(neutral.rgb)
 		neutralStrength := math.Min(0.68, 0.36+neutral.area*3.5)
 		bgGenCompositeEllipse(buf, w, h, int(float64(w)*0.76), int(float64(h)*0.42), int(float64(w)*0.62), int(float64(h)*0.24), neutralStrength, 1.15, neutralColor)
 		bgGenCompositeEllipse(buf, w, h, int(float64(w)*0.62), int(float64(h)*0.55), int(float64(w)*0.65), int(float64(h)*0.24), neutralStrength*0.55, 1.25, neutralColor)
@@ -148,7 +128,6 @@ func bgGenExtractPalette(src image.Image, k int) ([]bgGenCluster, []bgGenCluster
 		c := &darks[i]
 		c.score = c.area*1.4 + (1.0-math.Abs(c.lum-0.22))*1.2 + c.sat*0.25
 	}
-	bgGenSortClusters(colors)
 	bgGenSortClusters(neutrals)
 	bgGenSortClusters(darks)
 	colors = bgGenPromoteDominantAchromatic(colors, neutrals, darks)
@@ -214,7 +193,11 @@ func bgGenExtractClusters(pixels []rgbf, k int, randomState uint32) []bgGenClust
 	}
 	centers := bgGenInitialCenters(pixels, k, randomState)
 	labels := make([]int, len(pixels))
+	sums := make([]rgbf, k)
+	counts := make([]int, k)
 	for iter := 0; iter < 100; iter++ {
+		clear(sums)
+		clear(counts)
 		changed := false
 		for i, px := range pixels {
 			best := 0
@@ -229,14 +212,10 @@ func bgGenExtractClusters(pixels []rgbf, k int, randomState uint32) []bgGenClust
 				changed = true
 			}
 			labels[i] = best
-		}
-		sums := make([]rgbf, k)
-		counts := make([]int, k)
-		for i, label := range labels {
-			sums[label].r += pixels[i].r
-			sums[label].g += pixels[i].g
-			sums[label].b += pixels[i].b
-			counts[label]++
+			sums[best].r += px.r
+			sums[best].g += px.g
+			sums[best].b += px.b
+			counts[best]++
 		}
 		for i := 0; i < k; i++ {
 			if counts[i] == 0 {
@@ -249,23 +228,18 @@ func bgGenExtractClusters(pixels []rgbf, k int, randomState uint32) []bgGenClust
 		}
 	}
 	clusters := make([]bgGenCluster, 0, k)
-	counts := make([]int, k)
-	for _, label := range labels {
-		counts[label]++
-	}
 	for i, center := range centers {
 		if counts[i] == 0 {
 			continue
 		}
 		rgb := rgbf{math.Max(0, math.Min(255, center.r)), math.Max(0, math.Min(255, center.g)), math.Max(0, math.Min(255, center.b))}
-		h, _, v := bgGenRGBToHSV(rgb)
+		h, sat, _ := bgGenRGBToHSV(rgb)
 		clusters = append(clusters, bgGenCluster{
-			rgb:   rgbf{float64(uint8(rgb.r)), float64(uint8(rgb.g)), float64(uint8(rgb.b))},
-			area:  float64(counts[i]) / float64(len(pixels)),
-			sat:   bgGenSaturation(rgb),
-			lum:   bgGenLuma(rgb),
-			hue:   h,
-			value: v,
+			rgb:  rgbf{float64(uint8(rgb.r)), float64(uint8(rgb.g)), float64(uint8(rgb.b))},
+			area: float64(counts[i]) / float64(len(pixels)),
+			sat:  sat,
+			lum:  bgGenLuma(rgb),
+			hue:  h,
 		})
 	}
 	return clusters
@@ -432,23 +406,7 @@ func bgGenSoftenNeutral(rgb rgbf) rgbf {
 }
 
 func bgGenCompositeRadial(buf []rgbf, w, h, cx, cy, radius int, opacity, power float64, c rgbf) {
-	if radius <= 0 {
-		return
-	}
-	r := float64(radius)
-	for y := 0; y < h; y++ {
-		dy := float64(y - cy)
-		for x := 0; x < w; x++ {
-			dx := float64(x - cx)
-			alpha := math.Max(0, 1-math.Sqrt(dx*dx+dy*dy)/r)
-			if alpha <= 0 {
-				continue
-			}
-			alpha = math.Pow(alpha, power) * opacity
-			i := y*w + x
-			buf[i] = mixRGB(buf[i], c, alpha, 1)
-		}
-	}
+	bgGenCompositeEllipse(buf, w, h, cx, cy, radius, radius, opacity, power, c)
 }
 
 func bgGenCompositeEllipse(buf []rgbf, w, h, cx, cy, rx, ry int, opacity, power float64, c rgbf) {

@@ -5,15 +5,14 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"sort"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/githubesson/lumen/internal/auth"
-	"github.com/githubesson/lumen/internal/db"
 	"github.com/githubesson/lumen/internal/httpapi"
 	"github.com/githubesson/lumen/internal/library"
 	"github.com/githubesson/lumen/internal/tidal"
@@ -25,19 +24,7 @@ import (
 // library copy that TIDAL still lists are queued. The stored release (kept
 // after TIDAL drops tracks) serves the album page without TIDAL.
 func TestAlbumDownloadAPI(t *testing.T) {
-	url := os.Getenv("LUMEN_REVIEW_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("set LUMEN_REVIEW_TEST_DATABASE_URL to an isolated PostgreSQL database")
-	}
-	if err := db.Migrate(url); err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	pool, err := db.Open(ctx, url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
+	ctx, pool := openRedteamDB(t)
 
 	run := uuid.NewString()[:8]
 	rel := "dl" + run
@@ -94,10 +81,7 @@ func TestAlbumDownloadAPI(t *testing.T) {
 	})
 	do := func(user uuid.UUID, method, path string, out any) int {
 		t.Helper()
-		token, _, err := sessions.Create(ctx, user, httptest.NewRequest(http.MethodGet, "/", nil))
-		if err != nil {
-			t.Fatal(err)
-		}
+		token := sessionToken(t, ctx, sessions, user)
 		req := httptest.NewRequest(method, path, nil)
 		req.AddCookie(&http.Cookie{Name: "session", Value: token})
 		rec := httptest.NewRecorder()
@@ -121,7 +105,6 @@ func TestAlbumDownloadAPI(t *testing.T) {
 	if queued.Queued != 2 || queued.Saved != 1 || queued.Unavailable != 1 {
 		t.Fatalf("download = %+v", queued)
 	}
-	var requested []string
 	rows, err := pool.Query(ctx, `
 		SELECT r.tidal_id FROM tidal_download_requests r
 		JOIN tracks t ON t.external_id = r.tidal_id AND t.source = 'tidal'
@@ -129,12 +112,10 @@ func TestAlbumDownloadAPI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for rows.Next() {
-		var id string
-		_ = rows.Scan(&id)
-		requested = append(requested, id)
+	requested, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		t.Fatal(err)
 	}
-	rows.Close()
 	sort.Strings(requested)
 	if len(requested) != 2 || requested[0] != tid("3") || requested[1] != tid("4") {
 		t.Fatalf("requested (with remote rows) = %v", requested)

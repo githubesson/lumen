@@ -124,6 +124,20 @@ func (s *Service) IngestFile(ctx context.Context, path string) Outcome {
 	return s.IngestFileAs(ctx, path, nil, false)
 }
 
+// IngestDownload returns the track link and insertion status for a pin's
+// download history. A missing service or failed ingest leaves the file
+// unlinked for the next scan. Pass written only for a newly saved file.
+func (s *Service) IngestDownload(ctx context.Context, path string, written bool) (*uuid.UUID, bool) {
+	if s == nil {
+		return nil, false
+	}
+	out := s.IngestFileAs(ctx, path, nil, written)
+	if out.Err != nil || out.TrackID == uuid.Nil {
+		return nil, false
+	}
+	return &out.TrackID, out.Inserted
+}
+
 // IngestFileAs ingests a file owned by the given user. Pass nil for global
 // (admin-added) ingestion. Safe to call concurrently on different paths.
 //
@@ -149,6 +163,18 @@ func (s *Service) ingestFile(ctx context.Context, path string, ownerID *uuid.UUI
 		path = fixed
 		out.Path = path
 	}
+	var tx pgx.Tx
+	fail := func(err error) Outcome {
+		// Recording the error needs its own connection. Release ours first
+		// so concurrent failures cannot exhaust the pool.
+		if tx != nil {
+			_ = tx.Rollback(ctx)
+		}
+		out.Err = err
+		s.recordErr(ctx, path, err)
+		return out
+	}
+
 	// A failed retry, including an incomplete probe or cover, invalidates a
 	// previous success even if the file still looks the same.
 	s.aliases.set(path, nil)
@@ -169,9 +195,7 @@ func (s *Service) ingestFile(ctx context.Context, path string, ownerID *uuid.UUI
 			out.Skipped = true
 			return out
 		}
-		out.Err = err
-		s.recordErr(ctx, path, err)
-		return out
+		return fail(err)
 	}
 	readAhead := src != nil && src.path == path && sameFile(src.stat, stat) && sameChangeTime(src.stat, stat)
 	if !readAhead {
@@ -183,9 +207,7 @@ func (s *Service) ingestFile(ctx context.Context, path string, ownerID *uuid.UUI
 		src.coverPath, src.coverErr = s.saveCover(ctx, src, normalizeCoverBytes)
 	}
 	if src.err != nil {
-		out.Err = src.err
-		s.recordErr(ctx, path, src.err)
-		return out
+		return fail(src.err)
 	}
 	md, shaHex := src.md, src.audioSHA
 	info, perr := src.info, src.probeErr
@@ -198,27 +220,14 @@ func (s *Service) ingestFile(ctx context.Context, path string, ownerID *uuid.UUI
 	}
 	shaBytes, err := hex.DecodeString(shaHex)
 	if err != nil {
-		out.Err = err
-		s.recordErr(ctx, path, err)
-		return out
+		return fail(err)
 	}
 
-	tx, err := s.DB.BeginTx(ctx, pgx.TxOptions{})
+	tx, err = s.DB.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
-		out.Err = err
-		s.recordErr(ctx, path, err)
-		return out
+		return fail(err)
 	}
 	defer tx.Rollback(ctx)
-	// fail ends the ingest with err. It rolls back before recording the error,
-	// which needs a connection of its own: concurrent ingests that kept theirs
-	// while waiting for a second one could hold the whole pool forever.
-	fail := func(err error) Outcome {
-		_ = tx.Rollback(ctx)
-		out.Err = err
-		s.recordErr(ctx, path, err)
-		return out
-	}
 
 	artistIDs := make([]uuid.UUID, 0, len(md.Artists))
 	artistRoles := make([]string, 0, len(md.Artists))
@@ -344,10 +353,7 @@ func (s *Service) ingestFile(ctx context.Context, path string, ownerID *uuid.UUI
 			retagged, ferr = library.MoveTrack(ctx, tx, trackID, trackInsert)
 		}
 		if ferr != nil {
-			_ = tx.Rollback(ctx) // recordErr needs a connection of its own
-			out.Err = fmt.Errorf("follow moved file: %w", ferr)
-			s.recordErr(ctx, path, out.Err)
-			return out
+			return fail(fmt.Errorf("follow moved file: %w", ferr))
 		}
 		if own {
 			// Only a file still as it was read may replace the canonical
@@ -374,10 +380,7 @@ func (s *Service) ingestFile(ctx context.Context, path string, ownerID *uuid.UUI
 			if !adopted && !sameCleanPath(canonicalPath, path) && unchangedSince(path, stat) {
 				var err error
 				if retagged, err = library.FollowCopy(ctx, tx, trackID, trackInsert); err != nil {
-					_ = tx.Rollback(ctx) // recordErr needs a connection of its own
-					out.Err = fmt.Errorf("follow duplicate: %w", err)
-					s.recordErr(ctx, path, out.Err)
-					return out
+					return fail(fmt.Errorf("follow duplicate: %w", err))
 				}
 			}
 			if adopted {
@@ -559,11 +562,17 @@ func sameCleanPath(a, b string) bool {
 // saveCover writes embedded cover art to the storage backend under
 // covers/<sha>.jpg. Returns a storage key suitable for streaming back.
 func (s *Service) saveCover(ctx context.Context, src *source, normalize normalizeFunc) (string, error) {
-	if src.err != nil || src.md.Album == "" || src.md.Picture == nil {
+	if src.err != nil || src.md.Album == "" {
 		return "", nil
 	}
-	return s.storeCover(ctx, src.md.Picture.Data, normalize)
+	return s.storeCover(ctx, src.md.Picture, normalize)
 }
+
+// CoverDecodeError distinguishes an unreadable cover from a storage failure.
+type CoverDecodeError struct{ Err error }
+
+func (e *CoverDecodeError) Error() string { return e.Err.Error() }
+func (e *CoverDecodeError) Unwrap() error { return e.Err }
 
 // StoreCoverImage normalizes raw image bytes (decode → resize → re-encode as
 // JPEG) and writes them to the storage backend under covers/<sha>.jpg,
@@ -572,7 +581,7 @@ func (s *Service) saveCover(ctx context.Context, src *source, normalize normaliz
 // in covers/ that the upload quota never counts. Exported so HTTP handlers can
 // let admins replace album artwork with an uploaded image. Returns "" for
 // empty input.
-func (s *Service) StoreCoverImage(ctx context.Context, data []byte, _ string) (string, error) {
+func (s *Service) StoreCoverImage(ctx context.Context, data []byte) (string, error) {
 	return s.storeCover(ctx, data, normalizeCoverBytes)
 }
 
@@ -602,7 +611,7 @@ func (s *Service) storeCover(ctx context.Context, data []byte, normalize normali
 	// mtime, which is what keeps SweepOrphanCovers from deleting a cover an
 	// in-flight ingest is about to reference.
 	s.coverMu.RLock()
-	_, err = s.Storage.Put(ctx, key, byteReader(coverBytes), int64(len(coverBytes)), "image/jpeg")
+	_, err = s.Storage.Put(ctx, key, bytes.NewReader(coverBytes), int64(len(coverBytes)), "image/jpeg")
 	s.coverMu.RUnlock()
 	if err != nil {
 		return "", err
@@ -737,31 +746,14 @@ func normalizeCoverBytes(ctx context.Context, data []byte) ([]byte, error) {
 func scaleCover(ctx context.Context, data []byte) (*image.RGBA, error) {
 	src, release, err := imagesafe.Decode(ctx, bytes.NewReader(data))
 	if err != nil {
-		return nil, err
+		return nil, &CoverDecodeError{Err: err}
 	}
 	defer release()
 	bounds := src.Bounds()
-	dstW, dstH, resized := coverDimensions(bounds.Dx(), bounds.Dy(), maxStoredCoverDimension)
-	if !resized {
-		dstW = bounds.Dx()
-		dstH = bounds.Dy()
-	}
+	dstW, dstH, _ := imagesafe.FitDimensions(bounds.Dx(), bounds.Dy(), maxStoredCoverDimension)
 	dst := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
 	xdraw.CatmullRom.Scale(dst, dst.Bounds(), src, bounds, xdraw.Over, nil)
 	return dst, nil
-}
-
-func coverDimensions(width int, height int, maxSize int) (int, int, bool) {
-	if width <= 0 || height <= 0 || maxSize <= 0 {
-		return width, height, false
-	}
-	if width <= maxSize && height <= maxSize {
-		return width, height, false
-	}
-	if width >= height {
-		return maxSize, max(1, int(float64(height)*float64(maxSize)/float64(width))), true
-	}
-	return max(1, int(float64(width)*float64(maxSize)/float64(height))), maxSize, true
 }
 
 func (s *Service) recordErr(ctx context.Context, path string, err error) {

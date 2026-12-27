@@ -107,7 +107,9 @@ func allocated(f func()) uint64 {
 }
 
 func TestReadBytesBounds(t *testing.T) {
-	data := make([]byte, 1<<20)
+	// Leave room for bytes.Buffer.ReadFrom to check for EOF. At exactly
+	// 1 MiB it doubles the buffer again and can exhaust the budget under -race.
+	data := make([]byte, (1<<20)-bytes.MinRead)
 	for _, tc := range []struct {
 		name     string
 		r        io.Reader

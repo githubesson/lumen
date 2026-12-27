@@ -10,11 +10,11 @@ import (
 )
 
 func TestGetBit(t *testing.T) {
-	for i := uint(0); i < 8; i++ {
-		b := byte(1 << i)
-		got := getBit(b, i)
-		if !got {
-			t.Errorf("getBit(%v, %v) = %v, expected %v", b, i, got, true)
+	for v := range 256 {
+		for i := range uint(8) {
+			if got, want := getBit(byte(v), i), v>>i&1 == 1; got != want {
+				t.Errorf("getBit(%08b, %d) = %v, want %v", v, i, got, want)
+			}
 		}
 	}
 }

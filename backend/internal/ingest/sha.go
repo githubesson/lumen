@@ -133,19 +133,7 @@ func mp3AudioBounds(f *os.File, size int64) (start, end int64, err error) {
 }
 
 func mp3AudioBoundsContext(ctx context.Context, f *os.File, size int64) (start, end int64, err error) {
-	start, end = 0, size
-
-	// Leading ID3v2 (v2.2 through v2.4). 10-byte header:
-	//   "ID3" | version(2) | flags(1) | size(4, syncsafe)
-	// Size excludes header; v2.4 can add a 10-byte footer (flags bit 0x10).
-	hdr := make([]byte, 10)
-	if n, _ := f.ReadAt(hdr, 0); n == 10 && bytes.Equal(hdr[:3], []byte("ID3")) {
-		tagSize := syncsafe28(hdr[6:10])
-		start = 10 + int64(tagSize)
-		if hdr[5]&0x10 != 0 {
-			start += 10
-		}
-	}
+	start, end = leadingID3v2Size(f), size
 
 	// Trailing tags, walking backwards: [APE] [Lyrics3] [ID3v1]. Any of
 	// the three can be absent; detect, trim, repeat.
@@ -153,12 +141,10 @@ func mp3AudioBoundsContext(ctx context.Context, f *os.File, size int64) (start, 
 		if err := ctx.Err(); err != nil {
 			return 0, 0, err
 		}
-		shrunk := false
 		if end-start >= 128 {
 			tail := make([]byte, 128)
 			if _, rerr := f.ReadAt(tail, end-128); rerr == nil && bytes.Equal(tail[:3], []byte("TAG")) {
 				end -= 128
-				shrunk = true
 				continue
 			}
 		}
@@ -177,7 +163,6 @@ func mp3AudioBoundsContext(ctx context.Context, f *os.File, size int64) (start, 
 					return 0, 0, fmt.Errorf("APE tag exceeds remaining file bounds")
 				}
 				end -= apeSize
-				shrunk = true
 				continue
 			}
 		}
@@ -186,14 +171,11 @@ func mp3AudioBoundsContext(ctx context.Context, f *os.File, size int64) (start, 
 			if _, rerr := f.ReadAt(tail, end-15); rerr == nil && bytes.Equal(tail[6:], []byte("LYRICS200")) {
 				if n, ok := parseASCIIInt(tail[:6]); ok {
 					end -= int64(n) + 15
-					shrunk = true
 					continue
 				}
 			}
 		}
-		if !shrunk {
-			break
-		}
+		break
 	}
 	if start >= end {
 		return 0, 0, fmt.Errorf("tag headers left no audio bytes (start=%d end=%d)", start, end)
@@ -219,15 +201,7 @@ func flacAudioSHA256(ctx context.Context, path string) (string, error) {
 
 	// Tolerate a leading ID3v2 tag (some FLAC files carry one even though
 	// the spec frowns on it).
-	var off int64
-	hdr := make([]byte, 10)
-	if n, _ := f.ReadAt(hdr, 0); n == 10 && bytes.Equal(hdr[:3], []byte("ID3")) {
-		off = 10 + int64(syncsafe28(hdr[6:10]))
-		if hdr[5]&0x10 != 0 {
-			off += 10
-		}
-	}
-
+	off := leadingID3v2Size(f)
 	magic := make([]byte, 4)
 	if _, err := f.ReadAt(magic, off); err != nil {
 		return "", err
@@ -274,6 +248,20 @@ func flacAudioSHA256(ctx context.Context, path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
+// leadingID3v2Size includes the 10-byte ID3v2 header and optional v2.4
+// footer, both excluded from the syncsafe size in the header.
+func leadingID3v2Size(f *os.File) int64 {
+	hdr := make([]byte, 10)
+	if n, _ := f.ReadAt(hdr, 0); n != 10 || !bytes.Equal(hdr[:3], []byte("ID3")) {
+		return 0
+	}
+	size := 10 + int64(syncsafe28(hdr[6:10]))
+	if hdr[5]&0x10 != 0 {
+		size += 10
+	}
+	return size
+}
+
 // syncsafe28 decodes a 4-byte syncsafe integer (7 bits per byte, MSB zero).
 func syncsafe28(b []byte) uint32 {
 	return uint32(b[0]&0x7f)<<21 | uint32(b[1]&0x7f)<<14 | uint32(b[2]&0x7f)<<7 | uint32(b[3]&0x7f)
@@ -293,9 +281,6 @@ func parseASCIIInt(b []byte) (int, bool) {
 // ffmpegAudioSHA256 shells out to ffmpeg to stream-copy just the audio packets
 // (no decode) into ffmpeg's hash muxer. Output looks like "SHA256=<hex>\n".
 func ffmpegAudioSHA256(parent context.Context, path string) (string, error) {
-	if parent == nil {
-		parent = context.Background()
-	}
 	ctx, cancel := context.WithTimeout(parent, ffmpegHashTimeout)
 	defer cancel()
 
@@ -308,25 +293,33 @@ func ffmpegAudioSHA256(parent context.Context, path string) (string, error) {
 		"-",
 	)
 	cmd := exec.CommandContext(ctx, "ffmpeg", args...)
+	out, err := runMediaCommand(ctx, cmd, "ffmpeg hash")
+	if err != nil {
+		return "", err
+	}
+	s := strings.TrimSpace(string(out))
+	_, sum, ok := strings.Cut(s, "=")
+	if !ok || sum == "" {
+		return "", fmt.Errorf("unexpected ffmpeg hash output: %q", s)
+	}
+	return strings.ToLower(sum), nil
+}
+
+func runMediaCommand(ctx context.Context, cmd *exec.Cmd, label string) ([]byte, error) {
 	out := &boundedBytes{max: subprocessOutLimit}
 	stderr := ffsafe.NewTail(subprocessErrTail)
 	cmd.Stdout = out
 	cmd.Stderr = stderr
 	if err := cmd.Run(); err != nil {
 		if ctx.Err() != nil {
-			return "", fmt.Errorf("ffmpeg hash: %w", ctx.Err())
+			return nil, fmt.Errorf("%s: %w", label, ctx.Err())
 		}
-		return "", fmt.Errorf("ffmpeg hash: %w (stderr tail=%s)", err, strings.TrimSpace(stderr.String()))
+		return nil, fmt.Errorf("%s: %w (stderr tail=%s)", label, err, strings.TrimSpace(stderr.String()))
 	}
-	if out.Truncated() {
-		return "", fmt.Errorf("ffmpeg hash output exceeded %d bytes", subprocessOutLimit)
+	if out.truncated {
+		return nil, fmt.Errorf("%s output exceeded %d bytes", label, subprocessOutLimit)
 	}
-	s := strings.TrimSpace(out.String())
-	_, sum, ok := strings.Cut(s, "=")
-	if !ok || sum == "" {
-		return "", fmt.Errorf("unexpected ffmpeg hash output: %q", s)
-	}
-	return strings.ToLower(sum), nil
+	return out.buf, nil
 }
 
 // boundedBytes is an io.Writer that keeps the first max bytes and discards
@@ -339,10 +332,6 @@ type boundedBytes struct {
 }
 
 func (b *boundedBytes) Write(p []byte) (int, error) {
-	if b.max <= 0 {
-		b.truncated = b.truncated || len(p) > 0
-		return len(p), nil
-	}
 	remaining := b.max - len(b.buf)
 	if remaining > 0 {
 		if len(p) <= remaining {
@@ -356,12 +345,6 @@ func (b *boundedBytes) Write(p []byte) (int, error) {
 	}
 	return len(p), nil
 }
-
-func (b *boundedBytes) Bytes() []byte { return b.buf }
-
-func (b *boundedBytes) String() string { return string(b.buf) }
-
-func (b *boundedBytes) Truncated() bool { return b.truncated }
 
 // hashReadSeeker lets native and fallback hash readers stop between reads.
 type hashReadSeeker struct {

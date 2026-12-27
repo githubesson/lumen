@@ -9,6 +9,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 	"time"
 
@@ -52,10 +53,7 @@ func TestCoverRevalidation(t *testing.T) {
 	})
 	cookies := map[uuid.UUID]*http.Cookie{}
 	for _, user := range []uuid.UUID{admin, owner, other} {
-		token, _, err := sessions.Create(ctx, user, httptest.NewRequest(http.MethodGet, "/", nil))
-		if err != nil {
-			t.Fatal(err)
-		}
+		token := sessionToken(t, ctx, sessions, user)
 		cookies[user] = &http.Cookie{Name: "session", Value: token}
 	}
 	// get returns the response's status, tag and query count.
@@ -128,7 +126,7 @@ func TestCoverRevalidation(t *testing.T) {
 	upload(owner, playlistCover)
 	upload(admin, albumCover)
 	exp, sig := auth.SignCoverURL([]byte("test-key"), "album", album.String(), time.Now())
-	signed := "/api/public/covers/album/" + album.String() + "?exp=" + auth.FormatExp(exp) + "&sig=" + sig
+	signed := "/api/public/covers/album/" + album.String() + "?exp=" + strconv.FormatInt(exp, 10) + "&sig=" + sig
 	for path, replace := range map[string]string{
 		albumCover:              albumCover,
 		albumCover + "?size=64": albumCover,

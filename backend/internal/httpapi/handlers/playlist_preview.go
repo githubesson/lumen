@@ -32,6 +32,6 @@ func writePlaylistPreview(w http.ResponseWriter, r *http.Request, tracks []playl
 		Total  int         `json:"total"`
 	}{list.Tracks, total}
 	if writeTagged(w, r, preview) {
-		list.warmCovers(r.Context(), tracks)
+		list.warmCovers(r.Context())
 	}
 }

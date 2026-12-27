@@ -90,8 +90,7 @@ func (l *Local) Put(ctx context.Context, key string, r io.Reader, _ int64, conte
 	return ObjectInfo{Key: key, Size: n, ContentType: contentType}, nil
 }
 
-// ContextReader reads from r until ctx is done, so a copy from a slow or
-// stalled source stops with the request it serves.
+// ContextReader checks for cancellation before each read from r.
 func ContextReader(ctx context.Context, r io.Reader) io.Reader {
 	return &contextReader{ctx: ctx, r: r}
 }

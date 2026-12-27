@@ -107,7 +107,7 @@ func FileID(raw string) string {
 	if !ok {
 		return ""
 	}
-	parts := pathParts(u.Path)
+	parts := httpx.PathParts(u.Path)
 	switch {
 	case isHost(u.Hostname()):
 		if len(parts) == 2 && parts[0] == "u" {
@@ -135,7 +135,7 @@ func ListID(raw string) (id string, item int) {
 	if !ok || !isHost(u.Hostname()) {
 		return "", -1
 	}
-	parts := pathParts(u.Path)
+	parts := httpx.PathParts(u.Path)
 	switch {
 	case len(parts) == 2 && parts[0] == "l":
 		id = validID(parts[1])
@@ -161,7 +161,7 @@ func ListID(raw string) (id string, item int) {
 // /api/file/{id}, which is what a download records.
 func IsDirect(raw string) bool {
 	u, ok := parse(raw)
-	return ok && FileID(raw) != "" && len(pathParts(u.Path)) == 3
+	return ok && FileID(raw) != "" && len(httpx.PathParts(u.Path)) == 3
 }
 
 // IsListURL reports whether raw points to a pixeldrain list.
@@ -396,17 +396,6 @@ func isHost(host string) bool {
 func isMirrorHost(host string) bool {
 	host = strings.TrimSuffix(strings.ToLower(host), ".")
 	return host == mirrorDomain || strings.HasSuffix(host, "."+mirrorDomain)
-}
-
-func pathParts(p string) []string {
-	raw := strings.Split(strings.Trim(p, "/"), "/")
-	out := raw[:0]
-	for _, part := range raw {
-		if part != "" {
-			out = append(out, part)
-		}
-	}
-	return out
 }
 
 // validID returns s when it looks like a pixeldrain id, else "".

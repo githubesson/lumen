@@ -49,11 +49,13 @@ const (
 	maxMultipartMemBytes int64 = 32 << 20
 )
 
-// log returns the handler's structured logger, falling back to the slog
-// default so call sites never need a nil check.
 func (h *Library) log() *slog.Logger {
-	if h.Ingest != nil && h.Ingest.Logger != nil {
-		return h.Ingest.Logger
+	return ingestLogger(h.Ingest)
+}
+
+func ingestLogger(service *ingest.Service) *slog.Logger {
+	if service != nil && service.Logger != nil {
+		return service.Logger
 	}
 	return slog.Default()
 }

@@ -49,33 +49,15 @@ type Scanner struct {
 }
 
 type ScanSummary struct {
-	PinID      uuid.UUID `json:"pin_id"`
-	TrackerID  int64     `json:"tracker_id"`
-	Tracker    string    `json:"tracker"`
-	Seen       int       `json:"seen"`
-	NoURL      int       `json:"no_url"`
-	Downloaded int       `json:"downloaded"`
-	Existing   int       `json:"existing"`
-	Skipped    int       `json:"skipped"`
-	Failed     int       `json:"failed"`
-	Ingested   int       `json:"ingested"`
+	Seen       int `json:"seen"`
+	Downloaded int `json:"downloaded"`
+	Existing   int `json:"existing"`
+	Skipped    int `json:"skipped"`
+	Failed     int `json:"failed"`
+	Ingested   int `json:"ingested"`
 }
 
-type TrackContext struct {
-	Title       string
-	Artist      string
-	AlbumArtist string
-	Album       string
-	Year        int
-	Genre       string
-	Composer    string
-	Comment     string
-	Featured    []string
-	// OneOfMany marks a file that is one of several its tracker link stood
-	// for (a lastshare share or pixeldrain list). The row's title names none
-	// of them in particular, so every tag but the title applies.
-	OneOfMany bool
-}
+type TrackContext = pinscan.TrackContext
 
 func (s *Scanner) Run(ctx context.Context) {
 	if s == nil || s.Store == nil {
@@ -103,7 +85,7 @@ func (s *Scanner) StartPinScan(ctx context.Context, id uuid.UUID) (bool, error) 
 }
 
 func (s *Scanner) scanDue(ctx context.Context) {
-	pins, err := s.Store.DuePins(ctx, pinscan.DefaultScanBatch)
+	pins, err := s.Store.DuePins(ctx)
 	if err != nil {
 		if s.Logger != nil && !errors.Is(err, context.Canceled) {
 			s.Logger.Warn("api tracker due pins fetch failed", "err", err)
@@ -128,7 +110,7 @@ func (s *Scanner) scanDue(ctx context.Context) {
 func (s *Scanner) Wait() { s.scans.Wait() }
 
 func (s *Scanner) ScanPin(ctx context.Context, pin Pin) (ScanSummary, error) {
-	summary := ScanSummary{PinID: pin.ID, TrackerID: pin.TrackerID}
+	var summary ScanSummary
 	if err := s.Store.MarkScanStarted(ctx, pin.ID); err != nil {
 		return summary, err
 	}
@@ -167,7 +149,6 @@ func (s *Scanner) scanPin(ctx context.Context, pin Pin, summary *ScanSummary) er
 	if trackerName == "" {
 		trackerName = pin.TrackerName
 	}
-	summary.Tracker = trackerName
 	if trackerName != pin.TrackerName || tracker.URL != pin.TrackerURL {
 		if err := s.Store.MarkTrackerMetadata(ctx, pin.ID, trackerName, tracker.URL); err != nil && s.Logger != nil {
 			s.Logger.Warn("api tracker metadata update failed", "pin", pin.ID, "err", err)
@@ -200,28 +181,16 @@ func (s *Scanner) scanPin(ctx context.Context, pin Pin, summary *ScanSummary) er
 			continue
 		}
 		if len(entry.Links) == 0 {
-			summary.NoURL++
 			continue
 		}
 		entryCtx := BuildContext(tracker, pin, entry)
-		links := s.expandRecordURLs(ctx, expander, entry.Links)
+		links := expander.ExpandRecord(ctx, entry.Links, s.Logger, "api tracker")
+		metadata := entryMetadata(tracker, pin, entry, entryCtx)
 		for i, link := range links {
-			sourceURL := strings.TrimSpace(link.URL)
-			if sourceURL == "" {
-				summary.NoURL++
-				continue
-			}
+			sourceURL := link.URL
 			trackCtx := entryCtx
 			trackCtx.OneOfMany = link.OneOfMany
 			summary.Seen++
-			fallback := downloadfile.SanitizeName(trackCtx.Title)
-			if fallback == "" || fallback == "unnamed" {
-				fallback = fmt.Sprintf("tracker-%d-entry-%d", pin.TrackerID, entry.ID)
-			}
-			if len(links) > 1 {
-				fallback = fmt.Sprintf("%s_%d", fallback, i+1)
-			}
-			metadata := entryMetadata(tracker, pin, entry, trackCtx)
 			if sourceurl.ShouldSkipURL(sourceURL) {
 				summary.Skipped++
 				s.record(ctx, run, DownloadInput{
@@ -249,8 +218,15 @@ func (s *Scanner) scanPin(ctx context.Context, pin Pin, summary *ScanSummary) er
 				})
 				continue
 			}
+			fallback := downloadfile.SanitizeName(trackCtx.Title)
+			if fallback == "" || fallback == "unnamed" {
+				fallback = fmt.Sprintf("tracker-%d-entry-%d", pin.TrackerID, entry.ID)
+			}
+			if len(links) > 1 {
+				fallback = fmt.Sprintf("%s_%d", fallback, i+1)
+			}
 			status, resolvedURL, filePath, trackID, ingestInserted, err := s.downloadOne(
-				ctx, client, pin, destBase, entry, fallback, sourceURL, trackCtx,
+				ctx, client, destBase, fallback, sourceURL, trackCtx,
 			)
 			if err != nil {
 				var skipErr downloadfile.SkipError
@@ -288,8 +264,6 @@ func (s *Scanner) scanPin(ctx context.Context, pin Pin, summary *ScanSummary) er
 				summary.Downloaded++
 			case StatusExisting:
 				summary.Existing++
-			case StatusSkipped:
-				summary.Skipped++
 			}
 			if ingestInserted {
 				summary.Ingested++
@@ -406,18 +380,11 @@ func (c *eraCovers) imageID(era string) int64 {
 	return c.images[normalizeEraKey(era)]
 }
 
-func (s *Scanner) eraCoverKey(ctx context.Context, c *eraCovers, era string) string {
-	if s == nil || s.Ingest == nil {
-		return ""
-	}
-	imageID := c.imageID(era)
-	if imageID <= 0 {
-		return ""
-	}
+func (s *Scanner) eraCoverKey(ctx context.Context, c *eraCovers, era string, imageID int64) string {
 	if key, ok := c.keys[imageID]; ok {
 		return key
 	}
-	data, contentType, err := c.client.FetchEraImage(ctx, imageID)
+	data, _, err := c.client.FetchEraImage(ctx, imageID)
 	if err != nil {
 		if s.Logger != nil {
 			s.Logger.Warn("api tracker era image fetch failed", "image_id", imageID, "era", era, "err", err)
@@ -425,7 +392,7 @@ func (s *Scanner) eraCoverKey(ctx context.Context, c *eraCovers, era string) str
 		c.keys[imageID] = ""
 		return ""
 	}
-	key, err := s.Ingest.StoreCoverImage(ctx, data, contentType)
+	key, err := s.Ingest.StoreCoverImage(ctx, data)
 	if err != nil {
 		if s.Logger != nil {
 			s.Logger.Warn("api tracker era image store failed", "image_id", imageID, "era", era, "err", err)
@@ -473,29 +440,6 @@ func (s *Scanner) clientFor(pin Pin) *Client {
 	return &copy
 }
 
-// expandRecordURLs resolves each tracker URL into the files it stands for
-// (see the artistgrid scanner's twin). A link whose expansion fails is kept
-// as-is so the download path records it as a failure.
-func (s *Scanner) expandRecordURLs(ctx context.Context, expander *sourceurl.Expander, urls []string) []sourceurl.Link {
-	out := make([]sourceurl.Link, 0, len(urls))
-	for _, raw := range urls {
-		raw = strings.TrimSpace(raw)
-		if raw == "" {
-			continue
-		}
-		links, err := expander.Expand(ctx, raw)
-		if err != nil {
-			if s.Logger != nil {
-				s.Logger.Warn("api tracker source url expansion failed", "url", raw, "err", err)
-			}
-			out = append(out, sourceurl.Link{URL: raw})
-			continue
-		}
-		out = append(out, links...)
-	}
-	return out
-}
-
 // previousStillPresent settles a link the pin has handled before: a final
 // skip (downloadfile.SkipFinal) stands, and a download whose file is still
 // there counts as existing rather than being fetched again. It reports
@@ -519,7 +463,7 @@ func (s *Scanner) previousStillPresent(ctx context.Context, run *scanRun, source
 			return false
 		}
 		if prev.TrackID == nil {
-			trackID, inserted := s.ingestPath(ctx, prev.FilePath, false)
+			trackID, inserted := s.Ingest.IngestDownload(ctx, prev.FilePath, false)
 			s.recordIngest(ctx, run, trackCtx, DownloadInput{
 				PinID:       run.pin.ID,
 				EntryID:     prev.EntryID,
@@ -617,9 +561,7 @@ func compareEntryMetadata(prev, next json.RawMessage, oneOfMany bool) (tagsChang
 func (s *Scanner) downloadOne(
 	ctx context.Context,
 	client *Client,
-	pin Pin,
 	destBase string,
-	entry Entry,
 	fallbackName string,
 	sourceURL string,
 	trackCtx TrackContext,
@@ -667,7 +609,7 @@ func (s *Scanner) downloadOne(
 	if err != nil {
 		return "", resolvedURL, target, nil, false, err
 	}
-	trackID, ingestInserted = s.ingestPath(ctx, target, !existing)
+	trackID, ingestInserted = s.Ingest.IngestDownload(ctx, target, !existing)
 	status = StatusDownloaded
 	if existing {
 		status = StatusExisting
@@ -685,57 +627,11 @@ func (s *Scanner) downloadClient() *http.Client {
 	return httpx.NewDownloadClient(s.downloadURLPolicy, net.DefaultResolver)
 }
 
-// ingestPath ingests a file of the library. written says that this scan saved
-// it, so that nothing else uses it yet.
-func (s *Scanner) ingestPath(ctx context.Context, p string, written bool) (*uuid.UUID, bool) {
-	if s.Ingest == nil || !ingest.IsSupported(p) {
-		return nil, false
-	}
-	out := s.Ingest.IngestFileAs(ctx, p, nil, written)
-	if out.Err != nil || out.TrackID == uuid.Nil {
-		return nil, false
-	}
-	return &out.TrackID, out.Inserted
-}
-
 func (s *Scanner) applyTrackerMetadata(ctx context.Context, trackID uuid.UUID, tc TrackContext) error {
 	if tc.Title == "" {
 		return nil
 	}
-	artists := []string{}
-	if tc.AlbumArtist != "" {
-		artists = append(artists, tc.AlbumArtist)
-	}
-	artists = append(artists, tc.Featured...)
-	if len(artists) == 0 && tc.Artist != "" {
-		artists = append(artists, tc.Artist)
-	}
-	patch := library.TrackPatch{}
-	if !tc.OneOfMany {
-		patch.Title = &tc.Title
-	}
-	if tc.Year > 0 {
-		patch.Year = &tc.Year
-	}
-	if tc.Genre != "" {
-		patch.Genre = &tc.Genre
-	}
-	if tc.Composer != "" {
-		patch.Composer = &tc.Composer
-	}
-	if tc.Comment != "" {
-		patch.Comments = &tc.Comment
-	}
-	if len(artists) > 0 {
-		patch.Artists = &artists
-	}
-	if tc.Album != "" {
-		patch.AlbumTitle = &tc.Album
-		if tc.AlbumArtist != "" {
-			patch.AlbumArtist = &tc.AlbumArtist
-		}
-	}
-	return s.Library.UpdateTrack(ctx, trackID, patch)
+	return s.Library.UpdateTrack(ctx, trackID, tc.Patch())
 }
 
 // applyTrackerMetadataForFile applies the tracker's tags when filePath is
@@ -774,7 +670,11 @@ func (s *Scanner) ownsFile(ctx context.Context, trackID *uuid.UUID, filePath str
 
 // applyEraCover gives the track's album its era image when it has no cover.
 func (s *Scanner) applyEraCover(ctx context.Context, covers *eraCovers, trackID *uuid.UUID, era string) {
-	if s == nil || s.Library == nil || s.Ingest == nil || trackID == nil || *trackID == uuid.Nil || covers.imageID(era) <= 0 {
+	if s == nil || s.Library == nil || s.Ingest == nil || trackID == nil || *trackID == uuid.Nil {
+		return
+	}
+	imageID := covers.imageID(era)
+	if imageID <= 0 {
 		return
 	}
 	needs, err := s.Library.TrackAlbumNeedsCover(ctx, *trackID)
@@ -787,7 +687,7 @@ func (s *Scanner) applyEraCover(ctx context.Context, covers *eraCovers, trackID 
 	if !needs {
 		return
 	}
-	coverKey := s.eraCoverKey(ctx, covers, era)
+	coverKey := s.eraCoverKey(ctx, covers, era, imageID)
 	if coverKey == "" {
 		return
 	}
@@ -801,7 +701,7 @@ func BuildContext(tracker Tracker, pin Pin, entry Entry) TrackContext {
 	if primary == "" {
 		primary = GuessPrimaryArtist(firstNonEmpty(tracker.TrackerName, pin.TrackerName))
 	}
-	title := firstNonEmpty(anyString(entry.Name), fieldString(entry.Fields, "name"), fieldString(entry.Raw, "Name"))
+	title := firstNonEmpty(pinscan.FieldText(entry.Name), fieldString(entry.Fields, "name"), fieldString(entry.Raw, "Name"))
 	if title == "" {
 		title = "Unknown"
 	}
@@ -812,18 +712,18 @@ func BuildContext(tracker Tracker, pin Pin, entry Entry) TrackContext {
 	producer := firstNonEmpty(apiTrackerProducer(entry), fallbackProducer)
 	featured := dedupeStrings(append(apiTrackerFeatured(entry), fallbackFeatured...))
 	era := firstNonEmpty(
-		anyString(entry.Era),
-		anyString(entry.RecEra),
-		anyString(entry.RelEra),
+		pinscan.FieldText(entry.Era),
+		pinscan.FieldText(entry.RecEra),
+		pinscan.FieldText(entry.RelEra),
 		fieldString(entry.Fields, "era"),
 		entry.SheetName,
 	)
-	genre := firstNonEmpty(anyString(entry.Type), anyString(entry.Portion), anyString(entry.Quality), "Tracks")
+	genre := firstNonEmpty(pinscan.FieldText(entry.Type), pinscan.FieldText(entry.Portion), pinscan.FieldText(entry.Quality), "Tracks")
 	year := firstYear(
-		anyString(entry.RecEra),
-		anyString(entry.RelEra),
-		anyString(entry.FileDate),
-		anyString(entry.LeakDate),
+		pinscan.FieldText(entry.RecEra),
+		pinscan.FieldText(entry.RelEra),
+		pinscan.FieldText(entry.FileDate),
+		pinscan.FieldText(entry.LeakDate),
 		era,
 	)
 	artist := primary
@@ -860,8 +760,8 @@ func entryMetadata(tracker Tracker, pin Pin, entry Entry, tc TrackContext) json.
 		"row_number":     entry.RowNumber,
 		"era":            tc.Album,
 		"title":          tc.Title,
-		"type":           anyString(entry.Type),
-		"quality":        anyString(entry.Quality),
+		"type":           pinscan.FieldText(entry.Type),
+		"quality":        pinscan.FieldText(entry.Quality),
 		"primary_artist": tc.AlbumArtist,
 		"featured":       tc.Featured,
 		"producer":       tc.Composer,

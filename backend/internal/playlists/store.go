@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/githubesson/lumen/internal/dbtext"
@@ -35,11 +36,6 @@ const (
 )
 
 type CollaboratorStatus string
-
-const (
-	StatusPending  CollaboratorStatus = "pending"
-	StatusAccepted CollaboratorStatus = "accepted"
-)
 
 type Playlist struct {
 	ID          uuid.UUID
@@ -103,11 +99,10 @@ func (s *Store) create(ctx context.Context, ownerID uuid.UUID, name, description
 	if visibility == "" {
 		visibility = VisibilityPrivate
 	}
-	p := &Playlist{}
 	const insert = `
 		INSERT INTO playlists (owner_id, name, description, visibility)
 		VALUES ($1, $2, NULLIF($3, ''), $4)
-		RETURNING id, owner_id, name, COALESCE(description, ''), visibility, is_smart, tidal_auto_download, COALESCE(cover_art_path, ''), created_at, updated_at`
+		RETURNING ` + playlistColumns
 	query := insert
 	args := []any{ownerID, name, description, visibility}
 	if len(ids) > 0 {
@@ -118,7 +113,16 @@ func (s *Store) create(ctx context.Context, ownerID uuid.UUID, name, description
 		) SELECT * FROM created`
 		args = append(args, ids, origins)
 	}
-	err := s.db.QueryRow(ctx, query, args...).Scan(&p.ID, &p.OwnerID, &p.Name, &p.Description, &p.Visibility, &p.IsSmart, &p.TIDALAutoDownload, &p.CoverArtPath, &p.CreatedAt, &p.UpdatedAt)
+	return scanPlaylist(s.db.QueryRow(ctx, query, args...))
+}
+
+const playlistColumns = `id, owner_id, name, COALESCE(description, ''), visibility, is_smart,
+	tidal_auto_download, COALESCE(cover_art_path, ''), created_at, updated_at`
+
+func scanPlaylist(row pgx.Row) (*Playlist, error) {
+	p := &Playlist{}
+	err := row.Scan(&p.ID, &p.OwnerID, &p.Name, &p.Description, &p.Visibility, &p.IsSmart,
+		&p.TIDALAutoDownload, &p.CoverArtPath, &p.CreatedAt, &p.UpdatedAt)
 	if err != nil {
 		// Never hand back a half-scanned row alongside an error, matching
 		// library.Store.GetTrack.
@@ -128,18 +132,11 @@ func (s *Store) create(ctx context.Context, ownerID uuid.UUID, name, description
 }
 
 func (s *Store) Get(ctx context.Context, id uuid.UUID) (*Playlist, error) {
-	p := &Playlist{}
-	err := s.db.QueryRow(ctx, `
-		SELECT id, owner_id, name, COALESCE(description, ''), visibility, is_smart, tidal_auto_download, COALESCE(cover_art_path, ''), created_at, updated_at
-		FROM playlists WHERE id = $1`, id,
-	).Scan(&p.ID, &p.OwnerID, &p.Name, &p.Description, &p.Visibility, &p.IsSmart, &p.TIDALAutoDownload, &p.CoverArtPath, &p.CreatedAt, &p.UpdatedAt)
+	p, err := scanPlaylist(s.db.QueryRow(ctx, `SELECT `+playlistColumns+` FROM playlists WHERE id = $1`, id))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
-	if err != nil {
-		return nil, err
-	}
-	return p, nil
+	return p, err
 }
 
 type PlaylistForUser struct {
@@ -275,50 +272,43 @@ func (s *Store) Update(ctx context.Context, id uuid.UUID, name, description stri
 	})
 }
 
+func requireAffected(tag pgconn.CommandTag, err error) error {
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // SetTIDALAutoDownload turns TIDAL auto-download on or off. Admin-only,
 // enforced by the caller. It leaves updated_at alone: the playlist's contents
 // have not changed, and bumping it would reorder everyone's playlist list.
 func (s *Store) SetTIDALAutoDownload(ctx context.Context, id uuid.UUID, enabled bool) error {
 	return dbutil.WithTx(ctx, s.db, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `UPDATE playlists SET tidal_auto_download = $2 WHERE id = $1`, id, enabled)
-		if err != nil {
+		if err := requireAffected(tx.Exec(ctx, `UPDATE playlists SET tidal_auto_download = $2 WHERE id = $1`, id, enabled)); err != nil {
 			return err
 		}
-		if tag.RowsAffected() == 0 {
-			return ErrNotFound
-		}
 		if !enabled {
-			_, err = tx.Exec(ctx, `DELETE FROM tidal_quality_checks WHERE playlist_id = $1`, id)
+			_, err := tx.Exec(ctx, `DELETE FROM tidal_quality_checks WHERE playlist_id = $1`, id)
+			return err
 		}
-		return err
+		return nil
 	})
 }
 
 // SetCover points the playlist at an uploaded cover; an empty key goes back
 // to the first track's art. Owner-only, enforced by caller.
 func (s *Store) SetCover(ctx context.Context, id uuid.UUID, key string) error {
-	tag, err := s.db.Exec(ctx, `
+	return requireAffected(s.db.Exec(ctx, `
 		UPDATE playlists SET cover_art_path = NULLIF($2, ''), updated_at = NOW()
-		WHERE id = $1`, id, dbtext.Clean(key))
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return nil
+		WHERE id = $1`, id, dbtext.Clean(key)))
 }
 
 func (s *Store) Delete(ctx context.Context, id uuid.UUID) error {
-	tag, err := s.db.Exec(ctx, `DELETE FROM playlists WHERE id = $1`, id)
-	if err != nil {
-		return err
-	}
-	// Without this DELETE /playlists/{missing-id} returns 204.
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return nil
+	// A missing playlist must return 404 on DELETE.
+	return requireAffected(s.db.Exec(ctx, `DELETE FROM playlists WHERE id = $1`, id))
 }
 
 // Safety backstops on the result sets that take no paging parameters. Set far
@@ -651,13 +641,9 @@ func removeTrackAt(ctx context.Context, tx pgx.Tx, id uuid.UUID, position int, e
 	if err := lockPlaylist(ctx, tx, id); err != nil {
 		return err
 	}
-	tag, err := tx.Exec(ctx, `DELETE FROM playlist_tracks WHERE playlist_id = $1 AND position = $2
-		AND ($3::uuid IS NULL OR track_id = $3)`, id, position, expected)
-	if err != nil {
+	if err := requireAffected(tx.Exec(ctx, `DELETE FROM playlist_tracks WHERE playlist_id = $1 AND position = $2
+		AND ($3::uuid IS NULL OR track_id = $3)`, id, position, expected)); err != nil {
 		return err
-	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
 	}
 	// Shift in two steps via negative positions: the PK on
 	// (playlist_id, position) is checked per row, so a direct
@@ -673,7 +659,11 @@ func removeTrackAt(ctx context.Context, tx pgx.Tx, id uuid.UUID, position int, e
 		WHERE playlist_id = $1 AND position < 0`, id); err != nil {
 		return err
 	}
-	_, err = tx.Exec(ctx, `UPDATE playlists SET updated_at = NOW() WHERE id = $1`, id)
+	return touchPlaylist(ctx, tx, id)
+}
+
+func touchPlaylist(ctx context.Context, tx pgx.Tx, id uuid.UUID) error {
+	_, err := tx.Exec(ctx, `UPDATE playlists SET updated_at = NOW() WHERE id = $1`, id)
 	return err
 }
 
@@ -765,10 +755,8 @@ func (s *Store) ReplaceOrder(ctx context.Context, id, viewerID uuid.UUID, trackI
 			}
 		}
 		if err := rows.Err(); err != nil {
-			rows.Close()
 			return err
 		}
-		rows.Close()
 
 		orderedVisible, err := orderedEntries(visibleEntries, trackIDs)
 		if err != nil {
@@ -800,10 +788,7 @@ func (s *Store) ReplaceOrder(ctx context.Context, id, viewerID uuid.UUID, trackI
 				return err
 			}
 		}
-		if _, err := tx.Exec(ctx, `UPDATE playlists SET updated_at = NOW() WHERE id = $1`, id); err != nil {
-			return err
-		}
-		return nil
+		return touchPlaylist(ctx, tx, id)
 	})
 }
 
@@ -832,52 +817,27 @@ func (s *Store) InviteCollaborator(ctx context.Context, playlistID, userID uuid.
 	return err
 }
 
-func (s *Store) SetCollaboratorStatus(ctx context.Context, playlistID, userID uuid.UUID, status CollaboratorStatus) error {
-	var acceptedAt any
-	if status == StatusAccepted {
-		acceptedAt = time.Now()
-	}
-	tag, err := s.db.Exec(ctx, `
+func (s *Store) AcceptInvite(ctx context.Context, playlistID, userID uuid.UUID) error {
+	return requireAffected(s.db.Exec(ctx, `
 		UPDATE playlist_collaborators pc
-		SET status = $3, accepted_at = $4
+		SET status = 'accepted', accepted_at = $3
 		FROM playlists p
 		WHERE pc.playlist_id = $1
 		  AND pc.user_id = $2
 		  AND pc.status = 'pending'
 		  AND p.id = pc.playlist_id
-		  AND p.visibility = 'collaborative'`, playlistID, userID, status, acceptedAt)
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return nil
+		  AND p.visibility = 'collaborative'`, playlistID, userID, time.Now()))
 }
 
 func (s *Store) RemoveCollaborator(ctx context.Context, playlistID, userID uuid.UUID) error {
-	tag, err := s.db.Exec(ctx, `
-		DELETE FROM playlist_collaborators WHERE playlist_id = $1 AND user_id = $2`, playlistID, userID)
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return nil
+	return requireAffected(s.db.Exec(ctx, `
+		DELETE FROM playlist_collaborators WHERE playlist_id = $1 AND user_id = $2`, playlistID, userID))
 }
 
 func (s *Store) SetCollaboratorRole(ctx context.Context, playlistID, userID uuid.UUID, role CollaboratorRole) error {
-	tag, err := s.db.Exec(ctx, `
+	return requireAffected(s.db.Exec(ctx, `
 		UPDATE playlist_collaborators SET role = $3
-		WHERE playlist_id = $1 AND user_id = $2 AND status = 'accepted'`, playlistID, userID, role)
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return nil
+		WHERE playlist_id = $1 AND user_id = $2 AND status = 'accepted'`, playlistID, userID, role))
 }
 
 // scanCollaborators drains rows selecting the standard collaborator column

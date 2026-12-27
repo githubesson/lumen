@@ -5,9 +5,9 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/githubesson/lumen/internal/safego"
@@ -48,61 +48,66 @@ func TestWriteTIDALProxyResponseNeverEchoesRenderableType(t *testing.T) {
 	}
 }
 
-func TestBuildPublicMediaCoalescesAndRemembersFailures(t *testing.T) {
+// Failures persist for five minutes, including across repeated test runs.
+func publicMediaTestKey(t *testing.T) string {
+	t.Helper()
 	key := publicBuildKey("test", t.Name(), 0, 30)
-	req := httptest.NewRequest(http.MethodGet, "/", nil)
-
-	var calls atomic.Int32
-	release := make(chan struct{})
-	build := func(context.Context) (string, error) {
-		calls.Add(1)
-		<-release
-		return "", errors.New("ffmpeg exploded")
-	}
-	var wg sync.WaitGroup
-	errs := make([]error, 5)
-	for i := range errs {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			_, errs[i] = buildPublicMedia(req, key, build)
-		}(i)
-	}
-	// Let every goroutine join the in-flight build before it fails.
-	deadline := time.Now().Add(2 * time.Second)
-	for calls.Load() == 0 && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
-	time.Sleep(20 * time.Millisecond)
-	close(release)
-	wg.Wait()
-	if n := calls.Load(); n != 1 {
-		t.Fatalf("build ran %d times, want 1", n)
-	}
-	for i, err := range errs {
-		if err == nil {
-			t.Fatalf("request %d succeeded", i)
-		}
-	}
-
-	_, err := buildPublicMedia(req, key, func(context.Context) (string, error) {
-		t.Fatal("build retried during failure TTL")
-		return "", nil
+	t.Cleanup(func() {
+		publicBuildFails.mu.Lock()
+		defer publicBuildFails.mu.Unlock()
+		delete(publicBuildFails.until, key)
 	})
-	if !errors.Is(err, errRecentBuildFailure) {
-		t.Fatalf("err = %v, want errRecentBuildFailure", err)
-	}
-	rec := httptest.NewRecorder()
-	writePublicBuildError(rec, err, "failed")
-	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") == "" {
-		t.Fatalf("recent failure response = %d, Retry-After %q", rec.Code, rec.Header().Get("Retry-After"))
-	}
+	return key
+}
+
+func TestBuildPublicMediaCoalescesAndRemembersFailures(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		key := publicMediaTestKey(t)
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+
+		boom := errors.New("ffmpeg exploded")
+		var calls atomic.Int32
+		release := make(chan struct{})
+		build := func(context.Context) (string, error) {
+			calls.Add(1)
+			<-release
+			return "", boom
+		}
+		errs := make([]error, 5)
+		for i := range errs {
+			go func() { _, errs[i] = buildPublicMedia(req, key, build) }()
+		}
+		// Every caller must join the same build before it fails.
+		synctest.Wait()
+		close(release)
+		synctest.Wait()
+		if n := calls.Load(); n != 1 {
+			t.Fatalf("build ran %d times, want 1", n)
+		}
+		for i, err := range errs {
+			if !errors.Is(err, boom) {
+				t.Fatalf("request %d got %v, want the shared failure", i, err)
+			}
+		}
+
+		_, err := buildPublicMedia(req, key, func(context.Context) (string, error) {
+			return "", errors.New("build retried during failure TTL")
+		})
+		if !errors.Is(err, errRecentBuildFailure) {
+			t.Fatalf("err = %v, want errRecentBuildFailure", err)
+		}
+		rec := httptest.NewRecorder()
+		writePublicBuildError(rec, err, "failed")
+		if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") == "" {
+			t.Fatalf("recent failure response = %d, Retry-After %q", rec.Code, rec.Header().Get("Retry-After"))
+		}
+	})
 }
 
 // A build runs inside singleflight's DoChan, which re-raises a panic on a
 // goroutine of its own: unguarded, this test would crash the test binary.
 func TestBuildPublicMediaSurvivesPanickingBuild(t *testing.T) {
-	key := publicBuildKey("test", t.Name(), 0, 30)
+	key := publicMediaTestKey(t)
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	_, err := buildPublicMedia(req, key, func(context.Context) (string, error) {
 		var m map[string]int
@@ -114,8 +119,7 @@ func TestBuildPublicMediaSurvivesPanickingBuild(t *testing.T) {
 	}
 	// Remembered like any failure, so a crashing track isn't rebuilt per request.
 	if _, err := buildPublicMedia(req, key, func(context.Context) (string, error) {
-		t.Fatal("build retried during failure TTL")
-		return "", nil
+		return "", errors.New("build retried during failure TTL")
 	}); !errors.Is(err, errRecentBuildFailure) {
 		t.Fatalf("retry err = %v, want errRecentBuildFailure", err)
 	}
@@ -135,7 +139,7 @@ func TestRunPublicBuildFailuresNotRemembered(t *testing.T) {
 		{"nested", true, nestedBuildError{boom}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			key := publicBuildKey("test", t.Name(), 0, 30)
+			key := publicMediaTestKey(t)
 			_, err := runPublicBuild(context.Background(), key, tt.useFailures, func(context.Context) (string, error) {
 				return "", tt.err
 			})
@@ -151,20 +155,24 @@ func TestRunPublicBuildFailuresNotRemembered(t *testing.T) {
 	}
 
 	// The same goes for a request that joins the prewarm before it fails.
-	key := publicBuildKey("test", t.Name(), 0, 30)
-	started, release := make(chan struct{}), make(chan struct{})
-	go runPublicBuild(context.Background(), key, false, func(context.Context) (string, error) {
-		close(started)
-		<-release
-		return "", boom
+	key := publicMediaTestKey(t)
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		go runPublicBuild(t.Context(), key, false, func(context.Context) (string, error) {
+			<-release
+			return "", boom
+		})
+		synctest.Wait()
+		go func() {
+			out, err := buildPublicMedia(httptest.NewRequest(http.MethodGet, "/", nil), key,
+				func(context.Context) (string, error) { return "/cache/out.mp4", nil })
+			if err != nil || out != "/cache/out.mp4" {
+				t.Errorf("request that joined a failing prewarm = %q, %v; want a fresh build", out, err)
+			}
+		}()
+		synctest.Wait()
+		close(release)
 	})
-	<-started
-	time.AfterFunc(20*time.Millisecond, func() { close(release) })
-	out, err := buildPublicMedia(httptest.NewRequest(http.MethodGet, "/", nil), key,
-		func(context.Context) (string, error) { return "/cache/out.mp4", nil })
-	if err != nil || out != "/cache/out.mp4" {
-		t.Fatalf("request that joined a failing prewarm = %q, %v; want a fresh build", out, err)
-	}
 
 	// And sharing a clip again tries again, even right after a failed request.
 	publicBuildFails.add(key)
@@ -195,48 +203,50 @@ func TestFailureCacheExpiresAndStaysBounded(t *testing.T) {
 }
 
 func TestBuildPublicMediaCanceledWaiterLeavesBuildRunning(t *testing.T) {
-	key := publicBuildKey("test", t.Name(), 0, 30)
-	started := make(chan struct{})
-	release := make(chan struct{})
-	finished := make(chan struct{})
-	build := func(ctx context.Context) (string, error) {
-		close(started)
-		<-release
-		defer close(finished)
-		if ctx.Err() != nil {
-			return "", ctx.Err()
+	synctest.Test(t, func(t *testing.T) {
+		key := publicMediaTestKey(t)
+		started := make(chan struct{})
+		release := make(chan struct{})
+		finished := make(chan struct{})
+		build := func(ctx context.Context) (string, error) {
+			close(started)
+			<-release
+			defer close(finished)
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
+			return "/cache/out.mp4", nil
 		}
-		return "/cache/out.mp4", nil
-	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	req := httptest.NewRequest(http.MethodGet, "/", nil).WithContext(ctx)
-	errCh := make(chan error, 1)
-	go func() {
-		_, err := buildPublicMedia(req, key, build)
-		errCh <- err
-	}()
-	<-started
-	cancel()
-	select {
-	case err := <-errCh:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("waiter err = %v, want context.Canceled", err)
+		ctx, cancel := context.WithCancel(context.Background())
+		req := httptest.NewRequest(http.MethodGet, "/", nil).WithContext(ctx)
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := buildPublicMedia(req, key, build)
+			errCh <- err
+		}()
+		<-started
+		cancel()
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("waiter err = %v, want context.Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("canceled waiter kept blocking on the shared build")
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("canceled waiter kept blocking on the shared build")
-	}
 
-	// A second caller joins the still-running build and gets its result.
-	resCh := make(chan string, 1)
-	go func() {
-		out, _ := buildPublicMedia(httptest.NewRequest(http.MethodGet, "/", nil), key, build)
-		resCh <- out
-	}()
-	time.Sleep(20 * time.Millisecond)
-	close(release)
-	<-finished
-	if out := <-resCh; out != "/cache/out.mp4" {
-		t.Fatalf("joined build result = %q", out)
-	}
+		// A second caller joins the still-running build and gets its result.
+		resCh := make(chan string, 1)
+		go func() {
+			out, _ := buildPublicMedia(httptest.NewRequest(http.MethodGet, "/", nil), key, build)
+			resCh <- out
+		}()
+		synctest.Wait()
+		close(release)
+		<-finished
+		if out := <-resCh; out != "/cache/out.mp4" {
+			t.Fatalf("joined build result = %q", out)
+		}
+	})
 }

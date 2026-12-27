@@ -166,26 +166,25 @@ func downloadURL(mediaURL string) string {
 	return mediaURL + "&download=1"
 }
 
+func signedShareURL(base string, startSec, durationSec int, sig string) string {
+	return base + "?" + shareQuery(startSec, durationSec, sig).Encode()
+}
+
 // durationSec == 0 intentionally emits the original URL shape. It is used
 // while resolving already-issued 30-second links whose signatures predate the
 // duration field.
-func signedShareURL(base string, startSec, durationSec int, sig string) string {
+func shareQuery(startSec, durationSec int, sig string) url.Values {
 	q := url.Values{}
 	q.Set("t", strconv.Itoa(startSec))
 	if durationSec > 0 {
 		q.Set("d", strconv.Itoa(durationSec))
 	}
 	q.Set("sig", sig)
-	return base + "?" + q.Encode()
+	return q
 }
 
-func signedPreviewMediaURL(base, route string, id uuid.UUID, startSec, durationSec int, exp int64, sig string) string {
-	q := url.Values{}
-	q.Set("t", strconv.Itoa(startSec))
-	if durationSec > 0 {
-		q.Set("d", strconv.Itoa(durationSec))
-	}
+func signedPreviewMediaURL(path string, startSec, durationSec int, exp int64, sig string) string {
+	q := shareQuery(startSec, durationSec, sig)
 	q.Set("exp", strconv.FormatInt(exp, 10))
-	q.Set("sig", sig)
-	return base + route + id.String() + ".mp4?" + q.Encode()
+	return path + "?" + q.Encode()
 }

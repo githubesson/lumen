@@ -11,9 +11,8 @@ import (
 )
 
 func TestDeletedTreePrefix(t *testing.T) {
-	p := filepath.Join("music", "tracker")
-	got := deletedTreePrefix(p)
-	want := filepath.Clean(p) + string(os.PathSeparator)
+	got := deletedTreePrefix(filepath.FromSlash("music/old/../tracker/./"))
+	want := filepath.FromSlash("music/tracker/")
 	if got != want {
 		t.Fatalf("deletedTreePrefix() = %q, want %q", got, want)
 	}

@@ -225,7 +225,6 @@ func main() {
 	filenScanner := &filen.Scanner{
 		Store:        filenStore,
 		Ingest:       ingestSvc,
-		Library:      libraryStore,
 		Roots:        musicRootsStore,
 		Logger:       logger,
 		PollInterval: cfg.FilenScanPollInterval,
@@ -324,8 +323,22 @@ func main() {
 	}
 }
 
+func runMaintenance(ctx context.Context, job func()) {
+	job()
+	ticker := time.NewTicker(6 * time.Hour)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			job()
+		}
+	}
+}
+
 func runRowCleanup(ctx context.Context, logger *slog.Logger, sessions *auth.SessionStore, playback *activity.Store) {
-	cleanup := func() {
+	runMaintenance(ctx, func() {
 		deleted, err := sessions.DeleteExpired(ctx)
 		if err != nil && !errors.Is(err, context.Canceled) {
 			logger.Warn("expired session cleanup failed", "err", err)
@@ -336,18 +349,7 @@ func runRowCleanup(ctx context.Context, logger *slog.Logger, sessions *auth.Sess
 		if err := playback.DeleteStale(ctx); err != nil && !errors.Is(err, context.Canceled) {
 			logger.Warn("stale playback activity cleanup failed", "err", err)
 		}
-	}
-	cleanup()
-	ticker := time.NewTicker(6 * time.Hour)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			cleanup()
-		}
-	}
+	})
 }
 
 // orphanCoverGrace is how old an unreferenced cover must be before the sweep
@@ -356,7 +358,7 @@ func runRowCleanup(ctx context.Context, logger *slog.Logger, sessions *auth.Sess
 const orphanCoverGrace = time.Hour
 
 func runOrphanCoverSweep(ctx context.Context, logger *slog.Logger, svc *ingest.Service) {
-	sweep := func() {
+	runMaintenance(ctx, func() {
 		removed, err := svc.SweepOrphanCovers(ctx, orphanCoverGrace)
 		if err != nil {
 			if !errors.Is(err, context.Canceled) {
@@ -367,18 +369,7 @@ func runOrphanCoverSweep(ctx context.Context, logger *slog.Logger, svc *ingest.S
 		if removed > 0 {
 			logger.Info("orphan covers removed", "count", removed)
 		}
-	}
-	sweep()
-	ticker := time.NewTicker(6 * time.Hour)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			sweep()
-		}
-	}
+	})
 }
 
 // previewCacheMaxAge is how long a rendered share preview is kept on disk
@@ -386,7 +377,7 @@ func runOrphanCoverSweep(ctx context.Context, logger *slog.Logger, svc *ingest.S
 const previewCacheMaxAge = 30 * 24 * time.Hour
 
 func runPreviewCachePrune(ctx context.Context, logger *slog.Logger, builder *preview.Builder) {
-	prune := func() {
+	runMaintenance(ctx, func() {
 		removed, err := builder.PruneCache(previewCacheMaxAge)
 		if err != nil {
 			logger.Warn("preview cache prune failed", "err", err)
@@ -395,18 +386,7 @@ func runPreviewCachePrune(ctx context.Context, logger *slog.Logger, builder *pre
 		if removed > 0 {
 			logger.Info("stale preview renders removed", "count", removed)
 		}
-	}
-	prune()
-	ticker := time.NewTicker(6 * time.Hour)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			prune()
-		}
-	}
+	})
 }
 
 func waitFor(ctx context.Context, wait func()) bool {

@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -69,7 +71,6 @@ type shareLinkResp struct {
 	URL         string `json:"url"`
 	StartSec    int    `json:"start_sec"`
 	DurationSec int    `json:"duration_sec"`
-	ExpiresAt   int64  `json:"expires_at,omitempty"` // 0 = never
 }
 
 type publicShareResp struct {
@@ -98,13 +99,15 @@ const maxStoryBackgroundUploadBytes int64 = 24 << 20
 // build. A 24-bit/192kHz FLAC of a 20-minute track lands well under this.
 const maxPreviewSourceBytes int64 = 1 << 30
 
-type signedShareRequest struct {
+type signedMediaRequest struct {
+	id             uuid.UUID
+	exp            int64 // Zero for non-expiring share links.
 	startSec       int
 	durationSec    int
 	hasDurationSec bool
 }
 
-func (req signedShareRequest) urlDurationSec() int {
+func (req signedMediaRequest) urlDurationSec() int {
 	if req.hasDurationSec {
 		return req.durationSec
 	}
@@ -129,17 +132,11 @@ func requestedPreviewDuration(raw string, trackDurationMS int) (durationSec int,
 		return durationSec, hasDuration, err
 	}
 	maxDuration := maximumPreviewDurationSec(trackDurationMS)
-	minDuration := int(preview.MinimumPreviewDuration / time.Second)
-	if maxDuration > 0 {
-		minDuration = min(minDuration, maxDuration)
-	}
+	minDuration := min(int(preview.MinimumPreviewDuration/time.Second), maxDuration)
 	if durationSec < minDuration {
 		return 0, true, errors.New("duration below minimum")
 	}
-	if maxDuration > 0 {
-		durationSec = min(durationSec, maxDuration)
-	}
-	return durationSec, true, nil
+	return min(durationSec, maxDuration), true, nil
 }
 
 func maximumPreviewDurationSec(trackDurationMS int) int {
@@ -166,10 +163,9 @@ func maximumPreviewStartSec(trackDurationMS, durationSec int) int {
 	return int(remainingMS / 1000)
 }
 
-func (h *Share) parseSignedShareRequest(w http.ResponseWriter, r *http.Request, id uuid.UUID) (signedShareRequest, bool) {
-	var req signedShareRequest
+func (h *Share) verifySignedRequest(w http.ResponseWriter, q url.Values, id uuid.UUID, withExpiry bool) (signedMediaRequest, bool) {
+	req := signedMediaRequest{id: id}
 	var err error
-	q := r.URL.Query()
 	req.startSec, err = strconv.Atoi(q.Get("t"))
 	if err != nil || req.startSec < 0 {
 		http.Error(w, "bad t", http.StatusBadRequest)
@@ -181,7 +177,20 @@ func (h *Share) parseSignedShareRequest(w http.ResponseWriter, r *http.Request, 
 		return req, false
 	}
 	sig := q.Get("sig")
-	if req.hasDurationSec {
+	if withExpiry {
+		req.exp, err = strconv.ParseInt(q.Get("exp"), 10, 64)
+		if err != nil {
+			http.Error(w, "bad exp", http.StatusBadRequest)
+			return req, false
+		}
+		if req.hasDurationSec {
+			err = auth.VerifyPreviewURLWithDuration(
+				h.ShareSignKey, id.String(), req.startSec, req.durationSec, sig, req.exp, time.Now(),
+			)
+		} else {
+			err = auth.VerifyPreviewURL(h.ShareSignKey, id.String(), req.startSec, sig, req.exp, time.Now())
+		}
+	} else if req.hasDurationSec {
 		err = auth.VerifyShareURLWithDuration(h.ShareSignKey, id.String(), req.startSec, req.durationSec, sig)
 	} else {
 		err = auth.VerifyShareURL(h.ShareSignKey, id.String(), req.startSec, sig)
@@ -341,90 +350,92 @@ func (h *Share) prewarmPreview(t *library.TrackDetail, clip signedMediaRequest) 
 	slog.Info("preview prewarm built", "track_id", clip.id.String(), "path", out)
 }
 
-// Page renders the HTML scraped by Discord / chat apps when the share URL
-// unfurls. Real humans get a tiny landing page + meta refresh to the app.
-//
-// Deliberately public — the signature on the URL *is* the auth. An attacker
-// who guesses a (track_id, start_sec, duration_sec) tuple without a valid sig
-// gets nothing.
-func (h *Share) Page(w http.ResponseWriter, r *http.Request) {
+type publicShare struct {
+	signedMediaRequest
+	track                  *library.TrackDetail
+	base, sig              string
+	title, artist, albumID string
+	coverURL, accentColor  string
+	signedAt               time.Time
+}
+
+// loadPublicShare verifies the original link before looking up the current
+// public track. URLs must keep the original ID even if the track was replaced.
+func (h *Share) loadPublicShare(w http.ResponseWriter, r *http.Request) (*publicShare, bool) {
 	if len(h.ShareSignKey) == 0 {
 		http.Error(w, "signing not configured", http.StatusServiceUnavailable)
-		return
+		return nil, false
 	}
 	id, ok := pathUUID(w, r, "id")
 	if !ok {
-		return
+		return nil, false
 	}
-	req, ok := h.parseSignedShareRequest(w, r, id)
+	q := r.URL.Query()
+	req, ok := h.verifySignedRequest(w, q, id, false)
+	if !ok {
+		return nil, false
+	}
+	t, err := h.Library.GetTrackPublic(r.Context(), id)
+	if err != nil {
+		// Personal uploads are private even when the owner opens the link.
+		http.Error(w, "not found", http.StatusNotFound)
+		return nil, false
+	}
+	share := &publicShare{
+		signedMediaRequest: req,
+		track:              t,
+		base:               resolveBaseURL(r),
+		sig:                q.Get("sig"),
+		title:              t.Title,
+		artist:             primaryArtistName(t),
+		signedAt:           time.Now(),
+	}
+	if share.title == "" {
+		share.title = "Untitled track"
+	}
+	if t.AlbumID != nil {
+		share.albumID = t.AlbumID.String()
+		coverPath, _ := signedAlbumCoverPath(h.ShareSignKey, *t.AlbumID, t.OwnerID, share.signedAt)
+		share.coverURL = share.base + coverPath
+		share.accentColor = h.accentColorForTrack(r.Context(), t)
+	}
+	return share, true
+}
+
+func (s *publicShare) pageMeta(separator string) shareMeta {
+	description := s.artist
+	if album := s.track.AlbumTitle; album != "" {
+		if description != "" {
+			description += separator
+		}
+		description += album
+	}
+	return shareMeta{
+		Title:       s.title,
+		Description: description,
+		Artist:      s.artist,
+		CoverURL:    s.coverURL,
+		ThemeColor:  s.accentColor,
+		Landing:     shareFrontendURL(s.base, s.id, s.startSec, s.urlDurationSec(), s.sig),
+	}
+}
+
+// Page gives chat scrapers stable media URLs and redirects browsers to
+// the preview player with a script and a link fallback.
+func (h *Share) Page(w http.ResponseWriter, r *http.Request) {
+	s, ok := h.loadPublicShare(w, r)
 	if !ok {
 		return
 	}
-	sig := r.URL.Query().Get("sig")
-
-	t, err := h.Library.GetTrackPublic(r.Context(), id)
-	if err != nil {
-		// Public preview: only global (non-owner) tracks can be shared, so
-		// a personal upload's share URL 404s, to its owner too.
-		http.Error(w, "not found", http.StatusNotFound)
-		return
-	}
-
-	base := resolveBaseURL(r)
-	// FxEmbed-style direct video: scrapers see a stable, video-looking URL on
-	// our domain, and that URL serves the generated MP4 directly.
-	videoURL := sharePreviewVideoURL(base, id, req.startSec, req.urlDurationSec(), sig)
-	audioURL := sharePreviewAudioURL(base, id, req.startSec, req.urlDurationSec(), sig)
-
-	// Cover URL — reuse the existing cover-sign logic. If the track has no
-	// album/cover, omit og:image; Discord falls back to the first frame of
-	// the video anyway.
-	var coverURL string
-	var accentColor string
-	now := time.Now()
-	if t.AlbumID != nil {
-		coverPath, _ := signedAlbumCoverPath(h.ShareSignKey, *t.AlbumID, t.OwnerID, now)
-		coverURL = base + coverPath
-		accentColor = h.accentColorForTrack(r.Context(), t)
-	}
-
-	title := t.Title
-	if title == "" {
-		title = "Untitled track"
-	}
-	artist := primaryArtistName(t)
-	description := artist
-	if t.AlbumTitle != "" {
-		if description != "" {
-			description += " · " + t.AlbumTitle
-		} else {
-			description = t.AlbumTitle
-		}
-	}
-
-	canonical := sharePageURL(base, id, req.startSec, req.urlDurationSec(), sig)
-	// Human-readable landing URL. Chat scrapers read this backend page for
-	// OG tags, while browsers land on the React preview UI.
-	// The canonical share URL remains the copied chat URL.
-	// Clicking through opens the preview player.
-	landing := shareFrontendURL(base, id, req.startSec, req.urlDurationSec(), sig)
-
-	html := renderSharePage(shareMeta{
-		Title:       title,
-		Description: description,
-		Artist:      artist,
-		Album:       t.AlbumTitle,
-		Canonical:   canonical,
-		CoverURL:    coverURL,
-		VideoURL:    videoURL,
-		ThemeColor:  accentColor,
-		Landing:     landing,
-		DurationSec: effectivePreviewDurationSec(req.durationSec, t.DurationMS),
-		IconURL:     base + lumenIconPath,
-
-		VideoDownloadURL: downloadURL(videoURL),
-		AudioDownloadURL: downloadURL(audioURL),
-	})
+	meta := s.pageMeta(" · ")
+	meta.Album = s.track.AlbumTitle
+	meta.Canonical = sharePageURL(s.base, s.id, s.startSec, s.urlDurationSec(), s.sig)
+	meta.VideoURL = sharePreviewVideoURL(s.base, s.id, s.startSec, s.urlDurationSec(), s.sig)
+	meta.DurationSec = effectivePreviewDurationSec(s.durationSec, s.track.DurationMS)
+	meta.IconURL = s.base + lumenIconPath
+	meta.VideoDownloadURL = downloadURL(meta.VideoURL)
+	meta.AudioDownloadURL = downloadURL(sharePreviewAudioURL(s.base, s.id, s.startSec, s.urlDurationSec(), s.sig))
+	html := renderSharePage(meta)
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	// Short cache — Discord's scraper respects this, and we want updates
@@ -433,100 +444,53 @@ func (h *Share) Page(w http.ResponseWriter, r *http.Request) {
 	_, _ = io.WriteString(w, html)
 }
 
-// PublicInfo returns the same signed public media URLs used in the OG tags,
-// plus display metadata for the browser-facing React share preview. It is
-// cookie-less: the long-lived share signature is the authorization.
-func (h *Share) PublicInfo(w http.ResponseWriter, r *http.Request) {
-	if len(h.ShareSignKey) == 0 {
-		http.Error(w, "signing not configured", http.StatusServiceUnavailable)
-		return
-	}
-	id, ok := pathUUID(w, r, "id")
-	if !ok {
-		return
-	}
-	req, ok := h.parseSignedShareRequest(w, r, id)
-	if !ok {
-		return
-	}
-	sig := r.URL.Query().Get("sig")
-
-	t, err := h.Library.GetTrackPublic(r.Context(), id)
-	if err != nil {
-		http.Error(w, "not found", http.StatusNotFound)
-		return
-	}
-
-	base := resolveBaseURL(r)
-	now := time.Now()
-	var mp4Exp int64
-	var mp4Sig string
-	if req.hasDurationSec {
-		mp4Exp, mp4Sig = auth.SignPreviewURLWithDuration(
-			h.ShareSignKey, id.String(), req.startSec, req.durationSec, now,
-		)
+// previewURL signs the player video. The same signature covers the audio
+// and story variants of this clip.
+func (s *publicShare) previewURL(key []byte) (videoURL string, exp int64, sig string) {
+	if s.hasDurationSec {
+		exp, sig = auth.SignPreviewURLWithDuration(key, s.id.String(), s.startSec, s.durationSec, s.signedAt)
 	} else {
-		mp4Exp, mp4Sig = auth.SignPreviewURL(h.ShareSignKey, id.String(), req.startSec, now)
+		exp, sig = auth.SignPreviewURL(key, s.id.String(), s.startSec, s.signedAt)
 	}
-	urlDurationSec := req.urlDurationSec()
-	previewURL := signedPreviewMediaURL(base, "/api/public/previews/", id, req.startSec, urlDurationSec, mp4Exp, mp4Sig)
-	audioURL := signedPreviewAudioURL(base, id, req.startSec, urlDurationSec, mp4Exp, mp4Sig)
-	storyURL := signedPreviewMediaURL(base, "/api/public/stories/", id, req.startSec, urlDurationSec, mp4Exp, mp4Sig)
-	storyBackgroundURL := signedPreviewMediaURL(base, "/api/public/story-backgrounds/", id, req.startSec, urlDurationSec, mp4Exp, mp4Sig)
+	path := s.base + "/api/public/previews/" + s.id.String() + ".mp4"
+	return signedPreviewMediaURL(path, s.startSec, s.urlDurationSec(), exp, sig), exp, sig
+}
 
-	var coverURL string
-	var accentColor string
-	var albumID string
-	if t.AlbumID != nil {
-		albumID = t.AlbumID.String()
-		coverPath, _ := signedAlbumCoverPath(h.ShareSignKey, *t.AlbumID, t.OwnerID, now)
-		coverURL = base + coverPath
-		accentColor = h.accentColorForTrack(r.Context(), t)
+// PublicInfo returns expiring media URLs and metadata for the preview player.
+func (h *Share) PublicInfo(w http.ResponseWriter, r *http.Request) {
+	s, ok := h.loadPublicShare(w, r)
+	if !ok {
+		return
 	}
-
-	title := t.Title
-	if title == "" {
-		title = "Untitled track"
+	previewURL, exp, sig := s.previewURL(h.ShareSignKey)
+	duration := s.urlDurationSec()
+	storyURL := func(route string) string {
+		path := s.base + route + s.id.String() + ".mp4"
+		return signedPreviewMediaURL(path, s.startSec, duration, exp, sig)
 	}
-	canonical := sharePageURL(base, id, req.startSec, urlDurationSec, sig)
-	embedURL := shareEmbedURL(base, id, req.startSec, urlDurationSec, sig)
 	resp := publicShareResp{
-		TrackID:            id.String(),
-		Title:              title,
-		Artist:             primaryArtistName(t),
-		Album:              t.AlbumTitle,
-		AlbumID:            albumID,
-		StartSec:           req.startSec,
-		DurationMS:         t.DurationMS,
-		PreviewDurationSec: effectivePreviewDurationSec(req.durationSec, t.DurationMS),
+		TrackID:            s.id.String(),
+		Title:              s.title,
+		Artist:             s.artist,
+		Album:              s.track.AlbumTitle,
+		AlbumID:            s.albumID,
+		StartSec:           s.startSec,
+		DurationMS:         s.track.DurationMS,
+		PreviewDurationSec: effectivePreviewDurationSec(s.durationSec, s.track.DurationMS),
 		PreviewURL:         previewURL,
-		AudioURL:           audioURL,
-		StoryURL:           storyURL,
-		StoryBackgroundURL: storyBackgroundURL,
-		EmbedURL:           embedURL,
-		CoverURL:           coverURL,
-		AccentColor:        accentColor,
-		CanonicalURL:       canonical,
-		OpenURL:            base + "/library",
+		AudioURL:           signedPreviewAudioURL(s.base, s.id, s.startSec, duration, exp, sig),
+		StoryURL:           storyURL("/api/public/stories/"),
+		StoryBackgroundURL: storyURL("/api/public/story-backgrounds/"),
+		EmbedURL:           shareEmbedURL(s.base, s.id, s.startSec, duration, s.sig),
+		CoverURL:           s.coverURL,
+		AccentColor:        s.accentColor,
+		CanonicalURL:       sharePageURL(s.base, s.id, s.startSec, duration, s.sig),
+		OpenURL:            s.base + "/library",
 	}
 
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "public, max-age=300")
 	_ = json.NewEncoder(w).Encode(resp)
-}
-
-// PublicPreviewVideo serves a stable share-signed preview MP4 URL. It keeps the
-// FxEmbed-like same-origin .mp4 URL that scrapers prefer, but avoids a redirect
-// hop so Telegram receives the actual media response from the advertised URL.
-// signedMediaRequest is the parsed+verified form of a public signed media URL
-// (/api/public/previews|preview-videos|stories|story-backgrounds/{id}.mp4, or
-// /api/public/preview-audio/{id}.m4a).
-type signedMediaRequest struct {
-	id             uuid.UUID
-	startSec       int
-	durationSec    int
-	hasDurationSec bool
-	exp            int64 // 0 when the route uses the no-expiry share signature
 }
 
 // parseSignedMediaRequest implements the shared front half of every public
@@ -549,45 +513,8 @@ func (h *Share) parseSignedMediaRequest(w http.ResponseWriter, r *http.Request, 
 		http.Error(w, "bad id", http.StatusBadRequest)
 		return req, false
 	}
-	req.id = id
-	q := r.URL.Query()
-	req.startSec, err = strconv.Atoi(q.Get("t"))
-	if err != nil || req.startSec < 0 {
-		http.Error(w, "bad t", http.StatusBadRequest)
-		return req, false
-	}
-	req.durationSec, req.hasDurationSec, err = parseSignedPreviewDuration(q.Get("d"))
-	if err != nil {
-		http.Error(w, "bad d", http.StatusBadRequest)
-		return req, false
-	}
-	sig := q.Get("sig")
-	if withExpiry {
-		req.exp, err = strconv.ParseInt(q.Get("exp"), 10, 64)
-		if err != nil {
-			http.Error(w, "bad exp", http.StatusBadRequest)
-			return req, false
-		}
-		if req.hasDurationSec {
-			err = auth.VerifyPreviewURLWithDuration(
-				h.ShareSignKey, id.String(), req.startSec, req.durationSec, sig, req.exp, time.Now(),
-			)
-		} else {
-			err = auth.VerifyPreviewURL(h.ShareSignKey, id.String(), req.startSec, sig, req.exp, time.Now())
-		}
-		if err != nil {
-			http.Error(w, "forbidden", http.StatusForbidden)
-			return req, false
-		}
-		return h.currentMediaRequest(w, r, req)
-	}
-	if req.hasDurationSec {
-		err = auth.VerifyShareURLWithDuration(h.ShareSignKey, id.String(), req.startSec, req.durationSec, sig)
-	} else {
-		err = auth.VerifyShareURL(h.ShareSignKey, id.String(), req.startSec, sig)
-	}
-	if err != nil {
-		http.Error(w, "forbidden", http.StatusForbidden)
+	req, ok := h.verifySignedRequest(w, r.URL.Query(), id, withExpiry)
+	if !ok {
 		return req, false
 	}
 	return h.currentMediaRequest(w, r, req)
@@ -752,25 +679,17 @@ func immutableCacheControl(exp int64) string {
 	return "public, max-age=" + strconv.FormatInt(remaining, 10) + ", immutable"
 }
 
+// PublicPreviewVideo serves a stable share-signed preview MP4 URL. It keeps the
+// FxEmbed-like same-origin .mp4 URL that scrapers prefer, but avoids a redirect
+// hop so Telegram receives the actual media response from the advertised URL.
 func (h *Share) PublicPreviewVideo(w http.ResponseWriter, r *http.Request) {
 	req, ok := h.parseSignedMediaRequest(w, r, false)
 	if !ok || !h.requirePublicTrack(w, r, req.id, "preview video serve") {
 		return
 	}
-	// Already built → serve straight from disk without loading the track or
-	// (for TIDAL tracks) re-downloading the audio.
-	outPath, cached := h.Preview.CachedPreview(req.id.String(), req.startSec, req.durationSec)
-	if !cached {
-		t, ok := h.loadPublicTrack(w, r, req.id, "preview video serve")
-		if !ok {
-			return
-		}
-		var err error
-		outPath, err = h.buildPublicPreview(r.Context(), t, req, true, "preview video serve")
-		if err != nil {
-			writePublicBuildError(w, err, "preview generation failed")
-			return
-		}
+	outPath, ok := h.publicPreviewPath(w, r, req, "preview video serve")
+	if !ok {
+		return
 	}
 	// ?download=1 (the Discord card's button) names the file after the
 	// track so the browser saves it instead of playing it.
@@ -784,76 +703,13 @@ func (h *Share) PublicPreviewVideo(w http.ResponseWriter, r *http.Request) {
 // embed_url returned by PublicInfo. Scraper metadata stays pointed at the
 // direct generated MP4 flow instead.
 func (h *Share) Embed(w http.ResponseWriter, r *http.Request) {
-	if len(h.ShareSignKey) == 0 {
-		http.Error(w, "signing not configured", http.StatusServiceUnavailable)
-		return
-	}
-	id, ok := pathUUID(w, r, "id")
+	s, ok := h.loadPublicShare(w, r)
 	if !ok {
 		return
 	}
-	req, ok := h.parseSignedShareRequest(w, r, id)
-	if !ok {
-		return
-	}
-	sig := r.URL.Query().Get("sig")
-
-	t, err := h.Library.GetTrackPublic(r.Context(), id)
-	if err != nil {
-		http.Error(w, "not found", http.StatusNotFound)
-		return
-	}
-
-	base := resolveBaseURL(r)
-	now := time.Now()
-	var mp4Exp int64
-	var mp4Sig string
-	if req.hasDurationSec {
-		mp4Exp, mp4Sig = auth.SignPreviewURLWithDuration(
-			h.ShareSignKey, id.String(), req.startSec, req.durationSec, now,
-		)
-	} else {
-		mp4Exp, mp4Sig = auth.SignPreviewURL(h.ShareSignKey, id.String(), req.startSec, now)
-	}
-	videoURL := signedPreviewMediaURL(
-		base, "/api/public/previews/", id, req.startSec, req.urlDurationSec(), mp4Exp, mp4Sig,
-	)
-
-	var coverURL string
-	var accentColor string
-	if t.AlbumID != nil {
-		coverPath, _ := signedAlbumCoverPath(h.ShareSignKey, *t.AlbumID, t.OwnerID, now)
-		coverURL = base + coverPath
-		accentColor = h.accentColorForTrack(r.Context(), t)
-	}
-
-	title := t.Title
-	if title == "" {
-		title = "Untitled track"
-	}
-	artist := primaryArtistName(t)
-	description := artist
-	if t.AlbumTitle != "" {
-		if description != "" {
-			description += " - " + t.AlbumTitle
-		} else {
-			description = t.AlbumTitle
-		}
-	}
-	canonical := sharePageURL(base, id, req.startSec, req.urlDurationSec(), sig)
-	landing := shareFrontendURL(base, id, req.startSec, req.urlDurationSec(), sig)
-
-	html := renderShareEmbedPage(shareMeta{
-		Title:       title,
-		Description: description,
-		Artist:      artist,
-		Album:       t.AlbumTitle,
-		Canonical:   canonical,
-		CoverURL:    coverURL,
-		VideoURL:    videoURL,
-		ThemeColor:  accentColor,
-		Landing:     landing,
-	})
+	meta := s.pageMeta(" - ")
+	meta.VideoURL, _, _ = s.previewURL(h.ShareSignKey)
+	html := renderShareEmbedPage(meta)
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "public, max-age=300")
@@ -869,20 +725,28 @@ func (h *Share) PublicPreview(w http.ResponseWriter, r *http.Request) {
 	if !ok || !h.requirePublicTrack(w, r, req.id, "preview serve") {
 		return
 	}
-	if outPath, ok := h.Preview.CachedPreview(req.id.String(), req.startSec, req.durationSec); ok {
-		serveMediaFile(w, r, outPath, "preview missing", immutableCacheControl(req.exp))
-		return
-	}
-	t, ok := h.loadPublicTrack(w, r, req.id, "preview serve")
+	outPath, ok := h.publicPreviewPath(w, r, req, "preview serve")
 	if !ok {
 		return
 	}
-	outPath, err := h.buildPublicPreview(r.Context(), t, req, true, "preview serve")
+	serveMediaFile(w, r, outPath, "preview missing", immutableCacheControl(req.exp))
+}
+
+// Callers check that the track is still public before using a cached clip.
+func (h *Share) publicPreviewPath(w http.ResponseWriter, r *http.Request, req signedMediaRequest, logLabel string) (string, bool) {
+	if path, ok := h.Preview.CachedPreview(req.id.String(), req.startSec, req.durationSec); ok {
+		return path, true
+	}
+	t, ok := h.loadPublicTrack(w, r, req.id, logLabel)
+	if !ok {
+		return "", false
+	}
+	path, err := h.buildPublicPreview(r.Context(), t, req, true, logLabel)
 	if err != nil {
 		writePublicBuildError(w, err, "preview generation failed")
-		return
+		return "", false
 	}
-	serveMediaFile(w, r, outPath, "preview missing", immutableCacheControl(req.exp))
+	return path, true
 }
 
 // buildPublicPreview materializes the audio and cover for t and builds the
@@ -949,7 +813,12 @@ func (h *Share) coverToTemp(ctx context.Context, t *library.TrackDetail) (string
 	}
 	defer body.Close()
 
-	tmp, err := os.CreateTemp("", "lumen-cover-*"+filepath.Ext(t.CoverArtPath))
+	return writeTempCover(body, "lumen-cover-*"+filepath.Ext(t.CoverArtPath))
+}
+
+func writeTempCover(body io.Reader, pattern string) (string, func(), error) {
+	noop := func() {}
+	tmp, err := os.CreateTemp("", pattern)
 	if err != nil {
 		return "", noop, err
 	}
@@ -979,21 +848,7 @@ func remoteCoverToTemp(rawURL string) (string, func(), error) {
 	if err != nil {
 		return "", noop, err
 	}
-	tmp, err := os.CreateTemp("", "lumen-cover-*"+filepath.Ext(u.Path))
-	if err != nil {
-		return "", noop, err
-	}
-	cleanup := func() { _ = os.Remove(tmp.Name()) }
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		cleanup()
-		return "", noop, err
-	}
-	if err := tmp.Close(); err != nil {
-		cleanup()
-		return "", noop, err
-	}
-	return tmp.Name(), cleanup, nil
+	return writeTempCover(bytes.NewReader(data), "lumen-cover-*"+filepath.Ext(u.Path))
 }
 func formInt(r *http.Request, name string) (int, error) {
 	raw := strings.TrimSpace(r.FormValue(name))

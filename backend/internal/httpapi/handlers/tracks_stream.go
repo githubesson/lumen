@@ -48,12 +48,15 @@ func (h *Tracks) Stream(w http.ResponseWriter, r *http.Request) {
 		// server from before raw sends. It gets the whole file and starts over.
 		r.Header.Del("Range")
 	}
-	if ref.Source == trackref.SourceTIDAL {
+	serveTIDAL := func(trackID string) {
 		if download {
-			h.streamTIDALDownload(w, r, ref.ID, raw)
+			h.streamTIDALDownload(w, r, trackID, raw)
 		} else {
-			h.streamTIDAL(w, r, ref.ID)
+			h.streamTIDAL(w, r, trackID)
 		}
+	}
+	if ref.Source == trackref.SourceTIDAL {
+		serveTIDAL(ref.ID)
 		return
 	}
 	id := ref.LocalID
@@ -88,11 +91,7 @@ func (h *Tracks) Stream(w http.ResponseWriter, r *http.Request) {
 	if strings.EqualFold(t.Source, trackref.SourceTIDAL) && t.ExternalID != "" {
 		h.log().Debug("stream: bare uuid resolved to tidal row; rerouting",
 			"track", id, "user", u.ID, "tidal_track", t.ExternalID, "download", download)
-		if download {
-			h.streamTIDALDownload(w, r, t.ExternalID, raw)
-		} else {
-			h.streamTIDAL(w, r, t.ExternalID)
-		}
+		serveTIDAL(t.ExternalID)
 		return
 	}
 	f, status := h.openLocalAudio(r.Context(), id, u.ID, t)
@@ -140,9 +139,8 @@ func (h *Tracks) Stream(w http.ResponseWriter, r *http.Request) {
 // The playback row must already have been resolved for this viewer.
 func (h *Tracks) openLocalAudio(ctx context.Context, id, viewer uuid.UUID, t *library.TrackPlayback) (*os.File, int) {
 	roots := h.Ingest.AllRoots(ctx)
-	// A linked track plays its group's best file, falling back to the next
-	// best when that one can't be read: a file deleted from disk keeps its
-	// row until the next rescan prunes it.
+	// Try linked files in quality order. Skip missing files and paths outside
+	// configured roots. Other open errors stop playback.
 	status := 0
 	for _, c := range append([]library.PlaybackFile{{FilePath: t.FilePath, Format: t.Format}}, t.Others...) {
 		if !pathsafe.WithinAnyRoot(roots, c.FilePath) {
@@ -614,6 +612,13 @@ func refusalText(lead, reason string) string {
 }
 
 func audioContentType(format, path string) string {
+	if ct := mediaTypeForFormat(format); ct != "" {
+		return ct
+	}
+	return contentTypeForExt(filepath.Ext(path))
+}
+
+func mediaTypeForFormat(format string) string {
 	switch strings.ToLower(format) {
 	case "mp3":
 		return "audio/mpeg"
@@ -632,27 +637,18 @@ func audioContentType(format, path string) string {
 	case "wav":
 		return "audio/wav"
 	}
-	return contentTypeForExt(filepath.Ext(path))
+	return ""
 }
 
 func contentTypeForExt(ext string) string {
+	format, ok := strings.CutPrefix(ext, ".")
+	if !ok {
+		return "application/octet-stream"
+	}
+	if ct := mediaTypeForFormat(format); ct != "" {
+		return ct
+	}
 	switch strings.ToLower(ext) {
-	case ".mp3":
-		return "audio/mpeg"
-	case ".flac":
-		return "audio/flac"
-	case ".m4a", ".mp4", ".aac":
-		return "audio/mp4"
-	case ".webm":
-		return "audio/webm"
-	case ".mov":
-		return "video/quicktime"
-	case ".ogg":
-		return "audio/ogg"
-	case ".opus":
-		return "audio/ogg; codecs=opus"
-	case ".wav":
-		return "audio/wav"
 	case ".jpg", ".jpeg":
 		return "image/jpeg"
 	case ".png":

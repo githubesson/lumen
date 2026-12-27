@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -23,14 +24,8 @@ func TestGeniusTLSLiveChain(t *testing.T) {
 	handler := &Lyrics{GeniusProxyURL: os.Getenv("GENIUS_PROXY_URL")}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	track := os.Getenv("LUMEN_TEST_GENIUS_TRACK")
-	if track == "" {
-		track = "Creep"
-	}
-	artist := os.Getenv("LUMEN_TEST_GENIUS_ARTIST")
-	if artist == "" {
-		artist = "Radiohead"
-	}
+	track := getenvDefault("LUMEN_TEST_GENIUS_TRACK", "Creep")
+	artist := getenvDefault("LUMEN_TEST_GENIUS_ARTIST", "Radiohead")
 	result := handler.fetchGenius(ctx, url.Values{
 		"track_name":  {track},
 		"artist_name": {artist},
@@ -98,7 +93,7 @@ func TestGeniusSessionRetriesDroppedGET(t *testing.T) {
 	t.Parallel()
 
 	var attempts atomic.Int32
-	client := &http.Client{Transport: lyricsRoundTripFunc(func(*http.Request) (*http.Response, error) {
+	client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
 		if attempts.Add(1) == 1 {
 			return nil, io.EOF
 		}
@@ -122,7 +117,7 @@ func TestLRCLibRetriesTransientFailuresThreeTimes(t *testing.T) {
 	t.Parallel()
 
 	var attempts atomic.Int32
-	client := &http.Client{Transport: lyricsRoundTripFunc(func(request *http.Request) (*http.Response, error) {
+	client := &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
 		if request.URL.Query().Has("album_name") {
 			t.Error("LRCLIB search must not filter candidates by album")
 		}
@@ -155,7 +150,7 @@ func TestLRCLibDoesNotRetryDefinitiveNotFound(t *testing.T) {
 	t.Parallel()
 
 	var attempts atomic.Int32
-	client := &http.Client{Transport: lyricsRoundTripFunc(func(*http.Request) (*http.Response, error) {
+	client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
 		attempts.Add(1)
 		return &http.Response{
 			StatusCode: http.StatusNotFound,
@@ -250,6 +245,13 @@ func TestSelectLRCLibCandidatePrefersTimestampedSyncedLyrics(t *testing.T) {
 	}
 }
 
+func serveLyrics(server *httptest.Server, target string) *httptest.ResponseRecorder {
+	handler := &Lyrics{BaseURL: server.URL, GeniusBaseURL: server.URL, LyricsPlusBaseURL: server.URL, Client: server.Client()}
+	recorder := httptest.NewRecorder()
+	handler.Handle(recorder, httptest.NewRequest(http.MethodGet, target, nil))
+	return recorder
+}
+
 func TestLyricsSkipsWrongGeniusSongAndUsesNormalizedQuery(t *testing.T) {
 	t.Parallel()
 
@@ -284,10 +286,7 @@ func TestLyricsSkipsWrongGeniusSongAndUsesNormalizedQuery(t *testing.T) {
 	}))
 	defer server.Close()
 
-	handler := &Lyrics{BaseURL: server.URL, GeniusBaseURL: server.URL, LyricsPlusBaseURL: server.URL, Client: server.Client()}
-	recorder := httptest.NewRecorder()
-	request := httptest.NewRequest(http.MethodGet, "/api/lyrics?track_name=Right+Song+%28v1%29+%F0%9F%9A%80&artist_name=Artist", nil)
-	handler.Handle(recorder, request)
+	recorder := serveLyrics(server, "/api/lyrics?track_name=Right+Song+%28v1%29+%F0%9F%9A%80&artist_name=Artist")
 
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200; body=%s", recorder.Code, recorder.Body.String())
@@ -306,67 +305,53 @@ func TestLyricsSkipsWrongGeniusSongAndUsesNormalizedQuery(t *testing.T) {
 
 func TestLyricsWaitsForLRCLibBeforeUsingGenius(t *testing.T) {
 	t.Parallel()
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/api/search":
-			time.Sleep(50 * time.Millisecond)
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`[{"id":7,"trackName":"Fast","artistName":"Artist","syncedLyrics":"[00:01.00]Synced lyrics"}]`))
-		case "/api/search/multi":
-			writeGeniusSearch(t, w, serverURL(r)+"/song")
-		case "/song":
-			_, _ = w.Write([]byte(`<div data-lyrics-container="true"><div data-exclude-from-selection="true">3 ContributorsEverywhere Lyrics</div>[Verse]<br>Fast lyrics</div>`))
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer server.Close()
-
-	handler := &Lyrics{BaseURL: server.URL, GeniusBaseURL: server.URL, LyricsPlusBaseURL: server.URL, Client: server.Client()}
-	recorder := httptest.NewRecorder()
-	request := httptest.NewRequest(http.MethodGet, "/api/lyrics?track_name=Fast&artist_name=Artist", nil)
-	handler.Handle(recorder, request)
-
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200; body=%s", recorder.Code, recorder.Body.String())
-	}
-	if got := recorder.Header().Get("X-Lyrics-Provider"); got != "lrclib" {
-		t.Fatalf("provider = %q, want lrclib", got)
-	}
-	if !strings.Contains(recorder.Body.String(), "Synced lyrics") {
-		t.Fatalf("body = %s, want LRCLIB synced lyrics", recorder.Body.String())
-	}
-}
-
-func TestLyricsWaitsForOtherProviderAfterFastMiss(t *testing.T) {
-	t.Parallel()
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/api/search":
-			time.Sleep(30 * time.Millisecond)
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`[{"id":1,"trackName":"Fallback","artistName":"Artist","plainLyrics":"Found"}]`))
-		case "/api/search/multi":
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"response":{"sections":[]}}`))
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer server.Close()
-
-	handler := &Lyrics{BaseURL: server.URL, GeniusBaseURL: server.URL, LyricsPlusBaseURL: server.URL, Client: server.Client()}
-	recorder := httptest.NewRecorder()
-	request := httptest.NewRequest(http.MethodGet, "/api/lyrics?track_name=Fallback&artist_name=Artist", nil)
-	handler.Handle(recorder, request)
-
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200; body=%s", recorder.Code, recorder.Body.String())
-	}
-	if got := recorder.Header().Get("X-Lyrics-Provider"); got != "lrclib" {
-		t.Fatalf("provider = %q, want lrclib", got)
+	for _, tc := range []struct {
+		name, lastGeniusPath string
+		genius               upstream
+		lrclib, want         string
+	}{
+		{"Genius success", "/song", has(geniusPage, 0), lrclibSong, "[00:01.00] Line"},
+		{"Genius miss", "/api/search/multi", upstream{}, lrclibPlain, "Line"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				providers := &lyricsUpstreams{lrclib: has(tc.lrclib, 0), genius: tc.genius}
+				release := make(chan struct{})
+				var geniusReplied bool
+				transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					if r.URL.Path == "/api/search" {
+						<-release
+					}
+					resp, err := providers.RoundTrip(r)
+					if r.URL.Path == tc.lastGeniusPath {
+						geniusReplied = true
+					}
+					return resp, err
+				})
+				h := &Lyrics{Client: &http.Client{Transport: transport}}
+				rec := httptest.NewRecorder()
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					h.Handle(rec, httptest.NewRequest(http.MethodGet, "/api/lyrics?track_name=Song&artist_name=Artist", nil))
+				}()
+				// Let Genius finish while LRCLIB is still waiting.
+				synctest.Wait()
+				if !geniusReplied {
+					t.Error("Genius did not finish its lookup")
+				}
+				select {
+				case <-done:
+					t.Error("handler returned before LRCLIB replied")
+				default:
+				}
+				close(release)
+				<-done
+				if rec.Code != http.StatusOK || rec.Header().Get("X-Lyrics-Provider") != "lrclib" || !strings.Contains(rec.Body.String(), tc.want) {
+					t.Fatalf("want LRCLIB response containing %q, got %d %v %s", tc.want, rec.Code, rec.Header(), rec.Body)
+				}
+			})
+		})
 	}
 }
 
@@ -387,10 +372,7 @@ func TestLyricsGeniusSearchReturnsArray(t *testing.T) {
 	}))
 	defer server.Close()
 
-	handler := &Lyrics{BaseURL: server.URL, GeniusBaseURL: server.URL, LyricsPlusBaseURL: server.URL, Client: server.Client()}
-	recorder := httptest.NewRecorder()
-	request := httptest.NewRequest(http.MethodGet, "/api/lyrics?q=Song+Artist", nil)
-	handler.Handle(recorder, request)
+	recorder := serveLyrics(server, "/api/lyrics?q=Song+Artist")
 
 	var results []geniusLyricsResult
 	if err := json.Unmarshal(recorder.Body.Bytes(), &results); err != nil {
@@ -413,10 +395,7 @@ func TestLyricsReturnsNotFoundWhenBothProvidersMiss(t *testing.T) {
 	}))
 	defer server.Close()
 
-	handler := &Lyrics{BaseURL: server.URL, GeniusBaseURL: server.URL, LyricsPlusBaseURL: server.URL, Client: server.Client()}
-	recorder := httptest.NewRecorder()
-	request := httptest.NewRequest(http.MethodGet, "/api/lyrics?track_name=Missing", nil)
-	handler.Handle(recorder, request)
+	recorder := serveLyrics(server, "/api/lyrics?track_name=Missing")
 
 	if recorder.Code != http.StatusNotFound {
 		t.Fatalf("status = %d, want 404", recorder.Code)
@@ -441,7 +420,7 @@ func writeGeniusSearch(t *testing.T, w http.ResponseWriter, songURL string) {
 			}},
 		},
 	}); err != nil {
-		t.Fatal(err)
+		t.Error(err)
 	}
 }
 
@@ -451,12 +430,6 @@ func serverURL(r *http.Request) string {
 		scheme = "https"
 	}
 	return scheme + "://" + r.Host
-}
-
-type lyricsRoundTripFunc func(*http.Request) (*http.Response, error)
-
-func (fn lyricsRoundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) {
-	return fn(request)
 }
 
 func TestAllowedGeniusURL(t *testing.T) {

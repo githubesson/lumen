@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
+	"time"
 )
 
 func writeFile(t *testing.T, path string, size int) {
@@ -182,33 +184,40 @@ func TestUsageCache(t *testing.T) {
 // have read the disk before whatever the refresh is meant to pick up.
 func TestUsageCacheFreshSupersedesInFlightWalk(t *testing.T) {
 	release := make(chan struct{})
-	started := make(chan int, 2)
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	started := make(chan struct{})
 	calls := 0
 	c := UsageCache{walk: func(ctx context.Context, roots []string) ([]Usage, error) {
 		calls++
 		n := calls
-		started <- n
 		if n == 1 {
+			close(started)
 			<-release
 		}
 		return []Usage{{Path: roots[0], Files: int64(n)}}, nil
 	}}
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
 	roots := []string{"/music"}
 
-	first := make(chan []Usage)
+	first := make(chan []Usage, 1)
 	go func() {
 		got, _, _ := c.Get(ctx, roots, false)
 		first <- got
 	}()
-	<-started // the first walk is under way and blocked
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("first walk never started")
+	}
 
 	fresh, _, err := c.Get(ctx, roots, true)
-	if err != nil || fresh[0].Files != 2 {
+	if err != nil || len(fresh) != 1 || fresh[0].Files != 2 {
 		t.Fatalf("fresh = %+v, %v; want the second walk", fresh, err)
 	}
-	close(release)
-	if got := <-first; got[0].Files != 1 {
+	unblock()
+	if got := <-first; len(got) != 1 || got[0].Files != 1 {
 		t.Fatalf("first caller got %+v, want its own walk", got)
 	}
 	// The older walk finished last but must not replace the newer result.

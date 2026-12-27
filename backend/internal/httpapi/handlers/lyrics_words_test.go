@@ -180,7 +180,7 @@ func TestMatchRecordingLength(t *testing.T) {
 
 // lyricsProviders serves LRCLIB at once and LyricsPlus after a delay.
 func lyricsProviders(lyricsPlus string, delay time.Duration, requests *atomic.Int32) *http.Client {
-	return &http.Client{Transport: lyricsRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+	return &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		status, body := http.StatusNotFound, ""
 		switch r.URL.Path {
 		case "/v2/lyrics/get":

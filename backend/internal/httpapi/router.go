@@ -241,7 +241,7 @@ func NewRouter(d Deps) http.Handler {
 		// outbound fetch for the duration.
 		ordinary.With(appmw.RateLimitByIP(120, time.Minute)).
 			Get("/public/covers/album/{id}", tracksH.PublicAlbumCover)
-		// Signed public preview MP4 — the og:video referenced by share pages.
+		// Expiring preview MP4 used by the browser player and embeds.
 		// Rate-limited because first-fetch invokes ffmpeg.
 		r.With(appmw.RateLimitByIP(60, time.Minute)).
 			Get("/public/previews/{id}", shareH.PublicPreview)

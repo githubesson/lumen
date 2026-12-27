@@ -2,7 +2,6 @@ package artistgrid
 
 import (
 	"context"
-	"encoding/binary"
 	"io"
 	"log/slog"
 	"os"
@@ -10,27 +9,16 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/githubesson/lumen/internal/db"
 	"github.com/githubesson/lumen/internal/ingest"
 	"github.com/githubesson/lumen/internal/library"
 	"github.com/githubesson/lumen/internal/storage"
+	"github.com/githubesson/lumen/internal/testdb"
+	"github.com/githubesson/lumen/internal/testmedia"
 	"github.com/google/uuid"
 )
 
 func TestPreviousStillPresentAfterDedup(t *testing.T) {
-	url := os.Getenv("LUMEN_REVIEW_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("set LUMEN_REVIEW_TEST_DATABASE_URL to an isolated PostgreSQL database")
-	}
-	if err := db.Migrate(url); err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	pool, err := db.Open(ctx, url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pool.Close()
+	ctx, pool := testdb.Open(t, "")
 	store := NewStore(pool)
 	pin, err := store.AddPin(ctx, AddPinInput{TrackerID: "test", RootPath: t.TempDir()})
 	if err != nil {
@@ -38,138 +26,38 @@ func TestPreviousStillPresentAfterDedup(t *testing.T) {
 	}
 	defer store.DeletePin(ctx, pin.ID)
 	scanner := Scanner{Store: store, Library: library.NewStore(pool)}
-	for _, tc := range []struct {
-		name      string
-		status    string
-		canonical string
-		deleted   bool
-		linked    bool
-		original  bool
-		want      bool
-	}{
-		{"downloaded duplicate", StatusDownloaded, "audio", false, true, false, true},
-		{"existing duplicate", StatusExisting, "audio", false, true, false, true},
-		{"missing canonical", StatusDownloaded, "", false, true, false, false},
-		{"empty canonical", StatusDownloaded, "empty", false, true, false, false},
-		{"deleted canonical", StatusDownloaded, "audio", true, true, false, false},
-		{"no track link", StatusDownloaded, "audio", false, false, false, false},
-		{"failed download", StatusFailed, "audio", false, true, false, false},
-		{"original file remains", StatusExisting, "", false, false, true, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			dir := t.TempDir()
-			original := filepath.Join(dir, "duplicate.mp3")
-			canonical := filepath.Join(dir, "canonical.mp3")
-			if tc.canonical != "" {
-				data := []byte("audio")
-				if tc.canonical == "empty" {
-					data = nil
-				}
-				if err := os.WriteFile(canonical, data, 0600); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if tc.original {
-				if err := os.WriteFile(original, []byte("audio"), 0600); err != nil {
-					t.Fatal(err)
-				}
-			}
-			id := uuid.New()
-			var trackID *uuid.UUID
-			if tc.linked {
-				_, err := pool.Exec(ctx, `INSERT INTO tracks(id,title,duration_ms,file_path,file_size,format,audio_sha256,deleted_at) VALUES($1,'Canonical title',1000,$2,5,'mp3',$3,CASE WHEN $4 THEN NOW() END)`, id, canonical, id[:], tc.deleted)
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer pool.Exec(ctx, `DELETE FROM tracks WHERE id=$1`, id)
-				trackID = &id
-			}
-			sourceURL := "https://files.example/" + id.String()
-			if err := store.RecordDownload(ctx, DownloadInput{PinID: pin.ID, SourceURL: sourceURL, FilePath: original, Status: tc.status, TrackID: trackID}); err != nil {
+	testmedia.RunDedupCases(t, ctx, pool, func(t *testing.T, tc testmedia.DedupCase) {
+		if err := store.RecordDownload(ctx, DownloadInput{
+			PinID: pin.ID, SourceURL: tc.SourceURL, FilePath: tc.Original, Status: tc.Status, TrackID: tc.TrackID,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Existing history retains the now-deleted duplicate path. Repeated scans
+		// must use its canonical link without recreating or retagging either file.
+		for i := 0; i < 2; i++ {
+			summary := ScanSummary{}
+			history, err := store.downloadsBySource(ctx, pin.ID)
+			if err != nil {
 				t.Fatal(err)
 			}
-			// Existing history retains the now-deleted duplicate path. Repeated scans
-			// must use its canonical link without recreating or retagging either file.
-			for i := 0; i < 2; i++ {
-				summary := ScanSummary{}
-				history, err := store.downloadsBySource(ctx, pin.ID)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if got := scanner.previousStillPresent(ctx, history, pin.ID, sourceURL, &summary); got != tc.want {
-					t.Fatalf("present = %v, want %v", got, tc.want)
-				}
-				wantExisting := 0
-				if tc.want {
-					wantExisting = 1
-				}
-				if summary.Existing != wantExisting || summary.Downloaded != 0 || summary.Ingested != 0 {
-					t.Fatalf("unexpected summary: %+v", summary)
-				}
+			if got := scanner.previousStillPresent(ctx, history, pin.ID, tc.SourceURL, &summary); got != tc.WantPresent {
+				t.Fatalf("present = %v, want %v", got, tc.WantPresent)
 			}
-			if tc.linked {
-				var title string
-				if err := pool.QueryRow(ctx, `SELECT title FROM tracks WHERE id=$1`, id).Scan(&title); err != nil {
-					t.Fatal(err)
-				}
-				if title != "Canonical title" {
-					t.Fatalf("canonical metadata changed: %q", title)
-				}
+			wantExisting := 0
+			if tc.WantPresent {
+				wantExisting = 1
 			}
-		})
-	}
-}
-
-// writeTestFLAC writes a minimal FLAC carrying audio, tagged with Vorbis
-// comments ("KEY=value"). Files sharing audio dedup into one track.
-func writeTestFLAC(t *testing.T, path, audio string, comments ...string) {
-	t.Helper()
-	block := func(typ byte, last bool, body []byte) []byte {
-		h := []byte{typ, byte(len(body) >> 16), byte(len(body) >> 8), byte(len(body))}
-		if last {
-			h[0] |= 0x80
+			if summary.Existing != wantExisting || summary.Downloaded != 0 || summary.Ingested != 0 {
+				t.Fatalf("unexpected summary: %+v", summary)
+			}
 		}
-		return append(h, body...)
-	}
-	le := binary.LittleEndian.AppendUint32
-	streaminfo := make([]byte, 34)
-	binary.BigEndian.PutUint64(streaminfo[10:18], uint64(44100)<<44|uint64(1)<<41|uint64(15)<<36|88200)
-	data := append([]byte("fLaC"), block(0, len(comments) == 0, streaminfo)...)
-	if len(comments) > 0 {
-		vc := le(nil, 4)
-		vc = append(vc, "test"...)
-		vc = le(vc, uint32(len(comments)))
-		for _, c := range comments {
-			vc = le(vc, uint32(len(c)))
-			vc = append(vc, c...)
-		}
-		data = append(data, block(4, true, vc)...)
-	}
-	data = append(data, audio...)
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, data, 0600); err != nil {
-		t.Fatal(err)
-	}
+	})
 }
 
 // A download whose tags beat an existing copy's becomes that track's file,
 // so the tracker's metadata applies to it as it would to a new track.
 func TestIngestPathAppliesTrackerMetadataToAdoptedDownload(t *testing.T) {
-	url := os.Getenv("LUMEN_REVIEW_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("set LUMEN_REVIEW_TEST_DATABASE_URL to an isolated PostgreSQL database")
-	}
-	if err := db.Migrate(url); err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	pool, err := db.Open(ctx, url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
+	ctx, pool := testdb.Open(t, "")
 	lib := library.NewStore(pool)
 	root := t.TempDir()
 	sfx := uuid.NewString()[:8]
@@ -187,7 +75,7 @@ func TestIngestPathAppliesTrackerMetadataToAdoptedDownload(t *testing.T) {
 	scanner := Scanner{Ingest: svc, Library: lib}
 	audio := "artistgrid-adopt-" + sfx
 	og := filepath.Join(root, "og.flac")
-	writeTestFLAC(t, og, audio)
+	testmedia.WriteFLAC(t, og, audio)
 	first := svc.IngestFile(ctx, og)
 	if first.Err != nil || !first.Inserted {
 		t.Fatalf("original ingest = %+v", first)
@@ -204,7 +92,7 @@ func TestIngestPathAppliesTrackerMetadataToAdoptedDownload(t *testing.T) {
 	// No fuller than the original: stays an alias, so the tracker's metadata
 	// isn't this track's to apply.
 	bare := filepath.Join(root, "dl", "bare.flac")
-	writeTestFLAC(t, bare, audio)
+	testmedia.WriteFLAC(t, bare, audio)
 	if id, inserted := scanner.ingestPath(ctx, bare, TrackContext{Title: "Not applied"}, true); id == nil || *id != first.TrackID || inserted {
 		t.Fatalf("bare download = %v, %v", id, inserted)
 	}
@@ -215,14 +103,14 @@ func TestIngestPathAppliesTrackerMetadataToAdoptedDownload(t *testing.T) {
 		t.Fatalf("the duplicate download is still on disk: %v", err)
 	}
 	// One that a scan finds on disk may be anyone's.
-	writeTestFLAC(t, bare, audio)
+	testmedia.WriteFLAC(t, bare, audio)
 	scanner.ingestPath(ctx, bare, TrackContext{}, false)
 	if _, err := os.Stat(bare); err != nil {
 		t.Fatalf("a file that was there already was removed: %v", err)
 	}
 
 	tagged := filepath.Join(root, "dl", "tagged.flac")
-	writeTestFLAC(t, tagged, audio, "TITLE=Tagged", "ARTIST="+artist, "ALBUM="+album)
+	testmedia.WriteFLAC(t, tagged, audio, "TITLE=Tagged", "ARTIST="+artist, "ALBUM="+album)
 	id, inserted := scanner.ingestPath(ctx, tagged, TrackContext{Title: "Tracker title", Artist: artist, Album: era}, true)
 	if id == nil || *id != first.TrackID || inserted {
 		t.Fatalf("tagged download = %v, %v", id, inserted)
@@ -234,7 +122,7 @@ func TestIngestPathAppliesTrackerMetadataToAdoptedDownload(t *testing.T) {
 	// One of several files a tracker link stood for: the row's title isn't
 	// this file's, so the file keeps its own while the era still applies.
 	listed := filepath.Join(root, "dl", "listed.flac")
-	writeTestFLAC(t, listed, "artistgrid-listed-"+sfx, "TITLE=Second Song", "ARTIST="+artist)
+	testmedia.WriteFLAC(t, listed, "artistgrid-listed-"+sfx, "TITLE=Second Song", "ARTIST="+artist)
 	id, inserted = scanner.ingestPath(ctx, listed, TrackContext{Title: "Album Row", Artist: artist, Album: era, OneOfMany: true}, true)
 	if id == nil || !inserted {
 		t.Fatalf("listed download = %v, %v", id, inserted)
@@ -251,19 +139,7 @@ func TestIngestPathAppliesTrackerMetadataToAdoptedDownload(t *testing.T) {
 // A pin whose root is missing (an unmounted volume, say) fails the scan with
 // the reason recorded, rather than recreating the root and writing into it.
 func TestScanPinRefusesUnavailableRoot(t *testing.T) {
-	url := os.Getenv("LUMEN_REVIEW_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("set LUMEN_REVIEW_TEST_DATABASE_URL to an isolated PostgreSQL database")
-	}
-	if err := db.Migrate(url); err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	pool, err := db.Open(ctx, url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
+	ctx, pool := testdb.Open(t, "")
 	store := NewStore(pool)
 	missing := filepath.Join(t.TempDir(), "unmounted")
 	pin, err := store.AddPin(ctx, AddPinInput{TrackerID: "unmounted", RootPath: missing, DestinationSubdir: "Leaks"})
@@ -290,19 +166,7 @@ func TestScanPinRefusesUnavailableRoot(t *testing.T) {
 // A link recorded as skipped isn't resolved and requested again while the
 // reason is about the link and still holds; any other skip is retried.
 func TestRecordedSkipFinality(t *testing.T) {
-	url := os.Getenv("LUMEN_REVIEW_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("set LUMEN_REVIEW_TEST_DATABASE_URL to an isolated PostgreSQL database")
-	}
-	if err := db.Migrate(url); err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	pool, err := db.Open(ctx, url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
+	ctx, pool := testdb.Open(t, "")
 	store := NewStore(pool)
 	pin, err := store.AddPin(ctx, AddPinInput{TrackerID: "skips", RootPath: t.TempDir()})
 	if err != nil {
@@ -361,19 +225,7 @@ func TestRecordedSkipFinality(t *testing.T) {
 // track; a record about the same file keeps it. Both the store and the scan's
 // history follow the rule.
 func TestRecordDownloadDropsTheTrackOfAFileItLeaves(t *testing.T) {
-	url := os.Getenv("LUMEN_REVIEW_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("set LUMEN_REVIEW_TEST_DATABASE_URL to an isolated PostgreSQL database")
-	}
-	if err := db.Migrate(url); err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	pool, err := db.Open(ctx, url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
+	ctx, pool := testdb.Open(t, "")
 	store := NewStore(pool)
 	root := t.TempDir()
 	pin, err := store.AddPin(ctx, AddPinInput{TrackerID: "moves-" + uuid.NewString()[:8], RootPath: root})

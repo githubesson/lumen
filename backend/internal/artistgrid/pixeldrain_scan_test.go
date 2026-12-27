@@ -16,12 +16,13 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/githubesson/lumen/internal/db"
 	"github.com/githubesson/lumen/internal/downloadfile"
 	"github.com/githubesson/lumen/internal/ingest"
 	"github.com/githubesson/lumen/internal/library"
 	"github.com/githubesson/lumen/internal/sourceurl"
 	"github.com/githubesson/lumen/internal/storage"
+	"github.com/githubesson/lumen/internal/testdb"
+	"github.com/githubesson/lumen/internal/testmedia"
 )
 
 // fakePixeldrain serves pixeldrain lists from pixeldrain's API and their
@@ -80,19 +81,7 @@ func (f *fakePixeldrain) RoundTrip(r *http.Request) (*http.Response, error) {
 // records describe the file's page, are fetched once more, after which their
 // new records settle them.
 func TestScanPinDownloadsPixeldrainLinks(t *testing.T) {
-	url := os.Getenv("LUMEN_REVIEW_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("set LUMEN_REVIEW_TEST_DATABASE_URL to an isolated PostgreSQL database")
-	}
-	if err := db.Migrate(url); err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	pool, err := db.Open(ctx, url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
+	ctx, pool := testdb.Open(t, "")
 	lib := library.NewStore(pool)
 	store := NewStore(pool)
 	root := t.TempDir()
@@ -116,15 +105,15 @@ func TestScanPinDownloadsPixeldrainLinks(t *testing.T) {
 		// and length must keep separate files and tracks on every scan.
 		name := map[string]string{"a1": "one.flac", "b2": "one.flac", "x1": "solo.flac"}[id]
 		files[id] = filepath.Join(served, id, name)
-		writeTestFLAC(t, files[id], "pd-"+id+"-"+sfx, tags...)
+		testmedia.WriteFLAC(t, files[id], "pd-"+id+"-"+sfx, tags...)
 	}
 	// The real file behind "Old Page.mp3" has the name the page was saved
 	// under.
 	files["old1"], files["zip1"] = filepath.Join(served, "old.flac"), filepath.Join(served, "pack.zip")
 	files["page1"], files["clip1"] = filepath.Join(served, "Old Page.mp3"), filepath.Join(served, "clip.flac")
-	writeTestFLAC(t, files["old1"], "pd-old1-"+sfx, "TITLE=Old Tag")
-	writeTestFLAC(t, files["page1"], "pd-page1-"+sfx, "TITLE=Page Tag")
-	writeTestFLAC(t, files["clip1"], "pd-clip1-"+sfx, "TITLE=Clip Tag")
+	testmedia.WriteFLAC(t, files["old1"], "pd-old1-"+sfx, "TITLE=Old Tag")
+	testmedia.WriteFLAC(t, files["page1"], "pd-page1-"+sfx, "TITLE=Page Tag")
+	testmedia.WriteFLAC(t, files["clip1"], "pd-clip1-"+sfx, "TITLE=Clip Tag")
 	if err := os.WriteFile(files["zip1"], []byte("PK"), 0o600); err != nil {
 		t.Fatal(err)
 	}

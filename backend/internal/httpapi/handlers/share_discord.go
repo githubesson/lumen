@@ -1,7 +1,6 @@
 package handlers
 
 import (
-	"bytes"
 	"encoding/json"
 	"strconv"
 	"strings"
@@ -91,12 +90,10 @@ func buildDiscordComponentEmbed(m shareMeta) (payload []byte, ok bool) {
 	}
 	for level := discordEmbedFull; level < discordEmbedLevels; level++ {
 		embed := discordComponentEmbedFor(m, level)
-		var buf bytes.Buffer
-		enc := json.NewEncoder(&buf)
-		if err := enc.Encode(embed); err != nil {
+		out, err := json.Marshal(embed)
+		if err != nil {
 			return nil, false
 		}
-		out := bytes.TrimRight(buf.Bytes(), "\n")
 		if len(out) <= discordComponentEmbedMaxBytes {
 			return out, true
 		}

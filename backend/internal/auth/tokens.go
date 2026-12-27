@@ -14,8 +14,7 @@ func RandomToken(n int) (plain string, hash []byte, err error) {
 		return "", nil, err
 	}
 	plain = base64.RawURLEncoding.EncodeToString(buf)
-	sum := sha256.Sum256([]byte(plain))
-	return plain, sum[:], nil
+	return plain, HashToken(plain), nil
 }
 
 func HashToken(plain string) []byte {

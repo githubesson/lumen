@@ -1,15 +1,17 @@
 import assert from "node:assert/strict"
 import { spawn } from "node:child_process"
-import { mkdtemp, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises"
+import { once } from "node:events"
+import { writeFileSync } from "node:fs"
+import fs, { mkdtemp, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
+import { createInterface } from "node:readline"
 import test from "node:test"
 import { fileURLToPath, pathToFileURL } from "node:url"
 
 import {
   downloadFolderLink,
   downloadSingleFile,
-  downloadWithTimeout,
   exceedsSizeLimit,
   parseShareUrl,
   removeStaleParts
@@ -59,8 +61,9 @@ test("authenticates a file link and reuses a retained download", async t => {
   assert.equal(await readFile(path.join(outDir, "song.mp3"), "utf8"), "audio")
 })
 
-test("a file arriving mid-download is preserved even if its size matches", async t => {
+test("the exclusive copy fallback preserves a file arriving mid-download", async t => {
   const outDir = await temporaryDirectory(t)
+  t.mock.method(fs, "link", async () => { throw Object.assign(new Error("unsupported"), { code: "ENOTSUP" }) })
   const cloud = {
     async filePublicLinkInfo() {
       return { name: "song.mp3", size: 5, uuid: "file-id" }
@@ -74,6 +77,23 @@ test("a file arriving mid-download is preserved even if its size matches", async
   assert.deepEqual((await readdir(outDir)).sort(), ["song-1.mp3", "song.mp3"])
   assert.equal(await readFile(path.join(outDir, "song.mp3"), "utf8"), "other")
   assert.equal(await readFile(path.join(outDir, "song-1.mp3"), "utf8"), "audio")
+})
+
+test("a temporary file cleanup failure cannot republish a completed track", async t => {
+  const outDir = await temporaryDirectory(t)
+  const cloud = {
+    async filePublicLinkInfo() {
+      return { name: "song.mp3", size: 5, uuid: "file-id" }
+    },
+    async downloadFileToLocal({ to }) {
+      await writeFile(to, "audio")
+    }
+  }
+  t.mock.method(fs, "rm", async () => { throw new Error("busy") }, { times: 1 })
+  await downloadSingleFile(cloud, "link", "key", "", outDir)
+  const installed = (await readdir(outDir)).filter(name => !name.endsWith(".part"))
+  assert.deepEqual(installed, ["song.mp3"])
+  assert.equal(await readFile(path.join(outDir, "song.mp3"), "utf8"), "audio")
 })
 
 test("equal-size folder entries with the same sanitized name survive a rescan", async t => {
@@ -166,6 +186,52 @@ test("rejects truncated downloads and removes partial files", async t => {
     /download size mismatch/
   )
   assert.deepEqual(await readdir(outDir), [])
+})
+
+test("folder scans report each outcome and continue after a failed transfer", async t => {
+  const outDir = await temporaryDirectory(t)
+  const events = []
+  t.mock.method(console, "log", line => events.push(JSON.parse(line)))
+  const cloud = {
+    async directoryPublicLinkInfo() {
+      return { metadata: { name: "Album" }, parent: "root" }
+    },
+    async directoryPublicLinkContent() {
+      return {
+        files: ["broken.mp3", "notes.txt", "locked.mp3", "song.mp3"].map(name => ({
+          uuid: name, metadata: { name, key: "track-key" }, size: 5
+        })),
+        folders: []
+      }
+    },
+    async downloadFileToLocal({ uuid, to, key }) {
+      assert.equal(key, "track-key")
+      if (uuid === "locked.mp3") throw Object.assign(new Error("locked"), { code: "EROFS" })
+      await writeFile(to, uuid === "broken.mp3" ? "bad" : "audio")
+    }
+  }
+  await assert.rejects(downloadFolderLink(cloud, "link", "key", "", outDir), /1 file\(s\) failed/)
+  assert.deepEqual(events.map(e => [e.relPath, e.status]), [
+    ["broken.mp3", "failed"], ["notes.txt", "skipped"],
+    ["locked.mp3", "skipped"], ["song.mp3", "downloaded"]
+  ])
+  assert.deepEqual(await readdir(path.join(outDir, "Album")), ["song.mp3"])
+})
+
+test("long Unicode filenames leave room for the extension and the temporary suffix", async t => {
+  const outDir = await temporaryDirectory(t)
+  const cloud = {
+    async filePublicLinkInfo() {
+      return { name: "🎵".repeat(150) + ".flac", size: 5, uuid: "file-id" }
+    },
+    async downloadFileToLocal({ to }) {
+      await writeFile(to, "audio")
+    }
+  }
+  await downloadSingleFile(cloud, "link", "key", "", outDir)
+  const [name] = await readdir(outDir)
+  assert.match(name, /^🎵+\.flac$/u)
+  assert.equal(await readFile(path.join(outDir, name), "utf8"), "audio")
 })
 
 for (const kind of ["file", "folder"]) {
@@ -277,7 +343,7 @@ test("exceedsSizeLimit rejects oversized declared sizes and chunk counts", () =>
   assert.equal(exceedsSizeLimit("not a number", 1, 100 * MiB), true)
 })
 
-test("a download past the per-file timeout is aborted and its temp file removed", async t => {
+test("a download past the per-file timeout is aborted and its temp file removed", { timeout: 5000 }, async t => {
   const outDir = await temporaryDirectory(t)
   let aborted = false
   const cloud = {
@@ -285,19 +351,20 @@ test("a download past the per-file timeout is aborted and its temp file removed"
       return { name: "slow.mp3", size: 5, uuid: "file-id", chunks: 1 }
     },
     async downloadFileToLocal({ to, abortSignal }) {
-      await writeFile(to, "par")
+      writeFileSync(to, "par")
       await new Promise((_, reject) => abortSignal.addEventListener("abort", () => {
         aborted = true
         reject(new Error("Aborted"))
       }))
     }
   }
-  // A 50ms limit in place of FILEN_FILE_TIMEOUT_MS, which is read at load.
-  const slow = {
-    ...cloud,
-    downloadFileToLocal: params => downloadWithTimeout(cloud, params, 50)
-  }
-  await assert.rejects(downloadSingleFile(slow, "link", "key", "", outDir), /timed out/)
+  const previous = process.env.FILEN_FILE_TIMEOUT_MS
+  t.after(() => {
+    if (previous === undefined) delete process.env.FILEN_FILE_TIMEOUT_MS
+    else process.env.FILEN_FILE_TIMEOUT_MS = previous
+  })
+  process.env.FILEN_FILE_TIMEOUT_MS = "100"
+  await assert.rejects(downloadSingleFile(cloud, "link", "key", "", outDir), /timed out/)
   assert.equal(aborted, true)
   assert.deepEqual(await readdir(outDir), [])
 })
@@ -363,15 +430,15 @@ const cloud = {
 await downloadSingleFile(cloud, "link", "key", "", process.argv[2])
 `)
   const child = spawn(process.execPath, [script, outDir], { stdio: ["ignore", "pipe", "inherit"] })
-  const exited = new Promise(resolve => child.on("exit", (code, signal) => resolve({ code, signal })))
-  await new Promise((resolve, reject) => {
-    child.stdout.on("data", chunk => {
-      if (String(chunk).includes("started")) resolve()
-    })
-    child.on("exit", () => reject(new Error("helper exited before the download started")))
+  t.after(() => {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL")
   })
+  const exited = once(child, "exit", { signal: AbortSignal.timeout(10_000) })
+  const lines = createInterface({ input: child.stdout })
+  const [first] = await Promise.race([once(lines, "line"), exited])
+  assert.equal(first, "started", "helper exited before the download started")
   assert.equal((await readdir(outDir)).length, 1)
   child.kill("SIGTERM")
-  assert.deepEqual(await exited, { code: 143, signal: null })
+  assert.deepEqual(await exited, [143, null])
   assert.deepEqual(await readdir(outDir), [])
 })

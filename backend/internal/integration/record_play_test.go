@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/githubesson/lumen/internal/auth"
 	"github.com/githubesson/lumen/internal/httpapi"
 	"github.com/githubesson/lumen/internal/library"
@@ -24,10 +26,7 @@ func TestRecordPlayReadsAChunkedBody(t *testing.T) {
 		DB: pool, Users: users.NewStore(pool), Sessions: sessions,
 		Library: library.NewStore(pool), CoverSignKey: []byte("test-key"),
 	})
-	token, _, err := sessions.Create(ctx, viewer, httptest.NewRequest(http.MethodGet, "/", nil))
-	if err != nil {
-		t.Fatal(err)
-	}
+	token := sessionToken(t, ctx, sessions, viewer)
 	play := func(body string) int {
 		t.Helper()
 		req := httptest.NewRequest(http.MethodPost, "/api/tracks/"+track.String()+"/play", strings.NewReader(body))
@@ -51,14 +50,9 @@ func TestRecordPlayReadsAChunkedBody(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer rows.Close()
-	var got []float32
-	for rows.Next() {
-		var c float32
-		if err := rows.Scan(&c); err != nil {
-			t.Fatal(err)
-		}
-		got = append(got, c)
+	got, err := pgx.CollectRows(rows, pgx.RowTo[float32])
+	if err != nil {
+		t.Fatal(err)
 	}
 	if len(got) != 2 || got[0] != 0.5 || got[1] != 0 {
 		t.Fatalf("recorded completions %v, want [0.5 0]", got)

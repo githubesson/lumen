@@ -16,8 +16,6 @@ import (
 
 func TestReplayCoverPathMaterializesRemoteTIDALArtwork(t *testing.T) {
 	resetCoverCache(t)
-	oldClient := remoteCoverHTTPClient
-	t.Cleanup(func() { remoteCoverHTTPClient = oldClient })
 
 	var cover bytes.Buffer
 	coverImage := image.NewRGBA(image.Rect(0, 0, 2, 2))

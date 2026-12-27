@@ -279,9 +279,6 @@ func writeHLSSegment(resp *http.Response, w io.Writer, keyIndex int, keys [][]by
 }
 
 func isHLSResponse(resp *http.Response, rawURL string) bool {
-	if resp == nil {
-		return false
-	}
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
 	if strings.Contains(ct, "mpegurl") || strings.Contains(ct, "application/vnd.apple") {
 		return true
@@ -313,9 +310,6 @@ func rewriteHLSPlaylist(playlist, baseRawURL string, proxyURL func(string) strin
 func rewriteHLSURIAttributes(line string, base *url.URL, proxyURL func(string) string) string {
 	return hlsURIAttrRe.ReplaceAllStringFunc(line, func(match string) string {
 		parts := hlsURIAttrRe.FindStringSubmatch(match)
-		if len(parts) != 2 {
-			return match
-		}
 		resolved := resolveHLSURI(base, parts[1])
 		if resolved == "" {
 			return match
@@ -474,11 +468,8 @@ func hlsContentType(parsed parsedPlaylist, base *url.URL) string {
 			if base != nil {
 				u = base.ResolveReference(u)
 			}
-			switch strings.ToLower(path.Ext(u.Path)) {
-			case ".flac":
+			if strings.EqualFold(path.Ext(u.Path), ".flac") {
 				return "audio/flac"
-			case ".mp4", ".m4s", ".cmfa", ".cmfv", ".init":
-				return "audio/mp4"
 			}
 		}
 		return "audio/mp4"
@@ -549,14 +540,9 @@ func pkcs7Unpad(in []byte) []byte {
 	return in[:len(in)-pad]
 }
 
-var (
-	hlsBandwidthRe = regexp.MustCompile(`BANDWIDTH=(\d+)`)
-	hlsMapURIRe    = regexp.MustCompile(`URI="([^"]+)"`)
-)
-
 // mapURI extracts the URI attribute from an #EXT-X-MAP tag.
 func mapURI(line string) string {
-	if m := hlsMapURIRe.FindStringSubmatch(line); len(m) == 2 {
+	if m := hlsURIAttrRe.FindStringSubmatch(line); len(m) == 2 {
 		return strings.TrimSpace(m[1])
 	}
 	return ""
@@ -635,9 +621,7 @@ func bandwidthFromAttrs(line string) int64 {
 }
 
 var (
-	urlRe        = regexp.MustCompile(`https?://[^\s"'<>()]+`)
-	hlsURIAttrRe = regexp.MustCompile(`URI="([^"]+)"`)
+	hlsBandwidthRe = regexp.MustCompile(`BANDWIDTH=(\d+)`)
+	urlRe          = regexp.MustCompile(`https?://[^\s"'<>()]+`)
+	hlsURIAttrRe   = regexp.MustCompile(`URI="([^"]+)"`)
 )
-
-// mediaDownloadPolicy is the SSRF policy applied to outbound TIDAL media
-// fetches (playlists, segments, keys). The zero value is the production

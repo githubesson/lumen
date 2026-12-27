@@ -41,13 +41,8 @@ type Tracks struct {
 	StartJob     func(func())
 }
 
-// log returns the handler's structured logger, falling back to the slog
-// default so call sites never need a nil check.
 func (h *Tracks) log() *slog.Logger {
-	if h.Ingest != nil && h.Ingest.Logger != nil {
-		return h.Ingest.Logger
-	}
-	return slog.Default()
+	return ingestLogger(h.Ingest)
 }
 
 type trackArtistResp struct {
@@ -217,15 +212,10 @@ func (h *Tracks) List(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	// Not discarded: on error every `_, ok := favs[id]` is false, so every
-	// track would serialize favorited:false with a 200 and the user's next
-	// click would toggle against stale state, unfavoriting a real favorite.
-	favs, err := h.Library.FavoriteIDs(r.Context(), u.ID, trackListIDs(items))
-	if err != nil {
-		writeStoreError(w, err)
+	out, ok := trackListForViewer(w, r, h.Library, u.ID, items)
+	if !ok {
 		return
 	}
-	out := trackListItems(items, favs)
 	w.Header().Set("X-Total-Count", strconv.FormatInt(total, 10))
 	data, bodyTag, err := contentTag(out)
 	if err != nil {
@@ -257,7 +247,7 @@ func (h *Tracks) Favorite(w http.ResponseWriter, r *http.Request) {
 		writeTrackResolveError(w, err)
 		return
 	}
-	if err := h.Library.SetFavorite(r.Context(), u.ID, id, true); err != nil {
+	if err := h.Library.SetFavorite(r.Context(), u.ID, id); err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
@@ -443,21 +433,25 @@ func (h *Tracks) writeTrackDetail(w http.ResponseWriter, r *http.Request, id, vi
 	writeJSON(w, http.StatusOK, resp)
 }
 
-// trackDetail is Get's response for the track row id.
-func (h *Tracks) trackDetail(ctx context.Context, id, viewerID uuid.UUID) (trackDetailResp, error) {
+func (h *Tracks) baseTrackDetail(ctx context.Context, id, viewerID uuid.UUID) (*library.TrackDetail, trackDetailResp, error) {
 	t, err := h.Library.GetTrack(ctx, id, viewerID)
 	if err != nil {
-		return trackDetailResp{}, err
+		return nil, trackDetailResp{}, err
 	}
-	// Not discarded: on error every `_, ok := favs[id]` is false, so every
-	// track would serialize favorited:false with a 200 and the user's next
-	// click would toggle against stale state, unfavoriting a real favorite.
 	favs, err := h.Library.FavoriteIDs(ctx, viewerID, []uuid.UUID{t.ID})
+	if err != nil {
+		return nil, trackDetailResp{}, err
+	}
+	_, isFav := favs[t.ID]
+	return t, makeTrackDetailResp(t, isFav, viewerID), nil
+}
+
+// trackDetail adds availability and versions to the response for GET.
+func (h *Tracks) trackDetail(ctx context.Context, id, viewerID uuid.UUID) (trackDetailResp, error) {
+	t, resp, err := h.baseTrackDetail(ctx, id, viewerID)
 	if err != nil {
 		return trackDetailResp{}, err
 	}
-	_, isFav := favs[t.ID]
-	resp := makeTrackDetailResp(t, isFav, viewerID)
 	if resp.Source == trackref.SourceTIDAL {
 		// A TIDAL id with a saved copy resolves to that copy, so this row has none.
 		resp.Unavailable, err = h.Library.TIDALTrackRemoved(ctx, t.ExternalAlbumID, t.ExternalID)
@@ -596,6 +590,15 @@ type trackPatchReq struct {
 	AlbumArtist *string   `json:"album_artist,omitempty"` // "" means compilation
 }
 
+func localTrackPathID(w http.ResponseWriter, r *http.Request) (uuid.UUID, bool) {
+	ref, err := trackref.Parse(chi.URLParam(r, "id"))
+	if err != nil || ref.Source != trackref.SourceLocal {
+		http.Error(w, "bad id", http.StatusBadRequest)
+		return uuid.Nil, false
+	}
+	return ref.LocalID, true
+}
+
 // Patch updates track metadata. Admins edit any local track; anyone else only
 // their own personal uploads (404 otherwise, as Delete does), and can't move
 // a track into an album by id. The updated track is returned in the response
@@ -605,12 +608,10 @@ func (h *Tracks) Patch(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	ref, err := trackref.Parse(chi.URLParam(r, "id"))
-	if err != nil || ref.Source != trackref.SourceLocal {
-		http.Error(w, "bad id", http.StatusBadRequest)
+	id, ok := localTrackPathID(w, r)
+	if !ok {
 		return
 	}
-	id := ref.LocalID
 	var req trackPatchReq
 	if !decodeJSON(w, r, &req) {
 		return
@@ -632,7 +633,7 @@ func (h *Tracks) Patch(w http.ResponseWriter, r *http.Request) {
 		}
 		albumID = &parsed
 	}
-	err = h.Library.UpdateTrack(r.Context(), id, library.TrackPatch{
+	err := h.Library.UpdateTrack(r.Context(), id, library.TrackPatch{
 		Title:       req.Title,
 		Year:        req.Year,
 		Genre:       req.Genre,
@@ -649,21 +650,12 @@ func (h *Tracks) Patch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Fetch the fresh row for the response so the client doesn't have to GET again.
-	t, err := h.Library.GetTrack(r.Context(), id, u.ID)
+	_, resp, err := h.baseTrackDetail(r.Context(), id, u.ID)
 	if err != nil {
 		writeStoreError(w, err)
 		return
 	}
-	// Not discarded: on error every `_, ok := favs[id]` is false, so every
-	// track would serialize favorited:false with a 200 and the user's next
-	// click would toggle against stale state, unfavoriting a real favorite.
-	favs, err := h.Library.FavoriteIDs(r.Context(), u.ID, []uuid.UUID{t.ID})
-	if err != nil {
-		writeStoreError(w, err)
-		return
-	}
-	_, isFav := favs[t.ID]
-	writeJSON(w, http.StatusOK, makeTrackDetailResp(t, isFav, u.ID))
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // Delete removes a track from the caller's personal library. It hard-deletes
@@ -676,12 +668,10 @@ func (h *Tracks) Delete(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	ref, err := trackref.Parse(chi.URLParam(r, "id"))
-	if err != nil || ref.Source != trackref.SourceLocal {
-		http.Error(w, "bad id", http.StatusBadRequest)
+	id, ok := localTrackPathID(w, r)
+	if !ok {
 		return
 	}
-	id := ref.LocalID
 	filePath, err := h.Library.DeletePersonalTrack(r.Context(), id, u.ID)
 	if err != nil {
 		writeStoreError(w, err)
@@ -723,12 +713,10 @@ func (h *Tracks) AdminDelete(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	ref, err := trackref.Parse(chi.URLParam(r, "id"))
-	if err != nil || ref.Source != trackref.SourceLocal {
-		http.Error(w, "bad id", http.StatusBadRequest)
+	id, ok := localTrackPathID(w, r)
+	if !ok {
 		return
 	}
-	id := ref.LocalID
 	paths, err := h.Library.DeleteGlobalTrack(r.Context(), id)
 	if err != nil {
 		if errors.Is(err, library.ErrNotFound) {

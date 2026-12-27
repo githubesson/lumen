@@ -15,7 +15,6 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/githubesson/lumen/internal/auth"
-	"github.com/githubesson/lumen/internal/db"
 	"github.com/githubesson/lumen/internal/httpapi"
 	"github.com/githubesson/lumen/internal/library"
 	"github.com/githubesson/lumen/internal/musicroots"
@@ -25,20 +24,7 @@ import (
 )
 
 func TestTIDALAutoDownloadAPI(t *testing.T) {
-	url := os.Getenv("LUMEN_REVIEW_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("set LUMEN_REVIEW_TEST_DATABASE_URL to an isolated PostgreSQL database")
-	}
-	if err := db.Migrate(url); err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	pool, err := db.Open(ctx, url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// A cleanup, not a defer: the data cleanup below must run before this.
-	t.Cleanup(pool.Close)
+	ctx, pool := openRedteamDB(t)
 
 	member, admin := uuid.New(), uuid.New()
 	for id, role := range map[uuid.UUID]string{member: "user", admin: "admin"} {
@@ -78,10 +64,7 @@ func TestTIDALAutoDownloadAPI(t *testing.T) {
 
 	do := func(user uuid.UUID, method, path, body string) *httptest.ResponseRecorder {
 		t.Helper()
-		token, _, err := sessions.Create(ctx, user, httptest.NewRequest(http.MethodGet, "/", nil))
-		if err != nil {
-			t.Fatal(err)
-		}
+		token := sessionToken(t, ctx, sessions, user)
 		req := httptest.NewRequest(method, path, strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
 		req.AddCookie(&http.Cookie{Name: "session", Value: token})

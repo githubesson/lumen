@@ -70,7 +70,7 @@ func (h *AdminTIDALDownloads) Status(w http.ResponseWriter, r *http.Request) {
 		out.RootID = settings.RootID.String()
 	}
 	if h.Worker != nil {
-		if dest, err := h.Worker.Destination(r.Context()); err != nil {
+		if dest, err := h.Worker.DestinationFor(r.Context(), settings); err != nil {
 			out.DestinationError = err.Error()
 		} else {
 			out.Destination = dest
@@ -93,29 +93,22 @@ func (h *AdminTIDALDownloads) SaveSettings(w http.ResponseWriter, r *http.Reques
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	rootID, rootPath, err := resolvePinRoot(r, h.MusicRoots, h.PrimaryRoot, req.RootID, "")
+	root, err := resolvePinRoot(r, h.MusicRoots, h.PrimaryRoot, req.RootID, "")
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	// Files under a disabled root cannot be streamed.
-	if rootID != nil {
-		root, err := h.MusicRoots.Get(r.Context(), *rootID)
-		if err != nil {
-			http.Error(w, "internal error", http.StatusInternalServerError)
-			return
-		}
-		if !root.Enabled {
-			http.Error(w, "root is disabled", http.StatusBadRequest)
-			return
-		}
+	if !root.Enabled {
+		http.Error(w, "root is disabled", http.StatusBadRequest)
+		return
 	}
-	subdir, err := cleanPinSubdir(rootPath, req.Subdir)
+	subdir, err := cleanPinSubdir(root.Path, req.Subdir)
 	if err != nil {
 		http.Error(w, strings.Replace(err.Error(), "destination_subdir", "subdir", 1), http.StatusBadRequest)
 		return
 	}
-	if err := h.Store.SaveSettings(r.Context(), tidaldl.Settings{RootID: rootID, Subdir: subdir}); err != nil {
+	if err := h.Store.SaveSettings(r.Context(), tidaldl.Settings{RootID: root.ID, Subdir: subdir}); err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}

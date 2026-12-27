@@ -18,7 +18,6 @@ type Connection struct {
 	SessionKey   string
 	PendingToken string
 	PendingUntil *time.Time
-	ConnectedAt  *time.Time
 	LastError    string
 }
 
@@ -31,10 +30,10 @@ func (s *Store) Get(ctx context.Context, userID uuid.UUID) (*Connection, error) 
 	err := s.db.QueryRow(ctx, `
 		SELECT COALESCE(username, ''), COALESCE(session_key, ''),
 		       COALESCE(pending_token, ''), pending_expires_at,
-		       connected_at, COALESCE(last_error, '')
+		       COALESCE(last_error, '')
 		FROM lastfm_connections WHERE user_id = $1`, userID).Scan(
 		&c.Username, &c.SessionKey, &c.PendingToken, &c.PendingUntil,
-		&c.ConnectedAt, &c.LastError,
+		&c.LastError,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotConnected

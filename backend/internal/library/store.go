@@ -71,6 +71,14 @@ func UpsertArtist(ctx context.Context, q pgx.Tx, name string) (uuid.UUID, error)
 	return id, err
 }
 
+func resolveAlbumArtist(ctx context.Context, tx pgx.Tx, name string) (artistID *uuid.UUID, compilation bool, err error) {
+	if name == "" || strings.EqualFold(name, "Various Artists") {
+		return nil, true, nil
+	}
+	id, err := UpsertArtist(ctx, tx, name)
+	return &id, false, err
+}
+
 // albumHasGlobalTrack is used inside UpsertAlbum's ON CONFLICT clause, where
 // "albums" names the existing row.
 const albumHasGlobalTrack = `SELECT 1 FROM tracks g
@@ -183,6 +191,14 @@ type TrackInsert struct {
 	AlbumArtist string // "" for a compilation
 
 	retagged bool // tags corrected in a file the track had already: see AdoptDuplicate
+}
+
+func (t *TrackInsert) cleanMetadata() {
+	t.Title = dbtext.Name(t.Title)
+	t.Genre = dbtext.Clean(t.Genre)
+	t.Composer = dbtext.Clean(t.Composer)
+	t.Comments = dbtext.Clean(t.Comments)
+	t.Format = dbtext.Clean(t.Format)
 }
 
 type RemoteTrackInput struct {
@@ -330,14 +346,9 @@ func writeRemoteTrack(ctx context.Context, tx pgx.Tx, in RemoteTrackInput, updat
 
 	var albumID *uuid.UUID
 	if albumTitle != "" {
-		var albumArtistID *uuid.UUID
-		isCompilation := albumArtist == "" || strings.EqualFold(albumArtist, "Various Artists")
-		if albumArtist != "" && !isCompilation {
-			aid, err := UpsertArtist(ctx, tx, albumArtist)
-			if err != nil {
-				return uuid.Nil, fmt.Errorf("upsert remote album artist: %w", err)
-			}
-			albumArtistID = &aid
+		albumArtistID, isCompilation, err := resolveAlbumArtist(ctx, tx, albumArtist)
+		if err != nil {
+			return uuid.Nil, fmt.Errorf("upsert remote album artist: %w", err)
 		}
 		aid, err := UpsertAlbum(ctx, tx, albumTitle, albumArtistID, in.Year, isCompilation, "", nil)
 		if err != nil {
@@ -507,12 +518,8 @@ func (s *Store) ResolveSavedTIDAL(ctx context.Context, id uuid.UUID) (uuid.UUID,
 // `inserted` is true when a brand-new row was written or a personal row was
 // promoted and rewritten; either way the caller must link artists.
 func InsertTrack(ctx context.Context, q pgx.Tx, t TrackInsert) (id uuid.UUID, inserted bool, replacedPath string, err error) {
-	t.Title = dbtext.Name(t.Title)
-	t.Genre = dbtext.Clean(t.Genre)
-	t.Composer = dbtext.Clean(t.Composer)
+	t.cleanMetadata()
 	t.ISRC = dbtext.Clean(t.ISRC)
-	t.Comments = dbtext.Clean(t.Comments)
-	t.Format = dbtext.Clean(t.Format)
 
 	if _, err := q.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended(encode($1::bytea, 'hex'), 0))`, t.AudioSHA256); err != nil {
 		return uuid.Nil, false, "", err
@@ -557,7 +564,7 @@ func InsertTrack(ctx context.Context, q pgx.Tx, t TrackInsert) (id uuid.UUID, in
 			LIMIT 1`, t.AudioSHA256, t.TakeOver).Scan(&personalID, &personalPath)
 		switch {
 		case err == nil:
-			if err := cleanTrackFilePath(&t); err != nil {
+			if err := validateTrackFilePath(t.FilePath); err != nil {
 				return uuid.Nil, false, "", err
 			}
 			if _, err := q.Exec(ctx, `
@@ -607,7 +614,7 @@ func InsertTrack(ctx context.Context, q pgx.Tx, t TrackInsert) (id uuid.UUID, in
 		}
 	}
 
-	if err := cleanTrackFilePath(&t); err != nil {
+	if err := validateTrackFilePath(t.FilePath); err != nil {
 		return uuid.Nil, false, "", err
 	}
 
@@ -644,12 +651,10 @@ func (s *Store) PersonalUploadBytes(ctx context.Context, userID uuid.UUID) (int6
 	return total, err
 }
 
-// cleanTrackFilePath rejects non-UTF-8 paths before they are written to a row.
-func cleanTrackFilePath(t *TrackInsert) error {
-	if !dbtext.Valid(t.FilePath) {
-		return fmt.Errorf("file path is not valid UTF-8; rename file: %q", dbtext.Clean(t.FilePath))
+func validateTrackFilePath(path string) error {
+	if !dbtext.Valid(path) {
+		return fmt.Errorf("file path is not valid UTF-8; rename file: %q", dbtext.Clean(path))
 	}
-	t.FilePath = dbtext.Clean(t.FilePath)
 	return nil
 }
 
@@ -775,7 +780,7 @@ func replaceTrackArtists(ctx context.Context, q pgx.Tx, trackID uuid.UUID, names
 	return err
 }
 
-// LinkTrackArtists inserts track_artists rows for all provided artists.
+// LinkTrackArtists links each artist with its corresponding role, in order.
 func LinkTrackArtists(ctx context.Context, q pgx.Tx, trackID uuid.UUID, artistIDs []uuid.UUID, roles []string) error {
 	if len(artistIDs) == 0 {
 		return nil
@@ -784,13 +789,8 @@ func LinkTrackArtists(ctx context.Context, q pgx.Tx, trackID uuid.UUID, artistID
 		return fmt.Errorf("%w: at most %d artists per track", ErrInvalidInput, MaxTrackArtists)
 	}
 	// One multi-row insert rather than one statement per artist.
-	roleCol := make([]string, len(artistIDs))
 	posCol := make([]int32, len(artistIDs))
 	for i := range artistIDs {
-		roleCol[i] = "primary"
-		if i < len(roles) && roles[i] != "" {
-			roleCol[i] = roles[i]
-		}
 		posCol[i] = int32(i)
 	}
 	// DISTINCT ON keeps a repeated (artist, role) pair from reaching the insert
@@ -800,7 +800,7 @@ func LinkTrackArtists(ctx context.Context, q pgx.Tx, trackID uuid.UUID, artistID
 		SELECT DISTINCT ON (t.artist_id, t.role) $1, t.artist_id, t.role, t.position
 		FROM unnest($2::uuid[], $3::text[], $4::int[]) AS t(artist_id, role, position)
 		ORDER BY t.artist_id, t.role, t.position
-		ON CONFLICT DO NOTHING`, trackID, artistIDs, roleCol, posCol)
+		ON CONFLICT DO NOTHING`, trackID, artistIDs, roles, posCol)
 	return err
 }
 
@@ -899,14 +899,9 @@ func (s *Store) UpdateTrack(ctx context.Context, id uuid.UUID, p TrackPatch) err
 			if p.AlbumArtist != nil {
 				artistName = *p.AlbumArtist
 			}
-			var albumArtistID *uuid.UUID
-			isComp := strings.EqualFold(artistName, "Various Artists") || artistName == ""
-			if artistName != "" && !isComp {
-				aid, err := UpsertArtist(ctx, tx, artistName)
-				if err != nil {
-					return fmt.Errorf("upsert album artist: %w", err)
-				}
-				albumArtistID = &aid
+			albumArtistID, isComp, err := resolveAlbumArtist(ctx, tx, artistName)
+			if err != nil {
+				return fmt.Errorf("upsert album artist: %w", err)
 			}
 			aid, err := UpsertAlbum(ctx, tx, *p.AlbumTitle, albumArtistID, 0, isComp, "", p.Owner)
 			if err != nil {
@@ -1019,6 +1014,10 @@ func (s *Store) UpdateAlbum(ctx context.Context, id uuid.UUID, p AlbumPatch) err
 // ErrNotFound when the album row is missing.
 func (s *Store) SetAlbumCover(ctx context.Context, albumID uuid.UUID, coverPath string) error {
 	coverPath = dbtext.Clean(coverPath)
+	return s.setAlbumCover(ctx, albumID, &coverPath)
+}
+
+func (s *Store) setAlbumCover(ctx context.Context, albumID uuid.UUID, coverPath *string) error {
 	tag, err := s.db.Exec(ctx, `
 		UPDATE albums SET cover_art_path = $2, updated_at = NOW()
 		WHERE id = $1`, albumID, coverPath)
@@ -1103,16 +1102,7 @@ func (s *Store) TrackAlbumNeedsCover(ctx context.Context, trackID uuid.UUID) (bo
 // the blob here could orphan another album's artwork. Returns ErrNotFound when
 // the album row is missing.
 func (s *Store) ClearAlbumCover(ctx context.Context, albumID uuid.UUID) error {
-	tag, err := s.db.Exec(ctx, `
-		UPDATE albums SET cover_art_path = NULL, updated_at = NOW()
-		WHERE id = $1`, albumID)
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return nil
+	return s.setAlbumCover(ctx, albumID, nil)
 }
 
 // RecordIngestError stores why a file failed to ingest. These rows are the
@@ -1216,10 +1206,8 @@ func (s *Store) SoftDeleteReplaced(ctx context.Context, path string, audio []byt
 // locked the way links lock it, and a race starts over (retryLink).
 func (s *Store) HardDeleteByPath(ctx context.Context, path string) error {
 	path = dbtext.Clean(path)
-	// One transaction: run as two independent pool statements, a cancelled
-	// rescan or a lock wait between them left the ingest-error row gone while
-	// the stale tracks row survived, and the only caller (pruneMissing) just
-	// logs a warning — so the inconsistency was permanent.
+	// Delete both rows in one transaction so cancellation cannot leave
+	// the stale track without its ingest error.
 	return s.retryLink(ctx, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `SELECT id FROM tracks WHERE file_path = $1`, path)
 		if err != nil {
@@ -1385,6 +1373,14 @@ func (s *Store) DeleteGlobalTrack(ctx context.Context, trackID uuid.UUID) ([]str
 	return paths, nil
 }
 
+func cleanPrefixes(in []string) []string {
+	out := make([]string, len(in))
+	for i, p := range in {
+		out[i] = dbtext.Clean(p)
+	}
+	return out
+}
+
 // DistinctPathsUnder returns distinct file_paths from tracks and ingest_errors
 // that begin with any of the given prefixes. Used by the rescan prune pass so
 // we only reconcile paths scoped to currently-live roots.
@@ -1392,18 +1388,12 @@ func (s *Store) DistinctPathsUnder(ctx context.Context, prefixes []string) ([]st
 	if len(prefixes) == 0 {
 		return nil, nil
 	}
-	// Clean into a copy: rewriting the caller's slice in place is a trap for
-	// anyone who reuses it after the call.
-	cleaned := make([]string, len(prefixes))
-	for i, pfx := range prefixes {
-		cleaned[i] = dbtext.Clean(pfx)
-	}
 	rows, err := s.db.Query(ctx, `
 		SELECT file_path FROM tracks
 		WHERE EXISTS (SELECT 1 FROM unnest($1::text[]) pfx WHERE starts_with(file_path, pfx))
 		UNION
 		SELECT file_path FROM ingest_errors
-		WHERE EXISTS (SELECT 1 FROM unnest($1::text[]) pfx WHERE starts_with(file_path, pfx))`, cleaned)
+		WHERE EXISTS (SELECT 1 FROM unnest($1::text[]) pfx WHERE starts_with(file_path, pfx))`, cleanPrefixes(prefixes))
 	if err != nil {
 		return nil, err
 	}
@@ -1447,14 +1437,7 @@ func (s *Store) SoftDeleteTracksUnderPath(ctx context.Context, prefix string) (i
 // that one is no longer watched. Runs in the caller's transaction, alongside
 // the root's own deletion. All prefixes must end with the path separator.
 func SoftDeleteRootTracks(ctx context.Context, tx pgx.Tx, prefix string, inner, live []string) (int64, error) {
-	clean := func(in []string) []string {
-		out := make([]string, len(in))
-		for i, p := range in {
-			out[i] = dbtext.Clean(p)
-		}
-		return out
-	}
-	prefix, inner, live = dbtext.Clean(prefix), clean(inner), clean(live)
+	prefix, inner, live = dbtext.Clean(prefix), cleanPrefixes(inner), cleanPrefixes(live)
 	const candidate = `
 		t.deleted_at IS NULL AND t.source = 'local'
 		AND (starts_with(t.file_path, $1) OR EXISTS (
@@ -1494,12 +1477,12 @@ func SoftDeleteRootTracks(ctx context.Context, tx pgx.Tx, prefix string, inner, 
 			rows.Close()
 			return 0, err
 		}
+		if kept[id] {
+			continue // the first copy found is the one promoted, if any
+		}
 		info, err := os.Stat(path)
 		if err != nil || !info.Mode().IsRegular() {
 			continue
-		}
-		if kept[id] {
-			continue // the first copy found is the one promoted, if any
 		}
 		kept[id] = true
 		keepIDs = append(keepIDs, id)

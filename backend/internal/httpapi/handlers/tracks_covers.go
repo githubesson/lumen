@@ -25,6 +25,7 @@ import (
 	"github.com/githubesson/lumen/internal/auth"
 	"github.com/githubesson/lumen/internal/httpx"
 	"github.com/githubesson/lumen/internal/imagesafe"
+	"github.com/githubesson/lumen/internal/ingest"
 	"github.com/githubesson/lumen/internal/library"
 	"github.com/githubesson/lumen/internal/tidal"
 	"github.com/githubesson/lumen/internal/trackref"
@@ -120,15 +121,8 @@ func (h *Tracks) PutAlbumCover(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	data, contentType, ok := readCoverUpload(w, r)
+	key, ok := h.storeCoverUpload(w, r, "album", id, u.ID)
 	if !ok {
-		return
-	}
-	key, err := h.Ingest.StoreCoverImage(r.Context(), data, contentType)
-	if err != nil || key == "" {
-		h.log().Error("album cover: storing the uploaded image failed",
-			"album", id, "user", u.ID, "err", err)
-		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
 	if err := h.Library.SetAlbumCover(r.Context(), id, key); err != nil {
@@ -142,17 +136,7 @@ func (h *Tracks) PutAlbumCover(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.log().Info("album cover replaced", "album", id, "user", u.ID, "key", key)
-	a, err := h.Library.GetAlbum(r.Context(), id, u.ID)
-	if err != nil {
-		writeStoreError(w, err)
-		return
-	}
-	out, err := albumDetailResp(r.Context(), h.Library, a, u.ID)
-	if err != nil {
-		writeStoreError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, out)
+	writeAlbum(w, r, h.Library, id, u.ID)
 }
 
 // PutTrackCover sets the caller's own cover art for a personal upload: it goes
@@ -163,81 +147,71 @@ func (h *Tracks) PutTrackCover(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	ref, err := trackref.Parse(chi.URLParam(r, "id"))
-	if err != nil || ref.Source != trackref.SourceLocal {
-		http.Error(w, "bad id", http.StatusBadRequest)
-		return
-	}
-	// Check ownership before anything reaches storage.
-	if t, err := h.Library.GetTrack(r.Context(), ref.LocalID, u.ID); err != nil || t.OwnerID == nil || *t.OwnerID != u.ID {
-		http.Error(w, "not found", http.StatusNotFound)
-		return
-	}
-	data, contentType, ok := readCoverUpload(w, r)
+	id, ok := localTrackPathID(w, r)
 	if !ok {
 		return
 	}
-	key, err := h.Ingest.StoreCoverImage(r.Context(), data, contentType)
-	if err != nil || key == "" {
-		h.log().Error("track cover: storing the uploaded image failed",
-			"track", ref.LocalID, "user", u.ID, "err", err)
-		http.Error(w, "internal error", http.StatusInternalServerError)
+	// Check ownership before anything reaches storage.
+	if t, err := h.Library.GetTrack(r.Context(), id, u.ID); err != nil || t.OwnerID == nil || *t.OwnerID != u.ID {
+		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
-	if err := h.Library.SetPersonalTrackCover(r.Context(), ref.LocalID, u.ID, key); err != nil {
+	key, ok := h.storeCoverUpload(w, r, "track", id, u.ID)
+	if !ok {
+		return
+	}
+	if err := h.Library.SetPersonalTrackCover(r.Context(), id, u.ID, key); err != nil {
 		writeStoreError(w, err)
 		return
 	}
-	h.log().Info("personal track cover set", "track", ref.LocalID, "user", u.ID, "key", key)
-	t, err := h.Library.GetTrack(r.Context(), ref.LocalID, u.ID)
+	h.log().Info("personal track cover set", "track", id, "user", u.ID, "key", key)
+	_, resp, err := h.baseTrackDetail(r.Context(), id, u.ID)
 	if err != nil {
 		writeStoreError(w, err)
 		return
 	}
-	favs, err := h.Library.FavoriteIDs(r.Context(), u.ID, []uuid.UUID{t.ID})
-	if err != nil {
-		writeStoreError(w, err)
-		return
-	}
-	_, isFav := favs[t.ID]
-	writeJSON(w, http.StatusOK, makeTrackDetailResp(t, isFav, u.ID))
+	writeJSON(w, http.StatusOK, resp)
 }
 
-// readCoverUpload reads the single `file` part of a cover-upload form and
-// checks it is a real, supported image before it can reach storage. On
-// failure it has already written the error response.
-func readCoverUpload(w http.ResponseWriter, r *http.Request) (data []byte, contentType string, ok bool) {
+// storeCoverUpload reads a multipart image and lets ingest validate it
+// during normalization so the original raster is decoded only once.
+func (h *Tracks) storeCoverUpload(w http.ResponseWriter, r *http.Request, kind string, id, userID uuid.UUID) (string, bool) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxCoverUploadBytes)
 	if err := r.ParseMultipartForm(maxCoverUploadBytes); err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
 			http.Error(w, "image too large", http.StatusRequestEntityTooLarge)
-			return nil, "", false
+			return "", false
 		}
 		http.Error(w, "bad form", http.StatusBadRequest)
-		return nil, "", false
+		return "", false
 	}
 	if r.MultipartForm != nil {
 		defer r.MultipartForm.RemoveAll()
 	}
-	file, header, err := r.FormFile("file")
+	file, _, err := r.FormFile("file")
 	if err != nil {
 		http.Error(w, "no image file", http.StatusBadRequest)
-		return nil, "", false
+		return "", false
 	}
 	defer file.Close()
-	data, err = io.ReadAll(file)
+	data, err := io.ReadAll(file)
 	if err != nil {
 		http.Error(w, "could not read upload", http.StatusBadRequest)
-		return nil, "", false
+		return "", false
 	}
-	_, release, err := imagesafe.Decode(r.Context(), bytes.NewReader(data))
-	release()
-	if err != nil {
+	key, err := h.Ingest.StoreCoverImage(r.Context(), data)
+	var decodeErr *ingest.CoverDecodeError
+	if len(data) == 0 || errors.As(err, &decodeErr) {
 		http.Error(w, "file is not a supported image (jpeg, png, webp)", http.StatusBadRequest)
-		return nil, "", false
+		return "", false
 	}
-	return data, header.Header.Get("Content-Type"), true
+	if err != nil || key == "" {
+		h.log().Error(kind+" cover: storing the uploaded image failed", kind, id, "user", userID, "err", err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return "", false
+	}
+	return key, true
 }
 
 // DeleteAlbumCover clears an album's cover art, reverting it to the
@@ -263,17 +237,7 @@ func (h *Tracks) DeleteAlbumCover(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.log().Info("album cover removed", "album", id, "user", u.ID)
-	a, err := h.Library.GetAlbum(r.Context(), id, u.ID)
-	if err != nil {
-		writeStoreError(w, err)
-		return
-	}
-	out, err := albumDetailResp(r.Context(), h.Library, a, u.ID)
-	if err != nil {
-		writeStoreError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, out)
+	writeAlbum(w, r, h.Library, id, u.ID)
 }
 
 type signCoverResp struct {
@@ -339,10 +303,10 @@ func signedAlbumCoverPath(key []byte, albumID uuid.UUID, userID *uuid.UUID, now 
 	path := "/api/public/covers/album/" + albumID.String()
 	if userID == nil {
 		exp, sig := auth.SignCoverURL(key, "album", albumID.String(), now)
-		return path + "?exp=" + auth.FormatExp(exp) + "&sig=" + sig, exp
+		return path + "?exp=" + strconv.FormatInt(exp, 10) + "&sig=" + sig, exp
 	}
 	exp, sig := auth.SignCoverURL(key, albumUserCoverKind, albumUserCoverID(albumID, *userID), now)
-	return path + "?exp=" + auth.FormatExp(exp) + "&sig=" + sig + "&u=" + userID.String(), exp
+	return path + "?exp=" + strconv.FormatInt(exp, 10) + "&sig=" + sig + "&u=" + userID.String(), exp
 }
 
 // PublicAlbumCover serves an album cover when called with a valid HMAC
@@ -462,35 +426,19 @@ func setCoverCaching(w http.ResponseWriter, etag, cacheControl string) {
 	w.Header().Set("Cache-Control", cacheControl)
 }
 
-// servePublicStorageObject is the cookie-less variant of serveStorageObject.
-// It emits a *public* Cache-Control so Discord's media proxy keeps the image
-// cached for the lifetime of the signature.
+// Public originals stay cached for the lifetime of the signature.
 func (h *Tracks) servePublicStorageObject(w http.ResponseWriter, r *http.Request, key string, exp int64) {
-	etag, cacheControl := coverETag(key), immutableCacheControl(exp)
-	if h.holdsStoredCover(r, key, etag) {
-		setCoverCaching(w, etag, cacheControl)
-		w.WriteHeader(http.StatusNotModified)
-		return
-	}
-	body, info, err := h.Storage.Get(r.Context(), key)
-	if err != nil {
-		http.Error(w, "not found", http.StatusNotFound)
-		return
-	}
-	defer body.Close()
-	ct := info.ContentType
-	if ct == "" {
-		ct = contentTypeForExt(filepath.Ext(key))
-	}
-	w.Header().Set("Content-Type", ct)
-	setCoverCaching(w, etag, cacheControl)
-	http.ServeContent(w, r, filepath.Base(key), time.Time{}, body)
+	h.serveStoredCover(w, r, key, 0, coverETag(key), immutableCacheControl(exp))
 }
 
 func (h *Tracks) serveStorageObject(w http.ResponseWriter, r *http.Request, key string, maxSize int) {
 	etag := coverETag(strconv.Itoa(maxSize) + ":" + key)
+	h.serveStoredCover(w, r, key, maxSize, etag, privateCoverCache)
+}
+
+func (h *Tracks) serveStoredCover(w http.ResponseWriter, r *http.Request, key string, maxSize int, etag, cacheControl string) {
 	if h.holdsStoredCover(r, key, etag) {
-		setCoverCaching(w, etag, privateCoverCache)
+		setCoverCaching(w, etag, cacheControl)
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
@@ -524,7 +472,7 @@ func (h *Tracks) serveStorageObject(w http.ResponseWriter, r *http.Request, key 
 	if etag != "" {
 		w.Header().Set("ETag", etag)
 	}
-	w.Header().Set("Cache-Control", privateCoverCache)
+	w.Header().Set("Cache-Control", cacheControl)
 	// No modtime from the Storage interface; the ETag is the only validator.
 	http.ServeContent(w, r, filepath.Base(key), time.Time{}, body)
 }
@@ -574,23 +522,24 @@ const (
 
 // proxyRemoteCoverURL also warms the variant the client will ask for.
 func proxyRemoteCoverURL(raw string, warmSize int) string {
-	proxied := remoteCoverProxyPath(raw)
-	if proxied != raw {
-		coverCache.warm(raw, warmSize)
+	proxied, source := remoteCoverProxyPath(raw)
+	if source != nil {
+		coverCache.warm(source, warmSize)
 	}
 	return proxied
 }
 
-// remoteCoverProxyPath rewrites allowed covers without fetching anything.
-// Empty, relative, and disallowed-host URLs pass through unchanged.
-func remoteCoverProxyPath(raw string) string {
-	if raw == "" || !strings.HasPrefix(raw, "http") {
-		return raw
+// remoteCoverProxyPath returns the proxy path and the validated URL for
+// warming. Empty, relative and disallowed URLs pass through unchanged.
+func remoteCoverProxyPath(raw string) (string, *url.URL) {
+	if !strings.HasPrefix(raw, "http") {
+		return raw, nil
 	}
-	if _, err := allowedRemoteCoverURL(raw); err != nil {
-		return raw
+	u, err := allowedRemoteCoverURL(raw)
+	if err != nil {
+		return raw, nil
 	}
-	return "/api/covers/remote?url=" + url.QueryEscape(raw)
+	return "/api/covers/remote?url=" + url.QueryEscape(raw), u
 }
 
 // tidalArtistPictureSize is tidalCoverSize for artist pictures, which TIDAL
@@ -789,7 +738,7 @@ func (h *Tracks) serveResizedImage(
 	if err != nil {
 		return false, err
 	}
-	dstW, dstH, needsResize := thumbnailDimensions(cfg.Width, cfg.Height, maxSize)
+	dstW, dstH, needsResize := imagesafe.FitDimensions(cfg.Width, cfg.Height, maxSize)
 	if !needsResize {
 		// Hand back to the caller, which rewinds and serves the original.
 		// Re-encoding a cover already at or below maxSize costs a second lossy
@@ -833,19 +782,6 @@ func scaleImage(ctx context.Context, r io.Reader, w, h int) (*image.RGBA, error)
 	dst := image.NewRGBA(image.Rect(0, 0, w, h))
 	xdraw.CatmullRom.Scale(dst, dst.Bounds(), src, src.Bounds(), xdraw.Over, nil)
 	return dst, nil
-}
-
-func thumbnailDimensions(width int, height int, maxSize int) (int, int, bool) {
-	if width <= 0 || height <= 0 || maxSize <= 0 {
-		return width, height, false
-	}
-	if width <= maxSize && height <= maxSize {
-		return width, height, false
-	}
-	if width >= height {
-		return maxSize, max(1, int(float64(height)*float64(maxSize)/float64(width))), true
-	}
-	return max(1, int(float64(width)*float64(maxSize)/float64(height))), maxSize, true
 }
 
 func thumbnailCacheKey(key string, maxSize int) (string, string) {

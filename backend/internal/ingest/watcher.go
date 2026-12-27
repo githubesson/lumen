@@ -196,8 +196,9 @@ func (w *Watcher) refresh(ctx context.Context, all bool) error {
 	// created during that window were only picked up on the next catch-up.
 	newRoots := w.svc.AllRoots(ctx)
 
-	// Build the set of directories that should be watched.
-	want := map[string]struct{}{}
+	// Record which directories are explicit roots. Their parents may be
+	// unreadable or skip them as hidden.
+	want := map[string]bool{}
 	for _, root := range newRoots {
 		if root == "" {
 			continue
@@ -215,7 +216,7 @@ func (w *Watcher) refresh(ctx context.Context, all bool) error {
 			if p != root && strings.HasPrefix(d.Name(), ".") {
 				return filepath.SkipDir
 			}
-			want[p] = struct{}{}
+			want[p] = p == root || want[p]
 			return nil
 		})
 	}
@@ -225,12 +226,12 @@ func (w *Watcher) refresh(ctx context.Context, all bool) error {
 	failed := map[string]error{}
 	for p := range want {
 		if w.isTracked(p) {
+			delete(want, p)
 			continue
 		}
 		if err := w.watch(p); err != nil {
 			failed[p] = err
 		}
-		absorb = append(absorb, p)
 	}
 	w.roots = newRoots
 	w.fwMu.Unlock()
@@ -247,6 +248,14 @@ func (w *Watcher) refresh(ctx context.Context, all bool) error {
 	}
 	if all {
 		absorb = newRoots
+	} else {
+		// Only new directories remain in want. Walking a new parent will
+		// already pick up every child discovered under it.
+		for dir, root := range want {
+			if _, covered := want[filepath.Dir(dir)]; root || !covered {
+				absorb = append(absorb, dir)
+			}
+		}
 	}
 	if len(absorb) == 0 {
 		return nil
@@ -269,8 +278,8 @@ func (w *Watcher) refresh(ctx context.Context, all bool) error {
 func (w *Watcher) handle(ctx context.Context, ev fsnotify.Event) {
 	switch {
 	case ev.Has(fsnotify.Create):
-		info, err := lstatOrNil(ev.Name)
-		if err == nil && info != nil && info.IsDir() {
+		info, err := os.Lstat(ev.Name)
+		if err == nil && info.IsDir() {
 			// Hidden directories are never library content: MUSIC_ROOT/.users
 			// holds personal uploads, and created while running (the first
 			// personal upload) absorbing it re-ingested them all as global.
@@ -285,13 +294,9 @@ func (w *Watcher) handle(ctx context.Context, ev fsnotify.Event) {
 			w.absorbDir(ctx, ev.Name, nil)
 			return
 		}
-		if isSupportedRegularFile(ev.Name) {
-			w.schedule(ctx, ev.Name)
-		}
+		w.schedule(ctx, ev.Name)
 	case ev.Has(fsnotify.Write):
-		if isSupportedRegularFile(ev.Name) {
-			w.schedule(ctx, ev.Name)
-		}
+		w.schedule(ctx, ev.Name)
 	case ev.Has(fsnotify.Remove), ev.Has(fsnotify.Rename):
 		w.forget(ctx, ev.Name)
 		if w.svc.Library != nil {
@@ -441,9 +446,7 @@ func (w *Watcher) absorbDir(ctx context.Context, root string, known map[string]l
 				return nil
 			}
 		}
-		if isSupportedRegularFile(p) {
-			w.schedule(ctx, p)
-		}
+		w.schedule(ctx, p)
 		return nil
 	})
 }
@@ -552,26 +555,15 @@ func (w *Watcher) stopPending() {
 	}
 }
 
-func lstatOrNil(path string) (os.FileInfo, error) {
-	info, err := os.Lstat(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	return info, nil
-}
-
 func isNonSymlinkDir(path string) bool {
-	info, err := lstatOrNil(path)
-	return err == nil && info != nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0
+	info, err := os.Lstat(path)
+	return err == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0
 }
 
 func isSupportedRegularFile(path string) bool {
 	if !IsSupported(path) {
 		return false
 	}
-	info, err := lstatOrNil(path)
-	return err == nil && info != nil && info.Mode()&os.ModeSymlink == 0 && info.Mode().IsRegular()
+	info, err := os.Lstat(path)
+	return err == nil && info.Mode()&os.ModeSymlink == 0 && info.Mode().IsRegular()
 }

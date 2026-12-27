@@ -27,10 +27,7 @@ func TestDiscoveryRoutes(t *testing.T) {
 		DB: pool, Sessions: sessions, Library: library.NewStore(pool),
 		Analysis: analysis.NewWorker(pool, nil, 4), CoverSignKey: []byte("test-key"),
 	})
-	token, _, err := sessions.Create(ctx, member, httptest.NewRequest(http.MethodGet, "/", nil))
-	if err != nil {
-		t.Fatal(err)
-	}
+	token := sessionToken(t, ctx, sessions, member)
 	call := func(method, path, body string, status int) string {
 		t.Helper()
 		req := httptest.NewRequest(method, path, strings.NewReader(body))

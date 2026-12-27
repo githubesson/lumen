@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/google/uuid"
 
@@ -24,32 +23,17 @@ type AdminAPITracker struct {
 }
 
 type apiTrackerPinResp struct {
-	ID                  uuid.UUID  `json:"id"`
-	RootID              *uuid.UUID `json:"root_id,omitempty"`
-	RootPath            string     `json:"root_path"`
-	DestinationSubdir   string     `json:"destination_subdir"`
-	DestinationPath     string     `json:"destination_path"`
-	APIBaseURL          string     `json:"api_base_url"`
-	TrackerID           int64      `json:"tracker_id"`
-	TrackerName         string     `json:"tracker_name"`
-	TrackerURL          string     `json:"tracker_url"`
-	Tab                 string     `json:"tab"`
-	Label               string     `json:"label"`
-	PrimaryArtist       string     `json:"primary_artist"`
-	Enabled             bool       `json:"enabled"`
-	ScanIntervalSeconds int        `json:"scan_interval_seconds"`
-	LastScanAt          *time.Time `json:"last_scan_at,omitempty"`
-	LastSuccessAt       *time.Time `json:"last_success_at,omitempty"`
-	LastError           string     `json:"last_error,omitempty"`
-	CreatedAt           time.Time  `json:"created_at"`
-	UpdatedAt           time.Time  `json:"updated_at"`
-	RootExists          bool       `json:"root_exists"`
+	pinFields
+	APIBaseURL    string `json:"api_base_url"`
+	TrackerID     int64  `json:"tracker_id"`
+	TrackerName   string `json:"tracker_name"`
+	TrackerURL    string `json:"tracker_url"`
+	Tab           string `json:"tab"`
+	PrimaryArtist string `json:"primary_artist"`
 }
 
 type addAPITrackerPinReq struct {
-	RootID              string       `json:"root_id"`
-	RootPath            string       `json:"root_path"`
-	DestinationSubdir   string       `json:"destination_subdir"`
+	pinDestinationReq
 	APIBaseURL          string       `json:"api_base_url"`
 	Tracker             string       `json:"tracker"`
 	TrackerID           flexibleID64 `json:"tracker_id"`
@@ -60,15 +44,6 @@ type addAPITrackerPinReq struct {
 	PrimaryArtist       string       `json:"primary_artist"`
 	Enabled             *bool        `json:"enabled"`
 	ScanIntervalSeconds int          `json:"scan_interval_seconds"`
-}
-
-type patchAPITrackerPinReq struct {
-	DestinationSubdir   *string `json:"destination_subdir"`
-	Tab                 *string `json:"tab"`
-	Label               *string `json:"label"`
-	PrimaryArtist       *string `json:"primary_artist"`
-	Enabled             *bool   `json:"enabled"`
-	ScanIntervalSeconds *int    `json:"scan_interval_seconds"`
 }
 
 type flexibleID64 struct {
@@ -92,13 +67,6 @@ func (id *flexibleID64) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
-func (id flexibleID64) String() string {
-	if id.Value <= 0 {
-		return ""
-	}
-	return strconv.FormatInt(id.Value, 10)
-}
-
 func (h *AdminAPITracker) List(w http.ResponseWriter, r *http.Request) {
 	listPins(w, r, h.Store.ListPins, h.pinResp)
 }
@@ -108,22 +76,13 @@ func (h *AdminAPITracker) Add(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	rootID, rootPath, err := resolvePinRoot(r, h.MusicRoots, h.PrimaryRoot, req.RootID, req.RootPath)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-	subdir, err := cleanPinSubdir(rootPath, req.DestinationSubdir)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+	rootID, rootPath, subdir, ok := req.resolveDestination(w, r, h.MusicRoots, h.PrimaryRoot)
+	if !ok {
 		return
 	}
 	trackerRaw := strings.TrimSpace(req.Tracker)
 	if trackerRaw == "" {
 		trackerRaw = strings.TrimSpace(req.TrackerURL)
-	}
-	if trackerRaw == "" {
-		trackerRaw = req.TrackerID.String()
 	}
 	trackerID := req.TrackerID.Value
 	if trackerID <= 0 {
@@ -168,33 +127,11 @@ func (h *AdminAPITracker) Add(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *AdminAPITracker) Patch(w http.ResponseWriter, r *http.Request) {
-	id, ok := pathPinID(w, r)
+	id, req, ok := readTrackerPinPatch(w, r, apitracker.ErrNotFound, h.pinRootPath)
 	if !ok {
 		return
 	}
-	var req patchAPITrackerPinReq
-	if !decodeJSON(w, r, &req) {
-		return
-	}
-	if req.DestinationSubdir == nil && req.Tab == nil && req.Label == nil &&
-		req.PrimaryArtist == nil && req.Enabled == nil && req.ScanIntervalSeconds == nil {
-		http.Error(w, "nothing to update", http.StatusBadRequest)
-		return
-	}
-	if !resolvePatchSubdir(w, r, id, apitracker.ErrNotFound, h.pinRootPath, &req.DestinationSubdir) {
-		return
-	}
-	cleanStringPtr(req.Tab)
-	cleanStringPtr(req.Label)
-	cleanStringPtr(req.PrimaryArtist)
-	pin, err := h.Store.PatchPin(r.Context(), id, apitracker.PatchPinInput{
-		DestinationSubdir:   req.DestinationSubdir,
-		Tab:                 req.Tab,
-		Label:               req.Label,
-		PrimaryArtist:       req.PrimaryArtist,
-		Enabled:             req.Enabled,
-		ScanIntervalSeconds: req.ScanIntervalSeconds,
-	})
+	pin, err := h.Store.PatchPin(r.Context(), id, apitracker.PatchPinInput(req))
 	if err != nil {
 		if errors.Is(err, apitracker.ErrNotFound) {
 			http.Error(w, "not found", http.StatusNotFound)
@@ -230,25 +167,27 @@ func (h *AdminAPITracker) pinRootPath(ctx context.Context, id uuid.UUID) (string
 func (h *AdminAPITracker) pinResp(pin apitracker.Pin) apiTrackerPinResp {
 	dest, _ := filepath.Abs(filepath.Join(pin.RootPath, pin.DestinationSubdir))
 	return apiTrackerPinResp{
-		ID:                  pin.ID,
-		RootID:              pin.RootID,
-		RootPath:            pin.RootPath,
-		DestinationSubdir:   pin.DestinationSubdir,
-		DestinationPath:     dest,
-		APIBaseURL:          pin.APIBaseURL,
-		TrackerID:           pin.TrackerID,
-		TrackerName:         pin.TrackerName,
-		TrackerURL:          pin.TrackerURL,
-		Tab:                 pin.Tab,
-		Label:               pin.Label,
-		PrimaryArtist:       pin.PrimaryArtist,
-		Enabled:             pin.Enabled,
-		ScanIntervalSeconds: pin.ScanIntervalSeconds,
-		LastScanAt:          pin.LastScanAt,
-		LastSuccessAt:       pin.LastSuccessAt,
-		LastError:           pin.LastError,
-		CreatedAt:           pin.CreatedAt,
-		UpdatedAt:           pin.UpdatedAt,
-		RootExists:          dirExists(pin.RootPath),
+		pinFields: pinFields{
+			ID:                  pin.ID,
+			RootID:              pin.RootID,
+			RootPath:            pin.RootPath,
+			DestinationSubdir:   pin.DestinationSubdir,
+			DestinationPath:     dest,
+			Label:               pin.Label,
+			Enabled:             pin.Enabled,
+			ScanIntervalSeconds: pin.ScanIntervalSeconds,
+			LastScanAt:          pin.LastScanAt,
+			LastSuccessAt:       pin.LastSuccessAt,
+			LastError:           pin.LastError,
+			CreatedAt:           pin.CreatedAt,
+			UpdatedAt:           pin.UpdatedAt,
+			RootExists:          dirExists(pin.RootPath),
+		},
+		APIBaseURL:    pin.APIBaseURL,
+		TrackerID:     pin.TrackerID,
+		TrackerName:   pin.TrackerName,
+		TrackerURL:    pin.TrackerURL,
+		Tab:           pin.Tab,
+		PrimaryArtist: pin.PrimaryArtist,
 	}
 }

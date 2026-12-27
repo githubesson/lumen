@@ -288,3 +288,18 @@ func jpegFrameSamples(seg []byte, cfg image.Config) (int64, bool) {
 	}
 	return samples, true
 }
+
+// FitDimensions fits an image within maxSize on both axes, preserving its
+// aspect ratio. The last result reports whether the image needs resizing.
+func FitDimensions(width, height, maxSize int) (int, int, bool) {
+	if width <= 0 || height <= 0 || maxSize <= 0 {
+		return width, height, false
+	}
+	if width <= maxSize && height <= maxSize {
+		return width, height, false
+	}
+	if width >= height {
+		return maxSize, max(1, int(float64(height)*float64(maxSize)/float64(width))), true
+	}
+	return max(1, int(float64(width)*float64(maxSize)/float64(height))), maxSize, true
+}

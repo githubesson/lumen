@@ -65,17 +65,14 @@ type CommandResult struct {
 }
 
 type Subscription struct {
-	UserID     uuid.UUID
-	DeviceID   string
-	Connection uint64
+	UserID   uuid.UUID
+	DeviceID string
 
 	ActivityChanges chan struct{}
 	DeviceChanges   chan struct{}
 	Commands        chan Command
 	Results         chan CommandResult
 	Done            chan struct{}
-
-	once sync.Once
 }
 
 type pendingCommand struct {
@@ -111,7 +108,6 @@ type deviceConnection struct {
 // more surprising than returning an immediate offline result.
 type Hub struct {
 	mu             sync.Mutex
-	nextConnection uint64
 	queueVersion   uint64
 	connections    map[uuid.UUID]map[string]*deviceConnection
 	snapshots      map[uuid.UUID]*playbackSnapshot
@@ -143,11 +139,9 @@ func (h *Hub) Register(userID uuid.UUID, deviceID string) (*Subscription, func()
 	defer h.mu.Unlock()
 
 	deviceID = strings.TrimSpace(deviceID)
-	h.nextConnection++
 	sub := &Subscription{
 		UserID:          userID,
 		DeviceID:        deviceID,
-		Connection:      h.nextConnection,
 		ActivityChanges: make(chan struct{}, 1),
 		DeviceChanges:   make(chan struct{}, 1),
 		Commands:        make(chan Command, eventBufferSize),
@@ -160,7 +154,7 @@ func (h *Hub) Register(userID uuid.UUID, deviceID string) (*Subscription, func()
 		h.snapshots[userID] = &playbackSnapshot{}
 	}
 	if previous := h.connections[userID][deviceID]; previous != nil {
-		previous.subscription.once.Do(func() { close(previous.subscription.Done) })
+		close(previous.subscription.Done)
 		h.failPendingForTargetLocked(userID, deviceID, "offline", "target connection replaced")
 	}
 	h.connections[userID][deviceID] = &deviceConnection{
@@ -169,29 +163,23 @@ func (h *Hub) Register(userID uuid.UUID, deviceID string) (*Subscription, func()
 	}
 	h.signalDevicesLocked(userID)
 
-	var once sync.Once
-	cancel := func() {
-		once.Do(func() { h.unregister(sub) })
-	}
-	return sub, cancel
+	return sub, func() { h.unregister(sub) }
 }
 
 func (h *Hub) unregister(sub *Subscription) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	devices := h.connections[sub.UserID]
-	current := devices[sub.DeviceID]
-	if current == nil || current.subscription.Connection != sub.Connection {
-		sub.once.Do(func() { close(sub.Done) })
+	if h.currentConnectionLocked(sub) == nil {
 		return
 	}
+	devices := h.connections[sub.UserID]
 	delete(devices, sub.DeviceID)
 	if len(devices) == 0 {
 		delete(h.connections, sub.UserID)
 		delete(h.snapshots, sub.UserID)
 	}
-	sub.once.Do(func() { close(sub.Done) })
+	close(sub.Done)
 	h.failPendingForTargetLocked(sub.UserID, sub.DeviceID, "offline", "target device disconnected")
 	h.signalDevicesLocked(sub.UserID)
 }
@@ -350,6 +338,8 @@ func (h *Hub) RouteCommand(sub *Subscription, command Command) *CommandResult {
 	command.SourceDeviceID = sub.DeviceID
 	key := commandKey{sub.UserID, command.CommandID}
 
+	// A completed ID replays its original result for the same device pair,
+	// even if the payload changes. A new action needs a fresh ID.
 	if completed, ok := h.completed[key]; ok {
 		if completed.SourceDeviceID != sub.DeviceID ||
 			completed.TargetDeviceID != command.TargetDeviceID {
@@ -419,20 +409,14 @@ func (h *Hub) ResolveCommand(sub *Subscription, status, commandID, errorMessage 
 	}
 	pending.timer.Stop()
 	delete(h.pending, key)
-	result := CommandResult{
-		CommandID:      pending.command.CommandID,
-		SourceDeviceID: pending.command.SourceDeviceID,
-		TargetDeviceID: pending.command.TargetDeviceID,
-		Status:         status,
-		Error:          strings.TrimSpace(errorMessage),
-	}
+	result := *immediateResult(pending.command, status, strings.TrimSpace(errorMessage))
 	h.recordCompletedLocked(key, result)
 	return h.sendResultToSourceLocked(sub.UserID, result)
 }
 
 func (h *Hub) currentConnectionLocked(sub *Subscription) *deviceConnection {
 	connection := h.connections[sub.UserID][sub.DeviceID]
-	if connection == nil || connection.subscription.Connection != sub.Connection {
+	if connection == nil || connection.subscription != sub {
 		return nil
 	}
 	return connection

@@ -27,18 +27,9 @@ func (h *Share) PublicPreviewAudio(w http.ResponseWriter, r *http.Request) {
 	id := req.id.String()
 	outPath, cached := h.Preview.CachedAudio(id, req.startSec, req.durationSec)
 	if !cached {
-		videoPath, ok := h.Preview.CachedPreview(id, req.startSec, req.durationSec)
+		videoPath, ok := h.publicPreviewPath(w, r, req, "preview audio serve")
 		if !ok {
-			t, ok := h.loadPublicTrack(w, r, req.id, "preview audio serve")
-			if !ok {
-				return
-			}
-			var err error
-			videoPath, err = h.buildPublicPreview(r.Context(), t, req, true, "preview audio serve")
-			if err != nil {
-				writePublicBuildError(w, err, "preview generation failed")
-				return
-			}
+			return
 		}
 		key := publicBuildKey("audio", id, req.startSec, req.durationSec)
 		var err error
@@ -167,7 +158,5 @@ func rfc8187Encode(s string) string {
 }
 
 func signedPreviewAudioURL(base string, id uuid.UUID, startSec, durationSec int, exp int64, sig string) string {
-	url := signedPreviewMediaURL(base, "/api/public/preview-audio/", id, startSec, durationSec, exp, sig)
-	// signedPreviewMediaURL always names the file .mp4.
-	return strings.Replace(url, id.String()+".mp4?", id.String()+".m4a?", 1)
+	return signedPreviewMediaURL(base+"/api/public/preview-audio/"+id.String()+".m4a", startSec, durationSec, exp, sig)
 }

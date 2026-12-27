@@ -145,14 +145,8 @@ func TestPlaylistImport(t *testing.T) {
 	sessions := auth.NewSessionStore(pool, "session", false, time.Hour)
 	store := playlists.NewStore(pool)
 	router := httpapi.NewRouter(httpapi.Deps{DB: pool, Sessions: sessions, Playlists: store, Library: library.NewStore(pool), TIDAL: tidal.NewClient(tidal.Config{HifiAPIURL: proxy.URL}), PlaylistTransport: lab, StartJob: func(f func()) { f() }})
-	signIn := func(id uuid.UUID) string {
-		token, _, err := sessions.Create(ctx, id, httptest.NewRequest("GET", "/", nil))
-		if err != nil {
-			t.Fatal(err)
-		}
-		return token
-	}
-	me, them := signIn(owner), signIn(other)
+	me := sessionToken(t, ctx, sessions, owner)
+	them := sessionToken(t, ctx, sessions, other)
 	call := func(token, method, suffix, body string, want int) string {
 		t.Helper()
 		req := httptest.NewRequest(method, "/api/playlist-imports"+suffix, strings.NewReader(body))

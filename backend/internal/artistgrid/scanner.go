@@ -44,16 +44,13 @@ type Scanner struct {
 }
 
 type ScanSummary struct {
-	PinID      uuid.UUID `json:"pin_id"`
-	TrackerID  string    `json:"tracker_id"`
-	Tab        string    `json:"tab"`
-	Seen       int       `json:"seen"`
-	NoURL      int       `json:"no_url"`
-	Downloaded int       `json:"downloaded"`
-	Existing   int       `json:"existing"`
-	Skipped    int       `json:"skipped"`
-	Failed     int       `json:"failed"`
-	Ingested   int       `json:"ingested"`
+	Tab        string `json:"tab"`
+	Seen       int    `json:"seen"`
+	Downloaded int    `json:"downloaded"`
+	Existing   int    `json:"existing"`
+	Skipped    int    `json:"skipped"`
+	Failed     int    `json:"failed"`
+	Ingested   int    `json:"ingested"`
 }
 
 func (s *Scanner) Run(ctx context.Context) {
@@ -82,7 +79,7 @@ func (s *Scanner) StartPinScan(ctx context.Context, id uuid.UUID) (bool, error) 
 }
 
 func (s *Scanner) scanDue(ctx context.Context) {
-	pins, err := s.Store.DuePins(ctx, pinscan.DefaultScanBatch)
+	pins, err := s.Store.DuePins(ctx)
 	if err != nil {
 		if s.Logger != nil && !errors.Is(err, context.Canceled) {
 			s.Logger.Warn("artistgrid due pins fetch failed", "err", err)
@@ -107,8 +104,8 @@ func (s *Scanner) scanDue(ctx context.Context) {
 func (s *Scanner) Wait() { s.scans.Wait() }
 
 func (s *Scanner) ScanPin(ctx context.Context, pin Pin) (ScanSummary, error) {
-	trackerID := s.trackerIDForPin(ctx, &pin)
-	summary := ScanSummary{PinID: pin.ID, TrackerID: trackerID}
+	s.repairTrackerID(ctx, &pin)
+	var summary ScanSummary
 	if err := s.Store.MarkScanStarted(ctx, pin.ID); err != nil {
 		return summary, err
 	}
@@ -138,21 +135,18 @@ func (s *Scanner) fileTimeout() time.Duration {
 	return defaultFileTimeout
 }
 
-func (s *Scanner) trackerIDForPin(ctx context.Context, pin *Pin) string {
+func (s *Scanner) repairTrackerID(ctx context.Context, pin *Pin) {
 	if ValidTrackerID(pin.TrackerID) {
-		return pin.TrackerID
+		return
 	}
 	trackerID := ExtractTrackerID(pin.TrackerURL)
 	if !ValidTrackerID(trackerID) {
-		return pin.TrackerID
+		return
 	}
-	if trackerID != pin.TrackerID {
-		if err := s.Store.SetPinTrackerID(ctx, pin.ID, trackerID); err != nil && s.Logger != nil {
-			s.Logger.Warn("artistgrid tracker id repair failed", "pin", pin.ID, "tracker", trackerID, "err", err)
-		}
-		pin.TrackerID = trackerID
+	if err := s.Store.SetPinTrackerID(ctx, pin.ID, trackerID); err != nil && s.Logger != nil {
+		s.Logger.Warn("artistgrid tracker id repair failed", "pin", pin.ID, "tracker", trackerID, "err", err)
 	}
-	return trackerID
+	pin.TrackerID = trackerID
 }
 
 func (s *Scanner) scanPin(ctx context.Context, pin Pin, summary *ScanSummary) error {
@@ -183,25 +177,16 @@ func (s *Scanner) scanPin(ctx context.Context, pin Pin, summary *ScanSummary) er
 	records := data.Records()
 	for _, rec := range records {
 		if len(rec.URLs) == 0 {
-			summary.NoURL++
 			continue
 		}
 		ctxMeta := BuildContext(data, pin, tab, rec)
-		links := s.expandRecordURLs(ctx, expander, rec.URLs)
+		links := expander.ExpandRecord(ctx, rec.URLs, s.Logger, "artistgrid")
+		metadata := recordMetadata(data, pin, tab, rec, ctxMeta)
 		for i, link := range links {
-			sourceURL := strings.TrimSpace(link.URL)
-			if sourceURL == "" {
-				summary.NoURL++
-				continue
-			}
+			sourceURL := link.URL
 			trackCtx := ctxMeta
 			trackCtx.OneOfMany = link.OneOfMany
 			summary.Seen++
-			fallback := downloadfile.SanitizeName(rec.ItemName)
-			if len(links) > 1 {
-				fallback = fmt.Sprintf("%s_%d", fallback, i+1)
-			}
-			metadata := recordMetadata(data, pin, tab, rec, ctxMeta)
 			if sourceurl.ShouldSkipURL(sourceURL) {
 				summary.Skipped++
 				s.record(ctx, history, DownloadInput{
@@ -227,8 +212,12 @@ func (s *Scanner) scanPin(ctx context.Context, pin Pin, summary *ScanSummary) er
 				})
 				continue
 			}
+			fallback := downloadfile.SanitizeName(rec.ItemName)
+			if len(links) > 1 {
+				fallback = fmt.Sprintf("%s_%d", fallback, i+1)
+			}
 			status, resolvedURL, filePath, trackID, ingestInserted, err := s.downloadOne(
-				ctx, pin, destBase, rec, fallback, sourceURL, trackCtx,
+				ctx, destBase, rec, fallback, sourceURL, trackCtx,
 			)
 			if err != nil {
 				var skipErr downloadfile.SkipError
@@ -264,8 +253,6 @@ func (s *Scanner) scanPin(ctx context.Context, pin Pin, summary *ScanSummary) er
 				summary.Downloaded++
 			case StatusExisting:
 				summary.Existing++
-			case StatusSkipped:
-				summary.Skipped++
 			}
 			if ingestInserted {
 				summary.Ingested++
@@ -293,32 +280,6 @@ func (s *Scanner) scanPin(ctx context.Context, pin Pin, summary *ScanSummary) er
 			"failed", summary.Failed)
 	}
 	return nil
-}
-
-// expandRecordURLs resolves each tracker URL into the concrete download URLs
-// it represents. A lastshare share or pixeldrain list link fans out into one
-// URL per audio file, marked OneOfMany when there are several; every other
-// URL passes through unchanged. A link whose expansion fails is kept as-is so
-// the normal download path records it as a failure (with the underlying
-// reason logged here, since it can quote the host's response body).
-func (s *Scanner) expandRecordURLs(ctx context.Context, expander *sourceurl.Expander, urls []string) []sourceurl.Link {
-	out := make([]sourceurl.Link, 0, len(urls))
-	for _, raw := range urls {
-		raw = strings.TrimSpace(raw)
-		if raw == "" {
-			continue
-		}
-		links, err := expander.Expand(ctx, raw)
-		if err != nil {
-			if s.Logger != nil {
-				s.Logger.Warn("artistgrid source url expansion failed", "url", raw, "err", err)
-			}
-			out = append(out, sourceurl.Link{URL: raw})
-			continue
-		}
-		out = append(out, links...)
-	}
-	return out
 }
 
 // record stores a download outcome and mirrors it into the scan's history
@@ -386,7 +347,6 @@ func (s *Scanner) previousStillPresent(ctx context.Context, history map[string]D
 
 func (s *Scanner) downloadOne(
 	ctx context.Context,
-	pin Pin,
 	destBase string,
 	rec Record,
 	fallbackName string,
@@ -484,40 +444,7 @@ func (s *Scanner) applyTrackerMetadata(ctx context.Context, trackID uuid.UUID, t
 	if tc.Title == "" {
 		return
 	}
-	artists := []string{}
-	if tc.AlbumArtist != "" {
-		artists = append(artists, tc.AlbumArtist)
-	}
-	artists = append(artists, tc.Featured...)
-	if len(artists) == 0 && tc.Artist != "" {
-		artists = append(artists, tc.Artist)
-	}
-	patch := library.TrackPatch{}
-	if !tc.OneOfMany {
-		patch.Title = &tc.Title
-	}
-	if tc.Year > 0 {
-		patch.Year = &tc.Year
-	}
-	if tc.Genre != "" {
-		patch.Genre = &tc.Genre
-	}
-	if tc.Composer != "" {
-		patch.Composer = &tc.Composer
-	}
-	if tc.Comment != "" {
-		patch.Comments = &tc.Comment
-	}
-	if len(artists) > 0 {
-		patch.Artists = &artists
-	}
-	if tc.Album != "" {
-		patch.AlbumTitle = &tc.Album
-		if tc.AlbumArtist != "" {
-			patch.AlbumArtist = &tc.AlbumArtist
-		}
-	}
-	if err := s.Library.UpdateTrack(ctx, trackID, patch); err != nil && s.Logger != nil {
+	if err := s.Library.UpdateTrack(ctx, trackID, tc.Patch()); err != nil && s.Logger != nil {
 		s.Logger.Warn("artistgrid metadata patch failed", "track", trackID, "err", err)
 	}
 }

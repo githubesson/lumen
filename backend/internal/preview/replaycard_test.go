@@ -2,6 +2,7 @@ package preview
 
 import (
 	"context"
+	"image/color"
 	"testing"
 )
 
@@ -26,8 +27,12 @@ func TestBuildReplayCardSmoke(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildReplayCard: %v", err)
 	}
-	if got := img.Bounds(); got.Dx() != replayCardW || got.Dy() != replayCardH {
-		t.Fatalf("bounds = %dx%d, want %dx%d", got.Dx(), got.Dy(), replayCardW, replayCardH)
+	if got := img.Bounds(); got.Dx() != 1080 || got.Dy() != 1920 {
+		t.Fatalf("bounds = %dx%d, want 1080x1920", got.Dx(), got.Dy())
+	}
+	// With no cover, the center of the hero tile has the placeholder color.
+	if got, want := img.RGBAAt(540, 460), (color.RGBA{44, 44, 46, 255}); got != want {
+		t.Fatalf("hero placeholder = %v, want %v", got, want)
 	}
 }
 

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/githubesson/lumen/internal/httpx"
+	"github.com/githubesson/lumen/internal/pinscan"
 	"github.com/githubesson/lumen/internal/sourceurl"
 )
 
@@ -192,7 +193,7 @@ func extractTrackerIDFromURL(raw string) string {
 	if id := trackerIDFromValues(u.RawQuery); id != "" {
 		return id
 	}
-	parts := sourceurl.PathParts(u.Path)
+	parts := httpx.PathParts(u.Path)
 	for i, part := range parts {
 		lower := strings.ToLower(part)
 		if lower == "spreadsheets" && i+2 < len(parts) && strings.EqualFold(parts[i+1], "d") {
@@ -309,21 +310,7 @@ func BuildContext(data TrackerData, pin Pin, tab string, rec Record) TrackContex
 	}
 }
 
-type TrackContext struct {
-	Title       string
-	Artist      string
-	AlbumArtist string
-	Album       string
-	Year        int
-	Genre       string
-	Composer    string
-	Comment     string
-	Featured    []string
-	// OneOfMany marks a file that is one of several its tracker link stood
-	// for (a lastshare share or pixeldrain list). The row's title names none
-	// of them in particular, so every tag but the title applies.
-	OneOfMany bool
-}
+type TrackContext = pinscan.TrackContext
 
 func GuessPrimaryArtist(trackerName string) string {
 	name := strings.TrimSpace(trackerName)
@@ -372,9 +359,6 @@ func ParseExtra(extra string) (producer string, altTitle string, featured []stri
 		return "", "", nil
 	}
 	for _, m := range extraGroupRe.FindAllStringSubmatch(extra, -1) {
-		if len(m) < 2 {
-			continue
-		}
 		group := strings.TrimSpace(m[1])
 		if group == "" {
 			continue
@@ -405,10 +389,7 @@ func artistGridHeaders() map[string]string {
 }
 
 func stringField(m map[string]any, key string) string {
-	if m == nil {
-		return ""
-	}
-	return anyString(m[key])
+	return pinscan.FieldText(m[key])
 }
 
 func stringSlice(v any) []string {
@@ -416,15 +397,7 @@ func stringSlice(v any) []string {
 	case []any:
 		out := make([]string, 0, len(x))
 		for _, item := range x {
-			if s := strings.TrimSpace(anyString(item)); s != "" {
-				out = append(out, s)
-			}
-		}
-		return out
-	case []string:
-		out := make([]string, 0, len(x))
-		for _, item := range x {
-			if s := strings.TrimSpace(item); s != "" {
+			if s := pinscan.FieldText(item); s != "" {
 				out = append(out, s)
 			}
 		}
@@ -436,26 +409,6 @@ func stringSlice(v any) []string {
 		return []string{x}
 	}
 	return nil
-}
-
-func anyString(v any) string {
-	switch x := v.(type) {
-	case string:
-		return strings.TrimSpace(x)
-	case json.Number:
-		return x.String()
-	case float64:
-		if x == float64(int64(x)) {
-			return strconv.FormatInt(int64(x), 10)
-		}
-		return strconv.FormatFloat(x, 'f', -1, 64)
-	case bool:
-		return strconv.FormatBool(x)
-	case nil:
-		return ""
-	default:
-		return strings.TrimSpace(fmt.Sprint(x))
-	}
 }
 
 func metadataHTTPClient() *http.Client {

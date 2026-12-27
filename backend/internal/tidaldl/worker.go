@@ -241,17 +241,16 @@ func (w *Worker) Destination(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return w.destinationFor(ctx, settings)
+	return w.DestinationFor(ctx, settings)
 }
 
-func (w *Worker) destinationFor(ctx context.Context, settings Settings) (string, error) {
+// DestinationFor resolves the download directory for a settings snapshot.
+func (w *Worker) DestinationFor(ctx context.Context, settings Settings) (string, error) {
 	return pinscan.Destination(ctx, w.Roots, settings.RootID, w.PrimaryRoot, settings.Subdir)
 }
 
-// process gives one remote row a local copy — reusing one already in the
-// library when possible — and moves its references onto it. Failures are
-// recorded for backoff; only a missing TIDAL proxy is returned unrecorded so
-// the drain can stop without marking every track failed.
+// process finds or saves a local copy and moves the remote row's references
+// to it. A missing proxy stops the drain without marking every track failed.
 func (w *Worker) process(ctx context.Context, c Candidate, dest func() (string, error)) error {
 	if localID, err := w.Library.DownloadedTIDALTrack(ctx, c.TIDALID); err == nil {
 		// Saved earlier; this row reappeared (e.g. re-added by a stale client).
@@ -645,8 +644,8 @@ func (w *Worker) release(ctx context.Context, id string) (tidal.Album, error) {
 	return fresh, nil
 }
 
-// fromRelease prefers the release's album title, artist, year and cover, and
-// takes the track's disc and number from the release listing when missing.
+// fromRelease prefers the release's album title, artist and year. It also
+// fills in a missing cover, disc number or track number.
 func fromRelease(meta tidal.Track, r tidal.Album) tidal.Track {
 	if t := strings.TrimSpace(r.Title); t != "" {
 		meta.AlbumTitle = t

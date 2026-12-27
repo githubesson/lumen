@@ -3,7 +3,6 @@ package auth
 import (
 	"errors"
 	"fmt"
-	"strconv"
 	"time"
 )
 
@@ -18,12 +17,12 @@ import (
 // CDN can keep the image cached through a typical listening session.
 const CoverSignValidity = 2 * time.Hour
 
-// SignCoverURL returns the (exp, sig) pair for a cover resource. `kind` is
-// "album" (the only resource currently signed); `id` is the album UUID as
-// its canonical string form.
+// SignCoverURL returns the expiry and signature for a public cover. The
+// "album" kind signs the album UUID. The "album-user" kind signs the album
+// and user UUIDs joined with a colon.
 func SignCoverURL(key []byte, kind, id string, now time.Time) (exp int64, sig string) {
 	exp = expiryBucket(now, CoverSignValidity)
-	sig = computeCoverSig(key, kind, id, exp)
+	sig = signMessage(key, coverSigPayload(kind, id, exp))
 	return exp, sig
 }
 
@@ -39,19 +38,7 @@ func VerifyCoverURL(key []byte, kind, id, sig string, expUnix int64, now time.Ti
 	return nil
 }
 
-func computeCoverSig(key []byte, kind, id string, exp int64) string {
-	return signMessage(key, coverSigPayload(kind, id, exp))
-}
-
-// coverSigPayload is the signed message for a cover URL. Pipe separators are
-// fine since no field contains a pipe (kind is a fixed enum, id is a UUID, exp
-// is decimal digits).
+// The kind, colon-separated UUIDs and decimal expiry cannot contain pipes.
 func coverSigPayload(kind, id string, exp int64) string {
 	return fmt.Sprintf("%s|%s|%d", kind, id, exp)
-}
-
-// FormatExp is a tiny helper so callers don't have to import strconv just to
-// render an `exp` query param.
-func FormatExp(exp int64) string {
-	return strconv.FormatInt(exp, 10)
 }

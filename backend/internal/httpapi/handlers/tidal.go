@@ -66,7 +66,7 @@ func (h *TIDAL) Album(w http.ResponseWriter, r *http.Request) {
 	if h.TIDAL != nil {
 		album, err = h.TIDAL.Album(r.Context(), id, limit, offset)
 		if err == nil && unpaged && !album.HasAllTracks() {
-			full, ferr := h.TIDAL.FullAlbum(r.Context(), id)
+			full, ferr := h.TIDAL.CompleteAlbum(r.Context(), id, album)
 			switch {
 			case ferr == nil:
 				album = full
@@ -123,6 +123,12 @@ func (h *TIDAL) Album(w http.ResponseWriter, r *http.Request) {
 	if h.Library != nil {
 		h.withLibrary(r.Context(), &out, album, u.ID)
 	}
+	if out.Tracks == nil {
+		out.Tracks = make([]trackListItemResp, 0, len(album.Tracks))
+		for _, it := range album.Tracks {
+			out.Tracks = append(out.Tracks, tidalAlbumTrackResp(album, it))
+		}
+	}
 	writeJSON(w, http.StatusOK, out)
 }
 
@@ -167,7 +173,7 @@ func makeTIDALAlbumResp(album tidal.Album) tidalAlbumResp {
 	if strings.EqualFold(strings.TrimSpace(album.Artist), "Various Artists") {
 		artistID = ""
 	}
-	out := tidalAlbumResp{
+	return tidalAlbumResp{
 		ID:          album.ID,
 		Title:       album.Title,
 		ArtistID:    artistID,
@@ -179,12 +185,7 @@ func makeTIDALAlbumResp(album tidal.Album) tidalAlbumResp {
 		TrackCount:  album.TrackCount,
 		DurationMS:  album.DurationMS,
 		CoverURL:    proxyRemoteCoverURL(album.CoverURL, remoteCoverWarmFull),
-		Tracks:      make([]trackListItemResp, 0, len(album.Tracks)),
 	}
-	for _, it := range album.Tracks {
-		out.Tracks = append(out.Tracks, tidalAlbumTrackResp(album, it))
-	}
-	return out
 }
 
 func firstNonEmpty(values ...string) string {

@@ -60,8 +60,6 @@ type Entry struct {
 	RecEra           any            `json:"rec_era,omitempty"`
 	RelEra           any            `json:"rel_era,omitempty"`
 	Name             any            `json:"name,omitempty"`
-	Notes            any            `json:"notes,omitempty"`
-	Length           any            `json:"length,omitempty"`
 	FileDate         any            `json:"file_date,omitempty"`
 	LeakDate         any            `json:"leak_date,omitempty"`
 	Type             any            `json:"type,omitempty"`
@@ -281,7 +279,7 @@ func NormalizeBaseURL(raw string) string {
 	if err != nil || u.Scheme == "" || u.Host == "" {
 		return strings.TrimRight(raw, "/")
 	}
-	parts := sourceurl.PathParts(u.Path)
+	parts := httpx.PathParts(u.Path)
 	for i, part := range parts {
 		if strings.EqualFold(part, "v1") {
 			u.Path = "/" + strings.Join(parts[:i], "/")
@@ -300,7 +298,7 @@ func ExtractBaseURL(raw string) string {
 	if err != nil || u.Scheme == "" || u.Host == "" {
 		return ""
 	}
-	parts := sourceurl.PathParts(u.Path)
+	parts := httpx.PathParts(u.Path)
 	for i, part := range parts {
 		if strings.EqualFold(part, "v1") {
 			u.Path = "/" + strings.Join(parts[:i], "/")
@@ -334,7 +332,7 @@ func ExtractTrackerID(raw string) int64 {
 			}
 		}
 	}
-	parts := sourceurl.PathParts(u.Path)
+	parts := httpx.PathParts(u.Path)
 	for i, part := range parts {
 		if strings.EqualFold(part, "trackers") && i+1 < len(parts) {
 			return ExtractTrackerID(parts[i+1])
@@ -352,24 +350,4 @@ func decodeJSON(r io.Reader, out any) error {
 func setHeaders(req *http.Request) {
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", httpx.BrowserUserAgent)
-}
-
-func anyString(v any) string {
-	switch x := v.(type) {
-	case string:
-		return strings.TrimSpace(x)
-	case json.Number:
-		return x.String()
-	case float64:
-		if x == float64(int64(x)) {
-			return strconv.FormatInt(int64(x), 10)
-		}
-		return strconv.FormatFloat(x, 'f', -1, 64)
-	case bool:
-		return strconv.FormatBool(x)
-	case nil:
-		return ""
-	default:
-		return strings.TrimSpace(fmt.Sprint(x))
-	}
 }

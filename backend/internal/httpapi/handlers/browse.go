@@ -75,33 +75,23 @@ func (h *Browse) ListAlbums(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]albumListResp, 0, len(items))
 	for _, a := range items {
-		row := albumListResp{
-			ID:            a.ID.String(),
-			Title:         a.Title,
-			ArtistName:    a.ArtistName,
-			IsCompilation: a.IsCompilation,
-			ReleaseYear:   a.ReleaseYear,
-			TrackCount:    a.TrackCount,
-			DurationMS:    a.DurationMS,
-			HasCover:      a.HasCover,
-		}
-		if a.ArtistID != nil {
-			row.ArtistID = a.ArtistID.String()
-		}
-		out = append(out, row)
+		out = append(out, makeAlbumListResp(a))
 	}
 	w.Header().Set("X-Total-Count", strconv.FormatInt(total, 10))
 	writeJSON(w, http.StatusOK, out)
 }
 
-// makeAlbumResp shapes an AlbumDetail into the wire response used by every
-// endpoint that returns a single album (get / patch / cover change).
 func makeAlbumResp(a *library.AlbumDetail) albumListResp {
+	row := makeAlbumListResp(a.AlbumListItem)
+	row.ArtistHasPage = a.ArtistHasPage
+	return row
+}
+
+func makeAlbumListResp(a library.AlbumListItem) albumListResp {
 	row := albumListResp{
 		ID:            a.ID.String(),
 		Title:         a.Title,
 		ArtistName:    a.ArtistName,
-		ArtistHasPage: a.ArtistHasPage,
 		IsCompilation: a.IsCompilation,
 		ReleaseYear:   a.ReleaseYear,
 		TrackCount:    a.TrackCount,
@@ -123,12 +113,16 @@ func (h *Browse) GetAlbum(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	a, err := h.Library.GetAlbum(r.Context(), id, u.ID)
+	writeAlbum(w, r, h.Library, id, u.ID)
+}
+
+func writeAlbum(w http.ResponseWriter, r *http.Request, lib *library.Store, id, viewerID uuid.UUID) {
+	a, err := lib.GetAlbum(r.Context(), id, viewerID)
 	if err != nil {
 		writeStoreError(w, err)
 		return
 	}
-	out, err := albumDetailResp(r.Context(), h.Library, a, u.ID)
+	out, err := albumDetailResp(r.Context(), lib, a, viewerID)
 	if err != nil {
 		writeStoreError(w, err)
 		return
@@ -198,15 +192,9 @@ func (h *Browse) ListAlbumTracks(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	// Not discarded: on error every `_, ok := favs[id]` is false, so every
-	// track would serialize favorited:false with a 200 and the user's next
-	// click would toggle against stale state, unfavoriting a real favorite.
-	favs, err := h.Library.FavoriteIDs(r.Context(), u.ID, trackListIDs(items))
-	if err != nil {
-		writeStoreError(w, err)
-		return
+	if out, ok := trackListForViewer(w, r, h.Library, u.ID, items); ok {
+		writeJSON(w, http.StatusOK, out)
 	}
-	writeJSON(w, http.StatusOK, trackListItems(items, favs))
 }
 
 type albumPatchReq struct {
@@ -230,27 +218,12 @@ func (h *Browse) PatchAlbum(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	err := h.Library.UpdateAlbum(r.Context(), id, library.AlbumPatch{
-		Title:         req.Title,
-		AlbumArtist:   req.AlbumArtist,
-		ReleaseYear:   req.ReleaseYear,
-		IsCompilation: req.IsCompilation,
-	})
+	err := h.Library.UpdateAlbum(r.Context(), id, library.AlbumPatch(req))
 	if err != nil {
 		writeStoreError(w, err)
 		return
 	}
-	a, err := h.Library.GetAlbum(r.Context(), id, u.ID)
-	if err != nil {
-		writeStoreError(w, err)
-		return
-	}
-	out, err := albumDetailResp(r.Context(), h.Library, a, u.ID)
-	if err != nil {
-		writeStoreError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, out)
+	writeAlbum(w, r, h.Library, id, u.ID)
 }
 
 func (h *Browse) ListArtists(w http.ResponseWriter, r *http.Request) {
@@ -274,12 +247,7 @@ func (h *Browse) ListArtists(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]artistListResp, 0, len(items))
 	for _, a := range items {
-		out = append(out, artistListResp{
-			ID:         a.ID.String(),
-			Name:       a.Name,
-			TrackCount: a.TrackCount,
-			AlbumCount: a.AlbumCount,
-		})
+		out = append(out, makeArtistResp(a))
 	}
 	w.Header().Set("X-Total-Count", strconv.FormatInt(total, 10))
 	writeJSON(w, http.StatusOK, out)
@@ -299,12 +267,16 @@ func (h *Browse) GetArtist(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, artistListResp{
+	writeJSON(w, http.StatusOK, makeArtistResp(*a))
+}
+
+func makeArtistResp(a library.ArtistListItem) artistListResp {
+	return artistListResp{
 		ID:         a.ID.String(),
 		Name:       a.Name,
 		TrackCount: a.TrackCount,
 		AlbumCount: a.AlbumCount,
-	})
+	}
 }
 
 func (h *Browse) ListArtistTracks(w http.ResponseWriter, r *http.Request) {
@@ -345,15 +317,20 @@ func (h *Browse) ListArtistTracks(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	// Not discarded: on error every `_, ok := favs[id]` is false, so every
-	// track would serialize favorited:false with a 200 and the user's next
-	// click would toggle against stale state, unfavoriting a real favorite.
-	favs, err := h.Library.FavoriteIDs(r.Context(), u.ID, trackListIDs(items))
+	if out, ok := trackListForViewer(w, r, h.Library, u.ID, items); ok {
+		writeJSON(w, http.StatusOK, out)
+	}
+}
+
+func trackListForViewer(w http.ResponseWriter, r *http.Request, lib *library.Store, viewerID uuid.UUID, items []library.TrackListItem) ([]trackListItemResp, bool) {
+	// A failed lookup would mark real favorites as absent. The user's next
+	// click could then remove a favorite they wanted to keep.
+	favs, err := lib.FavoriteIDs(r.Context(), viewerID, trackListIDs(items))
 	if err != nil {
 		writeStoreError(w, err)
-		return
+		return nil, false
 	}
-	writeJSON(w, http.StatusOK, trackListItems(items, favs))
+	return trackListItems(items, favs), true
 }
 
 // Browse queries select live tracks with both album_id and external_meta.cover_url.

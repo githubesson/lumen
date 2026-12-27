@@ -255,15 +255,7 @@ func streamQuality(configured, available string) string {
 	if available == "" {
 		return ""
 	}
-	limit := "LOSSLESS"
-	switch defaultQuality(configured) {
-	case "HI_RES", "HI_RES_LOSSLESS", "MAX":
-		limit = "HI_RES_LOSSLESS"
-	case "HIGH":
-		limit = "HIGH"
-	case "LOW":
-		limit = "LOW"
-	}
+	limit := hifiQualityAttempts(configured)[0]
 	if qualityRank[available] < qualityRank[limit] {
 		return available
 	}

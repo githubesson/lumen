@@ -2,28 +2,13 @@ package integration
 
 import (
 	"context"
-	"os"
 	"testing"
 
-	"github.com/githubesson/lumen/internal/db"
 	"github.com/githubesson/lumen/internal/library"
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func TestListIngestErrorsOnePerFile(t *testing.T) {
-	url := os.Getenv("LUMEN_REVIEW_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("set LUMEN_REVIEW_TEST_DATABASE_URL to an isolated PostgreSQL database")
-	}
-	if err := db.Migrate(url); err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	pool, err := pgxpool.New(ctx, url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
+	ctx, pool := openRedteamDB(t)
 	const root = "/ingest-errors-test"
 	const a, b = root + "/a.flac", root + "/b.flac"
 	// Outside the listed roots: a removed folder, and a sibling that only

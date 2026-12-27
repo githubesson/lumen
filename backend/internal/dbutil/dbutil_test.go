@@ -54,12 +54,6 @@ func TestSetBuilder(t *testing.T) {
 	if b.Count() != 3 {
 		t.Fatalf("Count = %d, want 3", b.Count())
 	}
-
-	// A trailing key (the WHERE id) gets the next placeholder number.
-	args = append(args, 42)
-	if got := len(args); got != 3 {
-		t.Fatalf("after appending id, len(args) = %d, want 3", got)
-	}
 }
 
 func TestNullableUUID(t *testing.T) {

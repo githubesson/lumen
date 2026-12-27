@@ -50,10 +50,7 @@ func TestOwnerEditRoutes(t *testing.T) {
 	})
 	do := func(user uuid.UUID, method, path string, body io.Reader, contentType string) *httptest.ResponseRecorder {
 		t.Helper()
-		token, _, err := sessions.Create(ctx, user, httptest.NewRequest(http.MethodGet, "/", nil))
-		if err != nil {
-			t.Fatal(err)
-		}
+		token := sessionToken(t, ctx, sessions, user)
 		req := httptest.NewRequest(method, path, body)
 		if contentType != "" {
 			req.Header.Set("Content-Type", contentType)
@@ -145,10 +142,7 @@ func TestSharedUploadReportsPromotion(t *testing.T) {
 	}
 	upload := func(as uuid.UUID, scope string) uploadResult {
 		t.Helper()
-		token, _, err := sessions.Create(ctx, as, httptest.NewRequest(http.MethodGet, "/", nil))
-		if err != nil {
-			t.Fatal(err)
-		}
+		token := sessionToken(t, ctx, sessions, as)
 		var body bytes.Buffer
 		mw := multipart.NewWriter(&body)
 		mw.WriteField("scope", scope)
@@ -269,10 +263,7 @@ func TestCancelledSharedUploadFinishesThenUndoesTheFileInProgress(t *testing.T) 
 	block := append([]byte{6 | 0x80, byte(len(pic) >> 16), byte(len(pic) >> 8), byte(len(pic))}, pic...)
 	data = append(append(append([]byte{}, data[:end]...), block...), data[end:]...)
 
-	token, _, err := sessions.Create(ctx, admin, httptest.NewRequest(http.MethodGet, "/", nil))
-	if err != nil {
-		t.Fatal(err)
-	}
+	token := sessionToken(t, ctx, sessions, admin)
 	var body bytes.Buffer
 	mw := multipart.NewWriter(&body)
 	mw.WriteField("scope", "global")

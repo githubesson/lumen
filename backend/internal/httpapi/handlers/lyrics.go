@@ -50,8 +50,8 @@ var trailingTitleQualifierPattern = regexp.MustCompile(`\s*[\[(][^\])]+[\])]\s*$
 
 // Lyrics looks a song up with LyricsPlus, LRCLIB and Genius at once and returns
 // the best result. LyricsPlus replies are converted in lyrics_words.go.
-// Genius is searched through its public web API, then its first matching song
-// page is scraped and normalized to the LRCLIB-shaped response used by clients.
+// Genius search hits are scored before we scrape the best match and
+// normalize its lyrics to the LRCLIB response shape clients expect.
 type Lyrics struct {
 	BaseURL        string
 	GeniusBaseURL  string
@@ -313,13 +313,7 @@ func (h *Lyrics) requestLRCLib(ctx context.Context, query url.Values) lyricsResp
 	// remastered, and regional releases frequently use different album names.
 	// It remains available in query for local candidate tie-breaking below.
 	for _, key := range []string{"track_name", "artist_name", "q"} {
-		if value := query.Get(key); value != "" {
-			if key == "track_name" || key == "artist_name" || key == "q" {
-				value = cleanLyricsSearchTerm(value)
-			}
-			if value == "" {
-				continue
-			}
+		if value := cleanLyricsSearchTerm(query.Get(key)); value != "" {
 			values.Set(key, value)
 		}
 	}
@@ -356,7 +350,7 @@ func (h *Lyrics) requestLRCLib(ctx context.Context, query url.Values) lyricsResp
 		return result
 	}
 	if h.isSearch(query) {
-		if !validLRCLibBody(body, true) {
+		if !validLRCLibBody(body) {
 			result.err = errLyricsNotFound
 			return result
 		}
@@ -470,30 +464,21 @@ func selectLRCLibCandidate(body []byte, query url.Values) ([]byte, bool) {
 	return rawCandidates[bestIndex], true
 }
 
-func validLRCLibBody(body []byte, search bool) bool {
-	if search {
-		var rows []struct {
-			SyncedLyrics *string `json:"syncedLyrics"`
-			PlainLyrics  *string `json:"plainLyrics"`
-			Instrumental bool    `json:"instrumental"`
-		}
-		if json.Unmarshal(body, &rows) != nil || len(rows) == 0 {
-			return false
-		}
-		for _, row := range rows {
-			if row.Instrumental || nonEmpty(row.SyncedLyrics) || nonEmpty(row.PlainLyrics) {
-				return true
-			}
-		}
-		return false
-	}
-
-	var row struct {
+func validLRCLibBody(body []byte) bool {
+	var rows []struct {
 		SyncedLyrics *string `json:"syncedLyrics"`
 		PlainLyrics  *string `json:"plainLyrics"`
 		Instrumental bool    `json:"instrumental"`
 	}
-	return json.Unmarshal(body, &row) == nil && (row.Instrumental || nonEmpty(row.SyncedLyrics) || nonEmpty(row.PlainLyrics))
+	if json.Unmarshal(body, &rows) != nil || len(rows) == 0 {
+		return false
+	}
+	for _, row := range rows {
+		if row.Instrumental || nonEmpty(row.SyncedLyrics) || nonEmpty(row.PlainLyrics) {
+			return true
+		}
+	}
+	return false
 }
 
 func nonEmpty(value *string) bool {

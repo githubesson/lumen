@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/githubesson/lumen/internal/library"
@@ -80,34 +81,35 @@ func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 	return f(req)
 }
 
-// resetCoverCache swaps in a fresh RAM cover cache so tests don't observe
-// entries (or inflight warms) left behind by earlier tests.
-func resetCoverCache(t *testing.T) {
-	t.Helper()
-	old := coverCache
-	coverCache = newCoverCacheStore()
-	t.Cleanup(func() { coverCache = old })
+func coverJPEG(req *http.Request) (*http.Response, error) {
+	return &http.Response{
+		StatusCode: http.StatusOK, Status: "200 OK", Request: req,
+		Header: http.Header{"Content-Type": {"image/jpeg"}},
+		Body:   io.NopCloser(strings.NewReader("jpg")), ContentLength: 3,
+	}, nil
 }
 
-// waitForCachedCover polls until the warm goroutine lands the URL in the
-// cache, failing the test after a generous deadline.
-func waitForCachedCover(t *testing.T, url string) []byte {
+// These tests run serially because the cover cache and client are shared.
+func resetCoverCache(t *testing.T) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if data, _, ok := coverCache.get(url); ok {
-			return data
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	t.Fatalf("cover %q never landed in the cache", url)
-	return nil
+	old, oldClient := coverCache, remoteCoverHTTPClient
+	cache := newCoverCacheStore()
+	coverCache = cache
+	t.Cleanup(func() {
+		close(cache.warmQueue)
+		coverCache, remoteCoverHTTPClient = old, oldClient
+	})
+}
+
+// Leave queued URLs available for inspection without fetching artwork.
+func queueCoverWarms(t *testing.T) {
+	t.Helper()
+	resetCoverCache(t)
+	coverCache.warmOnce.Do(func() {})
 }
 
 func TestServeRemoteCoverFetchesTIDALArtworkWithBrowserHeaders(t *testing.T) {
 	resetCoverCache(t)
-	oldClient := remoteCoverHTTPClient
-	defer func() { remoteCoverHTTPClient = oldClient }()
 
 	target := "https://resources.tidal.com/images/aa/bb/cc/640x640.jpg"
 	remoteCoverHTTPClient = &http.Client{
@@ -124,14 +126,7 @@ func TestServeRemoteCoverFetchesTIDALArtworkWithBrowserHeaders(t *testing.T) {
 			if got := req.Header.Get("Referer"); got != "https://tidal.com/" {
 				t.Fatalf("remote cover request Referer = %q, want tidal referer", got)
 			}
-			return &http.Response{
-				StatusCode:    http.StatusOK,
-				Status:        "200 OK",
-				Header:        http.Header{"Content-Type": []string{"image/jpeg"}},
-				Body:          io.NopCloser(strings.NewReader("jpg")),
-				ContentLength: 3,
-				Request:       req,
-			}, nil
+			return coverJPEG(req)
 		}),
 	}
 	req := httptest.NewRequest(http.MethodGet, "/api/albums/test/cover", nil)
@@ -152,8 +147,6 @@ func TestServeRemoteCoverFetchesTIDALArtworkWithBrowserHeaders(t *testing.T) {
 
 func TestServeRemoteCoverRedirectsWhenBackendFetchIsBlocked(t *testing.T) {
 	resetCoverCache(t)
-	oldClient := remoteCoverHTTPClient
-	defer func() { remoteCoverHTTPClient = oldClient }()
 
 	target := "https://resources.tidal.com/images/aa/bb/cc/640x640.jpg"
 	remoteCoverHTTPClient = &http.Client{
@@ -181,22 +174,13 @@ func TestServeRemoteCoverRedirectsWhenBackendFetchIsBlocked(t *testing.T) {
 
 func TestServeRemoteCoverServesSecondRequestFromRAMCache(t *testing.T) {
 	resetCoverCache(t)
-	oldClient := remoteCoverHTTPClient
-	defer func() { remoteCoverHTTPClient = oldClient }()
 
 	target := "https://resources.tidal.com/images/dd/ee/ff/640x640.jpg"
 	fetches := 0
 	remoteCoverHTTPClient = &http.Client{
 		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 			fetches++
-			return &http.Response{
-				StatusCode:    http.StatusOK,
-				Status:        "200 OK",
-				Header:        http.Header{"Content-Type": []string{"image/jpeg"}},
-				Body:          io.NopCloser(strings.NewReader("jpg")),
-				ContentLength: 3,
-				Request:       req,
-			}, nil
+			return coverJPEG(req)
 		}),
 	}
 
@@ -224,12 +208,10 @@ func TestServeRemoteCoverServesSecondRequestFromRAMCache(t *testing.T) {
 // image.
 func TestServeRemoteCoverRevalidatesWithoutFetching(t *testing.T) {
 	resetCoverCache(t)
-	oldClient := remoteCoverHTTPClient
-	defer func() { remoteCoverHTTPClient = oldClient }()
 	fetches := 0
 	remoteCoverHTTPClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		fetches++
-		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"image/jpeg"}}, Body: io.NopCloser(strings.NewReader("jpg")), Request: req}, nil
+		return coverJPEG(req)
 	})}
 	get := func(target, size, held string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodGet, "/api/covers/remote?size="+size, nil)
@@ -289,12 +271,10 @@ func TestServeRemoteCoverRevalidatesWithoutFetching(t *testing.T) {
 
 func TestServeRemoteCoverFetchesThumbnailVariant(t *testing.T) {
 	resetCoverCache(t)
-	oldClient := remoteCoverHTTPClient
-	defer func() { remoteCoverHTTPClient = oldClient }()
 	var fetchedPath string
 	remoteCoverHTTPClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		fetchedPath = req.URL.Path
-		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"image/jpeg"}}, Body: io.NopCloser(strings.NewReader("jpg")), Request: req}, nil
+		return coverJPEG(req)
 	})}
 	req := httptest.NewRequest(http.MethodGet, "/api/covers/remote?size=64", nil)
 	rec := httptest.NewRecorder()
@@ -324,8 +304,6 @@ func TestRemoteCoverVariantPicksArtistPictureSizes(t *testing.T) {
 
 func TestServeRemoteCoverCoalescesConcurrentFetches(t *testing.T) {
 	resetCoverCache(t)
-	oldClient := remoteCoverHTTPClient
-	defer func() { remoteCoverHTTPClient = oldClient }()
 
 	target := "https://resources.tidal.com/images/co/al/esce/640x640.jpg"
 	var fetches atomic.Int32
@@ -335,14 +313,7 @@ func TestServeRemoteCoverCoalescesConcurrentFetches(t *testing.T) {
 			// Hold the flight open long enough for every concurrent request
 			// to join it instead of starting its own.
 			time.Sleep(150 * time.Millisecond)
-			return &http.Response{
-				StatusCode:    http.StatusOK,
-				Status:        "200 OK",
-				Header:        http.Header{"Content-Type": []string{"image/jpeg"}},
-				Body:          io.NopCloser(strings.NewReader("jpg")),
-				ContentLength: 3,
-				Request:       req,
-			}, nil
+			return coverJPEG(req)
 		}),
 	}
 
@@ -370,14 +341,18 @@ func TestServeRemoteCoverCoalescesConcurrentFetches(t *testing.T) {
 
 func TestCoverCacheEvictsLeastRecentlyUsedBeyondCap(t *testing.T) {
 	c := newCoverCacheStore()
-	for i := range coverCacheMaxEntries + 1 {
-		c.put("https://resources.tidal.com/images/"+strconv.Itoa(i), []byte("x"), "image/jpeg")
+	for i := range coverCacheMaxEntries {
+		c.put(strconv.Itoa(i), []byte("x"), "image/jpeg")
 	}
-	if _, _, ok := c.get("https://resources.tidal.com/images/0"); ok {
-		t.Fatal("oldest entry survived past the cache cap")
+	if _, _, ok := c.get("0"); !ok {
+		t.Fatal("first entry missing before overflow")
 	}
-	if _, _, ok := c.get("https://resources.tidal.com/images/1"); !ok {
-		t.Fatal("second-oldest entry should still be cached")
+	c.put("overflow", []byte("x"), "image/jpeg")
+	if _, _, ok := c.get("0"); !ok {
+		t.Fatal("recently read entry was evicted")
+	}
+	if _, _, ok := c.get("1"); ok {
+		t.Fatal("least recently used entry survived past the cache cap")
 	}
 	if c.order.Len() != coverCacheMaxEntries {
 		t.Fatalf("cache size = %d, want %d", c.order.Len(), coverCacheMaxEntries)
@@ -413,8 +388,6 @@ func TestCoverCacheBoundsTotalBytes(t *testing.T) {
 
 func TestCoverFetchesInFlightAreBounded(t *testing.T) {
 	resetCoverCache(t)
-	oldClient := remoteCoverHTTPClient
-	defer func() { remoteCoverHTTPClient = oldClient }()
 
 	var inFlight, peak atomic.Int32
 	remoteCoverHTTPClient = &http.Client{
@@ -428,13 +401,7 @@ func TestCoverFetchesInFlightAreBounded(t *testing.T) {
 				}
 			}
 			time.Sleep(20 * time.Millisecond)
-			return &http.Response{
-				StatusCode: http.StatusOK,
-				Status:     "200 OK",
-				Header:     http.Header{"Content-Type": []string{"image/jpeg"}},
-				Body:       io.NopCloser(strings.NewReader("jpg")),
-				Request:    req,
-			}, nil
+			return coverJPEG(req)
 		}),
 	}
 
@@ -466,62 +433,53 @@ func TestCoverCacheExpiresEntriesAfterTTL(t *testing.T) {
 }
 
 func TestProxyRemoteCoverURLRewritesTIDALAndWarmsCache(t *testing.T) {
-	resetCoverCache(t)
-	oldClient := remoteCoverHTTPClient
-	remoteCoverHTTPClient = &http.Client{
-		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-			return &http.Response{
-				StatusCode:    http.StatusOK,
-				Status:        "200 OK",
-				Header:        http.Header{"Content-Type": []string{"image/jpeg"}},
-				Body:          io.NopCloser(strings.NewReader("jpg")),
-				ContentLength: 3,
-				Request:       req,
-			}, nil
-		}),
-	}
+	synctest.Test(t, func(t *testing.T) {
+		resetCoverCache(t)
+		remoteCoverHTTPClient = &http.Client{Transport: roundTripFunc(coverJPEG)}
 
-	target := "https://resources.tidal.com/images/11/22/33/640x640.jpg"
-	got := proxyRemoteCoverURL(target, remoteCoverWarmFull)
-	want := "/api/covers/remote?url=" + url.QueryEscape(target)
-	if got != want {
-		t.Fatalf("proxyRemoteCoverURL() = %q, want %q", got, want)
-	}
-	// The rewrite kicks off a background warm; wait for it so the stubbed
-	// client isn't restored while the fetch goroutine still needs it.
-	if data := waitForCachedCover(t, target); string(data) != "jpg" {
-		t.Fatalf("warmed cover bytes = %q, want jpg", data)
-	}
-	remoteCoverHTTPClient = oldClient
+		target := "https://resources.tidal.com/images/11/22/33/640x640.jpg"
+		got := proxyRemoteCoverURL(target, remoteCoverWarmFull)
+		synctest.Wait()
+		want := "/api/covers/remote?url=" + url.QueryEscape(target)
+		if got != want {
+			t.Fatalf("proxyRemoteCoverURL() = %q, want %q", got, want)
+		}
+		if data, _, ok := coverCache.get(target); !ok || string(data) != "jpg" {
+			t.Fatalf("warmed cover bytes = %q, want jpg", data)
+		}
+	})
 }
 
 func TestProxyRemoteCoverURLWarmsTheVariantRowsRequest(t *testing.T) {
-	resetCoverCache(t)
-	oldClient := remoteCoverHTTPClient
-	defer func() { remoteCoverHTTPClient = oldClient }()
-	var fetched []string
-	var mu sync.Mutex
-	remoteCoverHTTPClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+	synctest.Test(t, func(t *testing.T) {
+		resetCoverCache(t)
+		var fetched []string
+		var mu sync.Mutex
+		remoteCoverHTTPClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			mu.Lock()
+			fetched = append(fetched, req.URL.Path)
+			mu.Unlock()
+			return coverJPEG(req)
+		})}
+		proxyRemoteCoverURL("https://resources.tidal.com/images/aa/bb/1280x1280.jpg", remoteCoverWarmRow)
+		synctest.Wait()
+		if _, _, ok := coverCache.get("https://resources.tidal.com/images/aa/bb/80x80.jpg"); !ok {
+			t.Fatal("row thumbnail missing from cache after warm")
+		}
+		// A row's `size=64` request is then served from the warmed entry.
+		req := httptest.NewRequest(http.MethodGet, "/api/covers/remote?size=64", nil)
+		rec := httptest.NewRecorder()
+		(&Tracks{}).serveRemoteCover(rec, req, "https://resources.tidal.com/images/aa/bb/1280x1280.jpg")
 		mu.Lock()
-		fetched = append(fetched, req.URL.Path)
-		mu.Unlock()
-		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"image/jpeg"}}, Body: io.NopCloser(strings.NewReader("jpg")), Request: req}, nil
-	})}
-	proxyRemoteCoverURL("https://resources.tidal.com/images/aa/bb/1280x1280.jpg", remoteCoverWarmRow)
-	waitForCachedCover(t, "https://resources.tidal.com/images/aa/bb/80x80.jpg")
-	// A row's `size=64` request is then served from the warmed entry.
-	req := httptest.NewRequest(http.MethodGet, "/api/covers/remote?size=64", nil)
-	rec := httptest.NewRecorder()
-	(&Tracks{}).serveRemoteCover(rec, req, "https://resources.tidal.com/images/aa/bb/1280x1280.jpg")
-	mu.Lock()
-	defer mu.Unlock()
-	if rec.Code != http.StatusOK || len(fetched) != 1 || fetched[0] != "/images/aa/bb/80x80.jpg" {
-		t.Fatalf("status %d, upstream fetches %q; want one fetch of the 80x80 variant", rec.Code, fetched)
-	}
+		defer mu.Unlock()
+		if rec.Code != http.StatusOK || len(fetched) != 1 || fetched[0] != "/images/aa/bb/80x80.jpg" {
+			t.Fatalf("status %d, upstream fetches %q; want one fetch of the 80x80 variant", rec.Code, fetched)
+		}
+	})
 }
 
 func TestProxyRemoteCoverURLLeavesNonTIDALAndRelativeURLsAlone(t *testing.T) {
-	resetCoverCache(t)
+	queueCoverWarms(t)
 	for _, raw := range []string{
 		"",
 		"/api/tracks/abc/cover",

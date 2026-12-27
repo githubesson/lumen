@@ -14,11 +14,9 @@ const (
 	StatusFailed     = "failed"     // download or processing failed
 )
 
-// DefaultScanBatch is the number of due pins a scheduler tick processes. This
-// reconciles a prior drift (filen used 10, artistgrid 20) onto a single value.
+// DefaultScanBatch is the number of due pins a scheduler tick processes.
 const DefaultScanBatch = 20
 
 // InitialScanDelay is how long a scheduler waits after start before its first
-// scan, giving the rest of the server time to come up. Reconciles a prior drift
-// (filen fired immediately, artistgrid waited 10s) onto the gentler value.
+// scan, giving the rest of the server time to come up.
 const InitialScanDelay = 10 * time.Second

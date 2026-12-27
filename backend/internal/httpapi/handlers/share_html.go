@@ -46,10 +46,8 @@ type shareMeta struct {
 	AudioDownloadURL string
 }
 
-// renderSharePage writes the scraper-facing HTML. Minimal on purpose: the
-// only audience that matters for styling is Discord / Twitter / Slack
-// crawlers, and they only read the <meta> tags in <head>. Humans get a
-// meta-refresh to the app (with a plain anchor as a fallback).
+// renderSharePage gives chat crawlers metadata. Browsers follow a script
+// redirect to the app or use the plain link when scripts are disabled.
 func renderSharePage(m shareMeta) string {
 	var b strings.Builder
 	b.Grow(2048)
@@ -156,21 +154,18 @@ func writeTitleTag(b *strings.Builder, title, artist string) {
 }
 
 func writeMetaProp(b *strings.Builder, property, content string) {
-	if content == "" {
-		return
-	}
-	b.WriteString(`<meta property="`)
-	b.WriteString(html.EscapeString(property))
-	b.WriteString(`" content="`)
-	b.WriteString(html.EscapeString(content))
-	b.WriteString(`">`)
+	writeMeta(b, "property", property, content)
 }
 
 func writeMetaName(b *strings.Builder, name, content string) {
+	writeMeta(b, "name", name, content)
+}
+
+func writeMeta(b *strings.Builder, attribute, name, content string) {
 	if content == "" {
 		return
 	}
-	b.WriteString(`<meta name="`)
+	b.WriteString("<meta " + attribute + "=\"")
 	b.WriteString(html.EscapeString(name))
 	b.WriteString(`" content="`)
 	b.WriteString(html.EscapeString(content))

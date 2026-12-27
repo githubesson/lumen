@@ -8,11 +8,7 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/githubesson/lumen/internal/httpapi/middleware"
-	"github.com/githubesson/lumen/internal/models"
 	"github.com/githubesson/lumen/internal/tidal"
-	"github.com/go-chi/chi/v5"
-	"github.com/google/uuid"
 )
 
 func TestTIDALTrackResponse(t *testing.T) {
@@ -78,14 +74,7 @@ func TestTIDALTrackResponse(t *testing.T) {
 			}))
 			defer proxy.Close()
 			h := &TIDAL{TIDAL: tidal.NewClient(tidal.Config{HifiAPIURL: proxy.URL})}
-			sessions := &activitySocketSessions{cookieName: "session", user: &models.User{ID: uuid.New()}}
-			router := chi.NewRouter()
-			router.Use(middleware.Authenticate(sessions))
-			router.Get("/api/tidal/tracks/{id}", h.Track)
-			r := httptest.NewRequest(http.MethodGet, "/api/tidal/tracks/"+tc.id, nil)
-			r.AddCookie(&http.Cookie{Name: "session", Value: "test"})
-			w := httptest.NewRecorder()
-			router.ServeHTTP(w, r)
+			w := serveAuthenticated(t, "/api/tidal/tracks/{id}", h.Track, "/api/tidal/tracks/"+tc.id)
 			if w.Code != tc.status {
 				t.Fatalf("status=%d body=%s", w.Code, w.Body)
 			}
@@ -104,14 +93,7 @@ func TestTIDALTrackResponse(t *testing.T) {
 }
 
 func TestTIDALTrackNeedsTheProxy(t *testing.T) {
-	sessions := &activitySocketSessions{cookieName: "session", user: &models.User{ID: uuid.New()}}
-	router := chi.NewRouter()
-	router.Use(middleware.Authenticate(sessions))
-	router.Get("/api/tidal/tracks/{id}", (&TIDAL{}).Track)
-	r := httptest.NewRequest(http.MethodGet, "/api/tidal/tracks/123", nil)
-	r.AddCookie(&http.Cookie{Name: "session", Value: "test"})
-	w := httptest.NewRecorder()
-	router.ServeHTTP(w, r)
+	w := serveAuthenticated(t, "/api/tidal/tracks/{id}", (&TIDAL{}).Track, "/api/tidal/tracks/123")
 	if w.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status=%d", w.Code)
 	}

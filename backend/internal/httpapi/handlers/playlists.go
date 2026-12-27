@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/url"
 	"path"
 	"reflect"
 	"slices"
@@ -94,7 +95,7 @@ func toPlaylistResp(p *playlists.Playlist, role string) playlistResp {
 	}
 }
 
-type createPlaylistReq struct {
+type playlistReq struct {
 	Name        string `json:"name"`
 	Description string `json:"description,omitempty"`
 	Visibility  string `json:"visibility,omitempty"`
@@ -105,7 +106,7 @@ func (h *Playlists) Create(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	var req createPlaylistReq
+	var req playlistReq
 	if !decodeJSON(w, r, &req) {
 		return
 	}
@@ -200,18 +201,12 @@ func (h *Playlists) Get(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, toPlaylistResp(&p.Playlist, p.EffectiveRole))
 }
 
-type updatePlaylistReq struct {
-	Name        string `json:"name"`
-	Description string `json:"description"`
-	Visibility  string `json:"visibility"`
-}
-
 func (h *Playlists) Update(w http.ResponseWriter, r *http.Request) {
 	_, pid, ok := h.requireOwner(w, r)
 	if !ok {
 		return
 	}
-	var req updatePlaylistReq
+	var req playlistReq
 	if !decodeJSON(w, r, &req) {
 		return
 	}
@@ -290,15 +285,8 @@ func (h *Playlists) PutCover(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "covers not available", http.StatusServiceUnavailable)
 		return
 	}
-	data, contentType, ok := readCoverUpload(w, r)
+	key, ok := h.Covers.storeCoverUpload(w, r, "playlist", pid, u.ID)
 	if !ok {
-		return
-	}
-	key, err := h.Covers.Ingest.StoreCoverImage(r.Context(), data, contentType)
-	if err != nil || key == "" {
-		h.Covers.log().Error("playlist cover: storing the uploaded image failed",
-			"playlist", pid, "user", u.ID, "err", err)
-		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
 	// The replaced image, if nothing else uses it, goes in the orphan sweep.
@@ -390,24 +378,25 @@ type tracksResp struct {
 }
 
 type trackItem struct {
-	Position      int    `json:"position"`
-	TrackID       string `json:"track_id"`
-	DBTrackID     string `json:"db_track_id,omitempty"`
-	TIDALOrigin   string `json:"tidal_origin,omitempty"`
-	Source        string `json:"source,omitempty"`
-	SourceID      string `json:"source_id,omitempty"`
-	SourceAlbumID string `json:"source_album_id,omitempty"`
-	Title         string `json:"title"`
-	AlbumID       string `json:"album_id,omitempty"`
-	AlbumTitle    string `json:"album_title,omitempty"`
-	TrackNo       int    `json:"track_no,omitempty"`
-	DurationMS    int    `json:"duration_ms"`
-	Artist        string `json:"artist,omitempty"`
-	AddedByID     string `json:"added_by_id,omitempty"`
-	AddedByName   string `json:"added_by,omitempty"`
-	AddedAt       string `json:"added_at"`
-	PlayCount     int    `json:"play_count"`
-	CoverURL      string `json:"cover_url,omitempty"`
+	Position      int      `json:"position"`
+	TrackID       string   `json:"track_id"`
+	DBTrackID     string   `json:"db_track_id,omitempty"`
+	TIDALOrigin   string   `json:"tidal_origin,omitempty"`
+	Source        string   `json:"source,omitempty"`
+	SourceID      string   `json:"source_id,omitempty"`
+	SourceAlbumID string   `json:"source_album_id,omitempty"`
+	Title         string   `json:"title"`
+	AlbumID       string   `json:"album_id,omitempty"`
+	AlbumTitle    string   `json:"album_title,omitempty"`
+	TrackNo       int      `json:"track_no,omitempty"`
+	DurationMS    int      `json:"duration_ms"`
+	Artist        string   `json:"artist,omitempty"`
+	AddedByID     string   `json:"added_by_id,omitempty"`
+	AddedByName   string   `json:"added_by,omitempty"`
+	AddedAt       string   `json:"added_at"`
+	PlayCount     int      `json:"play_count"`
+	CoverURL      string   `json:"cover_url,omitempty"`
+	coverSource   *url.URL // Warm only after sending the list.
 }
 
 func (h *Playlists) trackListRequest(w http.ResponseWriter, r *http.Request) (http.ResponseWriter, *models.User, uuid.UUID) {
@@ -451,19 +440,18 @@ func writePlaylistTracks(w http.ResponseWriter, r *http.Request, tracks []playli
 	// change rows without changing the playlist's own updated_at timestamp.
 	list := makeTracksResp(tracks, queue)
 	if writeTagged(w, r, list) {
-		list.warmCovers(r.Context(), tracks)
+		list.warmCovers(r.Context())
 	}
 }
 
 // Only warm covers for rows sent to the client. Revalidations and removal
 // receipts also build a response to hash, but send no tracks.
-func (list tracksResp) warmCovers(ctx context.Context, tracks []playlists.TrackDetail) {
-	for i := range tracks {
+func (list tracksResp) warmCovers(ctx context.Context) {
+	for i := range list.Tracks {
 		if ctx.Err() != nil {
 			return
 		}
-		raw := tracks[i].CoverURL
-		if raw != list.Tracks[i].CoverURL && !coverCache.warm(raw, remoteCoverWarmRow) {
+		if source := list.Tracks[i].coverSource; source != nil && !coverCache.warm(source, remoteCoverWarmRow) {
 			return
 		}
 	}
@@ -490,8 +478,8 @@ func makeTracksResp(tracks []playlists.TrackDetail, queue playlists.TIDALQueue) 
 			AddedByName:   t.AddedByName,
 			AddedAt:       t.AddedAt.Format("2006-01-02T15:04:05Z07:00"),
 			PlayCount:     t.PlayCount,
-			CoverURL:      remoteCoverProxyPath(t.CoverURL),
 		}
+		ti.CoverURL, ti.coverSource = remoteCoverProxyPath(t.CoverURL)
 		if t.AlbumID != nil {
 			ti.AlbumID = t.AlbumID.String()
 		}
@@ -510,7 +498,7 @@ func makeTracksResp(tracks []playlists.TrackDetail, queue playlists.TIDALQueue) 
 	return out
 }
 
-type addTracksReq struct {
+type playlistTrackIDsReq struct {
 	TrackIDs []string `json:"track_ids"`
 }
 
@@ -521,7 +509,7 @@ func (h *Playlists) AddTracks(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	var req addTracksReq
+	var req playlistTrackIDsReq
 	if !decodeJSON(w, r, &req) {
 		return
 	}
@@ -691,16 +679,12 @@ func (l *tracksResp) remove(position int) bool {
 	return true
 }
 
-type reorderReq struct {
-	TrackIDs []string `json:"track_ids"`
-}
-
 func (h *Playlists) Reorder(w http.ResponseWriter, r *http.Request) {
 	u, pid, ok := h.requireRole(w, r, "owner", "editor")
 	if !ok {
 		return
 	}
-	var req reorderReq
+	var req playlistTrackIDsReq
 	if !decodeJSON(w, r, &req) {
 		return
 	}
@@ -936,7 +920,7 @@ func (h *Playlists) AcceptInvite(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := h.Store.SetCollaboratorStatus(r.Context(), pid, u.ID, playlists.StatusAccepted); err != nil {
+	if err := h.Store.AcceptInvite(r.Context(), pid, u.ID); err != nil {
 		if errors.Is(err, playlists.ErrNotFound) {
 			http.Error(w, "invite not found", http.StatusNotFound)
 			return

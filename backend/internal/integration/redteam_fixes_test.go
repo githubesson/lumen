@@ -14,28 +14,15 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/githubesson/lumen/internal/db"
 	"github.com/githubesson/lumen/internal/ingest"
 	"github.com/githubesson/lumen/internal/library"
 	"github.com/githubesson/lumen/internal/storage"
+	"github.com/githubesson/lumen/internal/testdb"
 )
 
 func openRedteamDB(t *testing.T) (context.Context, *pgxpool.Pool) {
 	t.Helper()
-	url := os.Getenv("LUMEN_REVIEW_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("set LUMEN_REVIEW_TEST_DATABASE_URL to an isolated PostgreSQL database")
-	}
-	if err := db.Migrate(url); err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	pool, err := db.Open(ctx, url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
-	return ctx, pool
+	return testdb.Open(t, "")
 }
 
 func redteamUser(t *testing.T, ctx context.Context, pool *pgxpool.Pool) uuid.UUID {
@@ -288,7 +275,7 @@ func TestClearFavoriteNeverInserts(t *testing.T) {
 	}
 
 	removed := redteamTrack(t, ctx, pool, nil, nil)
-	if err := lib.SetFavorite(ctx, attacker, removed, true); err != nil {
+	if err := lib.SetFavorite(ctx, attacker, removed); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := pool.Exec(ctx, `UPDATE tracks SET deleted_at = NOW() WHERE id = $1`, removed); err != nil {

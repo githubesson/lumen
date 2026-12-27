@@ -5,16 +5,15 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"sync"
 	"testing"
 
-	"github.com/githubesson/lumen/internal/httpapi/middleware"
-	"github.com/githubesson/lumen/internal/models"
 	"github.com/githubesson/lumen/internal/tidal"
-	"github.com/go-chi/chi/v5"
-	"github.com/google/uuid"
 )
 
 func TestTIDALArtistFailureResponse(t *testing.T) {
+	queueCoverWarms(t)
 	for _, tc := range []struct {
 		name    string
 		status  int
@@ -44,14 +43,7 @@ func TestTIDALArtistFailureResponse(t *testing.T) {
 			}))
 			defer proxy.Close()
 			h := &TIDAL{TIDAL: tidal.NewClient(tidal.Config{HifiAPIURL: proxy.URL})}
-			sessions := &activitySocketSessions{cookieName: "session", user: &models.User{ID: uuid.New()}}
-			router := chi.NewRouter()
-			router.Use(middleware.Authenticate(sessions))
-			router.Get("/api/tidal/artists/{id}", h.Artist)
-			r := httptest.NewRequest(http.MethodGet, "/api/tidal/artists/123", nil)
-			r.AddCookie(&http.Cookie{Name: "session", Value: "test"})
-			w := httptest.NewRecorder()
-			router.ServeHTTP(w, r)
+			w := serveAuthenticated(t, "/api/tidal/artists/{id}", h.Artist, "/api/tidal/artists/123")
 			if w.Code != tc.status {
 				t.Fatalf("status=%d body=%s", w.Code, w.Body)
 			}
@@ -85,6 +77,8 @@ func TestTIDALArtistFailureResponse(t *testing.T) {
 
 func TestTIDALAlbumPageListsWholeRelease(t *testing.T) {
 	// 150 tracks, served 100 per page. Only album 7 reports the total.
+	var mu sync.Mutex
+	var offsets []int
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		id := r.URL.Query().Get("id")
 		total := ""
@@ -93,6 +87,9 @@ func TestTIDALAlbumPageListsWholeRelease(t *testing.T) {
 		}
 		offset := 0
 		fmt.Sscan(r.URL.Query().Get("offset"), &offset)
+		mu.Lock()
+		offsets = append(offsets, offset)
+		mu.Unlock()
 		limit := 100
 		items := ""
 		for i := offset; i < 150 && i < offset+limit; i++ {
@@ -105,20 +102,24 @@ func TestTIDALAlbumPageListsWholeRelease(t *testing.T) {
 	}))
 	defer proxy.Close()
 	h := &TIDAL{TIDAL: tidal.NewClient(tidal.Config{HifiAPIURL: proxy.URL})}
-	sessions := &activitySocketSessions{cookieName: "session", user: &models.User{ID: uuid.New()}}
-	router := chi.NewRouter()
-	router.Use(middleware.Authenticate(sessions))
-	router.Get("/api/tidal/albums/{id}", h.Album)
-	for path, want := range map[string]int{
-		"/api/tidal/albums/7":                    150, // the album page: whole release
-		"/api/tidal/albums/7?limit=100&offset=0": 100, // explicit paging stays paged
-		"/api/tidal/albums/8":                    150,
-		"/api/tidal/albums/8?limit=100&offset=0": 100,
+	for path, pages := range map[string][]int{
+		"/api/tidal/albums/7":                    {0, 100},
+		"/api/tidal/albums/7?limit=100&offset=0": {0},
+		"/api/tidal/albums/8":                    {0, 100, 150}, // unknown total, read until empty
+		"/api/tidal/albums/8?limit=100&offset=0": {0},
 	} {
-		r := httptest.NewRequest(http.MethodGet, path, nil)
-		r.AddCookie(&http.Cookie{Name: "session", Value: "test"})
-		w := httptest.NewRecorder()
-		router.ServeHTTP(w, r)
+		w := serveAuthenticated(t, "/api/tidal/albums/{id}", h.Album, path)
+		mu.Lock()
+		requested := offsets
+		offsets = nil
+		mu.Unlock()
+		if !slices.Equal(requested, pages) {
+			t.Fatalf("%s: requested offsets %v, want %v", path, requested, pages)
+		}
+		want := 100
+		if len(pages) > 1 {
+			want = 150
+		}
 		var got tidalAlbumResp
 		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || w.Code != http.StatusOK {
 			t.Fatalf("%s: %d %s", path, w.Code, w.Body)

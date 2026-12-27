@@ -35,11 +35,7 @@ func (h *AdminTIDAL) Status(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	status, err := h.TIDAL.Status(r.Context())
-	if err != nil {
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
-	}
+	status := h.TIDAL.Status(r.Context())
 	accounts, accountsErr := h.TIDAL.Accounts(r.Context())
 	managementSupported := accountsErr == nil
 	managementError := ""

@@ -19,10 +19,11 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/githubesson/lumen/internal/db"
 	"github.com/githubesson/lumen/internal/ingest"
 	"github.com/githubesson/lumen/internal/library"
 	"github.com/githubesson/lumen/internal/storage"
+	"github.com/githubesson/lumen/internal/testdb"
+	"github.com/githubesson/lumen/internal/testmedia"
 )
 
 func TestCompareEntryMetadata(t *testing.T) {
@@ -93,19 +94,7 @@ type rescanFixture struct {
 
 func newRescanFixture(t *testing.T, trackerID int64) *rescanFixture {
 	t.Helper()
-	url := os.Getenv("LUMEN_REVIEW_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("set LUMEN_REVIEW_TEST_DATABASE_URL to an isolated PostgreSQL database")
-	}
-	if err := db.Migrate(url); err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	pool, err := db.Open(ctx, url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
+	ctx, pool := testdb.Open(t, "")
 	root := t.TempDir()
 	store := NewStore(pool)
 	pin, err := store.AddPin(ctx, AddPinInput{APIBaseURL: "https://tracker.example/api", TrackerID: trackerID, RootPath: root})
@@ -288,8 +277,8 @@ func TestScanPinRetriesInitialMetadata(t *testing.T) {
 	f := newRescanFixture(t, 8)
 	fresh, relink := f.sourceURL+"/new.flac", f.sourceURL+"/relink.flac"
 	served, local := filepath.Join(t.TempDir(), "new.flac"), filepath.Join(f.root, "relink.flac")
-	writeTestFLAC(t, served, fresh, "TITLE=Embedded")
-	writeTestFLAC(t, local, relink, "TITLE=Embedded")
+	testmedia.WriteFLAC(t, served, fresh, "TITLE=Embedded")
+	testmedia.WriteFLAC(t, local, relink, "TITLE=Embedded")
 	if err := f.store.RecordDownload(f.ctx, DownloadInput{
 		PinID: f.pin.ID, SourceURL: relink, FilePath: local, Status: StatusDownloaded,
 	}); err != nil {
@@ -403,19 +392,7 @@ func TestLinkListedTwiceKeepsFirstEntrysTags(t *testing.T) {
 // A link recorded as skipped isn't resolved and requested again while the
 // reason is about the link and still holds; any other skip is retried.
 func TestRecordedSkipFinality(t *testing.T) {
-	url := os.Getenv("LUMEN_REVIEW_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("set LUMEN_REVIEW_TEST_DATABASE_URL to an isolated PostgreSQL database")
-	}
-	if err := db.Migrate(url); err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	pool, err := db.Open(ctx, url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
+	ctx, pool := testdb.Open(t, "")
 	store := NewStore(pool)
 	pin, err := store.AddPin(ctx, AddPinInput{APIBaseURL: "https://tracker.example/api", TrackerID: 3, RootPath: t.TempDir()})
 	if err != nil {

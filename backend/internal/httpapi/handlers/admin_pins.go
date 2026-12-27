@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -20,6 +21,75 @@ import (
 	"github.com/githubesson/lumen/internal/musicroots"
 	"github.com/githubesson/lumen/internal/pathsafe"
 )
+
+type pinFields struct {
+	ID                  uuid.UUID  `json:"id"`
+	RootID              *uuid.UUID `json:"root_id,omitempty"`
+	RootPath            string     `json:"root_path"`
+	DestinationSubdir   string     `json:"destination_subdir"`
+	DestinationPath     string     `json:"destination_path"`
+	Label               string     `json:"label"`
+	Enabled             bool       `json:"enabled"`
+	ScanIntervalSeconds int        `json:"scan_interval_seconds"`
+	LastScanAt          *time.Time `json:"last_scan_at,omitempty"`
+	LastSuccessAt       *time.Time `json:"last_success_at,omitempty"`
+	LastError           string     `json:"last_error,omitempty"`
+	CreatedAt           time.Time  `json:"created_at"`
+	UpdatedAt           time.Time  `json:"updated_at"`
+	RootExists          bool       `json:"root_exists"`
+}
+
+type pinDestinationReq struct {
+	RootID            string `json:"root_id"`
+	RootPath          string `json:"root_path"`
+	DestinationSubdir string `json:"destination_subdir"`
+}
+
+func (req pinDestinationReq) resolveDestination(w http.ResponseWriter, r *http.Request, roots *musicroots.Store, primaryRoot string) (*uuid.UUID, string, string, bool) {
+	root, err := resolvePinRoot(r, roots, primaryRoot, req.RootID, req.RootPath)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return nil, "", "", false
+	}
+	subdir, err := cleanPinSubdir(root.Path, req.DestinationSubdir)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return nil, "", "", false
+	}
+	return root.ID, root.Path, subdir, true
+}
+
+type patchTrackerPinReq struct {
+	DestinationSubdir   *string `json:"destination_subdir"`
+	Tab                 *string `json:"tab"`
+	Label               *string `json:"label"`
+	PrimaryArtist       *string `json:"primary_artist"`
+	Enabled             *bool   `json:"enabled"`
+	ScanIntervalSeconds *int    `json:"scan_interval_seconds"`
+}
+
+func readTrackerPinPatch(w http.ResponseWriter, r *http.Request, notFound error, rootPath func(context.Context, uuid.UUID) (string, error)) (uuid.UUID, patchTrackerPinReq, bool) {
+	var req patchTrackerPinReq
+	id, ok := pathPinID(w, r)
+	if !ok {
+		return uuid.Nil, req, false
+	}
+	if !decodeJSON(w, r, &req) {
+		return uuid.Nil, req, false
+	}
+	if req.DestinationSubdir == nil && req.Tab == nil && req.Label == nil &&
+		req.PrimaryArtist == nil && req.Enabled == nil && req.ScanIntervalSeconds == nil {
+		http.Error(w, "nothing to update", http.StatusBadRequest)
+		return uuid.Nil, req, false
+	}
+	if !resolvePatchSubdir(w, r, id, notFound, rootPath, &req.DestinationSubdir) {
+		return uuid.Nil, req, false
+	}
+	cleanStringPtr(req.Tab)
+	cleanStringPtr(req.Label)
+	cleanStringPtr(req.PrimaryArtist)
+	return id, req, true
+}
 
 // pathPinID parses the {id} URL parameter for the admin pin endpoints,
 // preserving their distinctive `bad pin id "<raw>"` 400 message.
@@ -152,50 +222,55 @@ func resolvePatchSubdir(w http.ResponseWriter, r *http.Request, id uuid.UUID, no
 	return true
 }
 
+type pinRoot struct {
+	ID      *uuid.UUID // nil for the primary music root
+	Path    string
+	Enabled bool
+}
+
 // resolvePinRoot maps an Add request's root_id/root_path pair onto a
 // configured music root: an explicit root_id wins, an empty pair falls back to
 // the primary root, and a root_path must match the primary root or a
 // registered source root.
-func resolvePinRoot(r *http.Request, roots *musicroots.Store, primaryRoot, rootIDRaw, rootPathRaw string) (*uuid.UUID, string, error) {
+func resolvePinRoot(r *http.Request, roots *musicroots.Store, primaryRoot, rootIDRaw, rootPathRaw string) (pinRoot, error) {
 	rootIDRaw = strings.TrimSpace(rootIDRaw)
 	rootPathRaw = strings.TrimSpace(rootPathRaw)
 	primaryAbs, _ := filepath.Abs(primaryRoot)
 	if rootIDRaw != "" {
 		id, err := uuid.Parse(rootIDRaw)
 		if err != nil {
-			return nil, "", errors.New("bad root_id")
+			return pinRoot{}, errors.New("bad root_id")
 		}
 		root, err := roots.Get(r.Context(), id)
 		if err != nil {
 			if errors.Is(err, musicroots.ErrNotFound) {
-				return nil, "", errors.New("root_id does not exist")
+				return pinRoot{}, errors.New("root_id does not exist")
 			}
-			return nil, "", errors.New("cannot load root")
+			return pinRoot{}, errors.New("cannot load root")
 		}
-		return &id, root.Path, nil
+		return pinRoot{ID: &root.ID, Path: root.Path, Enabled: root.Enabled}, nil
 	}
 	if rootPathRaw == "" {
-		return nil, primaryAbs, nil
+		return pinRoot{Path: primaryAbs, Enabled: true}, nil
 	}
 	rootAbs, err := filepath.Abs(rootPathRaw)
 	if err != nil {
-		return nil, "", errors.New("invalid root_path")
+		return pinRoot{}, errors.New("invalid root_path")
 	}
 	if samePath(rootAbs, primaryAbs) {
-		return nil, primaryAbs, nil
+		return pinRoot{Path: primaryAbs, Enabled: true}, nil
 	}
 	all, err := roots.List(r.Context())
 	if err != nil {
-		return nil, "", errors.New("cannot load roots")
+		return pinRoot{}, errors.New("cannot load roots")
 	}
 	for _, root := range all {
 		abs, _ := filepath.Abs(root.Path)
 		if samePath(rootAbs, abs) {
-			id := root.ID
-			return &id, root.Path, nil
+			return pinRoot{ID: &root.ID, Path: root.Path, Enabled: root.Enabled}, nil
 		}
 	}
-	return nil, "", errors.New("root_path must match an existing source root")
+	return pinRoot{}, errors.New("root_path must match an existing source root")
 }
 
 func cleanPinSubdir(root, subdir string) (string, error) {

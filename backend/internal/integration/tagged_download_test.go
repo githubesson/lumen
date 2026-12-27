@@ -7,8 +7,6 @@ import (
 	"image"
 	"image/color"
 	"image/png"
-	"io"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -19,16 +17,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 
 	"github.com/githubesson/lumen/internal/auth"
 	"github.com/githubesson/lumen/internal/httpapi/handlers"
-	"github.com/githubesson/lumen/internal/httpapi/middleware"
 	"github.com/githubesson/lumen/internal/ingest"
 	"github.com/githubesson/lumen/internal/library"
 	"github.com/githubesson/lumen/internal/mediaembed"
-	"github.com/githubesson/lumen/internal/storage"
 )
 
 // A downloaded local track carries the library's metadata and album cover,
@@ -50,11 +45,7 @@ func TestLocalDownloadCarriesLibraryMetadata(t *testing.T) {
 		pool.Exec(bg, `DELETE FROM albums WHERE title LIKE $1`, "%"+sfx)
 		pool.Exec(bg, `DELETE FROM artists WHERE name LIKE $1`, "%"+sfx)
 	})
-	svc := &ingest.Service{
-		DB: pool, Library: lib, Storage: storage.NewLocal(root), MusicRoot: root,
-		Roots:  func(context.Context) []string { return []string{root} },
-		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-	}
+	svc := localIngest(pool, lib, root, root)
 
 	// The file as tagged on disk, with its own (red) picture.
 	path := filepath.Join(root, "song.flac")
@@ -102,7 +93,7 @@ func TestLocalDownloadCarriesLibraryMetadata(t *testing.T) {
 	if err := png.Encode(&pngBuf, img); err != nil {
 		t.Fatal(err)
 	}
-	key, err := svc.StoreCoverImage(ctx, pngBuf.Bytes(), "image/png")
+	key, err := svc.StoreCoverImage(ctx, pngBuf.Bytes())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,12 +103,8 @@ func TestLocalDownloadCarriesLibraryMetadata(t *testing.T) {
 
 	viewer := redteamUser(t, ctx, pool)
 	sessions := auth.NewSessionStore(pool, "session", false, time.Hour)
-	token, _, err := sessions.Create(ctx, viewer, httptest.NewRequest(http.MethodGet, "/", nil))
-	if err != nil {
-		t.Fatal(err)
-	}
-	router := chi.NewRouter()
-	router.Use(middleware.Authenticate(sessions), middleware.RequireUser)
+	token := sessionToken(t, ctx, sessions, viewer)
+	router := authenticatedRouter(sessions)
 	h := &handlers.Tracks{Library: lib, Storage: svc.Storage, Ingest: svc}
 	router.Get("/tracks/{id}/stream", h.Stream)
 	router.Head("/tracks/{id}/stream", h.Stream)

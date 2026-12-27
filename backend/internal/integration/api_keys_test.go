@@ -41,18 +41,12 @@ func TestAPIKeys(t *testing.T) {
 		DB: pool, Users: usersStore, Invites: invites.NewStore(pool), Sessions: sessions, APIKeys: keys,
 		Playlists: playlists.NewStore(pool), CoverSignKey: []byte("test-key"),
 	})
-	memberSession, _, err := sessions.Create(ctx, member, httptest.NewRequest(http.MethodGet, "/", nil))
-	if err != nil {
-		t.Fatal(err)
-	}
+	memberSession := sessionToken(t, ctx, sessions, member)
 	// signIn starts a session for user and returns its hash, which a key's
 	// creation checks is still there.
 	signIn := func(user uuid.UUID) []byte {
 		t.Helper()
-		plain, _, err := sessions.Create(ctx, user, httptest.NewRequest(http.MethodGet, "/", nil))
-		if err != nil {
-			t.Fatal(err)
-		}
+		plain := sessionToken(t, ctx, sessions, user)
 		return auth.HashToken(plain)
 	}
 	type creds struct{ cookie, bearer string }
@@ -128,10 +122,7 @@ func TestAPIKeys(t *testing.T) {
 			t.Fatalf("me with key: %d %s", code, id)
 		}
 		// The key wins over another user's cookie.
-		adminSession, _, err := sessions.Create(ctx, admin, httptest.NewRequest(http.MethodGet, "/", nil))
-		if err != nil {
-			t.Fatal(err)
-		}
+		adminSession := sessionToken(t, ctx, sessions, admin)
 		if code, id := me(creds{cookie: adminSession, bearer: made.Key}); code != http.StatusOK || id != member.String() {
 			t.Fatalf("me with key and admin cookie: %d %s", code, id)
 		}

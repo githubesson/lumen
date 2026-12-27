@@ -9,26 +9,12 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/githubesson/lumen/internal/db"
 	"github.com/githubesson/lumen/internal/httpapi/handlers"
 	"github.com/githubesson/lumen/internal/musicroots"
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func TestAdminRootsUsage(t *testing.T) {
-	url := os.Getenv("LUMEN_REVIEW_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("set LUMEN_REVIEW_TEST_DATABASE_URL to an isolated PostgreSQL database")
-	}
-	if err := db.Migrate(url); err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	pool, err := pgxpool.New(ctx, url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
+	ctx, pool := openRedteamDB(t)
 
 	primary := t.TempDir()
 	nested := filepath.Join(primary, "artist")
@@ -67,13 +53,23 @@ func TestAdminRootsUsage(t *testing.T) {
 	if err := json.Unmarshal(listRec.Body.Bytes(), &listed); err != nil {
 		t.Fatal(err)
 	}
+	foundPrimary, foundNested := false, false
 	for _, r := range listed {
-		switch {
-		case r.Primary && r.CoveredBy != "":
-			t.Errorf("primary covered_by = %q, want none", r.CoveredBy)
-		case r.Path == nested && r.CoveredBy != primary:
-			t.Errorf("nested covered_by = %q, want %q", r.CoveredBy, primary)
+		switch r.Path {
+		case primary:
+			foundPrimary = true
+			if !r.Primary || r.CoveredBy != "" {
+				t.Errorf("primary root = %+v, want primary and uncovered", r)
+			}
+		case nested:
+			foundNested = true
+			if r.Primary || r.CoveredBy != primary {
+				t.Errorf("nested root = %+v, want covered by %q", r, primary)
+			}
 		}
+	}
+	if !foundPrimary || !foundNested {
+		t.Fatalf("expected both %q and %q in %+v", primary, nested, listed)
 	}
 	get := func(query string) map[string]musicroots.Usage {
 		t.Helper()

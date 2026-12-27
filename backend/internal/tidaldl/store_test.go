@@ -27,12 +27,8 @@ func TestAdoptKeepsFirstListenerWriteDuringStatsMove(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	tid := "late" + uuid.NewString()[:8]
-	pl, rows := optedInPlaylist(t, pool, tid)
+	_, listener, rows := optedInPlaylist(t, pool, tid)
 	remote, local := rows[0], uuid.New()
-	var listener uuid.UUID
-	if err := pool.QueryRow(ctx, `SELECT owner_id FROM playlists WHERE id = $1`, pl).Scan(&listener); err != nil {
-		t.Fatal(err)
-	}
 	root, path := libraryFile(t)
 	if _, err := pool.Exec(ctx, `INSERT INTO tracks(id, title, duration_ms, file_path, file_size, format, audio_sha256)
 		VALUES($1, 'Local', 1000, $2, 5, 'flac', $3)`, local, path, local[:]); err != nil {
@@ -52,7 +48,7 @@ func TestAdoptKeepsFirstListenerWriteDuringStatsMove(t *testing.T) {
 	// as that statement finishes, before the old separate DELETE could run.
 	cfg := pool.Config()
 	cfg.ConnConfig.Tracer = afterInsert(func() {
-		if err := w.Library.SetFavorite(ctx, listener, remote, true); err != nil {
+		if err := w.Library.SetFavorite(ctx, listener, remote); err != nil {
 			t.Fatal(err)
 		}
 		if err := w.Library.RecordPlay(ctx, listener, remote, 0.5); err != nil {

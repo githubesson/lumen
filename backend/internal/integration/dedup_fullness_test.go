@@ -2,11 +2,8 @@ package integration
 
 import (
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"fmt"
-	"io"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,51 +13,20 @@ import (
 	"testing"
 	"time"
 
-	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/githubesson/lumen/internal/auth"
 	"github.com/githubesson/lumen/internal/httpapi/handlers"
-	"github.com/githubesson/lumen/internal/httpapi/middleware"
 	"github.com/githubesson/lumen/internal/ingest"
 	"github.com/githubesson/lumen/internal/library"
-	"github.com/githubesson/lumen/internal/storage"
+	"github.com/githubesson/lumen/internal/testmedia"
 )
 
-// writeFLAC writes a minimal FLAC whose audio payload is audio, tagged with
-// Vorbis comments ("KEY=value") when any are given. Files sharing audio
-// dedup into one track whatever their tags.
 func writeFLAC(t *testing.T, path, audio string, comments ...string) {
 	t.Helper()
-	block := func(typ byte, last bool, body []byte) []byte {
-		h := []byte{typ, byte(len(body) >> 16), byte(len(body) >> 8), byte(len(body))}
-		if last {
-			h[0] |= 0x80
-		}
-		return append(h, body...)
-	}
-	le := binary.LittleEndian.AppendUint32
-	streaminfo := make([]byte, 34)
-	binary.BigEndian.PutUint64(streaminfo[10:18], uint64(44100)<<44|uint64(1)<<41|uint64(15)<<36|88200)
-	data := append([]byte("fLaC"), block(0, len(comments) == 0, streaminfo)...)
-	if len(comments) > 0 {
-		vc := le(nil, 4)
-		vc = append(vc, "test"...)
-		vc = le(vc, uint32(len(comments)))
-		for _, c := range comments {
-			vc = le(vc, uint32(len(c)))
-			vc = append(vc, c...)
-		}
-		data = append(data, block(4, true, vc)...)
-	}
-	data = append(data, audio...)
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, data, 0600); err != nil {
-		t.Fatal(err)
-	}
+	testmedia.WriteFLAC(t, path, audio, comments...)
 }
 
 type trackVersions struct {
@@ -71,22 +37,24 @@ type trackVersions struct {
 	AliasCount     int                 `json:"alias_count"`
 }
 
-// getTrackVersions fetches GET /tracks/{id} as viewer through the real
-// handler, returning its versions and the raw body.
-func getTrackVersions(t *testing.T, ctx context.Context, pool *pgxpool.Pool, lib *library.Store, viewer, id uuid.UUID) (trackVersions, string) {
+func getTrackDetail(t *testing.T, ctx context.Context, pool *pgxpool.Pool, lib *library.Store, viewer, id uuid.UUID) *httptest.ResponseRecorder {
 	t.Helper()
 	sessions := auth.NewSessionStore(pool, "session", false, time.Hour)
-	token, _, err := sessions.Create(ctx, viewer, httptest.NewRequest(http.MethodGet, "/", nil))
-	if err != nil {
-		t.Fatal(err)
-	}
-	router := chi.NewRouter()
-	router.Use(middleware.Authenticate(sessions), middleware.RequireUser)
+	token := sessionToken(t, ctx, sessions, viewer)
+	router := authenticatedRouter(sessions)
 	router.Get("/tracks/{id}", (&handlers.Tracks{Library: lib}).Get)
 	req := httptest.NewRequest(http.MethodGet, "/tracks/"+id.String(), nil)
 	req.AddCookie(&http.Cookie{Name: "session", Value: token})
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
+	return rec
+}
+
+// getTrackVersions fetches GET /tracks/{id} as viewer through the real
+// handler, returning its versions and the raw body.
+func getTrackVersions(t *testing.T, ctx context.Context, pool *pgxpool.Pool, lib *library.Store, viewer, id uuid.UUID) (trackVersions, string) {
+	t.Helper()
+	rec := getTrackDetail(t, ctx, pool, lib, viewer, id)
 	var v trackVersions
 	if err := json.Unmarshal(rec.Body.Bytes(), &v); rec.Code != http.StatusOK || err != nil {
 		t.Fatalf("GET track = %d %s: %v", rec.Code, rec.Body, err)
@@ -133,11 +101,7 @@ func TestDuplicateWithFullerMetadataBecomesCanonical(t *testing.T) {
 		pool.Exec(bg, `DELETE FROM albums a WHERE title IN ($1,'Others') AND NOT EXISTS(SELECT 1 FROM tracks t WHERE t.album_id=a.id)`, album)
 		pool.Exec(bg, `DELETE FROM artists WHERE name IN ($1,$2,$3)`, artistA, artistB, producer)
 	})
-	svc := &ingest.Service{
-		DB: pool, Library: lib, Storage: storage.NewLocal(primary), MusicRoot: primary,
-		Roots:  func(context.Context) []string { return []string{primary, extra} },
-		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-	}
+	svc := localIngest(pool, lib, primary, primary, extra)
 	ingestOK := func(path string, owner *uuid.UUID) ingest.Outcome {
 		t.Helper()
 		out := svc.IngestFileAs(ctx, path, owner, owner != nil)
@@ -390,44 +354,41 @@ func TestAdoptFullerAliasesRepairsEarlierMerges(t *testing.T) {
 		pool.Exec(bg, `DELETE FROM albums a WHERE title IN ($1,$2,'Others') AND NOT EXISTS(SELECT 1 FROM tracks t WHERE t.album_id=a.id)`, albumTitle, soloTitle)
 		pool.Exec(bg, `DELETE FROM artists WHERE name IN ($1,$2,$3,$4,$5,$6,$7)`, artistA, artistB, stranger, credited, producer, guest, nobody)
 	})
-	tx, err := pool.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	others, err := library.UpsertAlbum(ctx, tx, library.CatchAllAlbum, nil, 0, false, "", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// The album ingest created when it read the tagged copy, by its album
-	// artist; a same-titled album by someone else must not be picked.
-	byB, err := library.UpsertArtist(ctx, tx, artistB)
-	if err != nil {
-		t.Fatal(err)
-	}
-	album, err := library.UpsertAlbum(ctx, tx, albumTitle, &byB, 2020, false, "", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	byStranger, err := library.UpsertArtist(ctx, tx, stranger)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := library.UpsertAlbum(ctx, tx, albumTitle, &byStranger, 0, false, "", nil); err != nil {
-		t.Fatal(err)
-	}
-	// The only album with its title, credited to an album artist who isn't
-	// among the alias's artists.
-	byCredited, err := library.UpsertArtist(ctx, tx, credited)
-	if err != nil {
-		t.Fatal(err)
-	}
-	soloAlbum, err := library.UpsertAlbum(ctx, tx, soloTitle, &byCredited, 0, false, "", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := tx.Commit(ctx); err != nil {
-		t.Fatal(err)
-	}
+	var others, byB, album, soloAlbum uuid.UUID
+	inTx(t, ctx, pool, func(tx pgx.Tx) {
+		var err error
+		others, err = library.UpsertAlbum(ctx, tx, library.CatchAllAlbum, nil, 0, false, "", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The album ingest created when it read the tagged copy, by its album
+		// artist; a same-titled album by someone else must not be picked.
+		byB, err = library.UpsertArtist(ctx, tx, artistB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		album, err = library.UpsertAlbum(ctx, tx, albumTitle, &byB, 2020, false, "", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		byStranger, err := library.UpsertArtist(ctx, tx, stranger)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := library.UpsertAlbum(ctx, tx, albumTitle, &byStranger, 0, false, "", nil); err != nil {
+			t.Fatal(err)
+		}
+		// The only album with its title, credited to an album artist who isn't
+		// among the alias's artists.
+		byCredited, err := library.UpsertArtist(ctx, tx, credited)
+		if err != nil {
+			t.Fatal(err)
+		}
+		soloAlbum, err = library.UpsertAlbum(ctx, tx, soloTitle, &byCredited, 0, false, "", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
 
 	merged := redteamTrack(t, ctx, pool, nil, &others)
 	full := redteamTrack(t, ctx, pool, nil, &album)
@@ -435,27 +396,16 @@ func TestAdoptFullerAliasesRepairsEarlierMerges(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT file_path, title FROM tracks WHERE id=$1`, merged).Scan(&mergedPath, &mergedTitle); err != nil {
 		t.Fatal(err)
 	}
-	exec := func(sql string, args ...any) {
-		t.Helper()
-		if _, err := pool.Exec(ctx, sql, args...); err != nil {
-			t.Fatal(err)
-		}
-	}
-	exec(`INSERT INTO track_aliases(unranked,track_id,file_path,title,album_title) VALUES(TRUE,$1,'/gone/bare.flac','Bare','Others')`, merged)
-	exec(`INSERT INTO track_aliases(unranked,track_id,file_path,title,artist_names,album_title) VALUES(TRUE,$1,'/gone/tagged.flac','Tagged',$2,$3)`,
+	mustExec(t, pool, `INSERT INTO track_aliases(unranked,track_id,file_path,title,album_title) VALUES(TRUE,$1,'/gone/bare.flac','Bare','Others')`, merged)
+	mustExec(t, pool, `INSERT INTO track_aliases(unranked,track_id,file_path,title,artist_names,album_title) VALUES(TRUE,$1,'/gone/tagged.flac','Tagged',$2,$3)`,
 		merged, artistA+", "+artistB, albumTitle)
 	// A track that already has artists and an album keeps them.
-	tx, err = pool.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := library.ReplaceTrackArtists(ctx, tx, full, []string{artistB}); err != nil {
-		t.Fatal(err)
-	}
-	if err := tx.Commit(ctx); err != nil {
-		t.Fatal(err)
-	}
-	exec(`INSERT INTO track_aliases(unranked,track_id,file_path,title,artist_names,album_title) VALUES(TRUE,$1,'/gone/other.flac','Other',$2,$3)`,
+	inTx(t, ctx, pool, func(tx pgx.Tx) {
+		if err := library.ReplaceTrackArtists(ctx, tx, full, []string{artistB}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	mustExec(t, pool, `INSERT INTO track_aliases(unranked,track_id,file_path,title,artist_names,album_title) VALUES(TRUE,$1,'/gone/other.flac','Other',$2,$3)`,
 		full, artistA, albumTitle)
 	// Credited only as a composer elsewhere: an older alias listing them last
 	// got them from a composer tag.
@@ -463,26 +413,26 @@ func TestAdoptFullerAliasesRepairsEarlierMerges(t *testing.T) {
 	if err := pool.QueryRow(ctx, `INSERT INTO artists(name) VALUES($1) RETURNING id`, producer).Scan(&producerID); err != nil {
 		t.Fatal(err)
 	}
-	exec(`INSERT INTO track_artists(track_id,artist_id,role,position) VALUES($1,$2,'composer',1)`, full, producerID)
+	mustExec(t, pool, `INSERT INTO track_artists(track_id,artist_id,role,position) VALUES($1,$2,'composer',1)`, full, producerID)
 	produced := redteamTrack(t, ctx, pool, nil, &others)
-	exec(`INSERT INTO track_aliases(unranked,track_id,file_path,title,artist_names) VALUES(TRUE,$1,'/gone/produced.flac','Produced',$2)`,
+	mustExec(t, pool, `INSERT INTO track_aliases(unranked,track_id,file_path,title,artist_names) VALUES(TRUE,$1,'/gone/produced.flac','Produced',$2)`,
 		produced, artistA+", "+producer)
-	exec(`UPDATE tracks SET composer = 'Old composer' WHERE id = $1`, produced)
+	mustExec(t, pool, `UPDATE tracks SET composer = 'Old composer' WHERE id = $1`, produced)
 	// Named in the alias's own title: a featured guest, credits or not.
 	featuring := redteamTrack(t, ctx, pool, nil, &others)
-	exec(`INSERT INTO track_aliases(unranked,track_id,file_path,title,artist_names) VALUES(TRUE,$1,'/gone/with.flac',$2,$3)`,
+	mustExec(t, pool, `INSERT INTO track_aliases(unranked,track_id,file_path,title,artist_names) VALUES(TRUE,$1,'/gone/with.flac',$2,$3)`,
 		featuring, "Song (with "+guest+")", artistA+", "+guest)
 	// Nothing says whether the last name was a guest or a composer tag: left
 	// for someone to resolve in the versions view.
 	ambiguous := redteamTrack(t, ctx, pool, nil, &others)
-	exec(`INSERT INTO track_aliases(unranked,track_id,file_path,title,artist_names) VALUES(TRUE,$1,'/gone/ambiguous.flac','Ambiguous',$2)`,
+	mustExec(t, pool, `INSERT INTO track_aliases(unranked,track_id,file_path,title,artist_names) VALUES(TRUE,$1,'/gone/ambiguous.flac','Ambiguous',$2)`,
 		ambiguous, artistA+", "+nobody)
 	if _, err := pool.Exec(ctx, `INSERT INTO artists(name) VALUES($1)`, nobody); err != nil {
 		t.Fatal(err)
 	}
 	// Named in the title, but not as a guest: still ambiguous.
 	mentioned := redteamTrack(t, ctx, pool, nil, &others)
-	exec(`INSERT INTO track_aliases(unranked,track_id,file_path,title,artist_names) VALUES(TRUE,$1,'/gone/mentioned.flac',$2,$3)`,
+	mustExec(t, pool, `INSERT INTO track_aliases(unranked,track_id,file_path,title,artist_names) VALUES(TRUE,$1,'/gone/mentioned.flac',$2,$3)`,
 		mentioned, "Songs of "+nobody, artistA+", "+nobody)
 	mentionedBefore := snapshotTrack(t, ctx, pool, mentioned)
 	ambiguousBefore := snapshotTrack(t, ctx, pool, ambiguous)
@@ -493,44 +443,36 @@ func TestAdoptFullerAliasesRepairsEarlierMerges(t *testing.T) {
 	for i := range many {
 		many[i] = fmt.Sprintf("Many %s %d", sfx, i)
 	}
-	exec(`INSERT INTO track_aliases(unranked,track_id,file_path,title,artist_names) VALUES(TRUE,$1,'/gone/crowded.flac','Crowded',$2)`,
+	mustExec(t, pool, `INSERT INTO track_aliases(unranked,track_id,file_path,title,artist_names) VALUES(TRUE,$1,'/gone/crowded.flac','Crowded',$2)`,
 		crowded, strings.Join(many, ", "))
 	crowdedBefore := snapshotTrack(t, ctx, pool, crowded)
 	// Just as full as that ambiguous alias but settled: the next one is tried.
 	retry := redteamTrack(t, ctx, pool, nil, &others)
-	exec(`INSERT INTO track_aliases(unranked,track_id,file_path,title,artist_names) VALUES(TRUE,$1,'/gone/retry-a.flac','Retry A',$2)`,
+	mustExec(t, pool, `INSERT INTO track_aliases(unranked,track_id,file_path,title,artist_names) VALUES(TRUE,$1,'/gone/retry-a.flac','Retry A',$2)`,
 		retry, artistA+", "+nobody)
-	exec(`INSERT INTO track_aliases(unranked,track_id,file_path,title,artist_names) VALUES(TRUE,$1,'/gone/retry-b.flac','Retry B',$2)`,
+	mustExec(t, pool, `INSERT INTO track_aliases(unranked,track_id,file_path,title,artist_names) VALUES(TRUE,$1,'/gone/retry-b.flac','Retry B',$2)`,
 		retry, artistA+", "+artistB)
 	// An album really called "Others" (it has an album artist) counts as one.
-	tx, err = pool.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	realOthers, err := library.UpsertAlbum(ctx, tx, library.CatchAllAlbum, &byB, 0, false, "", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := tx.Commit(ctx); err != nil {
-		t.Fatal(err)
-	}
+	var realOthers uuid.UUID
+	inTx(t, ctx, pool, func(tx pgx.Tx) {
+		var err error
+		realOthers, err = library.UpsertAlbum(ctx, tx, library.CatchAllAlbum, &byB, 0, false, "", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
 	onOthers := redteamTrack(t, ctx, pool, nil, &realOthers)
-	tx, err = pool.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := library.ReplaceTrackArtists(ctx, tx, onOthers, []string{artistB}); err != nil {
-		t.Fatal(err)
-	}
-	if err := tx.Commit(ctx); err != nil {
-		t.Fatal(err)
-	}
-	exec(`INSERT INTO track_aliases(unranked,track_id,file_path,title,artist_names,album_title) VALUES(TRUE,$1,'/gone/on-others.flac','Elsewhere',$2,$3)`,
+	inTx(t, ctx, pool, func(tx pgx.Tx) {
+		if err := library.ReplaceTrackArtists(ctx, tx, onOthers, []string{artistB}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	mustExec(t, pool, `INSERT INTO track_aliases(unranked,track_id,file_path,title,artist_names,album_title) VALUES(TRUE,$1,'/gone/on-others.flac','Elsewhere',$2,$3)`,
 		onOthers, artistA, albumTitle)
 	onOthersBefore := snapshotTrack(t, ctx, pool, onOthers)
 	fullBefore := snapshotTrack(t, ctx, pool, full)
 	solo := redteamTrack(t, ctx, pool, nil, &others)
-	exec(`INSERT INTO track_aliases(unranked,track_id,file_path,title,artist_names,album_title) VALUES(TRUE,$1,'/gone/solo.flac','Solo',$2,$3)`,
+	mustExec(t, pool, `INSERT INTO track_aliases(unranked,track_id,file_path,title,artist_names,album_title) VALUES(TRUE,$1,'/gone/solo.flac','Solo',$2,$3)`,
 		solo, artistA, soloTitle)
 	// Metadata edited on purpose stays, fuller alias or not.
 	edited := redteamTrack(t, ctx, pool, nil, &others)
@@ -538,13 +480,13 @@ func TestAdoptFullerAliasesRepairsEarlierMerges(t *testing.T) {
 	if err := lib.UpdateTrack(ctx, edited, library.TrackPatch{Title: &handFixed}); err != nil {
 		t.Fatal(err)
 	}
-	exec(`INSERT INTO track_aliases(unranked,track_id,file_path,title,artist_names,album_title) VALUES(TRUE,$1,'/gone/edited.flac','Tagged',$2,$3)`,
+	mustExec(t, pool, `INSERT INTO track_aliases(unranked,track_id,file_path,title,artist_names,album_title) VALUES(TRUE,$1,'/gone/edited.flac','Tagged',$2,$3)`,
 		edited, artistA, albumTitle)
 	editedBefore := snapshotTrack(t, ctx, pool, edited)
 	// A tagged copy that arrived first, merged with an untagged one that only
 	// named artists.
 	partial := redteamTrack(t, ctx, pool, nil, &others)
-	exec(`INSERT INTO track_aliases(unranked,track_id,file_path,title,artist_names) VALUES(TRUE,$1,'/gone/partial.flac','Partial',$2)`,
+	mustExec(t, pool, `INSERT INTO track_aliases(unranked,track_id,file_path,title,artist_names) VALUES(TRUE,$1,'/gone/partial.flac','Partial',$2)`,
 		partial, artistA)
 	var partialPath, partialTitle string
 	if err := pool.QueryRow(ctx, `SELECT file_path, title FROM tracks WHERE id=$1`, partial).Scan(&partialPath, &partialTitle); err != nil {
@@ -622,7 +564,7 @@ func TestAdoptFullerAliasesRepairsEarlierMerges(t *testing.T) {
 	// The repair runs once: a fuller alias recorded later (compared at
 	// ingest) doesn't trigger it again.
 	late := redteamTrack(t, ctx, pool, nil, &others)
-	exec(`INSERT INTO track_aliases(track_id,file_path,title,artist_names,album_title) VALUES($1,'/gone/late.flac','Late',$2,$3)`,
+	mustExec(t, pool, `INSERT INTO track_aliases(track_id,file_path,title,artist_names,album_title) VALUES($1,'/gone/late.flac','Late',$2,$3)`,
 		late, artistA, albumTitle)
 	lateBefore := snapshotTrack(t, ctx, pool, late)
 	if n, err := lib.AdoptFullerAliases(ctx); err != nil || n != 0 {
@@ -634,26 +576,21 @@ func TestAdoptFullerAliasesRepairsEarlierMerges(t *testing.T) {
 
 	// A fuller copy adopted later puts each swapped set of tags back with the
 	// file it came from before recording the old file as an alias.
-	tx, err = pool.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
 	finalPath := "/music/final-" + sfx + ".flac"
-	old, adopted, err := library.AdoptDuplicate(ctx, tx, partial, library.Fullness{HasArtists: true, HasAlbum: true},
-		library.TrackInsert{Title: "Final", AlbumID: &album, FilePath: finalPath, FileSize: 1, Format: "flac"},
-		[]uuid.UUID{byB}, []string{"primary"}, false)
-	if err != nil || !adopted {
-		t.Fatal(adopted, err)
-	}
-	if err := tx.Commit(ctx); err != nil {
-		t.Fatal(err)
-	}
+	inTx(t, ctx, pool, func(tx pgx.Tx) {
+		old, adopted, err := library.AdoptDuplicate(ctx, tx, partial, library.Fullness{HasArtists: true, HasAlbum: true},
+			library.TrackInsert{Title: "Final", AlbumID: &album, FilePath: finalPath, FileSize: 1, Format: "flac"},
+			[]uuid.UUID{byB}, []string{"primary"}, false)
+		if err != nil || !adopted || old != partialPath {
+			t.Fatalf("AdoptDuplicate returned %q, %t, %v; want %q, true, nil", old, adopted, err, partialPath)
+		}
+	})
 	wantPartial := trackSnapshot{
 		Title: "Final", FilePath: finalPath, Album: albumTitle, Artists: []string{artistB + ":primary"},
 		Aliases: []string{"/gone/partial.flac|Partial|" + artistA + "|", partialPath + "|" + partialTitle + "||Others"},
 	}
-	if got := snapshotTrack(t, ctx, pool, partial); old != partialPath || !reflect.DeepEqual(got, wantPartial) {
-		t.Fatalf("adopted after a swap (old %q):\n got %+v\nwant %+v", old, got, wantPartial)
+	if got := snapshotTrack(t, ctx, pool, partial); !reflect.DeepEqual(got, wantPartial) {
+		t.Fatalf("adopted after a swap:\n got %+v\nwant %+v", got, wantPartial)
 	}
 	var stillSwapped bool
 	if err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM track_aliases WHERE track_id=$1 AND tags_swapped)`, partial).Scan(&stillSwapped); err != nil || stillSwapped {
@@ -661,7 +598,7 @@ func TestAdoptFullerAliasesRepairsEarlierMerges(t *testing.T) {
 	}
 
 	// The versions returned per track are capped.
-	exec(`INSERT INTO track_aliases(track_id,file_path,title) SELECT $1, '/gone/copy-' || i, 'Copy ' || i FROM generate_series(1, $2::int) i`,
+	mustExec(t, pool, `INSERT INTO track_aliases(track_id,file_path,title) SELECT $1, '/gone/copy-' || i, 'Copy ' || i FROM generate_series(1, $2::int) i`,
 		late, library.MaxTrackAliases+5)
 	versions, _ = getTrackVersions(t, ctx, pool, lib, viewer, late)
 	if len(versions.Aliases) != library.MaxTrackAliases || versions.AliasCount != library.MaxTrackAliases+6 {
@@ -680,11 +617,7 @@ func TestDuplicateFillsMissingISRC(t *testing.T) {
 		bg := context.Background()
 		pool.Exec(bg, `DELETE FROM tracks WHERE starts_with(file_path,$1) OR starts_with(file_path,$2)`, primary, extra)
 	})
-	svc := &ingest.Service{
-		DB: pool, Library: lib, Storage: storage.NewLocal(primary), MusicRoot: primary,
-		Roots:  func(context.Context) []string { return []string{primary, extra} },
-		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-	}
+	svc := localIngest(pool, lib, primary, primary, extra)
 	isrcOf := func(id uuid.UUID) string {
 		t.Helper()
 		var isrc string

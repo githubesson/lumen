@@ -14,7 +14,6 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/githubesson/lumen/internal/httpx"
 )
@@ -60,7 +59,7 @@ func IsShareURL(raw string) bool {
 	if host != shareHost && !strings.HasSuffix(host, "."+shareHost) {
 		return false
 	}
-	return ParseShareID(raw) != ""
+	return shareIDFromPath(u.Path) != ""
 }
 
 // ParseShareID extracts the share id from a lastshare share page URL
@@ -71,7 +70,11 @@ func ParseShareID(raw string) string {
 	if err != nil {
 		return ""
 	}
-	parts := pathParts(u.Path)
+	return shareIDFromPath(u.Path)
+}
+
+func shareIDFromPath(path string) string {
+	parts := httpx.PathParts(path)
 	if len(parts) >= 3 && strings.ToLower(parts[0]) == "embed" &&
 		strings.ToLower(parts[1]) == "share" {
 		return validID(parts[2])
@@ -89,11 +92,18 @@ func ParseShareID(raw string) string {
 // returns it with every file's direct download URL populated. The host is
 // not validated here — callers gate on [IsShareURL] first.
 func (c *Client) Resolve(ctx context.Context, shareURL string) (Share, error) {
-	shareID := ParseShareID(shareURL)
+	u, err := url.Parse(strings.TrimSpace(shareURL))
+	if err != nil {
+		return Share{}, fmt.Errorf("not a lastshare share URL")
+	}
+	shareID := shareIDFromPath(u.Path)
 	if shareID == "" {
 		return Share{}, fmt.Errorf("not a lastshare share URL")
 	}
-	base := baseURL(shareURL)
+	base := "https://" + shareHost
+	if u.Scheme != "" && u.Host != "" {
+		base = u.Scheme + "://" + u.Host
+	}
 	api := base + "/api/shares/" + url.PathEscape(shareID)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, api, nil)
 	if err != nil {
@@ -102,7 +112,7 @@ func (c *Client) Resolve(ctx context.Context, shareURL string) (Share, error) {
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", httpx.BrowserUserAgent)
 
-	resp, err := c.httpClient().Do(req)
+	resp, err := c.HTTP.Do(req)
 	if err != nil {
 		return Share{}, err
 	}
@@ -134,17 +144,10 @@ func (c *Client) Resolve(ctx context.Context, shareURL string) (Share, error) {
 			Name:         strings.TrimSpace(f.Name),
 			Size:         int64(f.Size),
 			RelativePath: strings.TrimSpace(f.RelativePath),
-			DownloadURL:  base + "/api/shares/" + url.PathEscape(shareID) + "/files/" + url.PathEscape(id),
+			DownloadURL:  api + "/files/" + url.PathEscape(id),
 		})
 	}
 	return share, nil
-}
-
-func (c *Client) httpClient() *http.Client {
-	if c != nil && c.HTTP != nil {
-		return c.HTTP
-	}
-	return &http.Client{Timeout: 45 * time.Second}
 }
 
 // shareDoc mirrors the lastshare GET /api/shares/{id} response. `size` comes
@@ -177,14 +180,6 @@ func (n *flexInt) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
-func baseURL(raw string) string {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || u.Scheme == "" || u.Host == "" {
-		return "https://" + shareHost
-	}
-	return u.Scheme + "://" + u.Host
-}
-
 func validID(s string) string {
 	s = strings.TrimSpace(s)
 	if s == "" || len(s) > 100 {
@@ -199,15 +194,4 @@ func validID(s string) string {
 		}
 	}
 	return s
-}
-
-func pathParts(p string) []string {
-	raw := strings.Split(strings.Trim(p, "/"), "/")
-	out := raw[:0]
-	for _, part := range raw {
-		if part != "" {
-			out = append(out, part)
-		}
-	}
-	return out
 }

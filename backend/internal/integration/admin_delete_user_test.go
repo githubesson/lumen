@@ -12,46 +12,24 @@ import (
 	"time"
 
 	"github.com/githubesson/lumen/internal/auth"
-	"github.com/githubesson/lumen/internal/db"
 	"github.com/githubesson/lumen/internal/httpapi/handlers"
-	"github.com/githubesson/lumen/internal/httpapi/middleware"
 	"github.com/githubesson/lumen/internal/library"
 	"github.com/githubesson/lumen/internal/playlists"
 	"github.com/githubesson/lumen/internal/users"
-	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // Deleting an account is all or nothing, and removes the files the user
 // uploaded except one a global track has adopted.
 func TestAdminDeleteUserRemovesUploads(t *testing.T) {
-	url := os.Getenv("LUMEN_REVIEW_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("set LUMEN_REVIEW_TEST_DATABASE_URL to an isolated PostgreSQL database")
-	}
-	if err := db.Migrate(url); err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	pool, err := pgxpool.New(ctx, url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
-	exec := func(sql string, args ...any) {
-		t.Helper()
-		if _, err := pool.Exec(ctx, sql, args...); err != nil {
-			t.Fatal(err)
-		}
-	}
+	ctx, pool := openRedteamDB(t)
 
 	admin, target := uuid.New(), uuid.New()
 	for _, u := range []struct {
 		id   uuid.UUID
 		role string
 	}{{admin, "admin"}, {target, "user"}} {
-		exec(`INSERT INTO users(id,username,password_hash,role,must_reset_password) VALUES($1,$2,'test',$3,FALSE)`,
+		mustExec(t, pool, `INSERT INTO users(id,username,password_hash,role,must_reset_password) VALUES($1,$2,'test',$3,FALSE)`,
 			u.id, "deluser-"+u.id.String(), u.role)
 	}
 	t.Cleanup(func() {
@@ -79,28 +57,25 @@ func TestAdminDeleteUserRemovesUploads(t *testing.T) {
 	}
 	insert := func(owner *uuid.UUID, path string) uuid.UUID {
 		id := uuid.New()
-		exec(`INSERT INTO tracks(id,owner_id,title,duration_ms,file_path,file_size,format,audio_sha256) VALUES($1,$2,'t',1000,$3,5,'mp3',$4)`,
+		mustExec(t, pool, `INSERT INTO tracks(id,owner_id,title,duration_ms,file_path,file_size,format,audio_sha256) VALUES($1,$2,'t',1000,$3,5,'mp3',$4)`,
 			id, owner, path, id[:])
 		return id
 	}
 	ownID := insert(&target, own)
-	exec(`INSERT INTO track_aliases(track_id, file_path) VALUES($1, $2)`, ownID, dupe)
+	mustExec(t, pool, `INSERT INTO track_aliases(track_id, file_path) VALUES($1, $2)`, ownID, dupe)
 	insert(&target, adopted)
 	insert(nil, adopted) // a global track points at the same file
 
 	keepPL, dropPL := uuid.New(), uuid.New()
 	for _, id := range []uuid.UUID{keepPL, dropPL} {
-		exec(`INSERT INTO playlists(id, owner_id, name) VALUES($1, $2, 'p')`, id, target)
+		mustExec(t, pool, `INSERT INTO playlists(id, owner_id, name) VALUES($1, $2, 'p')`, id, target)
 	}
 	t.Cleanup(func() {
 		_, _ = pool.Exec(context.Background(), `DELETE FROM playlists WHERE id = ANY($1)`, []uuid.UUID{keepPL, dropPL})
 	})
 
 	sessions := auth.NewSessionStore(pool, "session", false, time.Hour)
-	token, _, err := sessions.Create(ctx, admin, httptest.NewRequest(http.MethodGet, "/", nil))
-	if err != nil {
-		t.Fatal(err)
-	}
+	token := sessionToken(t, ctx, sessions, admin)
 	h := &handlers.AdminUsers{
 		DB:        pool,
 		Users:     users.NewStore(pool),
@@ -108,8 +83,7 @@ func TestAdminDeleteUserRemovesUploads(t *testing.T) {
 		Library:   library.NewStore(pool),
 		MusicRoot: root,
 	}
-	router := chi.NewRouter()
-	router.Use(middleware.Authenticate(sessions), middleware.RequireUser)
+	router := authenticatedRouter(sessions)
 	router.Delete("/admin/users/{id}", h.Delete)
 	del := func(body string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodDelete, "/admin/users/"+target.String(), strings.NewReader(body))

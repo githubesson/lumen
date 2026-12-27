@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"sort"
@@ -172,18 +171,10 @@ type playbackCommandTrack struct {
 	Owned         bool   `json:"owned,omitempty"`
 }
 
-func (h *Activity) Upsert(w http.ResponseWriter, r *http.Request) {
-	u, ok := requireUser(w, r)
-	if !ok {
-		return
-	}
-	var req playbackActivityReq
-	if !decodeJSON(w, r, &req) {
-		return
-	}
-	out, err := h.Store.Upsert(r.Context(), activity.UpsertInput{
-		UserID:      u.ID,
-		DeviceID:    req.DeviceID,
+func (req *playbackActivityReq) upsertInput(userID uuid.UUID, deviceID string) activity.UpsertInput {
+	return activity.UpsertInput{
+		UserID:      userID,
+		DeviceID:    deviceID,
 		DeviceName:  req.DeviceName,
 		TrackID:     req.TrackID,
 		Title:       req.Title,
@@ -196,7 +187,19 @@ func (h *Activity) Upsert(w http.ResponseWriter, r *http.Request) {
 		IsPlaying:   req.IsPlaying,
 		Volume:      req.Volume,
 		Muted:       req.Muted,
-	})
+	}
+}
+
+func (h *Activity) Upsert(w http.ResponseWriter, r *http.Request) {
+	u, ok := requireUser(w, r)
+	if !ok {
+		return
+	}
+	var req playbackActivityReq
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	out, err := h.Store.Upsert(r.Context(), req.upsertInput(u.ID, req.DeviceID))
 	if err != nil {
 		var invalid activity.InvalidInputError
 		if errors.As(err, &invalid) {
@@ -375,22 +378,7 @@ func (h *Activity) readPlaybackSocket(
 				return errors.New("activity device_id does not match connection")
 			}
 			requestCtx, cancel := context.WithTimeout(ctx, playbackSocketWriteTimeout)
-			_, err := h.Store.Upsert(requestCtx, activity.UpsertInput{
-				UserID:      subscription.UserID,
-				DeviceID:    subscription.DeviceID,
-				DeviceName:  msg.Activity.DeviceName,
-				TrackID:     msg.Activity.TrackID,
-				Title:       msg.Activity.Title,
-				Artist:      msg.Activity.Artist,
-				Album:       msg.Activity.Album,
-				AlbumID:     msg.Activity.AlbumID,
-				CoverURL:    msg.Activity.CoverURL,
-				DurationSec: msg.Activity.DurationSec,
-				PositionSec: msg.Activity.PositionSec,
-				IsPlaying:   msg.Activity.IsPlaying,
-				Volume:      msg.Activity.Volume,
-				Muted:       msg.Activity.Muted,
-			})
+			_, err := h.Store.Upsert(requestCtx, msg.Activity.upsertInput(subscription.UserID, subscription.DeviceID))
 			cancel()
 			if err != nil {
 				return err
@@ -810,9 +798,7 @@ func validatePlaybackCommandArgs(
 		if err := decodeStrictArgs(raw, &args); err != nil || args.Playing == nil {
 			return nil, "", errors.New("set_playing requires boolean playing")
 		}
-		return marshalCommandArgs(struct {
-			Playing bool `json:"playing"`
-		}{Playing: *args.Playing}), playbackCapabilityPlayback, nil
+		return marshalCommandArgs(args), playbackCapabilityPlayback, nil
 	case "next", "previous":
 		var args struct{}
 		if err := decodeStrictArgs(raw, &args); err != nil {
@@ -827,9 +813,7 @@ func validatePlaybackCommandArgs(
 			*args.PositionSec < 0 || *args.PositionSec > 24*60*60 {
 			return nil, "", errors.New("seek requires position_sec between 0 and 86400")
 		}
-		return marshalCommandArgs(struct {
-			PositionSec float64 `json:"position_sec"`
-		}{PositionSec: *args.PositionSec}), playbackCapabilitySeek, nil
+		return marshalCommandArgs(args), playbackCapabilitySeek, nil
 	case "set_volume":
 		var args struct {
 			Volume *float64 `json:"volume"`
@@ -838,9 +822,7 @@ func validatePlaybackCommandArgs(
 			*args.Volume < 0 || *args.Volume > 1 {
 			return nil, "", errors.New("set_volume requires volume between 0 and 1")
 		}
-		return marshalCommandArgs(struct {
-			Volume float64 `json:"volume"`
-		}{Volume: *args.Volume}), playbackCapabilityVolume, nil
+		return marshalCommandArgs(args), playbackCapabilityVolume, nil
 	case "set_muted":
 		var args struct {
 			Muted *bool `json:"muted"`
@@ -848,9 +830,7 @@ func validatePlaybackCommandArgs(
 		if err := decodeStrictArgs(raw, &args); err != nil || args.Muted == nil {
 			return nil, "", errors.New("set_muted requires boolean muted")
 		}
-		return marshalCommandArgs(struct {
-			Muted bool `json:"muted"`
-		}{Muted: *args.Muted}), playbackCapabilityVolume, nil
+		return marshalCommandArgs(args), playbackCapabilityVolume, nil
 	case "set_shuffle":
 		var args struct {
 			Shuffle *bool `json:"shuffle"`
@@ -858,9 +838,7 @@ func validatePlaybackCommandArgs(
 		if err := decodeStrictArgs(raw, &args); err != nil || args.Shuffle == nil {
 			return nil, "", errors.New("set_shuffle requires boolean shuffle")
 		}
-		return marshalCommandArgs(struct {
-			Shuffle bool `json:"shuffle"`
-		}{Shuffle: *args.Shuffle}), playbackCapabilityQueue, nil
+		return marshalCommandArgs(args), playbackCapabilityQueue, nil
 	case "set_repeat":
 		var args struct {
 			Repeat *string `json:"repeat"`
@@ -869,9 +847,7 @@ func validatePlaybackCommandArgs(
 			(*args.Repeat != "off" && *args.Repeat != "all" && *args.Repeat != "one") {
 			return nil, "", errors.New("set_repeat requires repeat off, all, or one")
 		}
-		return marshalCommandArgs(struct {
-			Repeat string `json:"repeat"`
-		}{Repeat: *args.Repeat}), playbackCapabilityQueue, nil
+		return marshalCommandArgs(args), playbackCapabilityQueue, nil
 	default:
 		return nil, "", errors.New("unsupported playback command action")
 	}
@@ -940,13 +916,8 @@ func decodeStrictArgs(raw json.RawMessage, dst any) error {
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(dst); err != nil {
-		return err
-	}
-	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		return errors.New("multiple JSON values in command arguments")
-	}
-	return nil
+	// wsjson.Read already decoded raw as a single JSON field.
+	return decoder.Decode(dst)
 }
 
 func marshalCommandArgs(value any) json.RawMessage {

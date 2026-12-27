@@ -50,10 +50,7 @@ func newListServer(t *testing.T, pool *pgxpool.Pool, accounts ...uuid.UUID) *lis
 	t.Cleanup(traced.Close)
 	sessions := auth.NewSessionStore(traced, "session", false, time.Hour)
 	for _, account := range accounts {
-		token, _, err := sessions.Create(t.Context(), account, httptest.NewRequest("GET", "/", nil))
-		if err != nil {
-			t.Fatal(err)
-		}
+		token := sessionToken(t, t.Context(), sessions, account)
 		s.tokens[account] = token
 	}
 	s.router = httpapi.NewRouter(httpapi.Deps{
@@ -144,7 +141,7 @@ func TestTrackPageRevalidation(t *testing.T) {
 	if !strings.Contains(second.Body.String(), own.String()) || strings.TrimSpace(hidden.Body.String()) != "[]" {
 		t.Fatalf("personal upload: owner got %s, other got %s", second.Body, hidden.Body)
 	}
-	if err := library.NewStore(pool).SetFavorite(ctx, viewer, shared, true); err != nil {
+	if err := library.NewStore(pool).SetFavorite(ctx, viewer, shared); err != nil {
 		t.Fatal(err)
 	}
 	fav := page(viewer, path, tag, "2")
@@ -321,7 +318,7 @@ func newListWorld(t *testing.T, seed uint64) *listWorld {
 	if err := store.InviteCollaborator(ctx, p.ID, w.friend, playlists.RoleEditor); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.SetCollaboratorStatus(ctx, p.ID, w.friend, playlists.StatusAccepted); err != nil {
+	if err := store.AcceptInvite(ctx, p.ID, w.friend); err != nil {
 		t.Fatal(err)
 	}
 	for range 5 {
@@ -677,7 +674,7 @@ func TestAllFavoritesSnapshot(t *testing.T) {
 	lib := library.NewStore(pool)
 	kept, removed := redteamTrack(t, ctx, pool, nil, nil), redteamTrack(t, ctx, pool, nil, nil)
 	for _, id := range []uuid.UUID{kept, removed} {
-		if err := lib.SetFavorite(ctx, viewer, id, true); err != nil {
+		if err := lib.SetFavorite(ctx, viewer, id); err != nil {
 			t.Fatal(err)
 		}
 	}

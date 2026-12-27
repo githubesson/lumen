@@ -58,15 +58,30 @@ type InvalidInputError string
 
 func (e InvalidInputError) Error() string { return string(e) }
 
+const activityColumns = `
+	user_id, device_id, device_name, track_id, title,
+	COALESCE(artist, ''), COALESCE(album, ''), COALESCE(album_id, ''),
+	COALESCE(cover_url, ''), COALESCE(duration_sec, 0), position_sec,
+	is_playing, volume, muted, updated_at`
+
+func (out *Activity) scan(row pgx.Row) error {
+	return row.Scan(
+		&out.UserID, &out.DeviceID, &out.DeviceName, &out.TrackID, &out.Title,
+		&out.Artist, &out.Album, &out.AlbumID, &out.CoverURL,
+		&out.DurationSec, &out.PositionSec, &out.IsPlaying, &out.Volume,
+		&out.Muted, &out.UpdatedAt,
+	)
+}
+
 func (s *Store) Upsert(ctx context.Context, in UpsertInput) (*Activity, error) {
-	in.DeviceID = clean(in.DeviceID)
-	in.DeviceName = clean(in.DeviceName)
-	in.TrackID = clean(in.TrackID)
-	in.Title = clean(in.Title)
-	in.Artist = clean(in.Artist)
-	in.Album = clean(in.Album)
-	in.AlbumID = clean(in.AlbumID)
-	in.CoverURL = clean(in.CoverURL)
+	in.DeviceID = strings.TrimSpace(in.DeviceID)
+	in.DeviceName = strings.TrimSpace(in.DeviceName)
+	in.TrackID = strings.TrimSpace(in.TrackID)
+	in.Title = strings.TrimSpace(in.Title)
+	in.Artist = strings.TrimSpace(in.Artist)
+	in.Album = strings.TrimSpace(in.Album)
+	in.AlbumID = strings.TrimSpace(in.AlbumID)
+	in.CoverURL = strings.TrimSpace(in.CoverURL)
 	if in.DeviceID == "" {
 		return nil, InvalidInputError("device_id required")
 	}
@@ -89,8 +104,7 @@ func (s *Store) Upsert(ctx context.Context, in UpsertInput) (*Activity, error) {
 
 	// Keep $13 floating-point: COALESCE($13, 1) infers an integer parameter,
 	// causing pgx to truncate every fractional volume before sending it.
-	var out Activity
-	err := s.db.QueryRow(ctx, `
+	row := s.db.QueryRow(ctx, `
 		INSERT INTO playback_activity (
 			user_id, device_id, device_name, track_id, title, artist, album,
 			album_id, cover_url, duration_sec, position_sec, is_playing,
@@ -114,49 +128,32 @@ func (s *Store) Upsert(ctx context.Context, in UpsertInput) (*Activity, error) {
 			volume = COALESCE($13, playback_activity.volume),
 			muted = COALESCE($14, playback_activity.muted),
 			updated_at = NOW()
-		RETURNING
-			user_id, device_id, device_name, track_id, title,
-			COALESCE(artist, ''), COALESCE(album, ''), COALESCE(album_id, ''),
-			COALESCE(cover_url, ''), COALESCE(duration_sec, 0), position_sec,
-			is_playing, volume, muted, updated_at`,
+		RETURNING `+activityColumns,
 		in.UserID, in.DeviceID, in.DeviceName, in.TrackID, in.Title, in.Artist,
 		in.Album, in.AlbumID, in.CoverURL, in.DurationSec, in.PositionSec,
 		in.IsPlaying, in.Volume, in.Muted,
-	).Scan(
-		&out.UserID, &out.DeviceID, &out.DeviceName, &out.TrackID, &out.Title,
-		&out.Artist, &out.Album, &out.AlbumID, &out.CoverURL,
-		&out.DurationSec, &out.PositionSec, &out.IsPlaying, &out.Volume,
-		&out.Muted, &out.UpdatedAt,
 	)
-	if err != nil {
+	var out Activity
+	if err := out.scan(row); err != nil {
 		return nil, err
 	}
 	return &out, nil
 }
 
 func (s *Store) Current(ctx context.Context, userID uuid.UUID, excludeDeviceID string, maxAge time.Duration) (*Activity, error) {
-	excludeDeviceID = clean(excludeDeviceID)
+	excludeDeviceID = strings.TrimSpace(excludeDeviceID)
 	cutoff := time.Now().Add(-maxAge)
-	var out Activity
-	err := s.db.QueryRow(ctx, `
-		SELECT
-			user_id, device_id, device_name, track_id, title,
-			COALESCE(artist, ''), COALESCE(album, ''), COALESCE(album_id, ''),
-			COALESCE(cover_url, ''), COALESCE(duration_sec, 0), position_sec,
-			is_playing, volume, muted, updated_at
+	row := s.db.QueryRow(ctx, `
+		SELECT `+activityColumns+`
 		FROM playback_activity
 		WHERE user_id = $1
 		  AND updated_at >= $2
 		  AND ($3 = '' OR device_id <> $3)
 		ORDER BY updated_at DESC
 		LIMIT 1`, userID, cutoff, excludeDeviceID,
-	).Scan(
-		&out.UserID, &out.DeviceID, &out.DeviceName, &out.TrackID, &out.Title,
-		&out.Artist, &out.Album, &out.AlbumID, &out.CoverURL,
-		&out.DurationSec, &out.PositionSec, &out.IsPlaying, &out.Volume,
-		&out.Muted, &out.UpdatedAt,
 	)
-	if err != nil {
+	var out Activity
+	if err := out.scan(row); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, nil
 		}
@@ -175,40 +172,22 @@ func (s *Store) ListRecent(
 ) ([]Activity, error) {
 	cutoff := time.Now().Add(-maxAge)
 	rows, err := s.db.Query(ctx, `
-		SELECT
-			user_id, device_id, device_name, track_id, title,
-			COALESCE(artist, ''), COALESCE(album, ''), COALESCE(album_id, ''),
-			COALESCE(cover_url, ''), COALESCE(duration_sec, 0), position_sec,
-			is_playing, volume, muted, updated_at
+		SELECT `+activityColumns+`
 		FROM playback_activity
 		WHERE user_id = $1 AND updated_at >= $2
 		ORDER BY updated_at DESC`, userID, cutoff)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-
-	out := make([]Activity, 0)
-	for rows.Next() {
-		var row Activity
-		if err := rows.Scan(
-			&row.UserID, &row.DeviceID, &row.DeviceName, &row.TrackID, &row.Title,
-			&row.Artist, &row.Album, &row.AlbumID, &row.CoverURL,
-			&row.DurationSec, &row.PositionSec, &row.IsPlaying, &row.Volume,
-			&row.Muted, &row.UpdatedAt,
-		); err != nil {
-			return nil, err
-		}
-		out = append(out, row)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return out, nil
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (Activity, error) {
+		var out Activity
+		err := out.scan(row)
+		return out, err
+	})
 }
 
 func (s *Store) Delete(ctx context.Context, userID uuid.UUID, deviceID string) error {
-	deviceID = clean(deviceID)
+	deviceID = strings.TrimSpace(deviceID)
 	if deviceID == "" {
 		return nil
 	}
@@ -224,8 +203,4 @@ func (s *Store) Delete(ctx context.Context, userID uuid.UUID, deviceID string) e
 func (s *Store) DeleteStale(ctx context.Context) error {
 	_, err := s.db.Exec(ctx, `DELETE FROM playback_activity WHERE updated_at < NOW() - INTERVAL '1 day'`)
 	return err
-}
-
-func clean(s string) string {
-	return strings.TrimSpace(s)
 }

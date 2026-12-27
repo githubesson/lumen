@@ -66,17 +66,16 @@ const (
 // trackState is a track's current title/artists/album in alias form, how
 // full that metadata is, and whether it was edited on purpose.
 type trackState struct {
-	cur     AliasInput
-	full    Fullness
-	ownerID *uuid.UUID
-	edited  bool
+	cur    AliasInput
+	full   Fullness
+	edited bool
 }
 
 // trackMetadata loads a live local track's trackState. Locks the track row.
 func trackMetadata(ctx context.Context, q pgx.Tx, trackID uuid.UUID) (trackState, error) {
 	var st trackState
 	err := q.QueryRow(ctx, `
-		SELECT t.file_path, t.title, t.owner_id, t.metadata_edited_at IS NOT NULL,
+		SELECT t.file_path, t.title, t.metadata_edited_at IS NOT NULL,
 		       COALESCE((SELECT STRING_AGG(ar.name, ', ' ORDER BY ta.position, ar.name)
 		                 FROM track_artists ta JOIN artists ar ON ar.id = ta.artist_id
 		                 WHERE ta.track_id = t.id AND ta.role <> 'composer'), ''),
@@ -85,7 +84,7 @@ func trackMetadata(ctx context.Context, q pgx.Tx, trackID uuid.UUID) (trackState
 		FROM tracks t
 		WHERE t.id = $1 AND t.deleted_at IS NULL AND t.source = 'local'
 		FOR UPDATE`, trackID).
-		Scan(&st.cur.FilePath, &st.cur.Title, &st.ownerID, &st.edited,
+		Scan(&st.cur.FilePath, &st.cur.Title, &st.edited,
 			&st.cur.ArtistNames, &st.cur.AlbumTitle, &st.full.HasArtists, &st.full.HasAlbum)
 	return st, err
 }
@@ -119,12 +118,8 @@ func AdoptDuplicate(ctx context.Context, q pgx.Tx, trackID uuid.UUID, full Fulln
 	}
 	cur := st.cur
 
-	t.Title = dbtext.Name(t.Title)
-	t.Genre = dbtext.Clean(t.Genre)
-	t.Composer = dbtext.Clean(t.Composer)
-	t.Comments = dbtext.Clean(t.Comments)
-	t.Format = dbtext.Clean(t.Format)
-	if err := cleanTrackFilePath(&t); err != nil {
+	t.cleanMetadata()
+	if err := validateTrackFilePath(t.FilePath); err != nil {
 		return "", false, err
 	}
 	if err := unswapTags(ctx, q, trackID, &cur); err != nil {
@@ -345,7 +340,7 @@ func adoptAlias(ctx context.Context, tx pgx.Tx, trackID uuid.UUID, aliasID int64
 	}
 	var albumID *uuid.UUID
 	if alias.AlbumTitle != "" {
-		id, err := aliasAlbum(ctx, tx, alias.AlbumTitle, names, ownerID)
+		id, err := aliasAlbum(ctx, tx, alias.AlbumTitle, names, artistIDs, ownerID)
 		if err != nil {
 			return false, err
 		}
@@ -470,7 +465,7 @@ func titleCredits(title, name string) bool {
 // artist, then by another of its artists, then one without an album artist.
 // The only album with that title must be the one ingest created, whoever its
 // album artist is. Creates one by the primary artist if nothing matches.
-func aliasAlbum(ctx context.Context, tx pgx.Tx, title string, artists []string, ownerID *uuid.UUID) (uuid.UUID, error) {
+func aliasAlbum(ctx context.Context, tx pgx.Tx, title string, artists []string, artistIDs []uuid.UUID, ownerID *uuid.UUID) (uuid.UUID, error) {
 	lower := make([]string, len(artists))
 	for i, name := range artists {
 		lower[i] = strings.ToLower(dbtext.Clean(name))
@@ -487,16 +482,12 @@ func aliasAlbum(ctx context.Context, tx pgx.Tx, title string, artists []string, 
 		      OR NOT EXISTS (SELECT 1 FROM albums o WHERE o.title = $1 AND o.id <> al.id))
 		ORDER BY LOWER(ar.name) = $3 DESC NULLS LAST, ar.id IS NOT NULL DESC, al.created_at, al.id
 		LIMIT 1`, dbtext.Clean(title), lower, primary).Scan(&id)
-	if err == nil || !errors.Is(err, pgx.ErrNoRows) {
+	if !errors.Is(err, pgx.ErrNoRows) {
 		return id, err
 	}
 	var artistID *uuid.UUID
-	if len(artists) > 0 {
-		aid, err := UpsertArtist(ctx, tx, artists[0])
-		if err != nil {
-			return uuid.Nil, err
-		}
-		artistID = &aid
+	if len(artistIDs) > 0 {
+		artistID = &artistIDs[0]
 	}
 	return UpsertAlbum(ctx, tx, title, artistID, 0, false, "", ownerID)
 }

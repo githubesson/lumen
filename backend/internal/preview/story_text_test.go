@@ -100,7 +100,7 @@ func BenchmarkStoryText(b *testing.B) {
 			in := Input{Title: s, Artist: s}
 			b.ReportAllocs()
 			for b.Loop() {
-				drawStoryCard(b.Context(), img, in)
+				drawStoryCard(img, in, nil)
 			}
 		})
 	}
