@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/githubesson/lumen/internal/httpapi/handlers"
+	"github.com/githubesson/lumen/internal/ingest"
 	"github.com/githubesson/lumen/internal/library"
 	"github.com/githubesson/lumen/internal/musicroots"
 	"github.com/go-chi/chi/v5"
@@ -54,6 +55,13 @@ func TestRemoveRootPurgeKeepsWatchedTracks(t *testing.T) {
 	// as an alias of the same track.
 	dupeCopy := filepath.Join(keepDir, "dupe-copy.mp3")
 	if err := os.WriteFile(dupeCopy, []byte("audio"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sum, err := ingest.AudioSHA256(ctx, dupeCopy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE tracks SET audio_sha256=decode($1,'hex') WHERE id=$2`, sum, tracks[filepath.Join(ext, "dupe.mp3")]); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := pool.Exec(ctx, `INSERT INTO track_aliases(track_id, file_path) VALUES($1, $2)`,
@@ -144,7 +152,7 @@ func TestRemoveRootPurgeKeepsWatchedTracks(t *testing.T) {
 
 	// A failed removal leaves both the root and its tracks as they were.
 	boom := errors.New("boom")
-	err := store.DeleteWith(ctx, ids[3], func(tx pgx.Tx, _ []musicroots.Root) error {
+	err = store.DeleteWith(ctx, ids[3], func(tx pgx.Tx, _ []musicroots.Root) error {
 		if _, err := library.SoftDeleteRootTracks(ctx, tx, hidden+string(filepath.Separator), nil, []string{primary + string(filepath.Separator)}); err != nil {
 			return err
 		}
@@ -174,5 +182,71 @@ func TestRemoveRootPurgeKeepsWatchedTracks(t *testing.T) {
 	remove(ids[1])
 	if !deleted(filepath.Join(ext, "dupe.mp3")) {
 		t.Error("track whose only remaining copy was in the removed folder was kept")
+	}
+}
+
+func TestRemoveRootValidatesAliasAudio(t *testing.T) {
+	m := newMovedLibrary(t)
+	type original struct {
+		id         uuid.UUID
+		path, good string
+	}
+	var originals []original
+	for _, name := range []string{"empty", "overwritten", "later valid copy"} {
+		path := m.write(m.extra, name+".flac", name)
+		id := m.ingest(path)
+		m.love(id)
+		first := m.write(m.primary, name+".flac", name)
+		if got := m.ingest(first); got != id {
+			t.Fatal("duplicate did not record an alias")
+		}
+		if name == "empty" {
+			if err := os.Truncate(first, 0); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			m.write(m.primary, name+".flac", "different song")
+		}
+		var good string
+		if name == "later valid copy" {
+			good = m.write(m.primary, "good.flac", name)
+			if got := m.ingest(good); got != id {
+				t.Fatal("second copy did not record an alias")
+			}
+		}
+		originals = append(originals, original{id, path, good})
+	}
+	tx, err := m.pool.Begin(m.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(m.ctx)
+	sep := string(filepath.Separator)
+	n, err := library.SoftDeleteRootTracks(m.ctx, tx, m.extra+sep, nil, []string{m.primary + sep})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(m.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n != 2 {
+		t.Errorf("purged %d tracks, want 2", n)
+	}
+	for _, old := range originals {
+		var path string
+		var deleted bool
+		var aliases int
+		err := m.pool.QueryRow(m.ctx, "SELECT file_path,deleted_at IS NOT NULL,(SELECT COUNT(*) FROM track_aliases WHERE track_id=t.id) FROM tracks t WHERE id=$1", old.id).Scan(&path, &deleted, &aliases)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := old.good
+		if want == "" {
+			want = old.path
+		}
+		if deleted != (old.good == "") || path != want || aliases != 1 {
+			t.Errorf("%s became %q with deleted=%v and %d aliases", old.path, path, deleted, aliases)
+		}
+		m.wantRefs(old.id, loved)
 	}
 }

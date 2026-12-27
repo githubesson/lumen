@@ -69,7 +69,24 @@ func (s *Service) Rescan(ctx context.Context, p *RescanProgress) error {
 }
 
 func (s *Service) RescanWithOptions(ctx context.Context, p *RescanProgress, options RescanOptions) error {
-	defer p.Done.Store(true)
+	_, err := safego.Call("library rescan", func() (struct{}, error) {
+		return struct{}{}, s.rescan(ctx, p, options)
+	})
+	// A status reader that observes Done must already see the final error.
+	if err != nil {
+		msg := err.Error()
+		p.Failure.Store(&msg)
+	}
+	p.Done.Store(true)
+	return err
+}
+
+var errRootUnavailable = errors.New("music root unavailable")
+
+func (s *Service) rescan(ctx context.Context, p *RescanProgress, options RescanOptions) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	roots := s.AllRoots(ctx)
 	s.log().Info("rescan starting", "roots", roots)
 	var noted map[string]library.MusicDrive
@@ -81,12 +98,22 @@ func (s *Service) RescanWithOptions(ctx context.Context, p *RescanProgress, opti
 	}
 	drives := findDrives(roots, noted)
 	liveRoots := make([]string, 0, len(roots))
+	var unavailable error
 	for _, root := range roots {
-		if _, err := os.Stat(root); err != nil {
+		info, err := os.Lstat(root)
+		if err == nil && !info.IsDir() {
+			err = fmt.Errorf("%q is not a directory", root)
+		}
+		if err != nil {
 			s.log().Warn("rescan root unavailable", "root", root, "err", err)
+			p.Errored.Add(1)
+			unavailable = err
 			continue
 		}
 		liveRoots = append(liveRoots, root)
+	}
+	if len(liveRoots) == 0 {
+		return fmt.Errorf("no usable music roots: %w", unavailable)
 	}
 	var fingerprints map[string]library.IngestFingerprint
 	if !options.Force && s.Library != nil {
@@ -107,18 +134,27 @@ func (s *Service) RescanWithOptions(ctx context.Context, p *RescanProgress, opti
 		s.deleted.Store(deleted)
 		defer s.deleted.Store(nil)
 	}
+	scanned := false
 	for _, root := range uniqueScanRoots(liveRoots) {
 		before := p.Processed.Load()
 		beforeInserted := p.Inserted.Load()
 		if err := s.rescanRoot(ctx, root, p, fingerprints, drives); err != nil {
 			s.log().Warn("rescan root aborted", "root", root, "err", err)
+			if errors.Is(err, errRootUnavailable) {
+				unavailable = err
+				continue
+			}
 			return err
 		}
+		scanned = true
 		s.log().Info("rescan root done",
 			"root", root,
 			"processed", p.Processed.Load()-before,
 			"inserted", p.Inserted.Load()-beforeInserted,
 		)
+	}
+	if !scanned {
+		return fmt.Errorf("no usable music roots: %w", unavailable)
 	}
 	if s.Library != nil {
 		if err := s.findUploads(ctx, liveRoots, p); err != nil {
@@ -137,12 +173,11 @@ func (s *Service) RescanWithOptions(ctx context.Context, p *RescanProgress, opti
 	}
 	if s.Library != nil {
 		if err := s.pruneMissing(ctx, roots, drives, options.Gone, started, p); err != nil {
-			s.log().Warn("prune missing failed", "err", err)
-		} else {
-			drives.noteDown(noted, started.Add(time.Since(begun)))
-			if err := s.Library.SaveMusicDrives(ctx, noted); err != nil {
-				s.log().Warn("noting down the music drives failed", "err", err)
-			}
+			return fmt.Errorf("prune missing: %w", err)
+		}
+		drives.noteDown(noted, started.Add(time.Since(begun)))
+		if err := s.Library.SaveMusicDrives(ctx, noted); err != nil {
+			return fmt.Errorf("save music drives: %w", err)
 		}
 	}
 	s.log().Info("rescan complete",
@@ -287,9 +322,19 @@ func (s *Service) readAhead(ctx context.Context, root string, p *RescanProgress,
 
 	before := p.Total.Load()
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
+		if path == root && err == nil && !d.IsDir() {
+			err = fmt.Errorf("%q is not a directory", root)
+		}
 		if err != nil {
 			s.log().Warn("rescan walk error", "root", root, "path", path, "err", err)
 			drives.failed(path, err)
+			p.Errored.Add(1)
+			if path == root {
+				return fmt.Errorf("%w: %w", errRootUnavailable, err)
+			}
 			return nil
 		}
 		if d.IsDir() {
@@ -303,11 +348,6 @@ func (s *Service) readAhead(ctx context.Context, root string, p *RescanProgress,
 			return nil
 		}
 		p.Total.Add(1)
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-		}
 		abs, absErr := filepath.Abs(path)
 		if fingerprint, ok := fingerprints[abs]; absErr == nil && ok {
 			if matchesFingerprint(d, fingerprint) {
@@ -498,6 +538,7 @@ func (s *Service) pruneMissing(ctx context.Context, roots []string, drives scanD
 		defer s.gone.remove(fp)
 	}
 	s.playOtherCopies(ctx, elsewhere, nil)
+	var pruneErr error
 	for _, fp := range prune {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -517,6 +558,7 @@ func (s *Service) pruneMissing(ctx context.Context, roots []string, drives scanD
 		removed, err := s.Library.PruneByPath(ctx, fp, started)
 		if err != nil {
 			s.log().Warn("prune failed", "path", fp, "err", err)
+			pruneErr = err
 			continue
 		}
 		if removed {
@@ -524,11 +566,11 @@ func (s *Service) pruneMissing(ctx context.Context, roots []string, drives scanD
 		}
 	}
 	if n, err := s.Library.ClearIngestErrors(ctx, stale); err != nil {
-		s.log().Warn("clearing ingest errors failed", "err", err)
+		return fmt.Errorf("clear ingest errors: %w", err)
 	} else {
 		p.Pruned.Add(n)
 	}
-	return s.reportKept(ctx, prefixes, kept, p)
+	return errors.Join(pruneErr, s.reportKept(ctx, prefixes, kept, p))
 }
 
 // reportKept sums up the missing files that are still in the library.

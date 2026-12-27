@@ -78,3 +78,32 @@ func TestWatcherIgnoresNewHiddenDir(t *testing.T) {
 		t.Fatalf("watching %v under a hidden dir", w.watchSet)
 	}
 }
+
+func TestRefreshKeepsDirectoryAddedAfterParentWalk(t *testing.T) {
+	root, removed := t.TempDir(), t.TempDir()
+	w := NewWatcher(&Service{MusicRoot: root})
+	fw, err := fsnotify.NewWatcher()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fw.Close()
+	w.fw = fw
+	w.Refresh(t.Context())
+	want := map[string]bool{root: true} // the parent has already been listed
+	child := filepath.Join(root, "new")
+	if err := os.Mkdir(child, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{child, removed} {
+		w.handle(t.Context(), fsnotify.Event{Name: dir, Op: fsnotify.Create})
+	}
+	w.fwMu.Lock()
+	defer w.fwMu.Unlock()
+	if !w.isTracked(child) || !w.isTracked(removed) {
+		t.Fatal("expected both directories to be tracked before reconciliation")
+	}
+	w.unwatchMissing(want, []string{root})
+	if !w.isTracked(child) || w.isTracked(removed) {
+		t.Errorf("tracked after reconciliation = %v", w.watchSet)
+	}
+}

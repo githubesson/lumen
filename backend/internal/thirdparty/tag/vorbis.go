@@ -219,15 +219,6 @@ func (m *metadataVorbis) Year() int {
 	// The date need to follow the international standard https://en.wikipedia.org/wiki/ISO_8601
 	// and obviously the VorbisComment standard https://wiki.xiph.org/VorbisComment#Date_and_time
 	switch len(m.c["date"]) {
-	case 0:
-		// Fallback on year tag as some files use that.
-		if len(m.c["year"]) != 0 {
-			year, err := strconv.Atoi(m.c["year"])
-			if err == nil {
-				return year
-			}
-		}
-		return 0
 	case 4:
 		dateFormat = "2006"
 	case 7:
@@ -236,8 +227,16 @@ func (m *metadataVorbis) Year() int {
 		dateFormat = "2006-01-02"
 	}
 
-	t, _ := time.Parse(dateFormat, m.c["date"])
-	return t.Year()
+	if dateFormat != "" {
+		if t, err := time.Parse(dateFormat, m.c["date"]); err == nil && t.Year() > 0 {
+			return t.Year()
+		}
+	}
+	// A separate YEAR may be present even when DATE is malformed.
+	if year, err := strconv.Atoi(m.c["year"]); err == nil && year > 0 && year <= 9999 {
+		return year
+	}
+	return 0
 }
 
 func (m *metadataVorbis) Track() (int, int) {

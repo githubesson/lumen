@@ -30,6 +30,7 @@ func TestPerformerEditsKeepComposerCredit(t *testing.T) {
 		want       []library.TrackArtist
 	}{
 		{[]string{primary.Name}, nil, []library.TrackArtist{primary, composer}},
+		{[]string{"", " ", "  " + primary.Name + "  "}, nil, []library.TrackArtist{primary, composer}},
 		{[]string{}, nil, []library.TrackArtist{composer}},
 		{[]string{}, &blank, nil},
 	} {

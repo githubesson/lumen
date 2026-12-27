@@ -25,6 +25,9 @@ type Usage struct {
 // don't follow symlinks. Missing or unreadable roots and entries count as
 // empty; the only error is ctx ending mid-walk.
 func MeasureUsage(ctx context.Context, roots []string) ([]Usage, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	out := make([]Usage, len(roots))
 	norm := make([]string, len(roots))
 	for i, r := range roots {
@@ -45,10 +48,9 @@ func MeasureUsage(ctx context.Context, roots []string) ([]Usage, error) {
 				covered = append(covered, j)
 			}
 		}
-		seen := 0
 		err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-			if seen++; seen%1024 == 0 && ctx.Err() != nil {
-				return ctx.Err()
+			if cerr := ctx.Err(); cerr != nil {
+				return cerr
 			}
 			if err != nil || !d.Type().IsRegular() {
 				return nil

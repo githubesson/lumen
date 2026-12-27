@@ -139,7 +139,6 @@ func TestReaches(t *testing.T) {
 
 func TestMeasureUsageCancelled(t *testing.T) {
 	dir := t.TempDir()
-	// The walk checks ctx every 1024 entries.
 	for i := range 2048 {
 		writeFile(t, filepath.Join(dir, fmt.Sprintf("%04d.flac", i)), 1)
 	}
@@ -224,5 +223,13 @@ func TestUsageCacheFreshSupersedesInFlightWalk(t *testing.T) {
 	cached, _, err := c.Get(ctx, roots, false)
 	if err != nil || cached[0].Files != 2 {
 		t.Fatalf("cached = %+v, %v; want the fresh result", cached, err)
+	}
+}
+
+func TestMeasureUsageCancelledEmptyRoot(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := MeasureUsage(ctx, []string{t.TempDir()}); err != context.Canceled {
+		t.Errorf("MeasureUsage error = %v", err)
 	}
 }

@@ -742,10 +742,12 @@ func replaceTrackArtists(ctx context.Context, q pgx.Tx, trackID uuid.UUID, names
 	kept := make([]string, 0, len(names))
 	positions := make([]int32, 0, len(names))
 	roles := make([]string, 0, len(names))
-	for i, name := range names {
+	for _, name := range names {
+		name = strings.TrimSpace(dbtext.Clean(name))
 		if name == "" {
 			continue
 		}
+		i := len(kept)
 		kept = append(kept, dbtext.Name(name))
 		positions = append(positions, int32(i))
 		if i == 0 {
@@ -1004,8 +1006,12 @@ func (s *Store) UpdateAlbum(ctx context.Context, id uuid.UUID, p AlbumPatch) err
 		"UPDATE albums SET %s WHERE id = $%d",
 		setClause, len(args),
 	)
-	if _, err := tx.Exec(ctx, stmt, args...); err != nil {
+	tag, err := tx.Exec(ctx, stmt, args...)
+	if err != nil {
 		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
 	}
 	return tx.Commit(ctx)
 }
@@ -1431,7 +1437,7 @@ func (s *Store) SoftDeleteTracksUnderPath(ctx context.Context, prefix string) (i
 // removed one (inner), or outside the removed root and under any live root
 // (live); a live root around the removed one doesn't count for files inside
 // it, since reaching this means its scan doesn't get there. An alias only
-// counts while its file is on disk: ingest unlinks duplicates under the
+// counts when its file still holds the same audio. Ingest unlinks copies in the
 // primary root and keeps just their metadata. A track kept only by an alias
 // gets that copy as its file, since playback opens the canonical path and
 // that one is no longer watched. Runs in the caller's transaction, alongside
@@ -1451,72 +1457,69 @@ func SoftDeleteRootTracks(ctx context.Context, tx pgx.Tx, prefix string, inner, 
 			    AND EXISTS (SELECT 1 FROM unnest($3::text[]) k WHERE starts_with(` + x + `, k))))`
 	}
 
+	// Only tracks whose own file will be lost need another copy. Finish
+	// reading the rows before checking a file, which can query this same
+	// transaction for its recorded identity when ffmpeg is unavailable.
 	rows, err := tx.Query(ctx, `
-		SELECT a.track_id, a.file_path, t.file_path, `+watched("t.file_path")+`
+		SELECT a.track_id, a.file_path, t.file_path, COALESCE(encode(t.audio_sha256, 'hex'), '')
 		FROM track_aliases a
 		JOIN tracks t ON t.id = a.track_id
-		WHERE `+candidate+` AND `+watched("a.file_path")+`
-		ORDER BY a.track_id, a.id`, prefix, inner, live)
+		WHERE `+candidate+` AND NOT `+watched("t.file_path")+` AND `+watched("a.file_path")+`
+		ORDER BY a.track_id, a.id FOR UPDATE OF t`, prefix, inner, live)
 	if err != nil {
 		return 0, err
 	}
-	type promotion struct {
-		path, oldPath string
-		size          int64
+	type copyFile struct {
+		ID                    uuid.UUID
+		Path, Original, Audio string
 	}
-	// Non-nil: a nil slice is sent as NULL, and NOT (id = ANY(NULL)) is never
-	// true, so nothing would be purged.
-	keepIDs := []uuid.UUID{}
-	kept := map[uuid.UUID]bool{}
-	promote := map[uuid.UUID]promotion{}
-	for rows.Next() {
-		var id uuid.UUID
-		var path, canonical string
-		var canonicalWatched bool
-		if err := rows.Scan(&id, &path, &canonical, &canonicalWatched); err != nil {
-			rows.Close()
-			return 0, err
-		}
-		if kept[id] {
-			continue // the first copy found is the one promoted, if any
-		}
-		info, err := os.Stat(path)
-		if err != nil || !info.Mode().IsRegular() {
-			continue
-		}
-		kept[id] = true
-		keepIDs = append(keepIDs, id)
-		if !canonicalWatched {
-			promote[id] = promotion{path: path, oldPath: canonical, size: info.Size()}
-		}
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
+	copies, err := pgx.CollectRows(rows, pgx.RowToStructByPos[copyFile])
+	if err != nil {
 		return 0, err
 	}
-	for id, p := range promote {
-		// Same audio, so normally the same container; if the extension
+	var promoted uuid.UUID
+	for _, c := range copies {
+		if c.ID == promoted || c.Audio == "" {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		info, err := os.Lstat(c.Path)
+		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+			continue
+		}
+		if !aliasMatchesAudio(ctx, tx, c.Path, c.Audio) {
+			continue // leave the historical alias for reconciliation
+		}
+		now, err := os.Lstat(c.Path)
+		if err != nil || !os.SameFile(info, now) || info.Size() != now.Size() || !info.ModTime().Equal(now.ModTime()) {
+			continue
+		}
+		// Same audio, so normally the same container. If the extension
 		// differs, fall back to it the way ingest does for untagged files.
 		format := ""
-		if ext := filepath.Ext(p.path); !strings.EqualFold(ext, filepath.Ext(p.oldPath)) {
+		if ext := filepath.Ext(c.Path); !strings.EqualFold(ext, filepath.Ext(c.Original)) {
 			format = strings.TrimPrefix(strings.ToUpper(ext), ".")
 		}
 		if _, err := tx.Exec(ctx, `
 			UPDATE tracks SET file_path = $2, file_size = $3,
+				ingested_file_path = NULL, ingested_file_size = NULL, ingested_mtime_ns = NULL,
 				format = COALESCE(NULLIF($4, ''), format), updated_at = NOW()
-			WHERE id = $1`, id, p.path, p.size, format); err != nil {
+			WHERE id = $1`, c.ID, c.Path, info.Size(), format); err != nil {
 			return 0, err
 		}
-		if _, err := tx.Exec(ctx, `DELETE FROM track_aliases WHERE track_id = $1 AND file_path = $2`, id, p.path); err != nil {
+		if _, err := tx.Exec(ctx, `DELETE FROM track_aliases WHERE track_id = $1 AND file_path = $2`, c.ID, c.Path); err != nil {
 			return 0, err
 		}
+		promoted = c.ID
 	}
 
+	// Any promoted track now has a watched file_path.
 	tag, err := tx.Exec(ctx, `
 		UPDATE tracks t SET deleted_at = NOW()
 		WHERE `+candidate+`
-		  AND NOT `+watched("t.file_path")+`
-		  AND NOT (t.id = ANY($4::uuid[]))`, prefix, inner, live, keepIDs)
+		  AND NOT `+watched("t.file_path"), prefix, inner, live)
 	if err != nil {
 		return 0, err
 	}

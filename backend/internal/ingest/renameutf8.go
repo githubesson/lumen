@@ -10,31 +10,42 @@ import (
 	"strings"
 
 	"github.com/githubesson/lumen/internal/dbtext"
+	"github.com/githubesson/lumen/internal/pathsafe"
 )
+
+// A secondary root can be nested inside the managed tree. Even the primary
+// root's pre-pass must leave that subtree alone.
+func (s *Service) canRename(ctx context.Context, path string) bool {
+	if !s.inPrimaryRoot(path) {
+		return false
+	}
+	for _, root := range s.AllRoots(ctx)[1:] {
+		if !s.inPrimaryRoot(root) {
+			continue
+		}
+		if in, err := pathsafe.WithinRoot(root, path); err != nil || in {
+			return false
+		}
+	}
+	return true
+}
 
 // fixInvalidUTF8Path renames any path segments PostgreSQL cannot store
 // (invalid UTF-8 or NUL bytes), stripping the offending bytes, and returns
-// the resulting path. Only segments below the containing music root are
-// renamed; when no configured root matches, only the file name itself is
-// touched. On any rename failure the remaining path is returned as-is so
-// ingest surfaces the usual error.
+// the resulting path. Only names below the managed root may be repaired.
 func (s *Service) fixInvalidUTF8Path(ctx context.Context, path string) string {
-	if dbtext.Valid(path) {
+	if dbtext.Valid(path) || !s.canRename(ctx, path) {
 		return path
 	}
-	sep := string(filepath.Separator)
-	base := ""
-	for _, root := range s.AllRoots(ctx) {
-		root = strings.TrimRight(root, sep)
-		if root != "" && strings.HasPrefix(path, root+sep) && len(root) > len(base) {
-			base = root
-		}
+	cur := s.MusicRoot
+	if filepath.IsAbs(path) {
+		cur, _ = filepath.Abs(cur)
 	}
-	if base == "" {
-		base = filepath.Dir(path)
+	rel, err := filepath.Rel(cur, path)
+	if err != nil || rel == "." {
+		return path
 	}
-	cur := base
-	segs := strings.Split(strings.TrimPrefix(path, base+sep), sep)
+	segs := strings.Split(rel, string(filepath.Separator))
 	for i, seg := range segs {
 		from := filepath.Join(cur, seg)
 		if dbtext.Valid(seg) {
@@ -76,6 +87,9 @@ func (s *Service) renameInvalid(ctx context.Context, from, dir, name string) (st
 // continues inside the renamed directory immediately, so its contents are
 // ingested in the same rescan pass instead of the next one.
 func (s *Service) sanitizeTree(ctx context.Context, root string) {
+	if !s.inPrimaryRoot(root) {
+		return
+	}
 	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
@@ -91,7 +105,7 @@ func (s *Service) sanitizeTree(ctx context.Context, root string) {
 		if d.IsDir() && strings.HasPrefix(d.Name(), ".") {
 			return filepath.SkipDir
 		}
-		if dbtext.Valid(d.Name()) {
+		if dbtext.Valid(d.Name()) || !s.canRename(ctx, path) {
 			return nil
 		}
 		to, rerr := s.renameInvalid(ctx, path, filepath.Dir(path), d.Name())

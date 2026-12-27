@@ -348,8 +348,6 @@ func (h *Library) Rescan(w http.ResponseWriter, r *http.Request) {
 	}
 	job := func() {
 		if err := h.Ingest.RescanWithOptions(scanCtx, p, options); err != nil {
-			msg := err.Error()
-			p.Failure.Store(&msg)
 			h.log().Error("library rescan failed", "err", err)
 		}
 	}

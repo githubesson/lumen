@@ -53,7 +53,7 @@ func (s *Service) settleReplaced(ctx context.Context, paths []string, went bool)
 		}
 		var audio []byte
 		if info, err := os.Stat(path); err == nil {
-			if sum, err := AudioSHA256(ctx, path); err == nil && unchangedSince(path, info) {
+			if sum, err := library.FileAudio(ctx, s.DB, path); err == nil && unchangedSince(path, info) {
 				audio, _ = hex.DecodeString(sum)
 			}
 		}

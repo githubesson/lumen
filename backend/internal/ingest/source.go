@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 
+	"github.com/githubesson/lumen/internal/audiofile"
 	"github.com/githubesson/lumen/internal/library"
 )
 
@@ -12,7 +13,7 @@ type source struct {
 	path     string
 	stat     os.FileInfo // the file as it was before reading
 	md       *Metadata
-	audioSHA string // hex
+	identity audiofile.Identity
 	info     *AudioInfo
 	probeErr error
 	err      error // the file can't be ingested; what was read of it is dropped
@@ -28,7 +29,7 @@ func readSource(ctx context.Context, path string, stat os.FileInfo) *source {
 	if src.md, src.err = ParseFile(path); src.err != nil {
 		return src
 	}
-	if src.audioSHA, src.err = AudioSHA256(ctx, path); src.err != nil {
+	if src.identity, src.err = audiofile.Identify(ctx, path); src.err != nil {
 		src.md = nil // a rescan holds on to src for a while, and md to a picture
 		return src
 	}
