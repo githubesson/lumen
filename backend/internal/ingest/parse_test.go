@@ -114,3 +114,28 @@ func TestISRCTagM4A(t *testing.T) {
 		t.Fatalf("title %q, ISRC %q; want Song, USUM71703861", md.Title, md.ISRC)
 	}
 }
+
+func TestInvalidVorbisDate(t *testing.T) {
+	for _, tc := range []struct {
+		date, year string
+		want       int
+	}{
+		{"2024-13", "2024", 2024},
+		{"2023-02-29", "", 0},
+		{"invalid", "unknown", 0},
+		{"2024-02-29", "1999", 2024},
+		{"2023-12", "", 2023},
+	} {
+		md, err := ParseFile(writeVorbisFLAC(t, "DATE="+tc.date, "YEAR="+tc.year))
+		if err != nil || md.Year != tc.want {
+			t.Errorf("date %q, year %q gave %+v, error %v", tc.date, tc.year, md, err)
+		}
+	}
+}
+
+func TestFirstNonemptyArtistIsPrimary(t *testing.T) {
+	got := splitArtists("| Alice | Bob", "")
+	if len(got) != 2 || got[0] != (ArtistRef{Name: "Alice", Role: "primary"}) || got[1] != (ArtistRef{Name: "Bob", Role: "featured"}) {
+		t.Fatalf("artists = %+v", got)
+	}
+}

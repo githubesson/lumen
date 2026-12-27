@@ -153,3 +153,17 @@ func TestGenreExpension(t *testing.T) {
 		}
 	}
 }
+
+func TestShortFinalID3v22Frame(t *testing.T) {
+	title := id3v2Frame(2, "TT2", []byte{0, 'X'})
+	artist := id3v2Frame(2, "TP1", []byte("\x00Artist"))
+	for _, body := range [][]byte{title, append(artist, title...), append(title, 0)} {
+		md, err := ReadFrom(bytes.NewReader(id3v2Tag(2, 0, body)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if md.Title() != "X" {
+			t.Fatalf("title = %q", md.Title())
+		}
+	}
+}

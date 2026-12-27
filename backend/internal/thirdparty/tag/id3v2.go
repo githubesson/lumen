@@ -65,10 +65,9 @@ type id3v2Header struct {
 }
 
 // readID3v2Header reads the ID3v2 header from the given io.Reader.
-// offset it number of bytes of header that was read
+// offset counts bytes consumed from the tag body, excluding the fixed header.
 func readID3v2Header(r io.Reader) (h *id3v2Header, offset uint, err error) {
-	offset = 10
-	b, err := readBytes(r, offset)
+	b, err := readBytes(r, 10)
 	if err != nil {
 		return nil, 0, fmt.Errorf("expected to read 10 bytes (ID3v2Header): %v", err)
 	}
@@ -114,7 +113,7 @@ func readID3v2Header(r io.Reader) (h *id3v2Header, offset uint, err error) {
 			if err != nil {
 				return nil, 0, fmt.Errorf("expected to read %d bytes (ID3v23 skip extended header): %v", extendedHeaderSize, err)
 			}
-			offset += extendedHeaderSize
+			offset = 4 + extendedHeaderSize
 		case ID3v2_4:
 			b, err := readBytes(r, 4)
 			if err != nil {
@@ -130,7 +129,7 @@ func readID3v2Header(r io.Reader) (h *id3v2Header, offset uint, err error) {
 			if err != nil {
 				return nil, 0, fmt.Errorf("expected to read %d bytes (ID3v24 skip extended header): %v", extendedHeaderSize, err)
 			}
-			offset += extendedHeaderSize
+			offset = 4 + extendedHeaderSize
 		default:
 			// nop, only 2.3 and 2.4 should have extended header
 		}
@@ -240,7 +239,13 @@ func readID3v2Frames(r io.Reader, offset uint, h *id3v2Header) (map[string]inter
 	result := make(map[string]interface{})
 	repeats := make(map[string]int)
 
-	for offset < h.Size {
+	frameHeader := uint(10)
+	if h.Version == ID3v2_2 {
+		frameHeader = 6
+	}
+	// A short final frame may have no padding, or just a few zero bytes
+	// after it. Don't read the next header from the audio.
+	for offset <= h.Size && h.Size-offset >= frameHeader {
 		var err error
 		var name string
 		var size, headerSize uint

@@ -219,3 +219,30 @@ func TestFixInvalidUTF8PathLeavesValidPathsAlone(t *testing.T) {
 		t.Fatalf("valid path changed: %q", got)
 	}
 }
+
+func TestRescanLeavesSecondaryRootNamesAlone(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("invalid UTF-8 file names cannot exist on Windows")
+	}
+	primary := t.TempDir()
+	for _, extra := range []string{t.TempDir(), filepath.Join(primary, "nested")} {
+		dir := filepath.Join(extra, "alb\xffum")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		bad := filepath.Join(dir, "no\xfftes.txt")
+		if err := os.WriteFile(bad, []byte("notes"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		svc := &Service{MusicRoot: primary, Roots: func(context.Context) []string { return []string{primary, extra} }}
+		if err := svc.Rescan(t.Context(), &RescanProgress{}); err != nil {
+			t.Fatal(err)
+		}
+		if repaired := svc.fixInvalidUTF8Path(t.Context(), bad); repaired != bad {
+			t.Errorf("attempted to repair %q to %q", bad, repaired)
+		}
+		if _, err := os.Stat(bad); err != nil {
+			t.Errorf("original name changed: %v", err)
+		}
+	}
+}

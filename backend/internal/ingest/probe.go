@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/githubesson/lumen/internal/audiofile"
 	"github.com/githubesson/lumen/internal/ffsafe"
 )
 
@@ -48,15 +49,21 @@ var ErrProbeUnsupported = errors.New("no native audio probe for this extension")
 // ffprobe is unavailable. Callers should treat that as "unknown duration"
 // rather than an ingest failure.
 func ProbeAudio(ctx context.Context, path string) (*AudioInfo, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	switch strings.ToLower(filepath.Ext(path)) {
 	case ".mp3":
-		if info, err := probeMP3(path); err == nil {
+		if info, err := probeMP3(ctx, path); err == nil {
 			return info, nil
 		}
 	case ".flac":
 		if info, err := probeFLAC(path); err == nil {
 			return info, nil
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if ffsafe.HasFFprobe() {
 		return ProbeAudioStream(ctx, path)
@@ -228,7 +235,7 @@ func findXingOrVBRI(frame []byte) (frames int, totalBytes int, ok bool) {
 	return 0, 0, false
 }
 
-func probeMP3(path string) (*AudioInfo, error) {
+func probeMP3(ctx context.Context, path string) (*AudioInfo, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -239,7 +246,7 @@ func probeMP3(path string) (*AudioInfo, error) {
 		return nil, err
 	}
 	size := info.Size()
-	start, end, err := mp3AudioBounds(f, size)
+	start, end, err := audiofile.MP3AudioBounds(ctx, f, size)
 	if err != nil {
 		return nil, err
 	}
@@ -296,7 +303,7 @@ func probeFLAC(path string) (*AudioInfo, error) {
 	defer f.Close()
 
 	// Tolerate a leading ID3v2 (off-spec but seen in the wild).
-	off := leadingID3v2Size(f)
+	off := audiofile.LeadingID3v2Size(f)
 	magic := make([]byte, 4)
 	if _, err := f.ReadAt(magic, off); err != nil {
 		return nil, err
@@ -306,13 +313,16 @@ func probeFLAC(path string) (*AudioInfo, error) {
 	}
 	off += 4
 
-	// First metadata block must be STREAMINFO (type 0, body size ≥ 34).
+	// First metadata block must be STREAMINFO (type 0, exactly 34 bytes).
 	blockHdr := make([]byte, 4)
 	if _, err := f.ReadAt(blockHdr, off); err != nil {
 		return nil, err
 	}
 	if blockHdr[0]&0x7F != 0 {
 		return nil, fmt.Errorf("first FLAC metadata block is not STREAMINFO")
+	}
+	if size := binary.BigEndian.Uint32(blockHdr) & 0xffffff; size != 34 {
+		return nil, fmt.Errorf("invalid FLAC STREAMINFO size %d", size)
 	}
 	off += 4
 
@@ -374,7 +384,7 @@ func ProbeAudioStream(parent context.Context, path string) (*AudioInfo, error) {
 		path,
 	)
 	cmd := exec.CommandContext(ctx, "ffprobe", args...)
-	out, err := runMediaCommand(ctx, cmd, "ffprobe")
+	out, err := audiofile.RunMediaCommand(ctx, cmd, "ffprobe")
 	if err != nil {
 		return nil, err
 	}

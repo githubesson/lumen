@@ -157,6 +157,10 @@ func (l *Local) Delete(ctx context.Context, key string) error {
 }
 
 func (l *Local) Walk(ctx context.Context, prefix string, fn func(key string, modTime time.Time) error) error {
+	root, err := filepath.Abs(l.Root)
+	if err != nil {
+		return err
+	}
 	dir, err := l.resolve(prefix)
 	if err != nil {
 		return err
@@ -178,7 +182,7 @@ func (l *Local) Walk(ctx context.Context, prefix string, fn func(key string, mod
 			}
 			return err
 		}
-		rel, err := filepath.Rel(l.Root, p)
+		rel, err := filepath.Rel(root, p)
 		if err != nil {
 			return err
 		}

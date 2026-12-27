@@ -69,7 +69,24 @@ func (s *Service) Rescan(ctx context.Context, p *RescanProgress) error {
 }
 
 func (s *Service) RescanWithOptions(ctx context.Context, p *RescanProgress, options RescanOptions) error {
-	defer p.Done.Store(true)
+	_, err := safego.Call("library rescan", func() (struct{}, error) {
+		return struct{}{}, s.rescan(ctx, p, options)
+	})
+	// A status reader that observes Done must already see the final error.
+	if err != nil {
+		msg := err.Error()
+		p.Failure.Store(&msg)
+	}
+	p.Done.Store(true)
+	return err
+}
+
+var errRootUnavailable = errors.New("music root unavailable")
+
+func (s *Service) rescan(ctx context.Context, p *RescanProgress, options RescanOptions) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	roots := s.AllRoots(ctx)
 	s.log().Info("rescan starting", "roots", roots)
 	var noted map[string]library.MusicDrive
@@ -81,17 +98,24 @@ func (s *Service) RescanWithOptions(ctx context.Context, p *RescanProgress, opti
 	}
 	drives := findDrives(roots, noted)
 	liveRoots := make([]string, 0, len(roots))
+	var unavailable error
 	for _, root := range roots {
-		if _, err := os.Stat(root); err != nil {
+		info, err := os.Lstat(root)
+		if err == nil && !info.IsDir() {
+			err = fmt.Errorf("%q is not a directory", root)
+		}
+		if err != nil {
 			s.log().Warn("rescan root unavailable", "root", root, "err", err)
+			p.Errored.Add(1)
+			unavailable = err
 			continue
 		}
 		liveRoots = append(liveRoots, root)
 	}
-	var fingerprints map[string]library.IngestFingerprint
+	var order scanOrder
 	if !options.Force && s.Library != nil {
 		var err error
-		fingerprints, err = s.Library.IngestFingerprints(ctx, liveRoots)
+		order.fingerprints, err = s.Library.IngestFingerprints(ctx, liveRoots)
 		if err != nil {
 			return fmt.Errorf("load ingest fingerprints: %w", err)
 		}
@@ -103,31 +127,48 @@ func (s *Service) RescanWithOptions(ctx context.Context, p *RescanProgress, opti
 		if err != nil {
 			return fmt.Errorf("load deleted tracks: %w", err)
 		}
+		order.wholeFileCopies, err = s.Library.WholeFileAliases(ctx)
+		if err != nil {
+			return fmt.Errorf("load copies of whole-file recordings: %w", err)
+		}
+		order.originals = make(map[string]bool)
+		for _, paths := range order.wholeFileCopies {
+			for _, path := range paths {
+				order.originals[path] = false
+			}
+		}
 		started = deleted.LoadedAt
 		s.deleted.Store(deleted)
 		defer s.deleted.Store(nil)
 	}
+	scanned := false
 	for _, root := range uniqueScanRoots(liveRoots) {
 		before := p.Processed.Load()
 		beforeInserted := p.Inserted.Load()
-		if err := s.rescanRoot(ctx, root, p, fingerprints, drives); err != nil {
+		if err := s.rescanRoot(ctx, root, p, &order, drives); err != nil {
 			s.log().Warn("rescan root aborted", "root", root, "err", err)
+			if errors.Is(err, errRootUnavailable) {
+				unavailable = err
+				continue
+			}
 			return err
 		}
+		scanned = true
 		s.log().Info("rescan root done",
 			"root", root,
 			"processed", p.Processed.Load()-before,
 			"inserted", p.Inserted.Load()-beforeInserted,
 		)
 	}
-	if s.Library != nil {
+	if err := s.scanDeferredCopies(ctx, p, &order); err != nil {
+		return err
+	}
+	if scanned && s.Library != nil {
 		if err := s.findUploads(ctx, liveRoots, p); err != nil {
 			return err
 		}
-	}
-	// Tracks merged before ingest compared duplicates may still show an
-	// untagged original's metadata while a tagged copy sits in an alias.
-	if s.Library != nil {
+		// Tracks merged before ingest compared duplicates may still show an
+		// untagged original's metadata while a tagged copy sits in an alias.
 		if n, err := s.Library.AdoptFullerAliases(ctx); err != nil {
 			s.log().Warn("adopting fuller aliases failed", "err", err)
 		} else if n > 0 {
@@ -136,13 +177,19 @@ func (s *Service) RescanWithOptions(ctx context.Context, p *RescanProgress, opti
 		s.settleContested(ctx)
 	}
 	if s.Library != nil {
+		// Even when every drive is away, report kept folders and honor
+		// explicit confirmations that their files are gone for good.
 		if err := s.pruneMissing(ctx, roots, drives, options.Gone, started, p); err != nil {
-			s.log().Warn("prune missing failed", "err", err)
-		} else {
-			drives.noteDown(noted, started.Add(time.Since(begun)))
-			if err := s.Library.SaveMusicDrives(ctx, noted); err != nil {
-				s.log().Warn("noting down the music drives failed", "err", err)
-			}
+			return fmt.Errorf("prune missing: %w", err)
+		}
+	}
+	if !scanned {
+		return fmt.Errorf("no usable music roots: %w", unavailable)
+	}
+	if s.Library != nil {
+		drives.noteDown(noted, started.Add(time.Since(begun)))
+		if err := s.Library.SaveMusicDrives(ctx, noted); err != nil {
+			return fmt.Errorf("save music drives: %w", err)
 		}
 	}
 	s.log().Info("rescan complete",
@@ -168,6 +215,37 @@ const (
 	scanCoverMemory = 256 << 20
 )
 
+// Read whole-file copies after their originals, even across different roots.
+type scanOrder struct {
+	fingerprints    map[string]library.IngestFingerprint
+	wholeFileCopies map[string][]string
+	originals       map[string]bool // true if walked and skipped as unchanged
+	deferred        []string
+}
+
+// When FFmpeg returns, a changed copy needs the original's stream hash.
+// Revisit a skipped original at most once, and only if the walk saw it.
+func (s *Service) scanDeferredCopies(ctx context.Context, p *RescanProgress, order *scanOrder) error {
+	for _, path := range order.deferred {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		for _, original := range order.wholeFileCopies[path] {
+			if order.originals[original] {
+				p.count(s.IngestFile(ctx, original))
+				delete(order.originals, original)
+			}
+		}
+		p.count(s.IngestFile(ctx, path))
+	}
+	for _, skipped := range order.originals {
+		if skipped {
+			p.unchanged()
+		}
+	}
+	return ctx.Err()
+}
+
 // scanFile is one file on its way through a rescan.
 type scanFile struct {
 	path  string
@@ -177,13 +255,11 @@ type scanFile struct {
 	ready chan struct{}
 }
 
-// rescanRoot ingests every changed file under root. Files are read one at a
-// time and written to the database one at a time, both in walk order: a
-// spinning disk is slowest when read in several places at once, and which copy
-// of a duplicate is kept, whose spelling of an artist's name is used and which
-// cover an album gets all depend on the order. The two run side by side, and
-// covers, which only need the CPU, are made several at a time.
-func (s *Service) rescanRoot(ctx context.Context, root string, p *RescanProgress, fingerprints map[string]library.IngestFingerprint, drives scanDrives) error {
+// rescanRoot reads and writes in walk order except for deferred copies.
+// Sequential reads suit spinning disks. Write order determines which copy,
+// artist spelling and album cover survive. The reader and writer run side by
+// side, and several covers can be processed at once.
+func (s *Service) rescanRoot(ctx context.Context, root string, p *RescanProgress, order *scanOrder, drives scanDrives) error {
 	s.log().Info("rescan walking", "root", root)
 	// Fix non-UTF-8 names before enumerating: renaming a directory during the
 	// ingest walk would strand its already-listed children until the next
@@ -199,7 +275,7 @@ func (s *Service) rescanRoot(ctx context.Context, root string, p *RescanProgress
 	wg.Go(func() {
 		defer close(files)
 		_, walkErr = safego.Call("rescan walk", func() (struct{}, error) {
-			return struct{}{}, s.readAhead(readCtx, root, p, fingerprints, drives, files, &wg)
+			return struct{}{}, s.readAhead(readCtx, root, p, order, drives, files, &wg)
 		})
 	})
 
@@ -212,7 +288,7 @@ func (s *Service) rescanRoot(ctx context.Context, root string, p *RescanProgress
 			return err
 		}
 		if file.alias != nil {
-			if s.unchangedAlias(ctx, file.path, file.alias, fingerprints) {
+			if s.unchangedAlias(ctx, file.path, file.alias, order.fingerprints) {
 				p.unchanged()
 				continue
 			}
@@ -220,6 +296,10 @@ func (s *Service) rescanRoot(ctx context.Context, root string, p *RescanProgress
 			if err := ctx.Err(); err != nil {
 				return err
 			}
+		}
+		if len(order.wholeFileCopies[file.path]) != 0 {
+			order.deferred = append(order.deferred, file.path)
+			continue
 		}
 		p.count(s.ingestFile(ctx, file.path, nil, false, file.src))
 	}
@@ -250,7 +330,7 @@ func (p *RescanProgress) count(out Outcome) {
 
 // readAhead walks root and sends the files to ingest, in walk order, with
 // their contents read and their covers being stored by goroutines added to wg.
-func (s *Service) readAhead(ctx context.Context, root string, p *RescanProgress, fingerprints map[string]library.IngestFingerprint, drives scanDrives, files chan<- scanFile, wg *sync.WaitGroup) error {
+func (s *Service) readAhead(ctx context.Context, root string, p *RescanProgress, order *scanOrder, drives scanDrives, files chan<- scanFile, wg *sync.WaitGroup) error {
 	pictures := semaphore.NewWeighted(scanAheadPictures)
 	memory := semaphore.NewWeighted(scanCoverMemory)
 	// Half the CPUs for reading and making covers, so that a scan leaves room
@@ -287,9 +367,19 @@ func (s *Service) readAhead(ctx context.Context, root string, p *RescanProgress,
 
 	before := p.Total.Load()
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
+		if path == root && err == nil && !d.IsDir() {
+			err = fmt.Errorf("%q is not a directory", root)
+		}
 		if err != nil {
 			s.log().Warn("rescan walk error", "root", root, "path", path, "err", err)
 			drives.failed(path, err)
+			p.Errored.Add(1)
+			if path == root {
+				return fmt.Errorf("%w: %w", errRootUnavailable, err)
+			}
 			return nil
 		}
 		if d.IsDir() {
@@ -303,24 +393,23 @@ func (s *Service) readAhead(ctx context.Context, root string, p *RescanProgress,
 			return nil
 		}
 		p.Total.Add(1)
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-		}
 		abs, absErr := filepath.Abs(path)
-		if fingerprint, ok := fingerprints[abs]; absErr == nil && ok {
+		if fingerprint, ok := order.fingerprints[abs]; absErr == nil && ok {
 			if matchesFingerprint(d, fingerprint) {
-				p.unchanged()
+				if _, original := order.originals[path]; original {
+					order.originals[path] = true
+				} else {
+					p.unchanged()
+				}
 				return nil
 			}
 		}
 
 		file := scanFile{path: path, ready: make(chan struct{})}
-		if fingerprints != nil { // never shortcut a forced rescan
+		if order.fingerprints != nil { // never shortcut a forced rescan
 			file.alias = s.aliases.get(path)
 		}
-		if file.alias == nil {
+		if file.alias == nil && len(order.wholeFileCopies[path]) == 0 {
 			if file.src, err = read(path); err != nil {
 				return err
 			}
@@ -498,6 +587,7 @@ func (s *Service) pruneMissing(ctx context.Context, roots []string, drives scanD
 		defer s.gone.remove(fp)
 	}
 	s.playOtherCopies(ctx, elsewhere, nil)
+	var pruneErr error
 	for _, fp := range prune {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -517,18 +607,19 @@ func (s *Service) pruneMissing(ctx context.Context, roots []string, drives scanD
 		removed, err := s.Library.PruneByPath(ctx, fp, started)
 		if err != nil {
 			s.log().Warn("prune failed", "path", fp, "err", err)
+			pruneErr = err
 			continue
 		}
 		if removed {
 			p.Pruned.Add(1)
 		}
 	}
-	if n, err := s.Library.ClearIngestErrors(ctx, stale); err != nil {
-		s.log().Warn("clearing ingest errors failed", "err", err)
+	if n, err := s.Library.ClearStaleIngestErrors(ctx, stale, started); err != nil {
+		return fmt.Errorf("clear ingest errors: %w", err)
 	} else {
 		p.Pruned.Add(n)
 	}
-	return s.reportKept(ctx, prefixes, kept, p)
+	return errors.Join(pruneErr, s.reportKept(ctx, prefixes, kept, p))
 }
 
 // reportKept sums up the missing files that are still in the library.

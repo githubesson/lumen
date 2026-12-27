@@ -222,7 +222,7 @@ func (w *Watcher) refresh(ctx context.Context, all bool) error {
 	}
 
 	w.fwMu.Lock()
-	absorb := w.unwatch(func(p string) bool { _, keep := want[p]; return !keep })
+	absorb := w.unwatchMissing(want, newRoots)
 	failed := map[string]error{}
 	for p := range want {
 		if w.isTracked(p) {
@@ -273,6 +273,23 @@ func (w *Watcher) refresh(ctx context.Context, all bool) error {
 		}
 	}
 	return nil
+}
+
+// A Create event can register a directory after the unlocked walk has
+// already listed its parent. Recheck only the paths absent from that walk
+// before dropping a watch or polling fallback. Call with fwMu held.
+func (w *Watcher) unwatchMissing(want map[string]bool, roots []string) []string {
+	return w.unwatch(func(dir string) bool {
+		if _, seen := want[dir]; seen {
+			return false
+		}
+		for _, root := range roots {
+			if root != "" && musicroots.Reaches(root, dir, true) && isNonSymlinkDir(dir) {
+				return false
+			}
+		}
+		return true
+	})
 }
 
 func (w *Watcher) handle(ctx context.Context, ev fsnotify.Event) {

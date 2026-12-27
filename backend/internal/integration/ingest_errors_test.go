@@ -2,10 +2,38 @@ package integration
 
 import (
 	"context"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/githubesson/lumen/internal/library"
 )
+
+func TestRescanKeepsCurrentErrorForInvalidSecondaryFilename(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("invalid UTF-8 filenames cannot exist on Windows")
+	}
+	m := newMovedLibrary(t)
+	m.addSongs(m.extra, "Good", 1)
+	bad := filepath.Join(m.extra, "Tr\xffack.flac")
+	if err := os.WriteFile(bad, []byte("audio"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for scan := 1; scan <= 3; scan++ {
+		p := m.rescan()
+		got, total, err := m.lib.ListIngestErrors(m.ctx, m.roots, 10)
+		if err != nil || total != 1 || len(got) != 1 || !strings.Contains(got[0].Error, "UTF-8") || p.Pruned.Load() != 0 {
+			t.Fatalf("scan %d: errors %+v, pruned %d, err %v", scan, got, p.Pruned.Load(), err)
+		}
+	}
+	m.remove(bad)
+	m.rescan()
+	if _, total, err := m.lib.ListIngestErrors(m.ctx, m.roots, 10); err != nil || total != 0 {
+		t.Fatalf("removed file: %d errors, %v", total, err)
+	}
+}
 
 func TestListIngestErrorsOnePerFile(t *testing.T) {
 	ctx, pool := openRedteamDB(t)

@@ -389,13 +389,17 @@ func TestAFileMovedOutOfARemovedRoot(t *testing.T) {
 			m.love(id)
 			m.roots = []string{m.primary}
 			if tc.purged {
+				sep := string(filepath.Separator)
+				plan, err := m.lib.PrepareRootPurge(m.ctx, m.extra+sep, nil, []string{m.primary + sep})
+				if err != nil {
+					t.Fatal(err)
+				}
 				tx, err := m.pool.Begin(m.ctx)
 				if err != nil {
 					t.Fatal(err)
 				}
 				defer tx.Rollback(m.ctx)
-				sep := string(filepath.Separator)
-				if n, err := library.SoftDeleteRootTracks(m.ctx, tx, m.extra+sep, nil, []string{m.primary + sep}); err != nil || n != 1 {
+				if n, err := plan.Apply(m.ctx, tx); err != nil || n != 1 {
 					t.Fatalf("purged %d tracks, %v", n, err)
 				}
 				if err := tx.Commit(m.ctx); err != nil {

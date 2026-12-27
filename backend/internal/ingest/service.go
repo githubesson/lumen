@@ -27,6 +27,8 @@ import (
 	xdraw "golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
 
+	"github.com/githubesson/lumen/internal/audiofile"
+	"github.com/githubesson/lumen/internal/dbtext"
 	"github.com/githubesson/lumen/internal/imagesafe"
 	"github.com/githubesson/lumen/internal/library"
 	"github.com/githubesson/lumen/internal/pathsafe"
@@ -178,6 +180,9 @@ func (s *Service) ingestFile(ctx context.Context, path string, ownerID *uuid.UUI
 	// A failed retry, including an incomplete probe or cover, invalidates a
 	// previous success even if the file still looks the same.
 	s.aliases.set(path, nil)
+	if !dbtext.Valid(path) {
+		return fail(fmt.Errorf("file path is not valid UTF-8, rename file %q", dbtext.Clean(path)))
+	}
 	roots := s.AllRoots(ctx) // before the transaction: it may need a connection too
 	stat, err := os.Stat(path)
 	if err != nil {
@@ -197,7 +202,7 @@ func (s *Service) ingestFile(ctx context.Context, path string, ownerID *uuid.UUI
 		}
 		return fail(err)
 	}
-	readAhead := src != nil && src.path == path && sameFile(src.stat, stat) && sameChangeTime(src.stat, stat)
+	readAhead := src != nil && src.path == path && sameFile(src.stat, stat) && audiofile.SameChangeTime(src.stat, stat)
 	if !readAhead {
 		src = readSource(ctx, path, stat)
 		// Write the cover to storage *before* opening the transaction. A storage
@@ -209,7 +214,7 @@ func (s *Service) ingestFile(ctx context.Context, path string, ownerID *uuid.UUI
 	if src.err != nil {
 		return fail(src.err)
 	}
-	md, shaHex := src.md, src.audioSHA
+	md, shaHex := src.md, src.identity.Audio
 	info, perr := src.info, src.probeErr
 	coverPath, coverErr := src.coverPath, src.coverErr
 	if perr != nil && !errors.Is(perr, ErrProbeUnsupported) {
@@ -221,6 +226,30 @@ func (s *Service) ingestFile(ctx context.Context, path string, ownerID *uuid.UUI
 	shaBytes, err := hex.DecodeString(shaHex)
 	if err != nil {
 		return fail(err)
+	}
+	var legacy []byte
+	if src.identity.File != "" {
+		sum := src.identity.LegacyM4A
+		if sum == "" {
+			if old, err := s.Library.LegacyAudioAt(ctx, path); err != nil {
+				return fail(err)
+			} else if old {
+				if sum, err = legacyAudioSum(ctx, path); err != nil {
+					return fail(err)
+				}
+			}
+		}
+		if sum != "" {
+			if legacy, err = hex.DecodeString(sum); err != nil {
+				return fail(err)
+			}
+		}
+		// The stream and complete file were read separately. Never associate
+		// two identities if a file changed between reads.
+		now, err := os.Stat(path)
+		if err != nil || !sameFile(stat, now) || !audiofile.SameChangeTime(stat, now) {
+			return fail(errors.New("file changed while reading its audio"))
+		}
 	}
 
 	tx, err = s.DB.BeginTx(ctx, pgx.TxOptions{})
@@ -295,6 +324,13 @@ func (s *Service) ingestFile(ctx context.Context, path string, ownerID *uuid.UUI
 	if ownerID == nil {
 		trackInsert.Deleted = s.deleted.Load()
 		trackInsert.TakeOver = written
+	}
+	if src.identity.File != "" {
+		if err := trackInsert.ResolveAudio(ctx, tx, src.identity, legacy); err != nil {
+			return fail(err)
+		}
+		shaBytes = trackInsert.AudioSHA256
+		shaHex = hex.EncodeToString(shaBytes)
 	}
 	trackID, inserted, replacedPath, err := library.InsertTrack(ctx, tx, trackInsert)
 	if err != nil {
@@ -415,6 +451,11 @@ func (s *Service) ingestFile(ctx context.Context, path string, ownerID *uuid.UUI
 		}
 	}
 
+	if src.identity.File != "" {
+		if err := library.RememberFileAudio(ctx, tx, trackID, src.identity, shaBytes); err != nil {
+			return fail(err)
+		}
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return fail(err)
 	}
@@ -426,7 +467,7 @@ func (s *Service) ingestFile(ctx context.Context, path string, ownerID *uuid.UUI
 	switch {
 	case !written:
 		// Only remember copies where we can also check for in-place edits
-		// that preserved the size and mtime (sameChangeTime).
+		// that preserved the size and mtime (audiofile.SameChangeTime).
 		if runtime.GOOS == "linux" && fingerprint != nil && original != nil && !adopted {
 			s.aliases.set(path, &knownAlias{
 				IngestedAlias: library.IngestedAlias{
@@ -502,7 +543,7 @@ func (s *Service) removeDuplicate(ctx context.Context, duplicate, kept string, t
 		return
 	}
 	for _, path := range []string{duplicate, kept} {
-		if sum, err := AudioSHA256(ctx, path); err != nil || sum != audio {
+		if sum, err := library.FileAudio(ctx, s.DB, path); err != nil || sum != audio {
 			log.Warn("duplicate file left in place: one of the two no longer holds the track's audio", "changed", path, "err", err)
 			return
 		}

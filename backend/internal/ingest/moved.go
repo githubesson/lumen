@@ -54,7 +54,7 @@ func (s *Service) findOwnFile(ctx context.Context, q pgx.Tx, roots []string, tra
 	if fingerprint != nil && info.Size() == fingerprint.Size && info.ModTime().UnixNano() == fingerprint.MTimeNS {
 		return ownFileThere, info, nil
 	}
-	switch sum, err := AudioSHA256(ctx, path); {
+	switch sum, err := library.FileAudio(ctx, q, path); {
 	case err != nil:
 		return ownFileUnknown, nil, nil
 	case sum == audio:

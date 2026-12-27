@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -742,10 +741,12 @@ func replaceTrackArtists(ctx context.Context, q pgx.Tx, trackID uuid.UUID, names
 	kept := make([]string, 0, len(names))
 	positions := make([]int32, 0, len(names))
 	roles := make([]string, 0, len(names))
-	for i, name := range names {
+	for _, name := range names {
+		name = strings.TrimSpace(dbtext.Clean(name))
 		if name == "" {
 			continue
 		}
+		i := len(kept)
 		kept = append(kept, dbtext.Name(name))
 		positions = append(positions, int32(i))
 		if i == 0 {
@@ -1008,8 +1009,12 @@ func (s *Store) UpdateAlbum(ctx context.Context, id uuid.UUID, p AlbumPatch) err
 		"UPDATE albums SET %s WHERE id = $%d",
 		setClause, len(args),
 	)
-	if _, err := tx.Exec(ctx, stmt, args...); err != nil {
+	tag, err := tx.Exec(ctx, stmt, args...)
+	if err != nil {
 		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
 	}
 	return tx.Commit(ctx)
 }
@@ -1129,15 +1134,23 @@ func (s *Store) ClearIngestErrorsForPath(ctx context.Context, path string) error
 	return err
 }
 
-// ClearIngestErrors does the same for many paths and returns how many of them
-// had any.
-func (s *Store) ClearIngestErrors(ctx context.Context, paths []string) (cleared int64, err error) {
+// ClearStaleIngestErrors removes errors for missing files, unless the current
+// scan reported them again. Invalid filenames are stored with replacement
+// characters, so their database path can look missing even on a live drive.
+func (s *Store) ClearStaleIngestErrors(ctx context.Context, paths []string, started time.Time) (cleared int64, err error) {
 	if len(paths) == 0 {
 		return 0, nil
 	}
 	err = s.db.QueryRow(ctx, `
-		WITH d AS (DELETE FROM ingest_errors WHERE file_path = ANY($1) RETURNING file_path)
-		SELECT COUNT(DISTINCT file_path) FROM d`, cleanPaths(paths)).Scan(&cleared)
+		WITH d AS (
+			DELETE FROM ingest_errors e WHERE file_path = ANY($1)
+			AND NOT EXISTS (
+				SELECT 1 FROM ingest_errors recent
+				WHERE recent.file_path = e.file_path AND recent.created_at >= $2
+			)
+			RETURNING file_path
+		)
+		SELECT COUNT(DISTINCT file_path) FROM d`, cleanPaths(paths), started).Scan(&cleared)
 	return cleared, err
 }
 
@@ -1422,105 +1435,6 @@ func (s *Store) SoftDeleteTracksUnderPath(ctx context.Context, prefix string) (i
 	tag, err := s.db.Exec(ctx, `
 		UPDATE tracks SET deleted_at = NOW()
 		WHERE deleted_at IS NULL AND source = 'local' AND file_path ^@ $1`, prefix)
-	if err != nil {
-		return 0, err
-	}
-	return tag.RowsAffected(), nil
-}
-
-// SoftDeleteRootTracks soft-deletes the tracks that stop being watched when
-// the root at prefix is removed: those with a file (the canonical path or a
-// deduplicated copy recorded as an alias) under prefix, and no file still
-// watched. A file is still watched when it's under a live root inside the
-// removed one (inner), or outside the removed root and under any live root
-// (live); a live root around the removed one doesn't count for files inside
-// it, since reaching this means its scan doesn't get there. An alias only
-// counts while its file is on disk: ingest unlinks duplicates under the
-// primary root and keeps just their metadata. A track kept only by an alias
-// gets that copy as its file, since playback opens the canonical path and
-// that one is no longer watched. Runs in the caller's transaction, alongside
-// the root's own deletion. All prefixes must end with the path separator.
-func SoftDeleteRootTracks(ctx context.Context, tx pgx.Tx, prefix string, inner, live []string) (int64, error) {
-	prefix, inner, live = dbtext.Clean(prefix), cleanPrefixes(inner), cleanPrefixes(live)
-	const candidate = `
-		t.deleted_at IS NULL AND t.source = 'local'
-		AND (starts_with(t.file_path, $1) OR EXISTS (
-			SELECT 1 FROM track_aliases a
-			WHERE a.track_id = t.id AND starts_with(a.file_path, $1)
-		))`
-	// watched($x): the path $x is under a location that stays watched.
-	watched := func(x string) string {
-		return `(EXISTS (SELECT 1 FROM unnest($2::text[]) k WHERE starts_with(` + x + `, k))
-			OR (NOT starts_with(` + x + `, $1)
-			    AND EXISTS (SELECT 1 FROM unnest($3::text[]) k WHERE starts_with(` + x + `, k))))`
-	}
-
-	rows, err := tx.Query(ctx, `
-		SELECT a.track_id, a.file_path, t.file_path, `+watched("t.file_path")+`
-		FROM track_aliases a
-		JOIN tracks t ON t.id = a.track_id
-		WHERE `+candidate+` AND `+watched("a.file_path")+`
-		ORDER BY a.track_id, a.id`, prefix, inner, live)
-	if err != nil {
-		return 0, err
-	}
-	type promotion struct {
-		path, oldPath string
-		size          int64
-	}
-	// Non-nil: a nil slice is sent as NULL, and NOT (id = ANY(NULL)) is never
-	// true, so nothing would be purged.
-	keepIDs := []uuid.UUID{}
-	kept := map[uuid.UUID]bool{}
-	promote := map[uuid.UUID]promotion{}
-	for rows.Next() {
-		var id uuid.UUID
-		var path, canonical string
-		var canonicalWatched bool
-		if err := rows.Scan(&id, &path, &canonical, &canonicalWatched); err != nil {
-			rows.Close()
-			return 0, err
-		}
-		if kept[id] {
-			continue // the first copy found is the one promoted, if any
-		}
-		info, err := os.Stat(path)
-		if err != nil || !info.Mode().IsRegular() {
-			continue
-		}
-		kept[id] = true
-		keepIDs = append(keepIDs, id)
-		if !canonicalWatched {
-			promote[id] = promotion{path: path, oldPath: canonical, size: info.Size()}
-		}
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return 0, err
-	}
-	for id, p := range promote {
-		// Same audio, so normally the same container; if the extension
-		// differs, fall back to it the way ingest does for untagged files.
-		format := ""
-		if ext := filepath.Ext(p.path); !strings.EqualFold(ext, filepath.Ext(p.oldPath)) {
-			format = strings.TrimPrefix(strings.ToUpper(ext), ".")
-		}
-		if _, err := tx.Exec(ctx, `
-			UPDATE tracks SET file_path = $2, file_size = $3,
-				format = COALESCE(NULLIF($4, ''), format), updated_at = NOW()
-			WHERE id = $1`, id, p.path, p.size, format); err != nil {
-			return 0, err
-		}
-		if _, err := tx.Exec(ctx, `DELETE FROM track_aliases WHERE track_id = $1 AND file_path = $2`, id, p.path); err != nil {
-			return 0, err
-		}
-	}
-
-	tag, err := tx.Exec(ctx, `
-		UPDATE tracks t SET deleted_at = NOW()
-		WHERE `+candidate+`
-		  AND NOT `+watched("t.file_path")+`
-		  AND NOT (t.id = ANY($4::uuid[]))`, prefix, inner, live, keepIDs)
 	if err != nil {
 		return 0, err
 	}

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestLocalPutAtomicallyReplacesObject(t *testing.T) {
@@ -113,5 +114,22 @@ func assertNoTemporaryFiles(t *testing.T, dir string) {
 	}
 	if len(matches) != 0 {
 		t.Fatalf("temporary files left behind: %v", matches)
+	}
+}
+
+func TestLocalWalkRelativeRoot(t *testing.T) {
+	t.Chdir(t.TempDir())
+	store := NewLocal("music")
+	const key = "covers/ab/cd.jpg"
+	if _, err := store.Put(t.Context(), key, strings.NewReader("image"), 5, "image/jpeg"); err != nil {
+		t.Fatal(err)
+	}
+	var keys []string
+	err := store.Walk(t.Context(), "covers", func(name string, _ time.Time) error {
+		keys = append(keys, name)
+		return nil
+	})
+	if err != nil || len(keys) != 1 || keys[0] != key {
+		t.Fatalf("Walk got %v, error %v", keys, err)
 	}
 }

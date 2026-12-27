@@ -229,7 +229,7 @@ func splitArtists(raw, composer string) []ArtistRef {
 	parts := strings.Split(norm, "|")
 	out := make([]ArtistRef, 0, len(parts))
 	seen := map[string]bool{}
-	for i, p := range parts {
+	for _, p := range parts {
 		name := strings.TrimSpace(p)
 		if name == "" {
 			continue
@@ -240,7 +240,7 @@ func splitArtists(raw, composer string) []ArtistRef {
 		}
 		seen[key] = true
 		role := "featured"
-		if i == 0 {
+		if len(out) == 0 {
 			role = "primary"
 		}
 		out = append(out, ArtistRef{Name: name, Role: role})
