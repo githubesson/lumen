@@ -52,7 +52,7 @@
 }
 .welcome-step h1 {
   margin: 0;
-  font-size: 22px;
+  font-size: 24px;
   font-weight: 600;
   letter-spacing: -0.02em;
   color: var(--foreground);
@@ -132,8 +132,9 @@
 }
 .welcome-error {
   margin: 0;
-  font-size: 12px;
-  color: var(--destructive);
+  font-size: 14px;
+  line-height: 1.5;
+  color: color-mix(in oklch, var(--destructive) 75%, var(--foreground));
 }
 
 .welcome-actions {

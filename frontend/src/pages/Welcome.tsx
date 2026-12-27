@@ -39,7 +39,7 @@ export default function Welcome({
     alwaysOnTop: config?.alwaysOnTop ?? false,
   });
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<{ message: string; invalidConfig?: true } | null>(null);
   const headingRef = useRef<HTMLHeadingElement>(null);
   const shownStep = useRef(step);
 
@@ -52,13 +52,13 @@ export default function Welcome({
     if (step !== "server") headingRef.current?.focus();
   }, [step]);
 
-  const save = async (backendUrl: string, extra: Partial<Prefs>) => {
+  const save = async (backendUrl: string, extra: Partial<Prefs> & { resetInvalidConfig?: true }) => {
     setBusy(true);
     setError(null);
     try {
       const result = await updateDesktopConfig({ backendUrl, ...extra });
       if (!result.ok) {
-        setError(result.error);
+        setError({ message: result.error, invalidConfig: result.invalidConfig });
         setBusy(false);
       } else if (!result.changed) {
         // Same server as before: nothing reloads, so just step back out.
@@ -67,7 +67,7 @@ export default function Welcome({
       }
       // Otherwise the window is reloading; stay busy until it does.
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Could not save.");
+      setError({ message: cause instanceof Error ? cause.message : "Could not save." });
       setBusy(false);
     }
   };
@@ -84,7 +84,7 @@ export default function Welcome({
       result = { ok: false, error: cause instanceof Error ? cause.message : "Could not check that server." };
     }
     if (!result.ok) {
-      setError(result.error);
+      setError({ message: result.error });
       setBusy(false);
       return;
     }
@@ -153,7 +153,7 @@ export default function Welcome({
               {mode === "change" && " Switching servers signs you out of this one."}
             </p>
             <div className="welcome-field">
-              <Field label="Server address" error={error ?? undefined}>
+              <Field label="Server address" error={error?.message}>
                 <TextInput
                   autoFocus
                   placeholder="music.example.com"
@@ -231,8 +231,15 @@ export default function Welcome({
             <p className="welcome-note">You can change these any time in Settings.</p>
             {error && (
               <p className="welcome-error" role="alert">
-                {error}
+                {error.invalidConfig
+                  ? "The settings in config.json are invalid. Fix the file and try again, or reset settings. Lumen will keep a backup beside the file and finish setup with your choices."
+                  : error.message}
               </p>
+            )}
+            {error?.invalidConfig && (
+              <Button disabled={busy} onClick={() => void save(server, { ...prefs, resetInvalidConfig: true })}>
+                Reset settings
+              </Button>
             )}
             <div className="welcome-actions">
               <Button

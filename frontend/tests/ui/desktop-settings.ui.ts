@@ -26,13 +26,19 @@ const config: DesktopConfig = {
 async function desktopBridge(page: Page) {
   await page.addInitScript((config) => {
     const saves: DesktopConfigPatch[] = [];
+    const damaged = sessionStorage.getItem("damaged-config");
+    if (damaged) config.backendUrl = "";
     Object.assign(window, { desktopSaves: saves, desktopConfig: config });
     const bridge: Record<string, unknown> = {
       isElectron: true,
       platform: "win32",
       getConfig: async () => config,
+      testServer: async (url: string) => ({ ok: true, url }),
       updateConfig: async ({ discordCard, ...patch }: DesktopConfigPatch) => {
         saves.push({ discordCard, ...patch });
+        if (damaged && !patch.resetInvalidConfig) {
+          return { ok: false, error: "Invalid config.json", invalidConfig: true };
+        }
         // Like the desktop app, merge the card options sent onto the saved card.
         Object.assign(config, patch, { discordCard: { ...config.discordCard, ...discordCard } });
         if (patch.nowPlayingApiEnabled !== undefined) {
@@ -212,4 +218,23 @@ test("settings close at once with reduced motion", async ({ page }) => {
     return { open, closed: !!dialog.closest("[data-closed]"), transition: style.transitionProperty, opacity: style.opacity };
   });
   expect(closing).toEqual({ open: "none", closed: true, transition: "none", opacity: "0" });
+});
+
+test("setup only resets damaged settings after an explicit choice", async ({ page }, testInfo) => {
+  await page.evaluate(() => sessionStorage.setItem("damaged-config", "yes"));
+  await page.reload();
+  await page.getByRole("button", { name: "Get started" }).click();
+  await page.getByRole("textbox", { name: "Server address" }).fill(config.backendUrl);
+  await page.getByRole("button", { name: "Continue" }).click();
+  await page.getByRole("switch", { name: "Stay on top" }).click();
+  const reset = page.getByRole("button", { name: "Reset settings" });
+  await expect(reset).toHaveCount(0);
+  await page.getByRole("button", { name: "Finish setup" }).click();
+  await expect(page.getByRole("alert")).toContainText("backup");
+  await checkUI(page, testInfo, { exceptions: desktopExceptions });
+  await reset.click();
+  await expect(reset).toHaveCount(0);
+  const saves = await page.evaluate(() => (window as unknown as { desktopSaves: DesktopConfigPatch[] }).desktopSaves);
+  const choices = { backendUrl: config.backendUrl, discordEnabled: true, alwaysOnTop: true };
+  expect(saves).toEqual([choices, { ...choices, resetInvalidConfig: true }]);
 });

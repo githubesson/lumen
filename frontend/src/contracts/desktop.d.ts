@@ -154,9 +154,11 @@ export type DesktopConfigPatch = Partial<
 > & {
   /** Only the options that changed; the desktop app merges them onto the saved card. */
   discordCard?: Partial<DiscordCardOptions>;
+  /** Explicit first-run recovery only. Never written to config.json. */
+  resetInvalidConfig?: true;
 };
 export type DesktopConfigUpdateResult =
-  | { ok: false; error: string }
+  | { ok: false; error: string; invalidConfig?: true }
   | {
       ok: true;
       config: DesktopConfig;

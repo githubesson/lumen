@@ -7,6 +7,7 @@ import {
   type DesktopUpdateManager,
 } from "./updater";
 import {
+  InvalidConfigError,
   loadConfig,
   saveConfigPatch,
   type Config,
@@ -63,6 +64,7 @@ function normalizeBackendUrl(
   return { ok: true, url: parsed.origin };
 }
 
+/** Returns the shutdown hook that cancels exports and waits for their cleanup. */
 export function registerIpcHandlers(deps: {
   windows: WindowManager;
   localProxy: LocalProxy;
@@ -72,7 +74,7 @@ export function registerIpcHandlers(deps: {
   nowPlaying: NowPlayingServer;
   /** The now-playing API's port, read from config.json at launch. */
   nowPlayingPort: () => number;
-}): void {
+}): () => Promise<unknown> | undefined {
   const { windows, localProxy, updateManager, nowPlaying } = deps;
 
   ipcMain.handle("config:get", async () => desktopConfigOf(await loadConfig(), nowPlaying));
@@ -154,7 +156,7 @@ export function registerIpcHandlers(deps: {
   // is optional, so Settings can flip one toggle at a time.
   async function applyConfigPatch(
     patch: SavePatch | undefined,
-  ): Promise<{ ok: false; error: string } | { ok: true; changed: boolean; written: Config }> {
+  ): Promise<{ ok: false; error: string; invalidConfig?: true } | { ok: true; changed: boolean; written: Config }> {
     const writePatch: SavePatch = {};
     let normalized: string | null = null;
     if (patch?.backendUrl !== undefined) {
@@ -186,10 +188,14 @@ export function registerIpcHandlers(deps: {
       }
       writePatch.nowPlayingApiEnabled = patch.nowPlayingApiEnabled;
     }
+    const setup = normalized !== null && !deps.getBackendUrl();
+    const resetInvalid = setup && patch?.resetInvalidConfig === true;
     let written: Config;
     try {
       written = await saveConfigPatch((current) => ({
         ...writePatch,
+        // The normal startup save couldn't remember the port in a damaged file.
+        ...(resetInvalid ? { localProxyPort: localProxy.port } : {}),
         ...(cardChanges
           ? { discordCard: normalizeDiscordCard(cardChanges, normalizeDiscordCard(current.discordCard)) }
           : {}),
@@ -197,10 +203,13 @@ export function registerIpcHandlers(deps: {
         ...(writePatch.nowPlayingApiEnabled
           ? { nowPlayingApiToken: nowPlayingToken(current.nowPlayingApiToken) || nowPlaying.token }
           : {}),
-      }));
+      }), { resetInvalid });
     } catch (error) {
       // Not saved on, so not left on.
       if (writePatch.nowPlayingApiEnabled && !listening) nowPlaying.close();
+      if (setup && error instanceof InvalidConfigError) {
+        return { ok: false, error: error.message, invalidConfig: true };
+      }
       throw error;
     }
     if (writePatch.discordEnabled !== undefined) {
@@ -344,6 +353,8 @@ export function registerIpcHandlers(deps: {
     return { ok: true };
   });
 
+  const shutdown = new AbortController();
+  const activeExports = new Set<Promise<void>>();
   ipcMain.handle("tracks:export-files", async (_e, rawItems: ExportTrackFileItem[]) => {
     try {
       const items = Array.isArray(rawItems)
@@ -380,11 +391,19 @@ export function registerIpcHandlers(deps: {
       let failed = 0;
       const errors: string[] = [];
       for (const item of items) {
+        if (shutdown.signal.aborted) return { ok: false, canceled: true };
         try {
           const urlString = exportDownloadUrl(localProxy, item.url);
-          await downloadToFile(localProxy, urlString, folder, item.filename, cookieHeader);
+          const transfer = downloadToFile(localProxy, urlString, folder, item.filename, cookieHeader, shutdown.signal);
+          activeExports.add(transfer);
+          try {
+            await transfer;
+          } finally {
+            activeExports.delete(transfer);
+          }
           saved += 1;
         } catch (e) {
+          if (shutdown.signal.aborted) return { ok: false, canceled: true };
           failed += 1;
           if (errors.length < 5) {
             errors.push(`${item.filename}: ${(e as Error).message}`);
@@ -455,4 +474,9 @@ export function registerIpcHandlers(deps: {
       return { ok: true };
     },
   );
+
+  return () => {
+    shutdown.abort();
+    if (activeExports.size) return Promise.allSettled(activeExports);
+  };
 }

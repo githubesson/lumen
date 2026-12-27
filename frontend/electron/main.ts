@@ -52,7 +52,7 @@ const nowPlaying = createNowPlayingServer({
 });
 let nowPlayingApiPort = DEFAULT_NOW_PLAYING_PORT;
 
-registerIpcHandlers({
+const stopExports = registerIpcHandlers({
   windows,
   localProxy,
   updateManager,
@@ -136,7 +136,19 @@ if (!gotLock) {
     if (BrowserWindow.getAllWindows().length === 0) void windows.openMain();
   });
 
-  app.on("before-quit", () => {
+  let waitingForExports = false;
+  app.on("before-quit", (event) => {
+    // Let open streams close and in-flight exclusive copies finish before
+    // removing their temporary files. Repeated quit requests share the wait.
+    const pending = stopExports();
+    if (pending) {
+      event.preventDefault();
+      if (!waitingForExports) {
+        waitingForExports = true;
+        void pending.then(() => app.quit());
+      }
+      return;
+    }
     localProxy.close();
     nowPlaying.close();
     void teardownDiscordPresence();
