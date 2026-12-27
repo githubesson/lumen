@@ -511,3 +511,26 @@ func TestSaveRejectsEmptyBody(t *testing.T) {
 		t.Fatalf("retry returned %q, existing %v, error %v", path, reused, err)
 	}
 }
+
+func TestSaveRejectsPagesBeforeInstall(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "Song.mp3")
+	const page = "\xef\xbb\xbf\n  <!DOCTYPE html><title>try again later</title>"
+	if _, err := SaveNew(strings.NewReader(page), target); err == nil {
+		t.Fatal("SaveNew accepted a page")
+	}
+	if path, reused, err := Save(strings.NewReader("ID3 song"), target); err != nil || reused || path != target {
+		t.Fatalf("retry returned %q, existing %v, error %v", path, reused, err)
+	}
+	for range 2 {
+		if _, reused, err := Save(strings.NewReader(page), target); err == nil || reused {
+			t.Fatalf("page accepted beside existing audio: reused %v, error %v", reused, err)
+		}
+	}
+	if files, err := os.ReadDir(dir); err != nil || len(files) != 1 {
+		t.Fatalf("files left behind %v, error %v", files, err)
+	}
+	if b, err := os.ReadFile(target); err != nil || string(b) != "ID3 song" {
+		t.Fatalf("existing audio now holds %q, %v", b, err)
+	}
+}

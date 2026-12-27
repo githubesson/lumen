@@ -1,6 +1,7 @@
 package tidal
 
 import (
+	"bytes"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -402,6 +403,15 @@ type parsedPlaylist struct {
 	initKey int
 }
 
+// Repeating an EXT-X-KEY creates a new index even for the same declaration.
+func (p *parsedPlaylist) sameKey(i, j int) bool {
+	if i < 0 || j < 0 {
+		return i == j
+	}
+	a, b := p.keys[i], p.keys[j]
+	return strings.EqualFold(a.method, b.method) && a.uri == b.uri && bytes.Equal(a.iv, b.iv)
+}
+
 func parseHLSPlaylist(body string) (parsedPlaylist, error) {
 	var p parsedPlaylist
 	lines := strings.Split(body, "\n")
@@ -450,7 +460,7 @@ func parseHLSPlaylist(body string) (parsedPlaylist, error) {
 					return p, errors.New("hls initialization section has no URI")
 				}
 				// Assembly writes one initialization section before all media.
-				if len(p.segments) > 0 && (u != p.initURI || p.initKey != curKeyIndex) {
+				if len(p.segments) > 0 && (u != p.initURI || !p.sameKey(p.initKey, curKeyIndex)) {
 					return p, errors.New("changing hls initialization sections is unsupported")
 				}
 				p.initURI = u

@@ -129,6 +129,35 @@ func TestPlaylistRejectsUnsupportedAssemblyLayouts(t *testing.T) {
 	}
 }
 
+func TestPlaylistRepeatedInitializationSection(t *testing.T) {
+	const key = `#EXT-X-KEY:METHOD=AES-128,URI="first.key",IV=0x00000000000000000000000000000001`
+	const section = "\n#EXT-X-MAP:URI=\"init.mp4\"\n"
+	for _, tc := range []struct {
+		name, first, second string
+		wantChange          bool
+	}{
+		{"same declaration", key, key, false},
+		{"both clear", "", "", false},
+		{"new URI", key, strings.Replace(key, "first", "second", 1), true},
+		{"new IV", key, key[:len(key)-1] + "2", true},
+		{"new method", key, strings.Replace(key, "AES-128", "SAMPLE-AES", 1), true},
+		{"key removed", key, "#EXT-X-KEY:METHOD=NONE", true},
+		{"key added", "", key, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := "#EXTM3U\n" + tc.first + section + "one.m4s\n" + tc.second + section + "two.m4s\n"
+			p, err := parseHLSPlaylist(body)
+			if tc.wantChange {
+				if err == nil || !strings.Contains(err.Error(), "changing hls initialization") {
+					t.Fatalf("expected a change of initialization section, got %v", err)
+				}
+			} else if err != nil || len(p.segments) != 2 || p.initURI != "init.mp4" {
+				t.Fatalf("repeated declaration: %+v, %v", p, err)
+			}
+		})
+	}
+}
+
 func TestLateSegmentRefusalKeepsNewStream(t *testing.T) {
 	const fresh = "https://media.tidal.com/new.m3u8"
 	c := NewClient(Config{HifiAPIURL: "https://hifi.test"})

@@ -124,10 +124,12 @@ const maxTrackerEntries = 100_000
 // maxTrackerJSONBytes caps a single decoded API response.
 const maxTrackerJSONBytes = 64 << 20
 
+// FetchEntries returns the entries already received alongside an error when
+// the provider runs out of rows before its advertised total.
 func (c *Client) FetchEntries(ctx context.Context, trackerID int64) ([]Entry, error) {
 	const limit = 500
 	total := 0
-	out := []Entry{}
+	var out []Entry
 	for {
 		offset := len(out)
 		page, err := c.fetchEntriesPage(ctx, trackerID, limit, offset)
@@ -139,7 +141,7 @@ func (c *Client) FetchEntries(ctx context.Context, trackerID int64) ([]Entry, er
 		}
 		if len(page.Items) == 0 {
 			if offset < total {
-				return nil, fmt.Errorf("api tracker %d: empty page at %d of %d entries", trackerID, offset, total)
+				return out, fmt.Errorf("api tracker %d: empty page at %d of %d entries", trackerID, offset, total)
 			}
 			break
 		}

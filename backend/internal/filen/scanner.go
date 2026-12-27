@@ -213,7 +213,7 @@ func (s *Scanner) scanPin(ctx context.Context, pin Pin, summary *ScanSummary) er
 	// runCtx, not ctx: the helper process is bounded by runCtx, so ingesting
 	// its events under the wider context would outlive the process producing
 	// them.
-	readErr := s.readEvents(runCtx, pin, destBase, idleReader{stdout, watchdog, idle}, summary, retained)
+	readErr, recordErr := s.readEvents(runCtx, pin, destBase, idleReader{stdout, watchdog, idle}, summary, retained)
 	if readErr != nil {
 		// Stop the helper when event validation fails; nobody is draining
 		// stdout now, so waiting for normal completion could block.
@@ -222,18 +222,18 @@ func (s *Scanner) scanPin(ctx context.Context, pin Pin, summary *ScanSummary) er
 	waitErr := cmd.Wait()
 	// A stalled helper was stopped by the watchdog; whatever reading its
 	// output then failed with (a pipe closed under it) follows from that.
+	helperErr := readErr
 	if stalled.Load() {
-		return fmt.Errorf("filen download stalled: no progress for %s", idle)
-	}
-	if readErr != nil {
-		return readErr
-	}
-	if waitErr != nil {
+		helperErr = fmt.Errorf("filen download stalled: no progress for %s", idle)
+	} else if readErr == nil && waitErr != nil {
 		detail := strings.TrimSpace(stderrTail.String())
 		if detail == "" {
 			detail = waitErr.Error()
 		}
-		return fmt.Errorf("filen download failed: %s", detail)
+		helperErr = fmt.Errorf("filen download failed: %s", detail)
+	}
+	if err := errors.Join(helperErr, recordErr); err != nil {
+		return err
 	}
 	if s.Logger != nil {
 		s.Logger.Info("filen scan complete",
@@ -272,8 +272,9 @@ type helperEvent struct {
 	Error    string `json:"error"`
 }
 
-func (s *Scanner) readEvents(ctx context.Context, pin Pin, destBase string, r io.Reader, summary *ScanSummary, retained map[string]retainedFile) error {
-	var recordErr error
+// Only a read or validation error requires stopping the helper. A history
+// error is reported alongside the helper's own outcome after it exits.
+func (s *Scanner) readEvents(ctx context.Context, pin Pin, destBase string, r io.Reader, summary *ScanSummary, retained map[string]retainedFile) (readErr, recordErr error) {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for sc.Scan() {
@@ -300,10 +301,10 @@ func (s *Scanner) readEvents(ctx context.Context, pin Pin, destBase string, r io
 			// again or replace its metadata with this source's metadata.
 			file, ok := retained[sourcePath]
 			if !ok || file.RetryIngest || status != StatusExisting || file.Size != ev.Size {
-				return fmt.Errorf("invalid retained file event for %q", sourcePath)
+				return fmt.Errorf("invalid retained file event for %q", sourcePath), recordErr
 			}
 			if err := validateCompleteFile(file.Path, file.FileSize); err != nil {
-				return err
+				return err, recordErr
 			}
 			summary.Existing++
 			continue
@@ -366,7 +367,7 @@ func (s *Scanner) readEvents(ctx context.Context, pin Pin, destBase string, r io
 			recordErr = fmt.Errorf("record filen download: %w", err)
 		}
 	}
-	return errors.Join(recordErr, sc.Err())
+	return sc.Err(), recordErr
 }
 
 func helperPathInDestination(destBase, p string) (string, bool) {

@@ -302,6 +302,10 @@ func checkPixeldrainDownload(t *testing.T, status, resolved, filePath string, er
 func TestBuildContextFullCreditLabels(t *testing.T) {
 	for _, entry := range []Entry{
 		{Name: "Song (Without You) (Produced by Pat) (Featuring Jules)"},
+		{Name: "Song (Without You) (Prod: Pat) (Feat: Jules)"},
+		{Name: "Song (Without You) (Prod.: Pat) (Ft.: Jules)"},
+		{Name: "Song (Without You)", Fields: map[string]any{"extra": "(Prod : Pat) (Feat : Jules)"}},
+		{Name: "Song (Without You)", LessCommonFields: map[string]any{"producer": "Produced by: Pat", "featured": "Featuring: Jules"}},
 		{Name: "Song (Without You)", Fields: map[string]any{"extra": "(Produced by Pat) (Featuring Jules)"}},
 		{Name: "Song (Without You)", LessCommonFields: map[string]any{"producer": "Produced by Pat", "featured": "Featuring Jules"}},
 	} {

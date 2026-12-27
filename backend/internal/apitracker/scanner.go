@@ -155,13 +155,13 @@ func (s *Scanner) scanPin(ctx context.Context, pin Pin, summary *ScanSummary) er
 			s.Logger.Warn("api tracker metadata update failed", "pin", pin.ID, "err", err)
 		}
 	}
-	entries, err := client.FetchEntries(ctx, pin.TrackerID)
-	if err != nil {
-		return err
+	entries, entriesErr := client.FetchEntries(ctx, pin.TrackerID)
+	if entriesErr != nil && len(entries) == 0 {
+		return entriesErr
 	}
 	history, err := s.Store.downloadsBySource(ctx, pin.ID)
 	if err != nil {
-		return fmt.Errorf("load api tracker download history: %w", err)
+		return errors.Join(entriesErr, fmt.Errorf("load api tracker download history: %w", err))
 	}
 	run := &scanRun{
 		pin:     pin,
@@ -281,8 +281,8 @@ func (s *Scanner) scanPin(ctx context.Context, pin Pin, summary *ScanSummary) er
 			})
 		}
 	}
-	if run.recordErr != nil {
-		return run.recordErr
+	if err := errors.Join(entriesErr, run.recordErr); err != nil {
+		return err
 	}
 	if s.Logger != nil {
 		s.Logger.Info("api tracker scan complete",
@@ -302,7 +302,7 @@ func (s *Scanner) scanPin(ctx context.Context, pin Pin, summary *ScanSummary) er
 // scan can retry without downloading or ingesting the file again. A dedup
 // hit owned by a different file intentionally takes no tags.
 func (s *Scanner) recordIngest(ctx context.Context, run *scanRun, tc TrackContext, in DownloadInput) {
-	applied, err := s.applyTrackerMetadataForFile(ctx, in.TrackID, in.FilePath, tc)
+	applied, err := s.applyTrackerMetadataForFile(ctx, in.TrackID, in.FilePath, tc.Patch())
 	if err != nil {
 		in.Error = metadataPending
 	} else if applied {
@@ -503,11 +503,15 @@ func (s *Scanner) refreshTrackerMetadata(ctx context.Context, run *scanRun, prev
 		return
 	}
 	run.settled[prev.SourceURL] = true
-	tagsChanged, differs := compareEntryMetadata(prev.Metadata, metadata, trackCtx.OneOfMany)
+	patch, differs := compareEntryMetadata(prev.Metadata, metadata, trackCtx)
 	pending := prev.Error == metadataPending
+	if pending {
+		// The initial tag update never succeeded.
+		patch = trackCtx.Patch()
+	}
 	switch {
-	case tagsChanged || pending:
-		applied, err := s.applyTrackerMetadataForFile(ctx, prev.TrackID, prev.FilePath, trackCtx)
+	case patch != (library.TrackPatch{}):
+		applied, err := s.applyTrackerMetadataForFile(ctx, prev.TrackID, prev.FilePath, patch)
 		if err != nil {
 			// Keep the old tags or pending marker for the next scan.
 			return
@@ -536,33 +540,45 @@ func (s *Scanner) refreshTrackerMetadata(ctx context.Context, run *scanRun, prev
 	run.history[prev.SourceURL] = prev
 }
 
-// appliedMetadataKeys are the entryMetadata keys behind the tags
-// applyTrackerMetadata writes. The rest, like row_number, change when rows
-// are added above an entry without saying anything new about it.
-var appliedMetadataKeys = []string{"title", "era", "primary_artist", "featured", "producer", "year", "genre", "comment"}
-
-// compareEntryMetadata compares the metadata recorded with an earlier download
-// against this scan's. tagsChanged means an applied tag differs; a key the
-// record lacks, written before the key existed, doesn't count. differs means
-// the record is out of date at all. With oneOfMany the title doesn't count:
-// it isn't applied to a file that is one of several its link stood for.
-func compareEntryMetadata(prev, next json.RawMessage, oneOfMany bool) (tagsChanged, differs bool) {
+// compareEntryMetadata returns just the tags that changed, plus whether the
+// history needs updating at all. For example, a corrected producer credit must
+// not undo a title edit. Keys missing from older records are not changes.
+func compareEntryMetadata(prev, next json.RawMessage, tc TrackContext) (library.TrackPatch, bool) {
 	var old, cur map[string]any
 	if json.Unmarshal(prev, &old) != nil || old == nil {
-		return true, true
+		return tc.Patch(), true
 	}
-	if json.Unmarshal(next, &cur) != nil {
-		return false, false
+	if json.Unmarshal(next, &cur) != nil || reflect.DeepEqual(old, cur) {
+		return library.TrackPatch{}, false
 	}
-	for _, key := range appliedMetadataKeys {
-		if oneOfMany && key == "title" {
-			continue
-		}
-		if v, ok := old[key]; ok && !reflect.DeepEqual(v, cur[key]) {
-			return true, true
-		}
+	changed := func(key string) bool {
+		v, ok := old[key]
+		return ok && !reflect.DeepEqual(v, cur[key])
 	}
-	return false, !reflect.DeepEqual(old, cur)
+	patch := tc.Patch()
+	if !changed("title") {
+		patch.Title = nil
+	}
+	if !changed("year") {
+		patch.Year = nil
+	}
+	if !changed("genre") {
+		patch.Genre = nil
+	}
+	if !changed("producer") {
+		patch.Composer = nil
+	}
+	if !changed("comment") {
+		patch.Comments = nil
+	}
+	// The primary artist is part of both the performer list and the album key.
+	if !changed("primary_artist") && !changed("featured") {
+		patch.Artists = nil
+	}
+	if !changed("primary_artist") && !changed("era") {
+		patch.AlbumTitle, patch.AlbumArtist = nil, nil
+	}
+	return patch, true
 }
 
 func (s *Scanner) downloadOne(
@@ -634,23 +650,16 @@ func (s *Scanner) downloadClient() *http.Client {
 	return httpx.NewDownloadClient(s.downloadURLPolicy, net.DefaultResolver)
 }
 
-func (s *Scanner) applyTrackerMetadata(ctx context.Context, trackID uuid.UUID, tc TrackContext) error {
-	if tc.Title == "" {
-		return nil
-	}
-	return s.Library.UpdateTrack(ctx, trackID, tc.Patch())
-}
-
 // applyTrackerMetadataForFile applies the tracker's tags when filePath is
 // still the track's own file, not one ingest folded into another track. It
 // reports whether it applied them; err, already logged, means it couldn't
 // tell or the update failed, rather than that the file isn't the track's.
-func (s *Scanner) applyTrackerMetadataForFile(ctx context.Context, trackID *uuid.UUID, filePath string, tc TrackContext) (bool, error) {
+func (s *Scanner) applyTrackerMetadataForFile(ctx context.Context, trackID *uuid.UUID, filePath string, patch library.TrackPatch) (bool, error) {
 	owns, err := s.ownsFile(ctx, trackID, filePath)
 	if !owns || err != nil {
 		return false, err
 	}
-	if err := s.applyTrackerMetadata(ctx, *trackID, tc); err != nil {
+	if err := s.Library.UpdateTrack(ctx, *trackID, patch); err != nil {
 		if s.Logger != nil {
 			s.Logger.Warn("api tracker metadata patch failed", "track", *trackID, "err", err)
 		}
