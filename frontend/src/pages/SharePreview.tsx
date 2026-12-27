@@ -25,6 +25,7 @@ import BrandMark from "../components/BrandMark";
 import { Button } from "../components/Button";
 import CoverArt from "../components/CoverArt";
 import ErrorBanner from "../components/ErrorBanner";
+import SeekBar from "../components/player/SeekBar";
 import LoadingState from "../components/LoadingState";
 import { copyText } from "../lib/clipboard";
 import { fmtDurationSec } from "../lib/format";
@@ -49,7 +50,8 @@ export default function SharePreview() {
   const [share, setShare] = useState<PublicTrackShare | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
-  const { copied, flash: flashCopied } = useCopiedFlag(1600);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const { copied, flash: flashCopied, reset: resetCopied } = useCopiedFlag(1600);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
@@ -62,6 +64,8 @@ export default function SharePreview() {
     // eslint-disable-next-line react-hooks/set-state-in-effect
     setLoading(true);
     setError(null);
+    setActionError(null);
+    resetCopied();
     setShare(null);
     setIsPlaying(false);
     setCurrentTime(0);
@@ -89,27 +93,31 @@ export default function SharePreview() {
     return () => {
       cancelled = true;
     };
-  }, [durationSec, id, sig, startSec]);
+  }, [durationSec, id, sig, startSec, resetCopied]);
 
   const duration = mediaDuration > 0 ? mediaDuration : Math.max(1, share?.preview_duration_sec ?? 30);
   const progress = Math.min(1, currentTime / duration);
 
+  const playbackFailed = () => {
+    setIsPlaying(false);
+    setActionError("Couldn't play this preview. Try again or download the snippet.");
+  };
+
   const togglePlay = async () => {
     const video = videoRef.current;
     if (!video) return;
+    setActionError(null);
     if (isPlaying) {
       video.pause();
       setIsPlaying(false);
       return;
     }
-    if (video.ended || video.currentTime >= duration - 0.1) {
-      video.currentTime = 0;
-    }
     try {
+      if (video.error) video.load();
+      else if (video.ended || video.currentTime >= duration - 0.1) video.currentTime = 0;
       await video.play();
-      setIsPlaying(true);
     } catch {
-      setIsPlaying(false);
+      if (videoRef.current === video) playbackFailed();
     }
   };
 
@@ -124,10 +132,14 @@ export default function SharePreview() {
   );
 
   const copy = async () => {
-    if (!share) return;
-    // copyText falls back to execCommand when the Clipboard API is missing
-    // (e.g. the page is served over plain HTTP on the LAN).
-    if (await copyText(share.canonical_url)) flashCopied();
+    const video = videoRef.current;
+    if (!share || !video) return;
+    setActionError(null);
+    resetCopied();
+    const ok = await copyText(share.canonical_url);
+    if (videoRef.current !== video) return;
+    if (ok) flashCopied();
+    else setActionError("Couldn't copy the link. Copy it from your address bar.");
   };
 
   return (
@@ -190,7 +202,7 @@ export default function SharePreview() {
                 )}
               </button>
               <div className="share-preview-progress">
-                <ShareSeekBar value={progress} onSeek={seek} />
+                <SeekBar label="Seek preview" value={progress} onSeek={seek} commitOnRelease={false} />
                 <div className="share-preview-times">
                   <span>{fmtDurationSec(currentTime)}</span>
                   <span>{fmtDurationSec(duration)}</span>
@@ -198,6 +210,7 @@ export default function SharePreview() {
               </div>
             </div>
 
+            {actionError && <ErrorBanner>{actionError}</ErrorBanner>}
             <footer className="share-preview-footer">
               <a className="btn btn-primary" href={share.open_url}>
                 <ArrowTopRightOnSquareIcon className="size-4" />
@@ -229,6 +242,8 @@ export default function SharePreview() {
                 setMediaDuration(Number.isFinite(d) ? d : 0);
               }}
               onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
+              onPlaying={() => setIsPlaying(true)}
+              onError={playbackFailed}
               onPause={() => setIsPlaying(false)}
               onEnded={() => {
                 setIsPlaying(false);
@@ -297,79 +312,6 @@ function SnippetDownloadMenu({
           ))}
         </div>
       )}
-    </div>
-  );
-}
-
-function ShareSeekBar({
-  value,
-  onSeek,
-}: {
-  value: number;
-  onSeek: (value: number) => void;
-}) {
-  const ref = useRef<HTMLDivElement | null>(null);
-  const [dragging, setDragging] = useState(false);
-
-  const fromClientX = useCallback((clientX: number) => {
-    const el = ref.current;
-    if (!el) return 0;
-    const r = el.getBoundingClientRect();
-    const x = Math.max(0, Math.min(r.width, clientX - r.left));
-    return r.width > 0 ? x / r.width : 0;
-  }, []);
-
-  useEffect(() => {
-    if (!dragging) return;
-    const move = (ev: PointerEvent) => onSeek(fromClientX(ev.clientX));
-    const up = () => setDragging(false);
-    window.addEventListener("pointermove", move);
-    window.addEventListener("pointerup", up, { once: true });
-    return () => {
-      window.removeEventListener("pointermove", move);
-      window.removeEventListener("pointerup", up);
-    };
-  }, [dragging, fromClientX, onSeek]);
-
-  const pct = Math.max(0, Math.min(1, value)) * 100;
-  const pctStr = pct.toFixed(3);
-
-  return (
-    <div
-      ref={ref}
-      className={"bar" + (dragging ? " dragging" : "")}
-      role="slider"
-      tabIndex={0}
-      aria-label="Seek preview"
-      aria-valuemin={0}
-      aria-valuemax={100}
-      aria-valuenow={Math.round(pct)}
-      onPointerDown={(e) => {
-        e.preventDefault();
-        setDragging(true);
-        onSeek(fromClientX(e.clientX));
-      }}
-      onKeyDown={(e) => {
-        if (e.key === "ArrowLeft") {
-          e.preventDefault();
-          onSeek(Math.max(0, value - 0.05));
-        } else if (e.key === "ArrowRight") {
-          e.preventDefault();
-          onSeek(Math.min(1, value + 0.05));
-        } else if (e.key === "Home") {
-          e.preventDefault();
-          onSeek(0);
-        } else if (e.key === "End") {
-          e.preventDefault();
-          onSeek(1);
-        }
-      }}
-    >
-      <div
-        className="bar-fill"
-        style={{ ["--bar-progress" as string]: (pct / 100).toFixed(5) }}
-      />
-      <div className="bar-thumb" style={{ left: `${pctStr}%` }} />
     </div>
   );
 }

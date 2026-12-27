@@ -75,14 +75,16 @@ export default function AddTracksDialog({
     });
 
   const submit = async () => {
-    if (selected.size === 0) return;
+    if (busy || selected.size === 0) return;
     setBusy(true);
     setError(null);
     try {
       await api.addPlaylistTracks(playlistId, Array.from(selected));
+      setSelected(new Set());
       onAdded();
     } catch (err) {
       setError(errorMessage(err, "Failed to add tracks."));
+    } finally {
       setBusy(false);
     }
   };
@@ -168,7 +170,7 @@ export default function AddTracksDialog({
                   <input
                     type="checkbox"
                     checked={sel}
-                    disabled={disabled}
+                    disabled={disabled || busy}
                     onChange={() => toggle(t.id)}
                     style={{ accentColor: "var(--primary)" }}
                   />

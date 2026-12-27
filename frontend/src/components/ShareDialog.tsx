@@ -1,9 +1,8 @@
 import {
   normalizeSnippetSelection,
-  shareClipName,
   snippetWindow,
 } from "@music-library/core/share-snippet";
-import { useEffect, useState } from "react";
+import { useLayoutEffect, useState } from "react";
 import {
   Download as DownloadIcon,
   Pause as PauseIcon,
@@ -11,15 +10,13 @@ import {
 } from "lucide-react";
 import {
   DEFAULT_SHARE_SNIPPET_DURATION_SEC,
-  errorMessage,
-  parseTrackShareUrl,
   primaryArtistName,
   trackCoverUrl,
-  trackSharePreviewVideoUrl,
   type TrackDetail,
 } from "../api";
 import { Button } from "./Button";
 import CoverArt from "./CoverArt";
+import ErrorBanner from "./ErrorBanner";
 import DialogFooter from "./DialogFooter";
 import { DialogShell } from "./DialogShell";
 import CopyLinkButton, { useCopyLabel } from "./share/CopyLinkButton";
@@ -70,16 +67,11 @@ export function ShareDialog({ open, trackId, onClose }: Props) {
     shareUrl,
     busy,
     copied,
-    copyError,
-    copy: copyShareLink,
-    clearError: clearCopyError,
-    ensureUrl: ensureShareUrl,
+    actionError,
+    run,
     invalidate: invalidateShareLink,
-    reset: resetShareLink,
   } = useShareLink();
-  const { shownLabel, swapping } = useCopyLabel(busy, copied);
-  const [downloading, setDownloading] = useState(false);
-  const [downloadError, setDownloadError] = useState<string | null>(null);
+  const { shownLabel, swapping } = useCopyLabel(busy === "copy", copied);
 
   const durationSec = track ? Math.max(0, track.duration_ms / 1000) : 0;
   const {
@@ -94,6 +86,7 @@ export function ShareDialog({ open, trackId, onClose }: Props) {
   const {
     audioRef,
     isPlaying,
+    previewError,
     currentSec,
     onTimeUpdate,
     onEnded,
@@ -104,67 +97,27 @@ export function ShareDialog({ open, trackId, onClose }: Props) {
   // Reset picker state on open / track changes so reopening on a different row
   // starts clean. Track metadata itself is loaded by useTrackDetail, which
   // guards against stale slow responses from a previous track.
-  useEffect(() => {
-    if (!open || !trackId) return;
+  useLayoutEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect
     setSelection(INITIAL_SELECTION);
     resetPreview();
-    resetShareLink();
-    setDownloadError(null);
-  }, [open, trackId, resetPreview, resetShareLink]);
+    invalidateShareLink();
+  }, [open, trackId, resetPreview, invalidateShareLink]);
 
   const onWindowChange = (nextStartSec: number, nextDurationSec: number) => {
     const { startSec: nextStart, durationSec: nextDuration } =
       normalizeSnippetSelection(durationSec, nextStartSec, nextDurationSec);
-    // Keep the same object when a drag is clamped in place, so it doesn't
-    // re-render the dialog for nothing.
-    setSelection((prev) =>
-      prev.picked &&
-      prev.startSec === nextStart &&
-      prev.durationSec === nextDuration
-        ? prev
-        : { startSec: nextStart, durationSec: nextDuration, picked: true },
-    );
-    // Invalidate any previously-generated share URL — it's tied to the
-    // old window. User needs to confirm the new selection.
+    if (picked && startSec === nextStart && selectedDurationSec === nextDuration) return;
+    setSelection({ startSec: nextStart, durationSec: nextDuration, picked: true });
     invalidateShareLink();
   };
 
-  const onCopy = async () => {
-    if (!trackId || !picked) return;
-    // One error line serves both actions; it reports the latest one.
-    setDownloadError(null);
-    await copyShareLink(trackId, startSec, effectivePreviewSec);
-  };
-
-  // Downloads the snippet's generated preview video — the same MP4 that
-  // unfurls in chat — via the share link for the current window.
-  const onDownloadVideo = async () => {
-    if (!trackId || !track || !picked) return;
-    setDownloading(true);
-    setDownloadError(null);
-    clearCopyError();
-    try {
-      const ref = parseTrackShareUrl(
-        await ensureShareUrl(trackId, startSec, effectivePreviewSec),
-      );
-      if (!ref) throw new Error("Couldn't read the generated share link.");
-      const a = document.createElement("a");
-      a.href = trackSharePreviewVideoUrl(ref);
-      a.download = `${shareClipName(track)}.mp4`;
-      a.rel = "noopener";
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-    } catch (err) {
-      setDownloadError(errorMessage(err, "Couldn't download the video — try again."));
-    } finally {
-      setDownloading(false);
-    }
+  const share = (action: "copy" | "download") => {
+    if (trackId && track && picked) void run(action, trackId, track, startSec, effectivePreviewSec);
   };
 
   const body = loadError ? (
-    <div style={{ padding: 16, color: "var(--destructive)" }}>{loadError}</div>
+    <ErrorBanner>{loadError}</ErrorBanner>
   ) : !track ? (
     <div
       className="mono"
@@ -267,14 +220,8 @@ export function ShareDialog({ open, trackId, onClose }: Props) {
         </div>
       )}
 
-      {(copyError || downloadError) && (
-        <div
-          role="alert"
-          style={{ color: "var(--destructive)", fontSize: 12 }}
-        >
-          {copyError ?? downloadError}
-        </div>
-      )}
+      {previewError && <ErrorBanner>{previewError}</ErrorBanner>}
+      {actionError && <ErrorBanner>{actionError}</ErrorBanner>}
 
       {/* Audio element drives the preview playback. Hidden — play/pause lives
           in the explicit button above so users aren't confused by two sets
@@ -291,12 +238,12 @@ export function ShareDialog({ open, trackId, onClose }: Props) {
 
   const footer = (
     <DialogFooter className="min-w-0 [&>div]:flex-wrap [&>div]:justify-end">
-      <Button variant="ghost" onClick={onClose} disabled={busy}>
+      <Button variant="ghost" onClick={onClose} disabled={busy === "copy"}>
         Close
       </Button>
       <Button
-        onClick={() => void onDownloadVideo()}
-        disabled={!picked || busy || downloading || !track}
+        onClick={() => share("download")}
+        disabled={!picked || busy !== null || !track}
         leadingIcon={<DownloadIcon className="size-3.5" />}
       >
         Download video
@@ -304,8 +251,8 @@ export function ShareDialog({ open, trackId, onClose }: Props) {
       <CopyLinkButton
         shownLabel={shownLabel}
         swapping={swapping}
-        onClick={() => void onCopy()}
-        disabled={!picked || busy || !track}
+        onClick={() => share("copy")}
+        disabled={!picked || busy !== null || !track}
       />
     </DialogFooter>
   );

@@ -55,6 +55,7 @@ export function MoveToAlbumDialog({
     let cancelled = false;
     // eslint-disable-next-line react-hooks/set-state-in-effect
     setAlbums(null);
+    setError(null);
     const handle = setTimeout(
       () => {
         api
@@ -64,7 +65,6 @@ export function MoveToAlbumDialog({
           })
           .catch((err) => {
             if (cancelled) return;
-            setAlbums([]);
             setError(
               errorMessage(err, "Couldn't load albums."),
             );
@@ -124,7 +124,7 @@ export function MoveToAlbumDialog({
             padding: "0 4px",
           }}
         >
-          {albums === null && (
+          {albums === null && !error && (
             <div
               className="mono"
               style={{ color: "var(--muted-foreground)", fontSize: 12, padding: 8 }}

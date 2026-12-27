@@ -39,9 +39,18 @@ function sanitizeExportFilename(name: string): string {
     // eslint-disable-next-line no-control-regex
     .replace(/[<>:"/\\|?*\x00-\x1F]/g, "_")
     .replace(/\s+/g, " ")
-    .replace(/[. ]+$/g, "")
-    .slice(0, 180);
-  return sanitized || "track";
+    .replace(/[. ]+$/g, "");
+  const ext = path.extname(sanitized);
+  // Preserve the audio extension and leave room for a numbered collision suffix.
+  const suffix = Buffer.byteLength(ext) <= 24 ? ext : "";
+  let stem = "";
+  let bytes = 0;
+  for (const char of sanitized.slice(0, sanitized.length - suffix.length)) {
+    bytes += Buffer.byteLength(char);
+    if (bytes > 220 || stem.length + char.length > 180) break;
+    stem += char;
+  }
+  return (stem.replace(/[. ]+$/g, "") || "track") + suffix;
 }
 
 // A link claims the name without replacing an existing entry. Removable drives

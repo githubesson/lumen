@@ -69,6 +69,7 @@ export interface TrackMenuSelection {
   onExport?: () => void;
   /** Why Export can't run, when it can't (nothing selected is a library file). */
   exportDisabledReason?: string;
+  exportLabel?: string;
 }
 
 interface Props {
@@ -544,7 +545,8 @@ export default function TrackContextMenu({
             className="ctx-item ctx-tile"
             onClick={runExport}
             disabled={!!selection.exportDisabledReason}
-            title={selection.exportDisabledReason}
+            title={selection.exportDisabledReason ?? selection.exportLabel}
+            aria-label={selection.exportLabel}
           >
             <ArrowDownTrayIcon className="size-4" />
             <span>Export</span>
@@ -762,9 +764,9 @@ function PlaylistGroup({
         const gap = i === 0 ? 0 : index - indices[i - 1] - 1;
         const added = addedIds.has(p.id);
         const busy = addingId === p.id;
-        // Native disabled drops focus. Keep Enter on the same row until
-        // the user moves away. runAddToPlaylist rejects repeat adds.
-        const unavailable = busy || added;
+        // Keep arrow navigation and current focus during a serialized add.
+        // Only skip completed rows and the busy row once focus leaves it.
+        const unavailable = addingId !== null || added;
         const hasFocus = focusedId === p.id;
         // Your own playlists go unlabelled; a shared one names its owner.
         const owner = p.effective_role !== "owner" ? p.owner_name : undefined;
@@ -783,9 +785,9 @@ function PlaylistGroup({
               // document's active element. Only forget a real focus move.
               if (document.activeElement !== event.currentTarget) setFocusedId(undefined);
             }}
-            onClick={(event) => onAdd(p, event)}
-            aria-disabled={(unavailable && hasFocus) || undefined}
-            disabled={!canAdd || (unavailable && !hasFocus)}
+            onClick={unavailable ? undefined : (event) => onAdd(p, event)}
+            aria-disabled={unavailable || undefined}
+            disabled={!canAdd || ((busy || added) && !hasFocus)}
           >
             <CoverArt
               className="ctx-pl-art"

@@ -20,12 +20,20 @@ export function useSnippetPreview({
   endSec: number;
 }) {
   const [isPlaying, setIsPlaying] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
   const [currentSec, setCurrentSec] = useState(0);
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const hlsRef = useRef<Hls | null>(null);
+  const hlsFailedRef = useRef(false);
   const readyRef = useRef<Promise<void> | null>(null);
   const generationRef = useRef(0);
+
+  const playbackFailed = useCallback(() => {
+    generationRef.current++;
+    setIsPlaying(false);
+    setPreviewError("Couldn't play this preview. Try again.");
+  }, []);
 
   // Attach the preview source. Local tracks are a plain progressive stream;
   // TIDAL tracks stream as HLS, which Chrome/Firefox only play through
@@ -38,6 +46,7 @@ export function useSnippetPreview({
     if (!a || !previewUrl || !open) return;
     let cancelled = false;
     generationRef.current += 1;
+    a.addEventListener("error", playbackFailed);
     if (previewIsHls && !usesNativeHls(a)) {
       readyRef.current = import("hls.js/light")
         .then(({ default: HlsRuntime }) => {
@@ -45,6 +54,11 @@ export function useSnippetPreview({
           if (HlsRuntime.isSupported()) {
             const hls = new HlsRuntime({ autoStartLoad: false });
             hlsRef.current = hls;
+            hls.on(HlsRuntime.Events.ERROR, (_, data) => {
+              if (cancelled || !data.fatal) return;
+              hlsFailedRef.current = true;
+              playbackFailed();
+            });
             hls.attachMedia(a);
             hls.loadSource(previewUrl);
           } else {
@@ -61,13 +75,15 @@ export function useSnippetPreview({
       cancelled = true;
       generationRef.current += 1;
       readyRef.current = null;
+      a.removeEventListener("error", playbackFailed);
       hlsRef.current?.destroy();
       hlsRef.current = null;
+      hlsFailedRef.current = false;
       a.pause();
       a.removeAttribute("src");
       a.load();
     };
-  }, [previewUrl, previewIsHls, open]);
+  }, [previewUrl, previewIsHls, open, playbackFailed]);
 
   // Pause any in-flight audio when the dialog unmounts so playback doesn't
   // continue in the background after closing.
@@ -114,6 +130,7 @@ export function useSnippetPreview({
   const togglePlay = async () => {
     const a = audioRef.current;
     if (!a) return;
+    setPreviewError(null);
     const generation = generationRef.current;
     if (isPlaying) {
       a.pause();
@@ -125,19 +142,30 @@ export function useSnippetPreview({
     try {
       await readyRef.current;
       if (generation !== generationRef.current) return;
+      const hls = hlsRef.current;
+      // A fatal playlist failure can leave the element error-free, but
+      // startLoad alone won't request that playlist again.
+      if (hls && previewUrl && (hlsFailedRef.current || a.error)) {
+        hls.loadSource(previewUrl);
+        if (generation !== generationRef.current) return;
+        hlsFailedRef.current = false;
+      } else if (a.error) {
+        a.load();
+      }
       a.currentTime = startSec;
-      hlsRef.current?.startLoad(startSec);
+      hls?.startLoad(startSec);
       await a.play();
       if (generation === generationRef.current) setIsPlaying(true);
     } catch {
-      setIsPlaying(false);
+      if (generation === generationRef.current) playbackFailed();
     }
   };
 
   const reset = useCallback(() => {
     setIsPlaying(false);
+    setPreviewError(null);
     setCurrentSec(0);
   }, []);
 
-  return { audioRef, isPlaying, currentSec, onTimeUpdate, onEnded, togglePlay, reset };
+  return { audioRef, previewError, isPlaying, currentSec, onTimeUpdate, onEnded, togglePlay, reset };
 }

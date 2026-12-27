@@ -109,7 +109,6 @@ function SidebarLyricsView({
 
     container.scrollTo({
       top: lineTop - containerHeight / 2 + lineHeight / 2,
-      behavior: "smooth",
     });
     lastScrolledLineRef.current = currentIndex;
   }, [currentIndex]);

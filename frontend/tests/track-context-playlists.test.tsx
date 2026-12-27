@@ -123,3 +123,24 @@ it("keeps stale rows disabled after a failed refresh until a retry succeeds", as
   await act(async () => { fireEvent.click(screen.getByRole("menuitem", { name: "Retry playlists" })); });
   expect((screen.getByRole("menuitem", { name: "Editable" }) as HTMLButtonElement).disabled).toBe(false);
 });
+
+it("keeps focus on a pending add and disables every other playlist until it finishes", async () => {
+  const added = deferred<void>();
+  mock.list.mockResolvedValue([playlist, { ...playlist, id: "other", name: "Other" }]);
+  mock.add.mockReturnValueOnce(added.promise);
+  await openMenu();
+  const first = screen.getByRole("menuitem", { name: "Editable" });
+  const other = screen.getByRole("menuitem", { name: "Other" }) as HTMLButtonElement;
+  act(() => first.focus());
+  fireEvent.click(first);
+  expect(first.getAttribute("aria-disabled")).toBe("true");
+  expect(document.activeElement).toBe(first);
+  expect(other.getAttribute("aria-disabled")).toBe("true");
+  fireEvent.click(other);
+  expect(mock.add).toHaveBeenCalledTimes(1);
+  await act(async () => added.resolve());
+  expect(other.disabled).toBe(false);
+  expect(other.hasAttribute("aria-disabled")).toBe(false);
+  await act(async () => { fireEvent.click(other); });
+  expect(mock.add.mock.calls).toEqual([["playlist", ["track"]], ["other", ["track"]]]);
+});

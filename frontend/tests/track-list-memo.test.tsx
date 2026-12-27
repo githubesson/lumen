@@ -151,3 +151,15 @@ it("lets the click that closes a menu only close it: no play, no selection chang
   expect(screen.getByText("1 selected")).toBeTruthy();
   menu.remove();
 });
+
+it("does not play from a heart double click or restart from a title double click", () => {
+  const play = vi.fn();
+  render(<TrackList tracks={[{ id: "a", title: "Song", duration_ms: 1000 }]} onPlayTrack={play} />);
+  fireEvent.doubleClick(screen.getByRole("button", { name: "Add to favorites" }).querySelector("svg")!);
+  expect(play).not.toHaveBeenCalled();
+  const title = screen.getByTitle("Song");
+  fireEvent.click(title, { detail: 1 });
+  fireEvent.click(title, { detail: 2 });
+  fireEvent.doubleClick(title);
+  expect(play).toHaveBeenCalledTimes(1);
+});

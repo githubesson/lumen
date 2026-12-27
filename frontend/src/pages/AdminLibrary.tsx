@@ -20,14 +20,19 @@ export function LibraryAdminSection({ section, scan, tidal }: {
   const {
     data: roots,
     error: loadError,
+    loading: loadingRoots,
     reload: reloadRoots,
+    update: updateRoots,
   } = useApiResource<MusicRoot[]>(
     () => api.listMusicRoots(),
     "Failed to load roots.",
     { cacheKey: "admin:roots" },
   );
+  const forgetRoot = useCallback((id: string) => {
+    updateRoots((rows) => rows?.filter((row) => row.id !== id) ?? null);
+  }, [updateRoots]);
   const [actionError, setActionError] = useState<string | null>(null);
-  const error = actionError ?? (section === "library" ? scan.error : null) ?? loadError;
+  const error = actionError ?? (section === "library" ? scan.error : null);
 
   const { clearError: clearScanError } = scan;
   const onError = useCallback((message: string) => {
@@ -47,13 +52,21 @@ export function LibraryAdminSection({ section, scan, tidal }: {
     [roots],
   );
 
-  const sources = { rootOptions, defaultRootPath: roots?.[0]?.path ?? "", onError };
+  const sources = { rootOptions, onError };
 
   return (
     <AdminPanel>
       {error && <ErrorBanner message={error} />}
+      {loadError && <ErrorBanner message={loadError} onRetry={reloadRoots} />}
       {section === "library" && (
-        <MusicRootsSection roots={roots} scan={scan} reloadRoots={reloadRoots} onError={onError} />
+        <MusicRootsSection
+          roots={roots}
+          loadingRoots={loadingRoots}
+          scan={scan}
+          reloadRoots={reloadRoots}
+          forgetRoot={forgetRoot}
+          onError={onError}
+        />
       )}
       {section === "library" && <AnalysisSection />}
       {section === "tidal" && <TidalSection roots={roots} tidal={tidal} />}

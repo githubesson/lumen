@@ -64,6 +64,7 @@ export function TidalAutoDownloadCard({ roots }: { roots: MusicRoot[] | null }) 
 
   const save = async (event: FormEvent) => {
     event.preventDefault();
+    if (busy || !dirty) return;
     setBusy("save");
     setActionError(null);
     try {
@@ -172,12 +173,13 @@ export function TidalAutoDownloadCard({ roots }: { roots: MusicRoot[] | null }) 
             onChange={setRootId}
             options={rootOptions}
             placeholder="Select music folder"
-            disabled={!rootOptions.length}
+            disabled={busy === "save" || !rootOptions.length}
           />
         </Field>
         <Field label="Subfolder">
           <TextInput
             value={subdir}
+            disabled={busy === "save"}
             onChange={(e) => setSubdir(e.target.value)}
             placeholder="TIDAL"
           />

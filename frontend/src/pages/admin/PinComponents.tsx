@@ -8,6 +8,7 @@ import {
 } from "lucide-react";
 import { isValidPinID } from "../../api";
 import { Button } from "../../components/Button";
+import ErrorBanner from "../../components/ErrorBanner";
 import { AdminSectionTitle } from "./AdminSectionTitle";
 import { formatDate, formatInterval } from "./format";
 import {
@@ -154,7 +155,14 @@ export function PinTable<Pin extends PinLike, Download extends DownloadLike>({
         </tr>
       </thead>
       <tbody>
-        {pins === null && (
+        {manager.loadError && (
+          <tr>
+            <td colSpan={6}>
+              <ErrorBanner message={manager.loadError} onRetry={manager.reload} />
+            </td>
+          </tr>
+        )}
+        {pins === null && manager.loading && (
           <tr>
             <td colSpan={6} className="mono" style={{ color: "var(--muted-foreground)" }}>
               Loading...
@@ -217,7 +225,7 @@ export function DownloadHistoryTable<Pin extends PinLike, Download extends Downl
   title: (pin: Pin | undefined) => string;
   sourceField: "source_url" | "source_path";
 }) {
-  const { historyPinID, pins, downloadsByPin, loadDownloads } = manager;
+  const { historyPinID, pins, downloadsByPin, loadDownloads, historyError } = manager;
   if (!historyPinID) return null;
   const pin = pins?.find((pin) => pin.id === historyPinID);
   const rows = downloadsByPin[historyPinID];
@@ -244,6 +252,7 @@ export function DownloadHistoryTable<Pin extends PinLike, Download extends Downl
           Refresh
         </Button>
       </div>
+      {historyError && <ErrorBanner message={historyError} />}
       <table className="table table-static">
         <thead>
           <tr>
@@ -254,7 +263,7 @@ export function DownloadHistoryTable<Pin extends PinLike, Download extends Downl
           </tr>
         </thead>
         <tbody>
-          {!rows && (
+          {!rows && !historyError && (
             <tr>
               <td colSpan={4} className="mono" style={{ color: "var(--muted-foreground)" }}>
                 Loading...

@@ -16,7 +16,7 @@ interface TrackSelectionToolbarProps {
   allSelected: boolean;
   someSelected: boolean;
   exporting?: boolean;
-  exportDisabled?: boolean;
+  exportLabel?: string;
   exportDisabledReason?: string;
   onToggleMode: () => void;
   onSelectAll: () => void;
@@ -39,7 +39,7 @@ export default function TrackSelectionToolbar({
   allSelected,
   someSelected,
   exporting = false,
-  exportDisabled = false,
+  exportLabel,
   exportDisabledReason,
   onToggleMode,
   onSelectAll,
@@ -59,7 +59,7 @@ export default function TrackSelectionToolbar({
         {selectionMode
           ? `${selectedCount} selected`
           : totalCount !== null && `${totalCount} track${totalCount === 1 ? "" : "s"}`}
-        {exportNotice && <span>{exportNotice}</span>}
+        {exportNotice && <span title={exportNotice}>{exportNotice}</span>}
       </div>
       {selectionMode ? (
         <>
@@ -70,11 +70,11 @@ export default function TrackSelectionToolbar({
             type="button"
             className="btn"
             onClick={onExport}
-            disabled={!someSelected || exportDisabled || exporting}
-            title={exportDisabled && someSelected ? exportDisabledReason : undefined}
+            disabled={!someSelected || !!exportDisabledReason || exporting}
+            title={someSelected ? exportDisabledReason : undefined}
           >
             <ArrowDownTrayIcon className="size-3.5" />
-            {exporting ? "Exporting..." : "Export files"}
+            {exporting ? "Exporting..." : exportLabel ?? "Export files"}
           </button>
           <button
             type="button"

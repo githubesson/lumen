@@ -1,3 +1,4 @@
+import { deferred } from "./deferred";
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { PlaybackActivity, PlaybackDevice, TrackListItem } from "@music-library/core";
@@ -307,4 +308,36 @@ it("still shows an ordinary pause", async () => {
   await act(async () => {});
   expect(mock.push).toHaveBeenLastCalledWith(expect.objectContaining({ trackId: "local-track", isPlaying: false }));
   expect(mock.clear).not.toHaveBeenCalled();
+});
+
+it("keeps the adapter clock when React commits a local pause and resume", async () => {
+  mock.player = { current: local, isPlaying: true };
+  const { rerender } = renderHook(() => useDiscordPresence());
+  await act(async () => {});
+  mock.push.mockClear();
+  mock.elapsed.mockReturnValue(91);
+  for (const isPlaying of [false, true]) {
+    await act(async () => mock.events.get(isPlaying ? "play" : "pause")!());
+    mock.player = { current: { ...local }, isPlaying };
+    rerender();
+    await act(async () => {});
+    expect(mock.push).toHaveBeenLastCalledWith(expect.objectContaining({ elapsedSec: 91, isPlaying }));
+  }
+  mock.player = { current: { ...local, id: "next" }, isPlaying: true };
+  rerender();
+  await act(async () => {});
+  expect(mock.push).toHaveBeenLastCalledWith(expect.objectContaining({ trackId: "next", elapsedSec: 0 }));
+});
+
+it.each(["local", "remote"])("clears presence on logout and discards late %s artwork", async (source) => {
+  const cover = deferred<{ url: string; expires_at: number }>();
+  mock.sign.mockReturnValueOnce(cover.promise);
+  if (source === "remote") select({ ...remote, activity: { ...remote.activity!, album_id: "album" } });
+  else mock.player = { current: { ...local, album_id: "album" }, isPlaying: true };
+  const { unmount } = renderHook(() => useDiscordPresence());
+  expect(mock.sign).toHaveBeenCalledOnce();
+  unmount();
+  await act(async () => cover.resolve({ url: "https://covers.test/old", expires_at: 123 }));
+  expect(mock.push).not.toHaveBeenCalled();
+  expect(mock.clear).toHaveBeenCalledOnce();
 });

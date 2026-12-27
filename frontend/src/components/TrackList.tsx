@@ -10,7 +10,6 @@ import {
 import { SquarePen as PencilSquareIcon } from "lucide-react";
 import { trackListArtUrl, type TrackListItem } from "../api";
 import { displayText, fmtDurationMs } from "../lib/format";
-import { isLocalTrack } from "../lib/track";
 import { trackActions } from "@music-library/core/track";
 import { creditsOnly } from "@music-library/core/entity-labels";
 import CoverArt from "./CoverArt";
@@ -32,6 +31,7 @@ import { useTrackSelection } from "../lib/useTrackSelection";
 import { useWindowedSlice } from "../lib/useWindowedSlice";
 import {
   FavoriteButton,
+  isRowPlaybackTarget,
   SelectAllHeaderCell,
   TrackIndexCell,
   TrackSelectCell,
@@ -80,7 +80,6 @@ export interface PartialList {
 
 const trackId = (track: TrackListItem) => track.id;
 const exportTracks = (tracks: TrackListItem[]) => tracks;
-const EXPORT_DISABLED_REASON = "Selected streaming tracks cannot be exported as files.";
 
 export default function TrackList({
   tracks,
@@ -114,6 +113,8 @@ export default function TrackList({
     allSelected,
     someSelected,
     exporting,
+    exportDisabledReason,
+    exportLabel,
     exportNotice,
     toggleSelection,
     selectAll,
@@ -126,11 +127,6 @@ export default function TrackList({
     disabled: !selectable,
     loadAll: partial?.loadAll,
   });
-
-  const exportDisabled = useMemo(
-    () => !selectedTracks.some(isLocalTrack),
-    [selectedTracks],
-  );
 
   // Stable action callbacks: each takes the track (or id) at event time,
   // instead of closing over a new function per row on every parent render.
@@ -146,7 +142,8 @@ export default function TrackList({
     selectedIds,
     tracks: selectedTracks,
     onExport: exportSelected,
-    exportDisabledReason: exportDisabled ? EXPORT_DISABLED_REASON : undefined,
+    exportDisabledReason,
+    exportLabel,
   });
   const handleContextMenu = useCallback(
     (
@@ -200,14 +197,14 @@ export default function TrackList({
       {selectable && (
         <TrackSelectionToolbar
           selectionMode={selectionMode}
-          selectedCount={selectedIds.size}
+          selectedCount={selectedTracks.length}
           totalCount={partial ? partial.total : tracks.length}
           exportNotice={exportNotice}
           allSelected={allSelected}
           someSelected={someSelected}
           exporting={exporting}
-          exportDisabled={exportDisabled}
-          exportDisabledReason={EXPORT_DISABLED_REASON}
+          exportLabel={exportLabel}
+          exportDisabledReason={exportDisabledReason}
           onToggleMode={() => {
             setSelectionMode(!selectionMode);
           }}
@@ -376,8 +373,8 @@ export const TrackRow = memo(function TrackRow({
         if (!selectionMode) return;
         onToggleSelect(track, index, e.shiftKey);
       }}
-      onDoubleClick={() => {
-        if (!selectionMode) onPlay(track);
+      onDoubleClick={(e) => {
+        if (!selectionMode && isRowPlaybackTarget(e.target)) onPlay(track);
       }}
       onContextMenu={(e) => onContextMenu(track, e)}
     >
@@ -398,8 +395,9 @@ export const TrackRow = memo(function TrackRow({
         </td>
       )}
       <td
-        onClick={() => {
-          if (!selectionMode) onPlay(track);
+        data-play-on-click=""
+        onClick={(e) => {
+          if (!selectionMode && e.detail < 2) onPlay(track);
         }}
       >
         <div className="track-title" title={displayText(track.title)}>

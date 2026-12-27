@@ -146,7 +146,7 @@
 
 /* Matches the 14px (size-3.5) icons the spinner stands in for, and takes the
    button's own text colour rather than the spinner's default muted one. */
-.share-copy-spinner {
+.ios-spinner.share-copy-spinner {
   --spinner-size: 14px;
   color: currentColor;
 }

@@ -1,6 +1,6 @@
 import { expect, type Page } from "playwright/test";
-import { linkedTrackId, tracks } from "./fixtures";
-import { checkUI, clickSettings, loadedTrack, ready, settle, signedIn } from "./helpers";
+import { linkedTrackId, tidalAlbum, tidalTrack, tracks } from "./fixtures";
+import { checkUI, clickSettings, go, loadedTrack, ready, settle, signedIn } from "./helpers";
 import { test } from "./mock-api";
 
 // Overlays open over the library's track list (where `signedIn` leaves the
@@ -14,12 +14,29 @@ test.beforeEach(async ({ page }) => {
 const menuTrack = tracks.find((t) => t.id === "t-al-weather-4")!;
 const linkedTrack = tracks.find((t) => t.id === linkedTrackId)!;
 
-async function openContextMenu(page: Page, track = menuTrack) {
+async function openContextMenu(page: Page, track: { title: string } = menuTrack) {
   await page.locator("tbody tr").filter({ has: page.getByTitle(track.title, { exact: true }) }).click({ button: "right" });
   const menu = page.getByRole("menu");
   await menu.waitFor();
   return menu;
 }
+
+test("dismissing an offscreen Sort menu keeps the scroll position and plays the clicked track", async ({ page }) => {
+  const sort = page.getByRole("combobox", { name: "Sort" });
+  await sort.click();
+  await expect(page.getByRole("listbox")).toBeFocused();
+  const scroller = page.locator(".content");
+  const target = tracks[15];
+  const title = page.locator(".track-title").and(page.getByTitle(target.title, { exact: true }));
+  await title.evaluate(el => el.scrollIntoView({ block: "center" }));
+  await expect(sort).not.toBeInViewport();
+  const scrollTop = await scroller.evaluate(el => el.scrollTop);
+  await title.click();
+  await expect(sort).toHaveAttribute("aria-expanded", "false");
+  expect(await scroller.evaluate(el => el.scrollTop)).toBe(scrollTop);
+  await expect(page.locator(".player-bar .np-title")).toHaveText(target.title);
+  await expect(page.locator(".player-bar")).toHaveAttribute("data-playing", "true");
+});
 
 test("track context menu", async ({ page }, testInfo) => {
   await openContextMenu(page);
@@ -38,16 +55,76 @@ test("track selection menu", async ({ page }, testInfo) => {
   await checkUI(page, testInfo);
 });
 
+test("Play preview retries a failed library stream in the share dialog", async ({ page }) => {
+  const stream = `**/api/tracks/${menuTrack.id}/stream`;
+  await page.route(stream, route => route.fulfill({ status: 503 }), { times: 1 });
+  const menu = await openContextMenu(page);
+  await menu.getByRole("menuitem", { name: "Share", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Share track" });
+  await expect(dialog.getByRole("alert")).toContainText("play this preview");
+  const retry = page.waitForRequest(stream);
+  await dialog.getByRole("button", { name: "Play preview" }).click();
+  await retry;
+  await expect(dialog.getByRole("button", { name: "Pause preview" })).toBeVisible();
+  await expect(dialog.getByRole("alert")).toHaveCount(0);
+});
+
+test("Play preview reloads a TIDAL playlist after a fatal HLS error", async ({ page }) => {
+  const track = `**/api/tracks/${encodeURIComponent(tidalTrack.id)}`;
+  await page.route(track, route => route.fulfill({
+    json: { ...tidalTrack, artists: [], format: "AAC", file_size: 0, favorited: false, has_cover: false },
+  }));
+  let requests = 0;
+  await page.route(`${track}/stream`, route => {
+    // A 404 exhausts hls.js retries immediately.
+    if (++requests === 1) return route.fulfill({ status: 404 });
+    return route.fulfill({
+      contentType: "application/vnd.apple.mpegurl",
+      body: "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10,\n/silence.aac\n#EXT-X-ENDLIST\n",
+    });
+  });
+  // 431 silent stereo AAC frames, 1024 samples each at 44.1 kHz.
+  await page.route("**/silence.aac", route => route.fulfill({
+    contentType: "audio/aac", body: Buffer.from("fff1508001bffc211004608c1c".repeat(431), "hex"),
+  }));
+  await go(page, `/library?tidalAlbum=${tidalAlbum.id}`);
+  const menu = await openContextMenu(page, tidalTrack);
+  await menu.getByRole("menuitem", { name: "Share", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Share track" });
+  await expect(dialog.getByRole("alert")).toContainText("play this preview");
+  await dialog.getByRole("button", { name: "Play preview" }).click();
+  await expect(dialog.getByRole("button", { name: "Pause preview" })).toBeVisible();
+  expect(requests).toBe(2);
+  await expect(dialog.getByRole("alert")).toHaveCount(0);
+});
+
 test("share controls fit inside the dialog after adjusting the clip", async ({ page }) => {
   const menu = await openContextMenu(page);
   await menu.getByRole("menuitem", { name: "Share", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Share track" });
   await dialog.getByRole("slider", { name: "Move clip window" }).press("ArrowRight");
-  await expect(dialog.getByRole("button", { name: "Copy share link" })).toBeEnabled();
+  const copy = dialog.getByRole("button", { name: "Copy share link" });
+  await expect(copy).toBeEnabled();
   await expect(dialog.getByRole("group", { name: "Clip window" })).toBeInViewport({ ratio: 1 });
   for (const button of await dialog.getByRole("button").all()) {
     await expect(button).toBeInViewport({ ratio: 1 });
   }
+  let release!: () => void;
+  const wait = new Promise<void>((resolve) => { release = resolve; });
+  await page.route((url) => url.pathname.endsWith("/share"), async (route) => {
+    await wait;
+    await route.fallback();
+  });
+  const buttonColor = await copy.evaluate((el) => getComputedStyle(el).color);
+  await copy.click();
+  const spinner = dialog.getByRole("status", { name: "Generating" });
+  try {
+    await expect(spinner).toHaveCSS("width", "14px");
+    await expect(spinner).toHaveCSS("color", buttonColor);
+  } finally {
+    release();
+  }
+  await expect(spinner).toHaveCount(0);
 });
 
 test("track info dialog", async ({ page }, testInfo) => {

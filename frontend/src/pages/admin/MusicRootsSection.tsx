@@ -5,9 +5,8 @@ import {
   musicRootName,
   rescanKeptLines,
   rescanProgress,
-  rootRemovalChangedLibrary,
 } from "@music-library/core/admin/music-roots";
-import { FormEvent, useState } from "react";
+import { FormEvent, useCallback, useState } from "react";
 import {
   RefreshCw as ArrowPathIcon,
   TriangleAlert as ExclamationTriangleIcon,
@@ -17,8 +16,9 @@ import {
 import { api, errorMessage, type MusicRoot } from "../../api";
 import { Button } from "../../components/Button";
 import { Field, TextInput } from "../../components/Field";
-import { libraryChanged } from "../../lib/events";
+import ErrorBanner from "../../components/ErrorBanner";
 import { fmtBytes } from "../../lib/format";
+import { useFolderRemovals } from "./useFolderRemovals";
 import type { useAdminRescan } from "./useAdminRescan";
 import { AdminSectionTitle } from "./AdminSectionTitle";
 import { INGEST_ERRORS_ID, IngestErrorsList } from "./IngestErrorsList";
@@ -74,13 +74,17 @@ function Measuring() {
  */
 export function MusicRootsSection({
   roots,
+  loadingRoots,
   scan,
   reloadRoots,
+  forgetRoot,
   onError,
 }: {
   roots: MusicRoot[] | null;
+  loadingRoots: boolean;
   scan: ReturnType<typeof useAdminRescan>;
   reloadRoots: () => Promise<void>;
+  forgetRoot: (id: string) => void;
   onError: (message: string) => void;
 }) {
   const [path, setPath] = useState("");
@@ -143,13 +147,13 @@ export function MusicRootsSection({
     setRemoveOpen(true);
   };
 
-  const onRemoved = async (result: { purged: boolean; deletedTracks: number }) => {
-    setRemoveOpen(false);
-    await reloadRoots();
+  const onRemoved = useCallback((id: string) => {
+    forgetRoot(id);
     void reloadUsage();
     void reloadErrors();
-    if (rootRemovalChangedLibrary(result)) libraryChanged.emit();
-  };
+    void reloadRoots();
+  }, [forgetRoot, reloadRoots, reloadUsage, reloadErrors]);
+  const { pending, start, notices } = useFolderRemovals(onRemoved);
 
   const progress = watching ? rescanProgress(rescan) : null;
   const keptLines = rescanKeptLines(rescan);
@@ -197,6 +201,7 @@ export function MusicRootsSection({
               <TextInput
                 name="path"
                 value={path}
+                disabled={adding}
                 onChange={(e) => setPath(e.target.value)}
                 placeholder="Absolute path, e.g. /mnt/external/flac"
                 required
@@ -206,6 +211,7 @@ export function MusicRootsSection({
               <TextInput
                 name="label"
                 value={label}
+                disabled={adding}
                 onChange={(e) => setLabel(e.target.value)}
                 placeholder="Optional"
               />
@@ -215,6 +221,11 @@ export function MusicRootsSection({
             </Button>
           </form>
         </div>
+        {Array.from(notices, ([id, result]) => "error" in result ? (
+          <ErrorBanner key={id} message={result.error} />
+        ) : (
+          <p key={id} role="status" className="admin-hint">Removed {result.removed} from watched folders.</p>
+        ))}
         <table className="table table-static">
           <thead>
             <tr>
@@ -226,7 +237,7 @@ export function MusicRootsSection({
             </tr>
           </thead>
           <tbody>
-            {roots === null && (
+            {roots === null && loadingRoots && (
               <tr>
                 <td colSpan={5} className="mono" style={{ color: "var(--muted-foreground)" }}>
                   Loading…
@@ -241,6 +252,7 @@ export function MusicRootsSection({
               </tr>
             )}
             {roots?.map((r) => {
+              const removing = pending.has(r.id);
               const u = usageByPath.get(r.path);
               const measuring = !u && !usageError && r.exists;
               return (
@@ -252,18 +264,20 @@ export function MusicRootsSection({
                     </div>
                   </td>
                   <td data-label="Status">
-                    <div className="row-name">
-                      {r.exists && (r.primary || r.enabled) && (
-                        <span className="admin-enabled">Enabled</span>
-                      )}
-                      {!r.primary && !r.enabled && <span className="badge">Paused</span>}
-                      {!r.exists && (
-                        <span className="row-warning" title="This directory does not exist on the server">
-                          <ExclamationTriangleIcon className="size-3" aria-hidden="true" />
-                          Missing
-                        </span>
-                      )}
-                    </div>
+                    {removing ? <span role="status">Removing…</span> : (
+                      <div className="row-name">
+                        {r.exists && (r.primary || r.enabled) && (
+                          <span className="admin-enabled">Enabled</span>
+                        )}
+                        {!r.primary && !r.enabled && <span className="badge">Paused</span>}
+                        {!r.exists && (
+                          <span className="row-warning" title="This directory does not exist on the server">
+                            <ExclamationTriangleIcon className="size-3" aria-hidden="true" />
+                            Missing
+                          </span>
+                        )}
+                      </div>
+                    )}
                   </td>
                   <td className="col-num" data-label="Files">
                     {measuring ? <Measuring /> : u && r.exists ? u.files.toLocaleString() : "—"}
@@ -276,6 +290,7 @@ export function MusicRootsSection({
                       <div className="admin-actions">
                         <Button
                           size="sm"
+                          disabled={removing}
                           onClick={() => void toggle(r)}
                           aria-label={`${r.enabled ? "Pause" : "Resume"} ${r.path}`}
                           title={r.enabled ? "Pause folder scans" : "Resume folder scans"}
@@ -285,6 +300,7 @@ export function MusicRootsSection({
                         <button
                           type="button"
                           className="iconbtn iconbtn-danger"
+                          disabled={removing}
                           onClick={() => remove(r)}
                           aria-label={`Remove ${r.path}`}
                           title="Remove folder"
@@ -359,7 +375,10 @@ export function MusicRootsSection({
         root={removeTarget}
         open={removeOpen}
         onClose={() => setRemoveOpen(false)}
-        onRemoved={onRemoved}
+        onRemove={(root, purge) => {
+          setRemoveOpen(false);
+          start(root, purge);
+        }}
       />
     </>
   );

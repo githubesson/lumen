@@ -280,3 +280,18 @@ it("doesn't bring an expired paused card back through a reconnect queued just be
   await advance(11 * 60_000);
   expect(request).toHaveBeenCalledOnce();
 });
+
+it("keeps a newer failed update's retry when an older clear finishes", async () => {
+  let finish!: () => void;
+  const clear = vi.fn(() => new Promise<void>((resolve) => { finish = resolve; }));
+  const { exports, request, advance } = load(vi.fn().mockResolvedValue(undefined), undefined, clear);
+  exports.configureDiscordPresence({ clientId: "fixture" });
+  await exports.pushDiscordActivity({ title: "Old", isPlaying: true });
+  const clearing = exports.clearDiscordActivity();
+  request.mockRejectedValueOnce(new Error("socket hiccup"));
+  await exports.pushDiscordActivity({ title: "New", isPlaying: true });
+  finish();
+  await clearing;
+  await advance(1000);
+  expect(request.mock.calls.map((call) => call[1].activity.details)).toEqual(["Old", "New", "New"]);
+});

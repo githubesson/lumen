@@ -45,6 +45,7 @@ export function InvitesAdminSection() {
   const {
     data: rows,
     error: loadError,
+    loading,
     reload,
   } = useApiResource<Invite[]>(
     () => api.listInvites(),
@@ -53,7 +54,6 @@ export function InvitesAdminSection() {
   );
   const [actionError, setActionError] = useState<string | null>(null);
   const confirm = useConfirm();
-  const error = actionError ?? loadError;
 
   const [role, setRole] = useState<Role>("user");
   const [maxUses, setMaxUses] = useState("1");
@@ -108,8 +108,11 @@ export function InvitesAdminSection() {
       confirmIcon: TrashIcon,
     });
     if (!confirmed) return;
+    setActionError(null);
     try {
       await api.revokeInvite(inv.id);
+      setJustCreated((current) => current?.id === inv.id ? null : current);
+      if (justCreated?.id === inv.id) resetCopied();
       await reload();
     } catch (err) {
       setActionError(errorMessage(err, "Failed to revoke."));
@@ -246,15 +249,16 @@ export function InvitesAdminSection() {
         </section>
       )}
 
-      {error && <ErrorBanner message={error} />}
+      {actionError && <ErrorBanner message={actionError} />}
+      {loadError && <ErrorBanner message={loadError} onRetry={reload} />}
 
       <AdminSection title="Active invites">
         <InviteTable
           rows={active}
           emptyLabel={
-            rows === null
-              ? "Loading…"
-              : "No active invites. Create one above to get started."
+            rows !== null
+              ? "No active invites. Create one above to get started."
+              : loading ? "Loading…" : undefined
           }
           onRevoke={revoke}
         />

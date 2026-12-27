@@ -78,3 +78,24 @@ it("offers invites to the owner of a collaborative playlist", () => {
   renderPanel("owner", "collaborative", { id: "u1" });
   expect(screen.getByRole("button", { name: "Invite" })).toBeTruthy();
 });
+
+it.each(["role", "removal"])("clears the previous %s failure after retrying", async (action) => {
+  const request = action === "role" ? mock.setCollaboratorRole : mock.removeCollaborator;
+  request.mockRejectedValueOnce(new Error()).mockResolvedValueOnce(undefined);
+  const { onChanged } = renderPanel("owner", "collaborative", { id: "u1" });
+  const submit = async () => {
+    if (action === "role") {
+      fireEvent.change(screen.getByLabelText("Role for bea"), { target: { value: "viewer" } });
+    } else {
+      fireEvent.click(screen.getAllByRole("button", { name: "Remove" })[0]);
+      const dialog = await screen.findByRole("alertdialog");
+      fireEvent.click(within(dialog).getByRole("button", { name: "Remove" }));
+    }
+    await act(async () => {});
+  };
+  await submit();
+  expect(screen.getByRole("alert")).toBeTruthy();
+  await submit();
+  expect(onChanged).toHaveBeenCalledOnce();
+  expect(screen.queryByRole("alert")).toBeNull();
+});

@@ -4,7 +4,7 @@
   border-radius: var(--radius-lg);
   background: var(--destructive-soft);
   border: 1px solid var(--destructive-border);
-  color: var(--destructive);
+  color: color-mix(in oklch, var(--destructive) 75%, var(--foreground));
   font-size: 14px;
 }
 

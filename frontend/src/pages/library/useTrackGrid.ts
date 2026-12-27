@@ -8,6 +8,7 @@ const WHOLE_GRID_MAX = 100;
 const OVERSCAN = 2;
 
 interface GridSize {
+  width: number;
   strides: number[];
   badge: number;
   gap: number;
@@ -28,7 +29,7 @@ function measure(grid: HTMLElement): GridSize {
     return text.getBoundingClientRect().bottom - card.getBoundingClientRect().top + bottom + gap;
   });
   const badge = grid.querySelector(".badge")?.parentElement?.getBoundingClientRect().height ?? 0;
-  return { strides, badge, gap };
+  return { width: grid.clientWidth, strides, badge, gap };
 }
 
 // Only recomputed for new data or sizing. Each row is as tall as its tallest
@@ -100,7 +101,8 @@ export function useTrackGrid(tracks: TrackListItem[], error: string | null) {
       const next = measure(grid);
       if (!next.strides[0]) return;
       setSize(prev => {
-        if (!prev || prev.badge !== next.badge || prev.gap !== next.gap || prev.strides.length !== next.strides.length) return next;
+        if (!prev || prev.width !== next.width || prev.badge !== next.badge ||
+            prev.gap !== next.gap || prev.strides.length !== next.strides.length) return next;
         return next.strides.every((step, i) => step === prev.strides[i]) ? prev : next;
       });
     };
@@ -164,7 +166,11 @@ export function useTrackGrid(tracks: TrackListItem[], error: string | null) {
     };
     update();
     // Like Up next, fill the new viewport before a long jump can paint.
-    const scroll = () => flushSync(update);
+    const scroll = () => {
+      // A queued scroll can run after the toolbar wraps but before the
+      // resize observer updates the columns. Preserve the last valid anchor.
+      if (grid.clientWidth === size.width) flushSync(update);
+    };
     const target = scroller ?? window;
     target.addEventListener("scroll", scroll, { passive: true });
     return () => target.removeEventListener("scroll", scroll);

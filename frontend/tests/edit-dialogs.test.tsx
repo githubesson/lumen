@@ -3,8 +3,9 @@ import { afterEach, expect, it, vi } from "vitest";
 import type { Album, TrackDetail } from "../src/api";
 import { EditAlbumDialog } from "../src/components/edit/EditAlbumDialog";
 import { EditTrackDialog } from "../src/components/edit/EditTrackDialog";
+import { MoveToAlbumDialog } from "../src/components/edit/MoveToAlbumDialog";
 
-const mock = vi.hoisted(() => ({ updateAlbum: vi.fn(), getTrack: vi.fn(), updateTrack: vi.fn(), setTrackCover: vi.fn() }));
+const mock = vi.hoisted(() => ({ listAlbumsPage: vi.fn(), updateAlbum: vi.fn(), getTrack: vi.fn(), updateTrack: vi.fn(), setTrackCover: vi.fn() }));
 vi.mock("../../core/src/api", async (original) => ({
   ...(await original<typeof import("../../core/src/api")>()),
   api: mock,
@@ -129,4 +130,18 @@ it("keeps a retry honest when the details saved but the cover didn't", async () 
   });
   expect(mock.updateTrack).toHaveBeenLastCalledWith("t1", { title: "A" });
   expect(onClose).toHaveBeenCalled();
+});
+
+it("distinguishes a failed album search from an empty result and clears the failure on retry", async () => {
+  mock.listAlbumsPage.mockRejectedValueOnce(new Error()).mockResolvedValueOnce({ items: [fresh] })
+    .mockResolvedValueOnce({ items: [] });
+  render(<MoveToAlbumDialog open track={{ id: "t1", title: "Song", duration_ms: 1 }} onClose={vi.fn()} />);
+  await screen.findByRole("alert");
+  expect(screen.queryByText("No albums match.")).toBeNull();
+  const search = screen.getByRole("searchbox", { name: "Search albums" });
+  fireEvent.change(search, { target: { value: "Old" } });
+  await screen.findByText(fresh.title);
+  expect(screen.queryByRole("alert")).toBeNull();
+  fireEvent.change(search, { target: { value: "Other" } });
+  await screen.findByText("No albums match.");
 });

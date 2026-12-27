@@ -61,6 +61,21 @@ it("keeps a file that appears during the request and retries without downloading
   expect(respond).toHaveBeenCalledTimes(1);
 });
 
+it("keeps the extension and a collision suffix for long Unicode filenames", async () => {
+  server.on("request", (_req, res) => res.end("new track"));
+  for (const stem of ["x".repeat(180), "音".repeat(90)]) {
+    const item = { url: "/api/song", filename: stem + ".flac" };
+    expect(await exportFiles({}, [item, item])).toMatchObject({ ok: true, saved: 2 });
+  }
+  const names = await fs.readdir(folder);
+  expect(names).toHaveLength(4);
+  expect(names.filter((name) => name.endsWith(" (1).flac"))).toHaveLength(2);
+  for (const name of names) {
+    expect(Buffer.byteLength(name)).toBeLessThanOrEqual(255);
+    expect(name.endsWith(".flac")).toBe(true);
+  }
+});
+
 it.each(["ENOTSUP", "EPERM", "EISDIR", "UNKNOWN", "EINVAL", "EXDEV", "EMLINK", "EACCES"])(
   "preserves occupied names on drives without hard links (%s)",
   async (code) => {

@@ -21,7 +21,7 @@ import {
   LIST_ROWS,
   PLAYLIST_PREVIEW,
   replayError,
-  replayRequest,
+  type HomeReplay,
   type PanelContext,
   type PlaylistPreview,
   type SourceState,
@@ -34,11 +34,12 @@ import { useFavorites } from "../context/Favorites";
 import { usePlaylists } from "../context/Playlists";
 import { useApiResource, type ApiResource } from "../lib/useApiResource";
 import { readCache } from "../lib/resourceCache";
-import { REPLAY_YEARS_KEY, fetchReplay, readReplayCache, storeReplay } from "../lib/replayData";
+import { REPLAY_YEARS_KEY, fetchReplay, readReplayCache, storeReplay, useReplayDay } from "../lib/replayData";
 import { displayText } from "../lib/format";
 import { startListPlayback } from "@music-library/core/player/play-list";
 import { REMOTE_QUEUE_LIMIT } from "@music-library/core/player/remote-control";
 import { playableTracks, playlistEntryToTrack } from "@music-library/core/track";
+import { replayQueries } from "@music-library/core/replay/replay";
 import { periodKey, type Period } from "@music-library/core/replay/period";
 
 const EMPTY_TRACKS: TrackListItem[] = [];
@@ -71,7 +72,6 @@ interface Content {
 }
 
 export default function Home() {
-  const { play } = usePlayerControls();
   const { homeBoard, setHomeBoard, tweaksLoaded } = useTheme();
   const arrangement = useMemo(() => readArrangement(homeBoard), [homeBoard]);
   const enabled = useMemo(() => arrangement.panels.filter((panel) => !panel.hidden), [arrangement]);
@@ -130,11 +130,12 @@ export default function Home() {
   const favorites = useFavorites();
   const playlistResource = usePlaylists();
   const { bind: bindCtx, menu: ctxMenu, close: closeMenu } = useTrackContextMenu();
-  const { playFetched, failure } = useFetchAndPlay();
+  const playback = useHomePlayback();
 
   // A Replay period's numbers and a playlist's tracks load once each,
   // however many panels draw on them, and only for panels on the board.
   const [sources, publish] = useSources();
+  const today = useReplayDay();
   const periods = useMemo(() => {
     const out = new Map<string, Period>();
     for (const panel of enabled) if (PANEL_KINDS[panel.kind].period) out.set(replaySource(panel.period), panel.period ?? DEFAULT_PERIOD);
@@ -162,7 +163,7 @@ export default function Home() {
     [enabled, playlists, pinAll],
   );
   const replayOf = (period: Period | undefined) =>
-    (sources[replaySource(period)] as ApiResource<ReplayData> | undefined) ?? UNKNOWN;
+    (sources[replaySource(period)] as ApiResource<HomeReplay> | undefined) ?? UNKNOWN;
   const gone = (id: string | undefined) => !!playlists && !playlists.some((p) => p.id === id);
   const playlistOf = (id: string | undefined) =>
     gone(id) ? GONE : ((id ? (sources[playlistSource(id)] as ApiResource<PlaylistPreview> | undefined) : undefined) ?? UNKNOWN);
@@ -334,11 +335,16 @@ export default function Home() {
     onDone: () => setEditing(false),
   });
 
+  // Resume draws on two sources. Give it a retry for each failed source
+  // with no panel of its own to offer one.
+  const resumeRetries = [
+    ...(recentResource.error && !bySource.has("recent") ? [recentResource.reload] : []),
+    ...(tracksResource.error && !bySource.has("tracks") ? [tracksResource.reload] : []),
+  ];
   const ctx: PanelContext = {
-    play,
+    ...playback,
     bindCtx,
-    playFetched,
-    failure,
+    retryResume: resumeRetries.length ? () => resumeRetries.forEach((retry) => void retry()) : undefined,
     pending,
     ownsSource: (id) => owners.has(id),
     want,
@@ -355,7 +361,7 @@ export default function Home() {
   const loaders = (
     <>
       {periods.map(([key, period]) => (
-        <ReplaySource key={key} name={key} period={period} publish={publish} />
+        <ReplaySource key={`${key}:${today}`} name={key} period={period} publish={publish} />
       ))}
       {pinned.map((id) => (
         <PlaylistSource key={id} id={id} publish={publish} closeMenu={closeMenu} />
@@ -462,18 +468,22 @@ function Source<T>({
  * either warms the other.
  */
 function ReplaySource({ name, period, publish }: { name: string; period: Period; publish: Publish }) {
-  // Keyed by the period, so its request is fixed for the mount.
-  const [request] = useState(() => replayRequest(period));
+  // One range per period and day, shared by the read, cache and chart.
+  const [request] = useState(() => replayQueries(period));
+  const withRange = (data: ReplayData): HomeReplay => ({ ...data, range: request.range });
   return (
     <Source
       name={name}
       publish={publish}
       fallback={replayError(period)}
-      initial={() => readReplayCache(request)}
+      initial={() => {
+        const cached = readReplayCache(request);
+        return cached && withRange(cached);
+      }}
       load={async (signal) => {
         const { query, data } = await fetchReplay(request, signal);
         if (!signal.aborted) storeReplay(request, query, data);
-        return data;
+        return withRange(data);
       }}
     />
   );
@@ -534,17 +544,31 @@ function useReloadWhenLarger(reload: () => Promise<void>, size: number, sent: Mu
  * Home, aborts the fetch, so a late reply never starts playback somewhere
  * the user has moved on from.
  */
-function useFetchAndPlay() {
-  const { play } = usePlayerControls();
+function useHomePlayback() {
+  const { play: start } = usePlayerControls();
   const request = useRef<AbortController | null>(null);
   const [failure, setFailure] = useState<{ panel: HomePanelId; message: string } | null>(null);
   useEffect(() => () => request.current?.abort(), []);
+  // Rows and menus play immediately. Album, playlist and hero buttons
+  // fetch first. Any new pick supersedes the same pending request.
+  const cancel = useCallback(() => {
+    request.current?.abort();
+    request.current = null;
+    setFailure(null);
+  }, []);
+  const beginPlay = useCallback(() => {
+    cancel();
+    const controller = new AbortController();
+    request.current = controller;
+    return controller;
+  }, [cancel]);
+  const play = useCallback<typeof start>((...args) => {
+    cancel();
+    return start(...args);
+  }, [cancel, start]);
   const playFetched = useCallback(
     async (panel: HomePanelId, label: string, load: (signal: AbortSignal) => Promise<TrackListItem[]>) => {
-      request.current?.abort();
-      const controller = new AbortController();
-      request.current = controller;
-      setFailure(null);
+      const controller = beginPlay();
       let loaded: TrackListItem[] = [];
       let error: unknown = null;
       try {
@@ -553,8 +577,9 @@ function useFetchAndPlay() {
         error = err;
       }
       if (controller.signal.aborted) return;
+      request.current = null;
       if (playableTracks(loaded).length > 0) {
-        startListPlayback(play, loaded, false);
+        startListPlayback(start, loaded, false);
         return;
       }
       setFailure({
@@ -564,7 +589,7 @@ function useFetchAndPlay() {
           : `${displayText(label)} has nothing that can be played.`,
       });
     },
-    [play],
+    [beginPlay, start],
   );
-  return { playFetched, failure };
+  return { play, beginPlay, playFetched, failure };
 }

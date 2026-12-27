@@ -10,6 +10,8 @@ const mock = vi.hoisted(() => ({
   checkPlaylistTidalQuality: vi.fn(),
   listPlaylistTracksIfChanged: vi.fn(),
   listCollaborators: vi.fn(),
+  listTracks: vi.fn(),
+  addPlaylistTracks: vi.fn(),
   updatePlaylist: vi.fn(),
   removePlaylistCover: vi.fn(),
   removePlaylistTrack: vi.fn(),
@@ -47,6 +49,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   auth.me.id = "u1";
+  playlists.data = [{ id: "p1" }];
   vi.resetAllMocks();
   vi.useRealTimers();
   clearResourceCache();
@@ -552,4 +555,51 @@ it("hides quality checks until server auto-download is enabled", async () => {
   await renderPage();
   fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
   expect(screen.queryByText("Check for upgrades")).toBeNull();
+});
+
+it("lets the same playlist add tracks twice with a fresh selection", async () => {
+  mock.listTracks.mockResolvedValue(["One", "Two"].map((title) => ({ id: title, title, duration_ms: 1 })));
+  await renderPage();
+  for (const title of ["One", "Two"]) {
+    fireEvent.click(screen.getByRole("button", { name: "Add tracks" }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    expect(screen.getByText("0 selected")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Cancel" }).hasAttribute("disabled")).toBe(false);
+    fireEvent.click(screen.getByRole("checkbox", { name: new RegExp(title) }));
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Add 1" })); });
+    expect(mock.addPlaylistTracks).toHaveBeenLastCalledWith("p1", [title]);
+    await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+  }
+});
+
+it.each([false, true])("shows a collaborator read failure and retries it with cached rows = %s", async (cached) => {
+  const collaborator = { user_id: "u2", username: "Sam", role: "editor", status: "accepted", invited_at: "2026-01-01" };
+  if (cached) {
+    mock.listCollaborators.mockResolvedValueOnce([collaborator]);
+    await renderPage();
+    cleanup();
+    // With a known owner in the sidebar this visit starts both reads together.
+    playlists.data = [mix];
+  }
+  mock.listCollaborators.mockRejectedValueOnce(new Error()).mockResolvedValueOnce([{ ...collaborator, username: "Taylor" }]);
+  await renderPage();
+  fireEvent.click(screen.getByRole("tab", { name: /Collaborators/ }));
+  expect(screen.getByRole("alert").textContent).toMatch(/load collaborators/i);
+  expect(!!screen.queryByText("Sam")).toBe(cached);
+  expect(screen.queryByText("No collaborators yet.")).toBeNull();
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Try again" })); });
+  expect(screen.getByText("Taylor")).toBeTruthy();
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it("describes the same cover fallback as the sidebar when only the second track has an album", async () => {
+  mock.listPlaylistTracksIfChanged.mockResolvedValueOnce({
+    data: { tracks: [tidalRows[0], { ...tidalRows[1], album_id: "album" }] },
+  });
+  await renderPage();
+  expect(playlists.update.mock.calls.at(-1)?.[0](playlists.data)).toMatchObject([
+    { cover: { track_id: "t-B", album_id: "album" } },
+  ]);
+  fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
+  expect(screen.getByText(/first track with an album/i)).toBeTruthy();
 });

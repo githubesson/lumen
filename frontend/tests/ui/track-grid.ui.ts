@@ -110,6 +110,11 @@ test("the track grid keeps the same song in place before each resize paints", as
     const frames: { width: number; covers: number; y?: number }[] = [];
     const errors: string[] = [];
     window.addEventListener("error", event => errors.push(event.message));
+    // A scroll queued by the previous resize can arrive before ResizeObserver
+    // measures the new columns and the taller phone toolbar.
+    window.addEventListener("resize", () => {
+      if (innerWidth <= 760) el.dispatchEvent(new Event("scroll"));
+    });
     new ResizeObserver(() => {
       const viewport = el.getBoundingClientRect();
       const covers = [...el.querySelectorAll(".grid-cards .card-art")].filter(cover => {

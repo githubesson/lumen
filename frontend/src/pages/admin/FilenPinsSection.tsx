@@ -17,11 +17,9 @@ const pinActionName = (pin: FilenPin) => pin.label || pin.share_url;
 
 export function FilenPinsSection({
   rootOptions,
-  defaultRootPath,
   onError,
 }: {
   rootOptions: RootOption[];
-  defaultRootPath: string;
   onError: (message: string) => void;
 }) {
   const manager = usePinManager<FilenPin, FilenDownload>({
@@ -42,7 +40,7 @@ export function FilenPinsSection({
   const [filenURL, setFilenURL] = useState("");
   const [filenPassword, setFilenPassword] = useState("");
   const form = usePinForm({
-    defaultRootPath,
+    rootOptions,
     create: (common) =>
       api.createFilenPin({
         ...common,
@@ -70,7 +68,6 @@ export function FilenPinsSection({
 
       <PinCreateForm
         form={form}
-        rootOptions={rootOptions}
         submitLabel="Pin share"
         hasSource={!!filenURL.trim()}
         sourceField={

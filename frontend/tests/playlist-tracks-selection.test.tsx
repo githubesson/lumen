@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import PlaylistTracksPanel from "../src/pages/playlist/PlaylistTracksPanel";
 import type { PlaylistTrackEntry, TrackListItem } from "../src/api";
@@ -11,7 +11,7 @@ vi.mock("../src/lib/useTrackContextMenu", async (original) => ({
 }));
 vi.mock("../src/lib/useWindowedSlice", () => ({ useWindowedSlice: () => ({ start: 0, end: 50, topSpacerPx: 0, bottomSpacerPx: 0 }) }));
 
-afterEach(() => { cleanup(); vi.clearAllMocks(); });
+afterEach(() => { cleanup(); vi.clearAllMocks(); vi.unstubAllGlobals(); });
 
 const entries: PlaylistTrackEntry[] = ["a", "b", "c"].map((id, position) => ({
   position, track_id: id, title: `Song ${id}`, duration_ms: 1000, added_at: "2026-01-01T00:00:00Z",
@@ -21,10 +21,10 @@ const entries: PlaylistTrackEntry[] = ["a", "b", "c"].map((id, position) => ({
 const queue: TrackListItem[] = entries.map((e) => ({ id: e.track_id, title: e.title, duration_ms: 1000, source: e.source, album_title: "From the queue" }));
 const queueById = new Map(queue.map((t) => [t.id, t]));
 
-function renderPanel(onPlay = vi.fn()) {
+function renderPanel(onPlay = vi.fn(), tracks = entries) {
   render(
     <PlaylistTracksPanel
-      tracks={entries} totalCount={entries.length} searchActive={false} searchQuery=""
+      tracks={tracks} totalCount={tracks.length} searchActive={false} searchQuery=""
       queue={queue} queueById={queueById} canEdit showAddedBy={false}
       onRemove={vi.fn()} onPlay={onPlay} onToggleFav={vi.fn()} isFav={() => false}
     />,
@@ -87,4 +87,64 @@ it("leaves Enter on a row's buttons to the buttons", () => {
   // Not prevented, so the button still does its own thing.
   expect(fireEvent.keyDown(remove, { key: "Enter" })).toBe(true);
   expect(onPlay).not.toHaveBeenCalled();
+});
+
+vi.mock("@music-library/core/audio-format", () => ({
+  prepareTrackDownload: async (track: TrackListItem) => ({ filename: track.id }),
+}));
+
+it("includes intermediate rows in a shift range", () => {
+  renderPanel();
+  fireEvent.click(screen.getByRole("button", { name: "Select" }));
+  fireEvent.click(row("a"));
+  fireEvent.click(row("c"), { shiftKey: true });
+  expect(row("b").getAttribute("aria-selected")).toBe("true");
+  expect(screen.getByText("3 selected")).toBeTruthy();
+});
+
+it("deselects all even with repeated playlist entries", () => {
+  renderPanel(vi.fn(), [entries[0], { ...entries[0], position: 3 }, entries[1]]);
+  fireEvent.click(screen.getByRole("button", { name: "Select" }));
+  fireEvent.click(screen.getByRole("button", { name: "Select all" }));
+  expect(screen.getAllByRole("row", { selected: true })).toHaveLength(3);
+  fireEvent.click(screen.getByRole("button", { name: "Deselect all" }));
+  expect(screen.queryAllByRole("row", { selected: true })).toHaveLength(0);
+});
+
+it("exports only local tracks from a mixed selection and reports dialog failures", async () => {
+  const exportTrackFiles = vi.fn().mockResolvedValue({ ok: false, error: "Cannot open folder." });
+  vi.stubGlobal("electron", { exportTrackFiles });
+  mock.bind.mockReturnValue(mock.open);
+  renderPanel();
+  fireEvent.click(screen.getByRole("button", { name: "Select" }));
+  fireEvent.click(screen.getByRole("button", { name: "Select all" }));
+  fireEvent.contextMenu(row("c"));
+  await act(() => mock.bind.mock.lastCall![1].selection.onExport());
+  expect(exportTrackFiles).toHaveBeenCalledExactlyOnceWith([expect.objectContaining({ filename: "a" })]);
+  expect(screen.getByRole("button", { name: "Export 1 local file" })).toBeTruthy();
+  expect(screen.getByText(/Cannot open folder/)).toBeTruthy();
+  expect(screen.queryByText(/Exported 0/)).toBeNull();
+});
+
+it("reports the count and first reason for a partial desktop export", async () => {
+  const exportTrackFiles = vi.fn().mockResolvedValue({ ok: false, saved: 1, failed: 1, errors: ["Disk full."] });
+  vi.stubGlobal("electron", { exportTrackFiles });
+  renderPanel(vi.fn(), entries.slice(0, 2).map((entry) => ({ ...entry, source: "local" })));
+  fireEvent.click(screen.getByRole("button", { name: "Select" }));
+  fireEvent.click(screen.getByRole("button", { name: "Select all" }));
+  fireEvent.click(screen.getByRole("button", { name: "Export files" }));
+  expect(await screen.findByText(/Exported 1 file.*1 failed.*Disk full/)).toBeTruthy();
+});
+
+it("only plays once for a title double click and ignores double clicks on buttons", () => {
+  const onPlay = vi.fn();
+  renderPanel(onPlay);
+  const title = screen.getByTitle("Song a");
+  fireEvent.click(title, { detail: 1 });
+  fireEvent.click(title, { detail: 2 });
+  fireEvent.doubleClick(title);
+  fireEvent.doubleClick(within(row("a")).getByRole("button", { name: "Add to favorites" }));
+  expect(onPlay).toHaveBeenCalledTimes(1);
+  fireEvent.doubleClick(row("a").querySelector(".col-dur")!);
+  expect(onPlay).toHaveBeenCalledTimes(2);
 });

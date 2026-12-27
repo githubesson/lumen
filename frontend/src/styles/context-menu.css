@@ -236,10 +236,10 @@
 .ctx-pl-plus {
   display: none;
 }
-.ctx-pl:is(:hover, :focus-visible):not(:disabled) .ctx-pl-plus {
+.ctx-pl:is(:hover, :focus-visible):not(:disabled, [aria-disabled="true"]) .ctx-pl-plus {
   display: block;
 }
-.ctx-pl:is(:hover, :focus-visible):not(:disabled) .ctx-pl-owner {
+.ctx-pl:is(:hover, :focus-visible):not(:disabled, [aria-disabled="true"]) .ctx-pl-owner {
   display: none;
 }
 

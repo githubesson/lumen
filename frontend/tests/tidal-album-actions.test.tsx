@@ -5,10 +5,10 @@ import type { SearchAlbum, TidalAlbum, TidalArtist, TrackListItem } from "../src
 import { TidalAlbumDetailView } from "../src/pages/library/LibraryDetail";
 import { clearResourceCache, writeCache } from "../src/lib/resourceCache";
 
-const mock = vi.hoisted(() => ({ album: vi.fn(), artist: vi.fn(), role: "admin" }));
+const mock = vi.hoisted(() => ({ download: vi.fn(), cancel: vi.fn(), album: vi.fn(), artist: vi.fn(), role: "admin" }));
 vi.mock("../../core/src/api", async (original) => ({
   ...(await original<typeof import("../../core/src/api")>()),
-  api: { getTidalAlbum: mock.album, getTidalArtist: mock.artist },
+  api: { downloadTidalAlbum: mock.download, cancelTidalAlbumDownload: mock.cancel, getTidalAlbum: mock.album, getTidalArtist: mock.artist },
 }));
 vi.mock("../src/context/Auth", () => ({ useAuth: () => ({ me: { id: "u", username: "maya", role: mock.role } }) }));
 vi.mock("../src/components/TrackList", () => ({ default: () => null }));
@@ -181,4 +181,19 @@ it("asks the album's own artist for its versions when it wasn't opened from one"
   // The artist goes along, so the next version's page has the switcher at once.
   fireEvent.click(tabs[2]);
   expect(onOpenVersion).toHaveBeenCalledWith("381245572", "77");
+});
+
+it.each(["Download album", "Cancel download"])("clears a failed %s on retry, even after a poll", async (name) => {
+  vi.useFakeTimers();
+  const queued = name === "Cancel download";
+  const request = queued ? mock.cancel : mock.download;
+  request.mockRejectedValueOnce(new Error()).mockResolvedValueOnce(undefined);
+  await show(album([tidal(1)], { queued_count: queued ? 1 : 0 }));
+  const submit = () => act(async () => { fireEvent.click(screen.getByRole("button", { name })); });
+  await submit();
+  await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+  expect(screen.getByRole("alert")).toBeTruthy();
+  await submit();
+  expect(request).toHaveBeenCalledTimes(2);
+  expect(screen.queryByRole("alert")).toBeNull();
 });

@@ -2,7 +2,8 @@ import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react"
 import type { TrackListItem } from "../api";
 import type { TrackMenuSelection } from "../components/TrackContextMenu";
 import { canShareTrack } from "./track";
-import { lazyChunk, openWhenLoaded } from "./lazyChunk";
+import { lazyChunk } from "./lazyChunk";
+import { useLazyOpen } from "./useLazyOpen";
 import { useShare } from "../context/Share";
 import { useTrackInfo } from "../context/TrackInfo";
 
@@ -72,22 +73,18 @@ export function useTrackContextMenu() {
     void menuChunk.load().catch(() => {});
   }, []);
 
-  const cancelPendingOpen = useRef<() => boolean>(() => false);
-  useEffect(() => () => {
-    cancelPendingOpen.current();
-  }, []);
+  const { open: openLazy, cancel, errorDialog } = useLazyOpen();
   // A bind while the menu is open (a long-press on Android, where no
   // mousedown closes it first) opens a new menu rather than re-targeting the
   // old one, so nothing it did for one track or selection, like how far a
   // batched add got, carries over to the next.
   const opens = useRef(0);
   const open = useCallback((next: Omit<NonNullable<typeof state>, "key">) => {
-    cancelPendingOpen.current();
-    cancelPendingOpen.current = openWhenLoaded(menuChunk, () => {
+    openLazy(menuChunk, () => {
       opens.current += 1;
       setState({ ...next, key: opens.current });
     });
-  }, []);
+  }, [openLazy]);
 
   const bind = useCallback(
     (
@@ -122,9 +119,9 @@ export function useTrackContextMenu() {
   );
 
   const close = useCallback(() => {
-    cancelPendingOpen.current();
+    cancel(menuChunk);
     setState(null);
-  }, []);
+  }, [cancel]);
 
   const menu = state ? (
     <Suspense key={state.key} fallback={null}><TrackContextMenu
@@ -142,7 +139,7 @@ export function useTrackContextMenu() {
       byKeyboard={state.byKeyboard}
       onClose={close}
     /></Suspense>
-  ) : null;
+  ) : errorDialog || null;
 
   return { bind, menu, close, isOpen: state !== null };
 }
@@ -160,6 +157,7 @@ export function useMenuSelection({
   tracks,
   onExport,
   exportDisabledReason,
+  exportLabel,
 }: {
   selectionMode: boolean;
   selectedIds: ReadonlySet<string>;
@@ -167,15 +165,16 @@ export function useMenuSelection({
   tracks: TrackListItem[];
   onExport?: () => void;
   exportDisabledReason?: string;
+  exportLabel?: string;
 }): (id: string) => TrackMenuSelection | undefined {
   const latest = useRef<(id: string) => TrackMenuSelection | undefined>(() => undefined);
   // Refreshed from an effect: every reader is a right-click handler.
   useEffect(() => {
     latest.current = (id) =>
       selectionMode && selectedIds.size > 1 && selectedIds.has(id)
-        ? { tracks, onExport, exportDisabledReason }
+        ? { tracks, onExport, exportDisabledReason, exportLabel }
         : undefined;
-  }, [selectionMode, selectedIds, tracks, onExport, exportDisabledReason]);
+  }, [selectionMode, selectedIds, tracks, onExport, exportDisabledReason, exportLabel]);
   return useCallback((id: string) => latest.current(id), []);
 }
 

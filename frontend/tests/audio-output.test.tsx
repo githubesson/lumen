@@ -1,7 +1,8 @@
-import { createRef } from "react";
-import { act, cleanup, render } from "@testing-library/react";
+import { deferred } from "./deferred";
+import { createRef, type ReactNode } from "react";
+import { act, cleanup, render, renderHook } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import { AudioOutputProvider, useAudioOutputDevices } from "../src/lib/audioOutput";
+import { AudioOutputProvider, useAudioOutput, useAudioOutputDevices } from "../src/lib/audioOutput";
 
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
@@ -60,4 +61,83 @@ it("skips the microphone when device names are already visible", async () => {
     cleanup();
     restore();
   }
+});
+
+function desktopOutput(audioSinkId?: string) {
+  const { refs, restore } = setup(["Speaker"]);
+  const saveTweaks = vi.fn().mockResolvedValue({ ok: true });
+  const getTweaks = vi.fn().mockResolvedValue({ audioSinkId, tweaks: {} });
+  vi.stubGlobal("electron", { getTweaks, saveTweaks });
+  const sink = vi.mocked(refs[0].current!.setSinkId);
+  const mount = () => renderHook(useAudioOutput, {
+    wrapper: ({ children }: { children: ReactNode }) => (
+      <AudioOutputProvider audioRefs={refs}>{children}</AudioOutputProvider>
+    ),
+  });
+  return { mount, sink, getTweaks, saveTweaks, restore: () => {
+    cleanup();
+    restore();
+    localStorage.removeItem("player:sinkId");
+    vi.unstubAllGlobals();
+  } };
+}
+
+it.each(["web", "desktop"])("uses the default for one %s session when a saved sink disappears", async (platform) => {
+  const { mount, sink, saveTweaks, restore } = desktopOutput("headset");
+  try {
+    if (platform === "web") {
+      vi.unstubAllGlobals();
+      localStorage.setItem("player:sinkId", "headset");
+    }
+    sink.mockRejectedValueOnce(new DOMException("Missing", "NotFoundError"));
+    const first = mount();
+    await act(async () => {});
+    expect(sink.mock.calls).toEqual([["headset"], [""]]);
+    expect(first.result.current.deviceId).toBe("");
+    expect(localStorage.getItem("player:sinkId")).toBe("headset");
+    expect(saveTweaks).not.toHaveBeenCalled();
+    first.unmount();
+
+    const second = mount();
+    await act(async () => {});
+    expect(second.result.current.deviceId).toBe("headset");
+    expect(sink).toHaveBeenLastCalledWith("headset");
+    await act(() => second.result.current.selectDevice(""));
+    expect(localStorage.getItem("player:sinkId")).toBeNull();
+    if (platform === "desktop") expect(saveTweaks).toHaveBeenLastCalledWith({ audioSinkId: "" });
+  } finally { restore(); }
+});
+
+it.each(["", undefined])("distinguishes an explicit default from an unmigrated sink (%s)", async (value) => {
+  const { mount, sink, saveTweaks, restore } = desktopOutput(value);
+  try {
+    localStorage.setItem("player:sinkId", "old");
+    const { result } = mount();
+    await act(async () => {});
+    expect(result.current.deviceId).toBe(value ?? "old");
+    if (value === undefined) {
+      expect(saveTweaks).toHaveBeenCalledWith({ audioSinkId: "old" });
+      expect(sink).toHaveBeenCalledWith("old");
+    } else {
+      expect(localStorage.getItem("player:sinkId")).toBeNull();
+      expect(sink).not.toHaveBeenCalledWith("old");
+    }
+  } finally { restore(); }
+});
+
+it("doesn't let a late missing-device failure reset a newer choice", async () => {
+  const { mount, sink, saveTweaks, restore } = desktopOutput("old");
+  try {
+    const old = deferred<void>();
+    sink.mockReturnValueOnce(old.promise);
+    const { result } = mount();
+    await act(async () => {});
+    await act(() => result.current.selectDevice("new"));
+    await act(async () => old.reject(new DOMException("Missing", "NotFoundError")));
+    expect(result.current.deviceId).toBe("new");
+    expect(result.current.error).toBeNull();
+    expect(localStorage.getItem("player:sinkId")).toBe("new");
+    expect(sink).toHaveBeenLastCalledWith("new");
+    expect(saveTweaks).toHaveBeenLastCalledWith({ audioSinkId: "new" });
+  } finally { restore(); }
 });

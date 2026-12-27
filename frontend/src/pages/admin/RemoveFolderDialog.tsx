@@ -2,12 +2,10 @@ import {
   musicRootName,
   musicRootRemoval,
 } from "@music-library/core/admin/music-roots";
-import { useState } from "react";
-import { api, errorMessage, type MusicRoot } from "../../api";
+import type { MusicRoot } from "../../api";
 import { Button } from "../../components/Button";
 import DialogFooter from "../../components/DialogFooter";
 import { DialogShell } from "../../components/DialogShell";
-import ErrorBanner from "../../components/ErrorBanner";
 
 /**
  * Removing a folder asks one question: what happens to its tracks. It replaces
@@ -18,71 +16,30 @@ export function RemoveFolderDialog({
   root,
   open,
   onClose,
-  onRemoved,
+  onRemove,
 }: {
   root: MusicRoot | null;
   open: boolean;
   onClose: () => void;
-  onRemoved: (result: { purged: boolean; deletedTracks: number }) => void | Promise<void>;
+  onRemove: (root: MusicRoot, purge: boolean) => void;
 }) {
-  const [busy, setBusy] = useState<"keep" | "purge" | null>(null);
-  const [error, setError] = useState<string | null>(null);
-
   const { canPurge, coveredBy } = musicRootRemoval(root ?? {});
-
-  const remove = async (purge: boolean) => {
-    if (!root || busy || (purge && !canPurge)) return;
-    setBusy(purge ? "purge" : "keep");
-    setError(null);
-    try {
-      const res = await api.deleteMusicRoot(root.id, { purge });
-      await onRemoved({ purged: purge, deletedTracks: res?.deleted_tracks ?? 0 });
-    } catch (err) {
-      setError(errorMessage(err, "Couldn't remove the folder."));
-    } finally {
-      setBusy(null);
-    }
-  };
-
-  // Ignored mid-request: the dialog is where its result or error shows up.
-  const close = () => {
-    if (busy) return;
-    setError(null);
-    onClose();
-  };
-
   const name = root ? musicRootName(root) : "";
   return (
     <DialogShell
       open={open}
       title={`Remove ${name}?`}
-      onClose={close}
+      onClose={onClose}
       footer={
         <DialogFooter>
-          <Button variant="ghost" onClick={close} disabled={busy !== null}>
-            Cancel
-          </Button>
-          {!canPurge ? (
-            <Button
-              variant="danger"
-              onClick={() => void remove(false)}
-              disabled={busy !== null}
-            >
-              {busy ? "Removing…" : "Remove folder"}
+          <Button variant="ghost" onClick={onClose}>Cancel</Button>
+          {root && canPurge && (
+            <Button onClick={() => onRemove(root, false)}>Keep tracks</Button>
+          )}
+          {root && (
+            <Button variant="danger" onClick={() => onRemove(root, canPurge)}>
+              {canPurge ? "Remove tracks" : "Remove folder"}
             </Button>
-          ) : (
-            <>
-              <Button onClick={() => void remove(false)} disabled={busy !== null}>
-                {busy === "keep" ? "Removing…" : "Keep tracks"}
-              </Button>
-              <Button
-                variant="danger"
-                onClick={() => void remove(true)}
-                disabled={busy !== null}
-              >
-                {busy === "purge" ? "Removing…" : "Remove tracks"}
-              </Button>
-            </>
           )}
         </DialogFooter>
       }
@@ -91,7 +48,6 @@ export function RemoveFolderDialog({
         className="overflow-y-auto px-4 py-4"
         style={{ display: "grid", gap: 10, fontSize: 14 }}
       >
-        {error && <ErrorBanner message={error} />}
         <p style={{ margin: 0 }}>
           Lumen stops watching{" "}
           <span className="font-mono" style={{ wordBreak: "break-all" }}>

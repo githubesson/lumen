@@ -8,26 +8,29 @@ import { electron } from "./platform";
  * seen at once everywhere else. Null on the web and until the first load
  * resolves.
  */
-let config: DesktopConfig | null = null;
+let config: DesktopConfig | "failed" | null = null;
 let loading: Promise<void> | null = null;
 const listeners = new Set<() => void>();
 
-function publish(next: DesktopConfig) {
+function publish(next: DesktopConfig | "failed") {
   config = next;
   for (const listener of listeners) listener();
 }
 
-function load() {
+function load(retry = true) {
   const getConfig = electron()?.getConfig;
-  if (!getConfig || loading) return;
+  if (!getConfig || loading || config) return;
   loading = getConfig()
     .then((next) => {
       // A save that finished first is newer than this read.
       if (!config) publish(next);
     })
     .catch(() => {
-      // Retry on the next subscriber rather than staying empty for good.
       loading = null;
+      if (config || !listeners.size) return;
+      // The window cannot mount another subscriber until it knows the server.
+      if (retry) load(false);
+      else publish("failed");
     });
 }
 
@@ -43,8 +46,13 @@ function subscribe(listener: () => void) {
   };
 }
 
-export function useDesktopConfig(): DesktopConfig | null {
+export function useDesktopConfigState() {
   return useSyncExternalStore(subscribe, () => config, () => null);
+}
+
+export function useDesktopConfig(): DesktopConfig | null {
+  const state = useDesktopConfigState();
+  return state === "failed" ? null : state;
 }
 
 /** Save settings; a new server reloads the window onto its sign-in page. */

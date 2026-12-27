@@ -583,6 +583,10 @@ html[data-mini-player] .utility > .t-btn.active {
   background: var(--muted);
 }
 
+html[data-mini-player] .utility > .device-picker-btn.error {
+  color: var(--destructive);
+}
+
 html[data-mini-player] .utility > .t-btn svg {
   width: 13px;
   height: 13px;

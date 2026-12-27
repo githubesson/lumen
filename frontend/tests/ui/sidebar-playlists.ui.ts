@@ -204,3 +204,14 @@ for (const count of [40, 200]) {
     });
   }
 }
+
+test("the mobile drawer closes when switching library views", async ({ page }) => {
+  test.skip(page.viewportSize()!.width > 760, "The navigation drawer only appears on phones.");
+  await mockApi(page, { signedIn: true });
+  await page.goto("/library");
+  await page.getByRole("button", { name: "Open navigation" }).click();
+  await page.locator(".sidebar").getByRole("link", { name: "Albums", exact: true }).click();
+  await expect(page).toHaveURL(/\/library\?view=albums/);
+  await expect(page.locator(".sidebar")).not.toHaveClass(/mobile-open/);
+  await expect(page.locator(".mobile-nav-backdrop")).not.toHaveClass(/visible/);
+});

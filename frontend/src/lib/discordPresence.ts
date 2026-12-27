@@ -114,16 +114,6 @@ export function useDiscordPresence() {
     (overrides?: { isPlaying?: boolean; elapsedSec?: number }) => void
   >(() => {});
 
-  useEffect(() => {
-    // usePlayer exposes the displayed device; the adapter always stays local.
-    targetDeviceRef.current = targetDevice;
-    currentRef.current = targetDevice ? null : current;
-  }, [current, targetDevice]);
-
-  useEffect(() => {
-    isPlayingRef.current = isPlaying;
-  }, [isPlaying]);
-
   const pushRemoteActivity = useCallback(
     async (activity: PlaybackActivity | null) => {
       // An explicitly selected device owns presence, including its paused or
@@ -320,6 +310,11 @@ export function useDiscordPresence() {
   // A new local track starts at elapsedSec=0 until the adapter reports more.
   useEffect(() => {
     if (!isElectron()) return;
+    // The adapter can still hold the previous track's time during a switch.
+    const changedTrack = !targetDeviceRef.current && current?.id !== currentRef.current?.id;
+    targetDeviceRef.current = targetDevice;
+    currentRef.current = targetDevice ? null : current;
+    isPlayingRef.current = isPlaying;
     if (targetDevice) {
       void pushRemoteActivity(targetDevice.activity);
       return;
@@ -332,7 +327,7 @@ export function useDiscordPresence() {
     if (!isPlaying && remote?.is_playing) {
       void pushRemoteActivity(remote);
     } else {
-      pushLocalActivityRef.current({ isPlaying, elapsedSec: 0 });
+      pushLocalActivityRef.current({ isPlaying, elapsedSec: changedTrack ? 0 : undefined });
     }
   }, [current, isPlaying, pushRemoteActivity, targetDevice]);
 
@@ -346,13 +341,19 @@ export function useDiscordPresence() {
     });
   }, [pushRemoteActivity]);
 
-  // Clear presence when the tab/app closes so users don't end up "listening"
-  // to a ghost track forever.
+  // Signing out unmounts the shell without unloading the window. Invalidate
+  // both local and remote cover lookups before clearing the shared feed.
   useEffect(() => {
     if (!isElectron()) return;
-    const onUnload = () => void presence.clear();
-    window.addEventListener("beforeunload", onUnload);
-    return () => window.removeEventListener("beforeunload", onUnload);
+    const clear = () => {
+      remotePushGenerationRef.current += 1;
+      void presence.clear();
+    };
+    window.addEventListener("beforeunload", clear);
+    return () => {
+      window.removeEventListener("beforeunload", clear);
+      clear();
+    };
   }, [presence]);
 }
 

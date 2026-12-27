@@ -3,6 +3,7 @@ import { Trash2 as TrashIcon } from "lucide-react";
 import { errorMessage, isValidPinID } from "../../api";
 import { useConfirm, type ConfirmSubject } from "../../context/Confirm";
 import { libraryChanged } from "../../lib/events";
+import { useApiResource } from "../../lib/useApiResource";
 
 export interface PinLike {
   id: string;
@@ -37,8 +38,11 @@ export interface PinManagerConfig<Pin extends PinLike, Download extends Download
 
 export interface PinManager<Pin extends PinLike, Download extends DownloadLike> {
   pins: Pin[] | null;
+  loading: boolean;
+  loadError: string | null;
   busyPins: Set<string>;
   historyPinID: string | null;
+  historyError: string | null;
   downloadsByPin: Record<string, Download[]>;
   reload: () => Promise<void>;
   togglePin: (pin: Pin) => void;
@@ -56,12 +60,18 @@ export function usePinManager<Pin extends PinLike, Download extends DownloadLike
   config: PinManagerConfig<Pin, Download>,
 ): PinManager<Pin, Download> {
   const confirm = useConfirm();
-  const [pins, setPins] = useState<Pin[] | null>(null);
+  const { data: pins, error: loadError, loading, reload, update } = useApiResource(
+    () => config.list(),
+    `Failed to load ${config.kind}s.`,
+  );
   const [busyPins, setBusyPins] = useState<Set<string>>(() => new Set());
-  const [historyPinID, setHistoryPinID] = useState<string | null>(null);
+  const [selectedID, setSelectedID] = useState<string | null>(null);
+  const historyPinID = pins?.some((pin) => pin.id === selectedID) ? selectedID : null;
   const [downloadsByPin, setDownloadsByPin] = useState<Record<string, Download[]>>(
     {},
   );
+  const [downloadErrors, setDownloadErrors] = useState<Record<string, string | null>>({});
+  const downloadRequests = useRef(new Map<string, symbol>());
 
   // Always read the latest config (parent re-creates it each render). Written
   // from an effect, not during render: a render React throws away must not
@@ -85,27 +95,34 @@ export function usePinManager<Pin extends PinLike, Download extends DownloadLike
     timers.delete(id);
   }, []);
 
-  useEffect(() => clearScanTimers, [clearScanTimers]);
-
-  const reload = useCallback(async () => {
-    try {
-      const next = await cfg.current.list();
-      setPins(next);
-      setHistoryPinID((current) =>
-        current && next.some((pin) => pin.id === current) ? current : null,
-      );
-    } catch (err) {
-      cfg.current.onError(errorMessage(err, `Failed to load ${cfg.current.kind}s.`));
-    }
-  }, []);
-
+  const mounted = useRef(false);
   useEffect(() => {
-    void reload();
-  }, [reload]);
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      clearScanTimers();
+    };
+  }, [clearScanTimers]);
 
-  const loadDownloadsRaw = useCallback(async (id: string) => {
-    const rows = await cfg.current.listDownloads(id, 80);
-    setDownloadsByPin((current) => ({ ...current, [id]: rows }));
+  const loadDownloads = useCallback(async (pinID: string) => {
+    const id = pinID.trim();
+    if (!isValidPinID(id)) {
+      cfg.current.onError(missingIDMessage(cfg.current.kind));
+      return;
+    }
+    // Scan timers and manual refreshes can race, independently for each pin.
+    const request = Symbol();
+    downloadRequests.current.set(id, request);
+    setDownloadErrors((current) => current[id] ? { ...current, [id]: null } : current);
+    try {
+      const rows = await cfg.current.listDownloads(id, 80);
+      if (downloadRequests.current.get(id) !== request) return;
+      setDownloadsByPin((current) => ({ ...current, [id]: rows }));
+    } catch (err) {
+      if (downloadRequests.current.get(id) !== request) return;
+      const error = errorMessage(err, `Failed to load ${cfg.current.kind} downloads.`);
+      setDownloadErrors((current) => ({ ...current, [id]: error }));
+    }
   }, []);
 
   const withBusy = useCallback(async (id: string, fn: () => Promise<void>) => {
@@ -158,12 +175,13 @@ export function usePinManager<Pin extends PinLike, Download extends DownloadLike
         return withBusy(id, async () => {
           await cfg.current.remove(id);
           clearScanTimers(id);
-          setHistoryPinID((current) => (current === id ? null : current));
+          downloadRequests.current.delete(id);
+          update((current) => current?.filter((row) => row.id !== id) ?? null);
           await reload();
         });
       });
     },
-    [requireID, confirm, withBusy, reload, clearScanTimers],
+    [requireID, confirm, withBusy, reload, clearScanTimers, update],
   );
 
   const scanPin = useCallback(
@@ -172,14 +190,16 @@ export function usePinManager<Pin extends PinLike, Download extends DownloadLike
       if (!id) return;
       void withBusy(id, async () => {
         await cfg.current.scan(id);
+        if (!mounted.current) return;
         await reload();
+        if (!mounted.current) return;
         // The backend scans asynchronously; poll a couple of times so the row
         // and download history catch up once files land. Timers are tracked so
         // they're cancelled on unmount or if the pin is removed/re-scanned.
         clearScanTimers(id);
         const refetch = () => {
           void reload();
-          void loadDownloadsRaw(id).catch(() => undefined);
+          void loadDownloads(id);
           libraryChanged.emit();
         };
         scanTimersRef.current.set(id, [
@@ -188,23 +208,7 @@ export function usePinManager<Pin extends PinLike, Download extends DownloadLike
         ]);
       });
     },
-    [requireID, withBusy, reload, loadDownloadsRaw, clearScanTimers],
-  );
-
-  const loadDownloads = useCallback(
-    (pinID: string) => {
-      const id = pinID.trim();
-      if (!isValidPinID(id)) {
-        cfg.current.onError(missingIDMessage(cfg.current.kind));
-        return;
-      }
-      void loadDownloadsRaw(id).catch((err) => {
-        cfg.current.onError(
-          errorMessage(err, `Failed to load ${cfg.current.kind} downloads.`),
-        );
-      });
-    },
-    [loadDownloadsRaw],
+    [requireID, withBusy, reload, loadDownloads, clearScanTimers],
   );
 
   const toggleHistory = useCallback(
@@ -214,21 +218,20 @@ export function usePinManager<Pin extends PinLike, Download extends DownloadLike
         cfg.current.onError(missingIDMessage(cfg.current.kind));
         return;
       }
-      setHistoryPinID((current) => current === id ? null : id);
+      const opening = historyPinID !== id;
+      setSelectedID(opening ? id : null);
+      if (opening && !downloadsByPin[id]) void loadDownloads(id);
     },
-    [],
+    [historyPinID, downloadsByPin, loadDownloads],
   );
-
-  // When a history pin is opened and its downloads aren't cached yet, fetch them.
-  useEffect(() => {
-    if (!historyPinID || downloadsByPin[historyPinID]) return;
-    loadDownloads(historyPinID);
-  }, [historyPinID, downloadsByPin, loadDownloads]);
 
   return {
     pins,
+    loadError,
+    loading,
     busyPins,
     historyPinID,
+    historyError: historyPinID ? downloadErrors[historyPinID] ?? null : null,
     downloadsByPin,
     reload,
     togglePin,

@@ -739,3 +739,34 @@ it("starts a second On repeat on another period, and names it by its period thro
   const confirm = within(await screen.findByRole("dialog", { name: "Reset Home?" }));
   expect(confirm.getByText(/\(\s*On repeat \(This year\)\) is removed/)).toBeTruthy();
 });
+
+it("refreshes a shared rolling period after midnight and charts the new result", async () => {
+  vi.useFakeTimers({ toFake: ["Date"], now: january });
+  arrange({ panels: [
+    { id: "stats", kind: "stats", w: 2, h: 1, period: "last-30" },
+    { id: "activity", kind: "activity", w: 4, h: 1, period: "last-30" },
+  ] });
+  await renderHome();
+  const next = new Date(january.getTime() + 86400000);
+  vi.setSystemTime(next);
+  mock.replay.mockResolvedValue(replay([{ id: "today", plays: 17 }], {
+    activity: [{ bucket_start: "2027-01-16T00:00:00.000Z", plays: 17 }],
+  }));
+  await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+  expect(replayRequests().map(({ to }) => to)).toEqual([january.toISOString(), next.toISOString()]);
+  expect(within(panel("activity")!).getByTitle(/17 plays/)).toBeTruthy();
+  expect(panel("stats")!.textContent).toContain("Plays17");
+});
+
+it("offers retry for failed sources when Jump back in is the only panel", async () => {
+  arrange({ panels: [{ id: "resume", kind: "resume", w: 6, h: 1 }] });
+  mock.recent.mockRejectedValueOnce(new Error("offline"));
+  mock.tracks.mockRejectedValueOnce(new Error("offline"));
+  await renderHome();
+  const hero = within(panel("resume")!);
+  expect(hero.queryByText(/sections below/)).toBeNull();
+  await act(async () => fireEvent.click(hero.getByRole("button", { name: /Retry/ })));
+  expect(mock.recent).toHaveBeenCalledTimes(2);
+  expect(mock.tracks).toHaveBeenCalledTimes(2);
+  expect(hero.getByText("Track r1")).toBeTruthy();
+});

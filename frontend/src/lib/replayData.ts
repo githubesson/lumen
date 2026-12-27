@@ -1,11 +1,23 @@
 import { api, type ReplayData } from "../api";
 import { dropCache, readCache, writeCache } from "./resourceCache";
+import { useLocalDay, type ResumeSubscriber } from "@music-library/core/replay/use-local-day";
 import { replaySeriesComplete, type ReplayQueries, type ReplayQuery } from "@music-library/core/replay/replay";
 
 /**
  * A Replay period's numbers, as the Replay page and Home's period panels
  * both load and cache them, so either warms the other.
  */
+
+// Timers stall while a laptop sleeps, so the day is rechecked when the tab
+// is shown again.
+const subscribeTabShown: ResumeSubscriber = (onResume) => {
+  document.addEventListener("visibilitychange", onResume);
+  return () => document.removeEventListener("visibilitychange", onResume);
+};
+
+export function useReplayDay() {
+  return useLocalDay(subscribeTabShown);
+}
 
 /** Where the Replay page remembers which past years have plays (its pills). */
 export const REPLAY_YEARS_KEY = "replay:years";

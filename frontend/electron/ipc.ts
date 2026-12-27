@@ -79,7 +79,7 @@ export function registerIpcHandlers(deps: {
 
   ipcMain.handle("tweaks:get", async () => {
     const cfg = await loadConfig();
-    return { tweaks: cfg.tweaks ?? {}, audioSinkId: cfg.audioSinkId ?? "" };
+    return { tweaks: cfg.tweaks ?? {}, audioSinkId: cfg.audioSinkId };
   });
 
   ipcMain.handle("tweaks:save", async (_e, payload: { tweaks?: Partial<Tweaks>; audioSinkId?: string }) => {
