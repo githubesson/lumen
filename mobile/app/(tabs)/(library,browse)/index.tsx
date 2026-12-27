@@ -7,12 +7,11 @@ import {
   api,
   errorMessage,
   replayAlbumTarget,
-  replayRequest,
+  periodKey,
   startShuffledListPlayback,
   useAuth,
   useLocalDay,
   type Period,
-  type ReplayData,
   type ReplayAlbum,
   type TrackListItem,
 } from "@music-library/core";
@@ -43,6 +42,7 @@ import { qk } from "../../../lib/query-keys";
 import { QUERY_STALE_TIME } from "../../../lib/query-policy";
 import { listPlaybackQueue } from "../../../lib/use-play-queue";
 import { usePullToRefresh } from "../../../lib/use-pull-to-refresh";
+import { useReplayQuery } from "../../../lib/use-replay-query";
 import { useTheme } from "../../../theme/theme";
 
 function greetingForNow(): string {
@@ -84,10 +84,6 @@ export default function HomeScreen() {
 
   const favoritesQuery = useFavoriteShelf();
 
-  // The Replay screen's "Last 30 days" entry: the same key, recomputed when
-  // the local day changes, so a persisted answer for an older window isn't
-  // shown as the current one. Each fetch still asks for the 30 days up to
-  // that moment.
   const today = useLocalDay(subscribeAppActive);
   const { refetch: refetchFavorites } = favoritesQuery;
   const shelfDay = favoritesQuery.data?.seed;
@@ -97,16 +93,7 @@ export default function HomeScreen() {
     }
   }, [refetchFavorites, shelfDay, today, userId]);
 
-  const replayLast30 = useMemo(
-    () => ({ asOf: today, cacheKey: replayRequest(LAST_30_DAYS).cacheKey }),
-    [today],
-  );
-  const replayQuery = useQuery<ReplayData>({
-    queryKey: qk.replay(replayLast30.cacheKey),
-    queryFn: ({ signal }) =>
-      api.getReplay(replayRequest(LAST_30_DAYS).range, { signal }),
-    staleTime: QUERY_STALE_TIME.replay,
-  });
+  const { query: replayQuery } = useReplayQuery(LAST_30_DAYS, today);
 
   const rediscoverQuery = useQuery({
     queryKey: qk.homeRediscover(today),
@@ -331,7 +318,10 @@ export default function HomeScreen() {
                 actionLabel="See all"
                 onAction={() => {
                   void Haptics.selectionAsync();
-                  router.push("/(tabs)/(settings)/replay");
+                  router.push({
+                    pathname: "/(tabs)/(settings)/replay",
+                    params: { period: periodKey(LAST_30_DAYS) },
+                  });
                 }}
               >
                 <View>

@@ -19,7 +19,7 @@ import {
   type Collaborator,
   type CollaboratorRole,
 } from "@music-library/core";
-import { EmptyState } from "../../../../components/empty-state";
+import { EmptyState, retryAction } from "../../../../components/empty-state";
 import { HeaderIconButton } from "../../../../components/header-buttons";
 import { Card } from "../../../../components/primitives";
 import { SegmentedControl } from "../../../../components/segmented-control";
@@ -169,6 +169,10 @@ export default function CollaboratorsScreen() {
         ListEmptyComponent={
           query.isLoading ? (
             <EmptyState loading />
+          ) : !query.data && query.isError ? (
+            <EmptyState message="Couldn't load collaborators" action={retryAction(query)} />
+          ) : !query.data && query.fetchStatus === "paused" ? (
+            <EmptyState message="Reconnect to load collaborators." />
           ) : (
             <EmptyState
               selectable

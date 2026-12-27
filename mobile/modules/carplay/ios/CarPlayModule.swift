@@ -87,6 +87,7 @@ struct ImageSpec: Record {
 
 struct ListItemSpec: Record {
   @Field var id: String = ""
+  @Field var queueTrackId: String?
   @Field var text: String = ""
   @Field var detailText: String?
   @Field var isPlaying: Bool = false
@@ -180,10 +181,11 @@ public class CarPlayModule: Module {
   private var pendingSelections: [String: () -> Void] = [:]
   private var selectionCounter = 0
 
-  /// Templates we've built, so `updateList` can refresh one in place without
-  /// rebuilding the navigation stack. Cleared whenever a new root is installed,
-  /// since that drops every template that came before it.
-  private var templatesById: [String: CPListTemplate] = [:]
+  /// The tab bar and navigation stack own live templates. The lookup must
+  /// release each list and its artwork after a pop or a failed push.
+  private let templatesById = NSMapTable<NSString, CPListTemplate>(
+    keyOptions: .strongMemory, valueOptions: .weakMemory
+  )
 
   /// The installed root, kept so a "see all" chevron can move to the tab that
   /// already holds the full list instead of pushing a second copy of it.
@@ -272,7 +274,7 @@ public class CarPlayModule: Module {
 
     AsyncFunction("setRootList") { (spec: ListTemplateSpec) in
       NSLog("LUMENCP: js setRootList id=\(spec.id) sections=\(spec.sections.count)")
-      self.templatesById.removeAll()
+      self.templatesById.removeAllObjects()
       self.tabBar = nil
       let template = self.makeListTemplate(spec)
       CarPlaySceneManager.shared.setRootTemplate(template, animated: false)
@@ -283,7 +285,7 @@ public class CarPlayModule: Module {
     /// this exists instead of a menu the driver has to back out of.
     AsyncFunction("setRootTabs") { (specs: [ListTemplateSpec]) in
       NSLog("LUMENCP: js setRootTabs tabs=\(specs.count)")
-      self.templatesById.removeAll()
+      self.templatesById.removeAllObjects()
       let templates = specs
         .prefix(CPTabBarTemplate.maximumTabCount)
         .map { self.makeListTemplate($0) }
@@ -300,7 +302,7 @@ public class CarPlayModule: Module {
       if #available(iOS 17.0, *) {
         guard
           let tabBar = self.tabBar,
-          let template = self.templatesById[templateId],
+          let template = self.templatesById.object(forKey: templateId as NSString),
           let index = tabBar.templates.firstIndex(of: template)
         else { return }
         tabBar.selectTemplate(at: index)
@@ -317,7 +319,7 @@ public class CarPlayModule: Module {
     /// a list that finished loading) without touching the navigation stack.
     /// Everything but the title, which CarPlay fixes at construction.
     AsyncFunction("updateList") { (spec: ListTemplateSpec) in
-      guard let template = self.templatesById[spec.id] else { return }
+      guard let template = self.templatesById.object(forKey: spec.id as NSString) else { return }
       template.updateSections(self.makeSections(spec))
       self.applyEmptyState(spec, to: template)
     }.runOnQueue(.main)
@@ -363,7 +365,7 @@ public class CarPlayModule: Module {
     carPlayOnMain {
       self.pendingSelections.values.forEach { $0() }
       self.pendingSelections.removeAll()
-      self.templatesById.removeAll()
+      self.templatesById.removeAllObjects()
       self.tabBar = nil
     }
   }
@@ -464,7 +466,7 @@ public class CarPlayModule: Module {
       }
     }
 
-    templatesById[spec.id] = template
+    templatesById.setObject(template, forKey: spec.id as NSString)
     return template
   }
 
@@ -550,8 +552,9 @@ public class CarPlayModule: Module {
     applyImage(spec, to: item)
 
     item.handler = { [weak self] _, completion in
-      self?.beginSelection(templateId: templateId, itemId: spec.id, completion: completion)
-        ?? completion()
+      self?.beginSelection(
+        templateId: templateId, itemId: spec.id, queueTrackId: spec.queueTrackId, completion: completion
+      ) ?? completion()
     }
 
     return item
@@ -641,17 +644,20 @@ public class CarPlayModule: Module {
   private func beginSelection(
     templateId: String,
     itemId: String,
+    queueTrackId: String? = nil,
     completion: @escaping () -> Void
   ) {
     selectionCounter += 1
     let selectionId = "selection-\(selectionCounter)"
     pendingSelections[selectionId] = completion
 
-    sendEvent("onSelect", [
+    var event = [
       "selectionId": selectionId,
       "templateId": templateId,
       "itemId": itemId,
-    ])
+    ]
+    event["queueTrackId"] = queueTrackId
+    sendEvent("onSelect", event)
 
     DispatchQueue.main.asyncAfter(deadline: .now() + selectionTimeout) { [weak self] in
       self?.pendingSelections.removeValue(forKey: selectionId)?()

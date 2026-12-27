@@ -13,7 +13,7 @@ import {
 } from "react-native";
 import { Stack, useRouter } from "expo-router";
 import * as Haptics from "expo-haptics";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   api,
   canManageMusicRoot,
@@ -25,6 +25,8 @@ import {
   rescanKeptLines,
   rescanProgress,
   rootRemovalChangedLibrary,
+  useAuth,
+  watchSession,
   type MusicRoot,
   type RescanStatus,
 } from "@music-library/core";
@@ -73,68 +75,11 @@ export default function AdminLibraryScreen() {
       Alert.alert("Couldn't update music root", errorMessage(error, "Please try again.")),
   });
 
-  const deleteRoot = useMutation({
-    mutationFn: ({ id, purge }: { id: string; purge: boolean }) =>
-      api.deleteMusicRoot(id, { purge }),
-    onSuccess: (result, { purge }) => {
-      void queryClient.invalidateQueries({
-        queryKey: qk.adminMusicRoots,
-      });
-      if (
-        rootRemovalChangedLibrary({
-          purged: purge,
-          deletedTracks: result?.deleted_tracks,
-        })
-      ) {
-        libraryChanged.emit();
-      }
-    },
-    onError: (error) =>
-      Alert.alert("Couldn't remove music root", errorMessage(error, "Please try again.")),
-  });
-
-  const onDelete = (root: MusicRoot) => {
-    const title = `Remove "${musicRootName(root)}"?`;
-    const { canPurge, coveredBy } = musicRootRemoval(root);
-    if (!canPurge) {
-      Alert.alert(
-        title,
-        `It's inside ${coveredBy}, which is still watched, so its tracks stay in your library.`,
-        [
-          { text: "Cancel", style: "cancel" },
-          {
-            text: "Remove",
-            style: "destructive",
-            onPress: () => deleteRoot.mutate({ id: root.id, purge: false }),
-          },
-        ],
-      );
-      return;
-    }
-    Alert.alert(
-      title,
-      "You can remove just the root, or also purge tracks that came from it.",
-      [
-        { text: "Cancel", style: "cancel" },
-        {
-          text: "Keep tracks",
-          onPress: () => deleteRoot.mutate({ id: root.id, purge: false }),
-        },
-        {
-          text: "Remove and purge",
-          style: "destructive",
-          onPress: () => deleteRoot.mutate({ id: root.id, purge: true }),
-        },
-      ],
-    );
-  };
-
   const renderItem = ({ item }: ListRenderItemInfo<MusicRoot>) => (
     <RootCard
       root={item}
       theme={theme}
       onToggle={(enabled) => toggleEnabled.mutate({ id: item.id, enabled })}
-      onDelete={() => onDelete(item)}
     />
   );
 
@@ -272,17 +217,99 @@ function RescanHeader({
   );
 }
 
+function useRootRemoval(root: MusicRoot) {
+  const { me } = useAuth();
+  const queryClient = useQueryClient();
+  const mutationKey = qk.adminRemoveMusicRoot(me?.id, root.id);
+  // A removal can outlive this row or screen, and other roots can be removed in parallel.
+  const removing = useIsMutating({ mutationKey }) > 0;
+  const isRemoving = () => queryClient.isMutating({ mutationKey }) > 0;
+  const deleteRoot = useMutation({
+    mutationKey,
+    mutationFn: ({ purge, isCurrent }: { purge: boolean; isCurrent: () => boolean }) => {
+      if (!isCurrent()) throw new Error("The session has ended");
+      return api.deleteMusicRoot(root.id, { purge });
+    },
+    onSuccess: (result, { purge, isCurrent }) => {
+      if (!isCurrent()) return;
+      queryClient.setQueryData<MusicRoot[]>(qk.adminMusicRoots, (roots) =>
+        roots?.filter(({ id }) => id !== root.id),
+      );
+      void queryClient.invalidateQueries({
+        queryKey: qk.adminMusicRoots,
+      });
+      if (
+        rootRemovalChangedLibrary({
+          purged: purge,
+          deletedTracks: result?.deleted_tracks,
+        })
+      ) {
+        libraryChanged.emit();
+      }
+    },
+    onError: (error, { isCurrent }) => {
+      if (!isCurrent()) return;
+      Alert.alert("Couldn't remove music root", errorMessage(error, "Please try again."));
+    },
+  });
+
+  const onDelete = () => {
+    if (isRemoving()) return;
+    const sessionEnded = watchSession();
+    const remove = (purge: boolean) => {
+      // A second confirmation can arrive before the disabled row renders.
+      if (sessionEnded() || isRemoving()) return;
+      // Switching accounts clears the mutation cache, but an in-flight request can still settle.
+      deleteRoot.mutate({ purge, isCurrent: () => !sessionEnded() && isRemoving() });
+    };
+    const title = `Remove "${musicRootName(root)}"?`;
+    const { canPurge, coveredBy } = musicRootRemoval(root);
+    if (!canPurge) {
+      Alert.alert(
+        title,
+        `It's inside ${coveredBy}, which is still watched, so its tracks stay in your library.`,
+        [
+          { text: "Cancel", style: "cancel" },
+          {
+            text: "Remove",
+            style: "destructive",
+            onPress: () => remove(false),
+          },
+        ],
+      );
+      return;
+    }
+    Alert.alert(
+      title,
+      "You can remove just the root, or also purge tracks that came from it.",
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Keep tracks",
+          onPress: () => remove(false),
+        },
+        {
+          text: "Remove and purge",
+          style: "destructive",
+          onPress: () => remove(true),
+        },
+      ],
+    );
+  };
+
+  return { removing, onDelete };
+}
+
 function RootCard({
   root,
   theme,
   onToggle,
-  onDelete,
 }: {
   root: MusicRoot;
   theme: ThemeTokens;
   onToggle: (enabled: boolean) => void;
-  onDelete: () => void;
 }) {
+  const { removing, onDelete } = useRootRemoval(root);
   const name = musicRootName(root);
   // The primary root (MUSIC_PATH) is always watched and has no id to act on.
   const manageable = canManageMusicRoot(root);
@@ -304,6 +331,7 @@ function RootCard({
         {manageable ? (
           <Switch
             value={root.enabled}
+            disabled={removing}
             onValueChange={onToggle}
             accessibilityLabel={`Watch ${name}`}
             trackColor={{ true: theme.color.accent, false: theme.color.bgElev2 }}
@@ -329,14 +357,18 @@ function RootCard({
         {manageable ? (
           <Pressable
             onPress={onDelete}
+            disabled={removing}
             accessibilityRole="button"
-            accessibilityLabel={`Remove ${name}`}
+            accessibilityState={{ busy: removing, disabled: removing }}
+            accessibilityLabel={removing ? `Removing ${name}` : `Remove ${name}`}
             style={({ pressed }) => ({
               paddingVertical: 4,
               opacity: pressed ? 0.6 : 1,
             })}
           >
-            <Text style={{ color: theme.color.danger, fontSize: 13 }}>Remove</Text>
+            <Text style={{ color: removing ? theme.color.fgMuted : theme.color.danger, fontSize: 13 }}>
+              {removing ? "Removing…" : "Remove"}
+            </Text>
           </Pressable>
         ) : null}
       </View>

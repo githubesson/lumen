@@ -215,6 +215,16 @@ describe("root", () => {
     expect(failed.emptyTitle).toMatch(/offline/i);
     expect(failed.loading).toBeFalsy();
   });
+
+  it("keeps Home loading while the last pending shelf is playlists", () => {
+    const [home] = buildLibraryTabs({
+      limits: LIMITS,
+      ...emptyLists,
+      playlists: { playlists: undefined, loading: true },
+    });
+    expect(home).toMatchObject({ loading: true, emptyText: "Loading…" });
+    expect(home.emptyTitle).toBeUndefined();
+  });
 });
 
 const album: Album = {

@@ -16,6 +16,7 @@ export function TrackListControls({
   sortKey,
   sortAsc,
   sortOptions,
+  showSort = true,
   sortAccessibilityLabel,
   onSelectSort,
   onToggleSortDirection,
@@ -28,6 +29,7 @@ export function TrackListControls({
   sortKey: SortKey;
   sortAsc: boolean;
   sortOptions?: SortMenuOption[];
+  showSort?: boolean;
   sortAccessibilityLabel?: string;
   onSelectSort: (key: SortKey) => void;
   onToggleSortDirection: () => void;
@@ -61,7 +63,7 @@ export function TrackListControls({
         <SymbolView name="play.fill" size={15} tintColor={theme.color.onAccent} />
         <Text style={[styles.playText, { color: theme.color.onAccent }]}>Play</Text>
       </Pressable>
-      {trackCount > 1 ? (
+      {showSort && trackCount > 1 ? (
         <SortMenuButton
           theme={theme}
           sortKey={sortKey}

@@ -38,6 +38,7 @@ import {
 import { Section } from "../../../../components/section";
 import { TrackRow } from "../../../../components/track-row";
 import { qk } from "../../../../lib/query-keys";
+import { isRefusal } from "../../../../lib/query-policy";
 import { usePlayQueue } from "../../../../lib/use-play-queue";
 import { useTheme } from "../../../../theme/theme";
 import { EmptyState, retryAction } from "../../../../components/empty-state";
@@ -119,7 +120,10 @@ export default function ArtistDetailScreen() {
   }, [artistQuery.data, tracks, releases, openRelease, theme]);
 
   if (artistQuery.isLoading || tracksQuery.isLoading) return <EmptyState fill loading />;
-  if (artistQuery.isError || !artistQuery.data) {
+  if (
+    !artistQuery.data || isRefusal(artistQuery.error) ||
+    (tracksQuery.isError && (!tracksQuery.data || isRefusal(tracksQuery.error)))
+  ) {
     return (
       <EmptyState
         fill

@@ -1,6 +1,5 @@
 import {
   api,
-  displayArtists,
   displayText,
   toQueueItem,
   watchSession,
@@ -21,6 +20,7 @@ import { listTag, tagList } from "./list-tags";
 import { fetchPlaylistSnapshot, playlistPreview, type PlaylistSnapshot } from "./playlist-tracks-query";
 import { qk, watchPlaylistEdits } from "./query-keys";
 import { isRefusal } from "./query-policy";
+import { trackInfoListItem } from "./track-info";
 
 type SiriCatalogApi = Pick<
   typeof api,
@@ -348,24 +348,7 @@ export async function loadSiriMediaQueue(
       return client.listArtistTracks(entity.lumenId, { signal });
     case "song": {
       const track = await client.getTrack(entity.lumenId, { signal });
-      return [
-        {
-          id: track.id,
-          db_track_id: track.db_track_id,
-          source: track.source,
-          source_id: track.source_id,
-          source_album_id: track.source_album_id,
-          title: track.title,
-          album_id: track.album_id,
-          album_title: track.album_title,
-          track_no: track.track_no,
-          duration_ms: track.duration_ms,
-          artist: displayArtists(track),
-          has_cover: track.has_cover,
-          cover_url: track.cover_url,
-          favorited: track.favorited,
-        },
-      ];
+      return [trackInfoListItem(track)];
     }
   }
 }

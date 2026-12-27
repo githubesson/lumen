@@ -203,8 +203,8 @@ export function OtaUpdateRows() {
                 ? "Downloaded and ready — restarts the app."
                 : isUpdateAvailable
                   ? "An update is available."
-                  : lastCheckForUpdateTimeSinceRestart
-                    ? `Up to date — checked ${formatTime(lastCheckForUpdateTimeSinceRestart)}`
+                  : status.kind === "current"
+                    ? `Up to date — checked ${formatTime(status.checkedAt)}`
                     : "Updates also install automatically on launch."}
             </Text>
           </View>

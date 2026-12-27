@@ -7,6 +7,7 @@ import {
   type AccessibilityActionEvent,
   type AccessibilityActionInfo,
   type AccessibilityValue,
+  type PressableProps,
   type StyleProp,
   type ViewStyle,
 } from "react-native";
@@ -34,6 +35,7 @@ export function ListRow({
   trailing,
   detailAccessory,
   onPress,
+  onLongPress,
   accessibilityLabel,
   accessibilityHint,
   accessibilityValue,
@@ -49,6 +51,7 @@ export function ListRow({
   trailing?: ReactNode;
   detailAccessory?: ReactNode;
   onPress: () => void;
+  onLongPress?: PressableProps["onLongPress"];
   accessibilityLabel?: string;
   accessibilityHint?: string;
   accessibilityValue?: AccessibilityValue;
@@ -67,6 +70,7 @@ export function ListRow({
         void Haptics.selectionAsync();
         onPress();
       }}
+      onLongPress={onLongPress}
       accessibilityRole="button"
       accessibilityLabel={accessibilityLabel}
       accessibilityHint={accessibilityHint}

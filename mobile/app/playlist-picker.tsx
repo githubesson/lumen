@@ -210,6 +210,8 @@ export default function PlaylistPickerScreen() {
             <EmptyState selectable message="No track to add" />
           ) : !playlists && playlistsQuery.isError ? (
             <EmptyState selectable message="Couldn't load playlists" />
+          ) : !playlists && playlistsQuery.fetchStatus === "paused" ? (
+            <EmptyState message="Reconnect to load playlists." />
           ) : !playlists ? (
             <EmptyState loading />
           ) : (

@@ -150,7 +150,9 @@ export default function ShareTrackScreen() {
   const { mutateAsync: generateShareUrl } = generateMutation;
   const getShareUrl = useCallback(async () => {
     if (shareUrl) return shareUrl;
-    return await generateShareUrl();
+    // The mutation already reports link errors. Stop the requested action
+    // before it can report the same error as a clipboard or share failure.
+    return generateShareUrl().catch(() => null);
   }, [generateShareUrl, shareUrl]);
 
   const markStickerReady = useCallback(() => {
@@ -239,6 +241,7 @@ export default function ShareTrackScreen() {
     }
 
     const url = await getShareUrl();
+    if (!url) return null;
     const shareRef = parseTrackShareUrl(url);
     if (!shareRef) {
       throw new Error("Couldn't read the generated share link.");
@@ -306,32 +309,29 @@ export default function ShareTrackScreen() {
 
   const copyLink = useCallback(async () => {
     if (!picked) return;
-    try {
-      const url = await getShareUrl();
-      await Clipboard.setStringAsync(url);
-      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-      Alert.alert("Copied", "Share link copied to clipboard.");
-    } catch {
-      // Mutation handles the visible error state.
+    const url = await getShareUrl();
+    if (!url) return;
+    const copied = await Clipboard.setStringAsync(url).catch(() => false);
+    if (!copied) {
+      Alert.alert("Couldn't copy link", "Please try again.");
+      return;
     }
+    void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+    Alert.alert("Copied", "Share link copied to clipboard.");
   }, [getShareUrl, picked]);
 
   const shareLink = useCallback(async () => {
     if (!picked) return;
-    let url: string;
-    try {
-      url = await getShareUrl();
-    } catch {
-      // The mutation's onError already explained the failure.
-      return;
-    }
+    const url = await getShareUrl();
+    if (!url) return;
     try {
       const title = track?.title ?? "Shared track";
-      await NativeShare.share({
+      const { action } = await NativeShare.share({
         title,
         message: `${title}\n${url}`,
         url,
       });
+      if (action !== NativeShare.sharedAction) return;
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
     } catch (error) {
       if (isShareDismissal(error)) return;
@@ -343,13 +343,8 @@ export default function ShareTrackScreen() {
   // and hands it to the share sheet, whose "Save video" puts it in Photos.
   const saveVideo = useCallback(async () => {
     if (!picked || videoBusy) return;
-    let url: string;
-    try {
-      url = await getShareUrl();
-    } catch {
-      // The mutation's onError already explained the failure.
-      return;
-    }
+    const url = await getShareUrl();
+    if (!url) return;
     setVideoBusy(true);
     try {
       const shareRef = parseTrackShareUrl(url);
@@ -361,12 +356,13 @@ export default function ShareTrackScreen() {
         trackSharePreviewVideoUrl(shareRef),
         new File(dir, `${name}.mp4`),
       );
-      await RNShare.open({
+      const { success } = await RNShare.open({
         url: file.uri,
         type: "video/mp4",
         filename: name,
         failOnCancel: false,
       });
+      if (!success) return;
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
     } catch (error) {
       if (isShareDismissal(error)) return;
@@ -388,7 +384,9 @@ export default function ShareTrackScreen() {
     setStoryBusy(true);
     let sticker: string | undefined;
     try {
-      const { publicShare, videoUri, stickerUri } = await prepareStoryPayload(mode);
+      const payload = await prepareStoryPayload(mode);
+      if (!payload) return;
+      const { publicShare, videoUri, stickerUri } = payload;
       sticker = stickerUri;
       await RNShare.shareSingle({
         appId: instagramAppId,

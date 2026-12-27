@@ -61,7 +61,7 @@ import {
   type CometOutlineInset,
 } from "../../lib/swipe-actions";
 import { useTheme } from "../../theme/theme";
-import { TrackActionsContextMenu } from "../track-actions-menu";
+import { TrackActionsContextMenu, type TrackRowTrigger } from "../track-actions-menu";
 import { FavoriteMark } from "./favorite-mark";
 import { notePeekTouch, offerPeek } from "../../lib/swipe-peek";
 import { REMOVAL_SLOT_HEIGHT, REMOVAL_STRIP_OUTLINE, RemovalStrip } from "./removal-strip";
@@ -194,7 +194,7 @@ export function SwipeableTrackRow({
    * (Favorites keeps its other list stacked underneath, faded out).
    */
   peekable?: boolean;
-  children: (swipe: SwipeRowProps) => ReactElement;
+  children: (swipe: SwipeRowProps) => TrackRowTrigger;
 }) {
   const theme = useTheme();
   const rowHeight = height ?? theme.row.height;

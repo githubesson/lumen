@@ -61,7 +61,10 @@ const TABLET_ARTWORK_META_GAP = 82;
 export default function NowPlayingScreen() {
   const theme = useTheme();
   const router = useRouter();
-  const { queue: queueParam } = useLocalSearchParams<{ queue?: string }>();
+  const { queue: queueParam, lyrics: lyricsParam } = useLocalSearchParams<{
+    queue?: string;
+    lyrics?: string;
+  }>();
   const insets = useSafeAreaInsets();
   const { width, height } = useWindowDimensions();
   const track = useCurrentTrack();
@@ -70,7 +73,7 @@ export default function NowPlayingScreen() {
   const { jumpTo, toggleShuffle, cycleRepeat } = usePlayerControls();
   const { toggle: toggleFavorite } = useFavoriteActions();
   const [queueOpen, setQueueOpen] = useState(() => queueParam === "1");
-  const [lyricsOpen, setLyricsOpen] = useState(false);
+  const [lyricsOpen, setLyricsOpen] = useState(() => lyricsParam === "1" && queueParam !== "1");
   const [bodyHeight, setBodyHeight] = useState(0);
   const [bottomControlsHeight, setBottomControlsHeight] = useState(0);
   const lyricsSectionRef = useRef<LyricsSectionHandle>(null);
@@ -81,14 +84,15 @@ export default function NowPlayingScreen() {
   const [sourceLanguage, setSourceLanguage] = useState<string | null>(null);
   const [targetLanguage, setTargetLanguage] = useState<string | null>(null);
   const [translationBusy, setTranslationBusy] = useState(false);
+  const pendingTranslation = useRef<LyricsTranslationRequest | null>(null);
   const [translationError, setTranslationError] = useState<string | null>(null);
   const [completedTranslation, setCompletedTranslation] = useState<
     (LyricsTranslationRequest & { trackId: string; visible: boolean }) | null
   >(null);
-  const transition = useSharedValue(queueParam === "1" ? 1 : 0);
-  const queueVisibility = useSharedValue(queueParam === "1" ? 1 : 0);
-  const isTabletLayout = Math.min(width, height) >= TABLET_BREAKPOINT;
   const panelOpen = queueOpen || lyricsOpen;
+  const transition = useSharedValue(panelOpen ? 1 : 0);
+  const queueVisibility = useSharedValue(queueOpen ? 1 : 0);
+  const isTabletLayout = Math.min(width, height) >= TABLET_BREAKPOINT;
   const pad = isTabletLayout
     ? Math.max(52, Math.round((width - TABLET_CONTENT_MAX_WIDTH) / 2))
     : 28;
@@ -97,14 +101,14 @@ export default function NowPlayingScreen() {
     bodyHeight || Math.max(0, height - insets.bottom - 44);
 
   useEffect(() => {
-    if (queueParam === "1") {
-      // The router parameter is an external navigation request to open queue.
+    if (queueParam === "1" || lyricsParam === "1") {
+      // The router can request a panel while the modal is already mounted.
       // eslint-disable-next-line react-hooks/set-state-in-effect
-      setQueueOpen(true);
-      setLyricsOpen(false);
+      setQueueOpen(queueParam === "1");
+      setLyricsOpen(queueParam !== "1");
       setTranslationSelectorOpen(false);
     }
-  }, [queueParam]);
+  }, [queueParam, lyricsParam]);
 
   useEffect(() => {
     transition.set(
@@ -322,6 +326,10 @@ export default function NowPlayingScreen() {
       setLyricsAvailableTrackId((current) =>
         current === availableTrackId ? null : current,
       );
+      // The keyed lyrics section reports unavailable on unmount, including
+      // when the user changes tracks during a translation.
+      pendingTranslation.current = null;
+      setTranslationBusy(false);
       setTranslationSelectorOpen(false);
       setTranslationError(null);
       setCompletedTranslation((current) =>
@@ -347,7 +355,7 @@ export default function NowPlayingScreen() {
   );
 
   const handleTranslationAction = useCallback(async () => {
-    if (!trackId || !targetLanguage || translationBusy) return;
+    if (!trackId || !targetLanguage || pendingTranslation.current) return;
 
     if (selectedPairMatches && completedTranslation) {
       const visible = !completedTranslation.visible;
@@ -360,12 +368,13 @@ export default function NowPlayingScreen() {
 
     const section = lyricsSectionRef.current;
     if (!section) return;
+    const request = { sourceLanguage, targetLanguage };
+    pendingTranslation.current = request;
     setTranslationBusy(true);
     setTranslationError(null);
-    const result = await section.translate({
-      sourceLanguage,
-      targetLanguage,
-    });
+    const result = await section.translate(request);
+    if (pendingTranslation.current !== request) return;
+    pendingTranslation.current = null;
     if (result.success) {
       // The section reports the translation itself once it shows it. If it was
       // closed in the meantime there is nothing to show yet, and asking again
@@ -381,7 +390,6 @@ export default function NowPlayingScreen() {
     sourceLanguage,
     targetLanguage,
     trackId,
-    translationBusy,
   ]);
 
   useEffect(() => {

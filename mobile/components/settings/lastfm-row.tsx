@@ -9,7 +9,7 @@ import { useTheme } from "../../theme/theme";
 
 export function LastFmRow({ border }: { border?: boolean }) {
   const theme = useTheme();
-  const { status, busy, error, connect, disconnect } = useLastFMConnection({
+  const { status, busy, error, connect, disconnect, retry } = useLastFMConnection({
     pendingBeforeOpen: true,
     openAuthorization: (url) =>
       WebBrowser.openBrowserAsync(url, {
@@ -17,12 +17,15 @@ export function LastFmRow({ border }: { border?: boolean }) {
       }),
   });
   const state = lastFMConnectionState(status, error);
+  const failed = state.kind === "failed";
+  const disabled = busy || (!failed && !status?.configured);
   const connected = !!status?.connected;
   const username = status?.username || "your account";
 
   const onPress = () => {
     void Haptics.selectionAsync();
-    if (connected) {
+    if (failed) retry();
+    else if (connected) {
       showActionMenu({
         title: "Last.fm",
         message: state.description,
@@ -50,19 +53,19 @@ export function LastFmRow({ border }: { border?: boolean }) {
     >
       <Pressable
         onPress={onPress}
-        disabled={busy || !status?.configured}
+        disabled={disabled}
         accessibilityRole="button"
         accessibilityLabel={
           connected ? `Last.fm, scrobbling as ${username}` : `Last.fm, ${state.description}`
         }
         accessibilityHint={
-          connected
+          failed ? "Retry loading Last.fm status." : connected
             ? "Shows the option to disconnect."
             : status?.configured
               ? "Connects your Last.fm account."
               : undefined
         }
-        accessibilityState={{ disabled: busy || !status?.configured, busy }}
+        accessibilityState={{ disabled, busy }}
         style={({ pressed }) => [
           styles.row,
           {
@@ -94,8 +97,8 @@ export function LastFmRow({ border }: { border?: boolean }) {
             </Text>
             <SymbolView name="chevron.right" size={14} tintColor={theme.color.fgMuted} />
           </View>
-        ) : status?.configured ? (
-          <Text style={{ color: theme.color.accent, fontSize: 16 }}>Connect</Text>
+        ) : failed || status?.configured ? (
+          <Text style={{ color: theme.color.accent, fontSize: 16 }}>{failed ? "Retry" : "Connect"}</Text>
         ) : null}
       </Pressable>
       {state.error ? (

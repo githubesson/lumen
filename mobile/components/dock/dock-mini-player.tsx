@@ -28,7 +28,7 @@ import {
   usePlayerControls,
 } from "../../context/player";
 import { CoverArt } from "../cover-art";
-import { useTrackActionModel } from "../track-actions-menu";
+import { showTrackActionMenu, useTrackActionModel } from "../track-actions-menu";
 import { useTheme } from "../../theme/theme";
 import {
   DOCK,
@@ -38,28 +38,27 @@ import {
 } from "./dock-context";
 import { DockSurface } from "./dock-surface";
 import { trackButtonLabel } from "../../lib/track-button-label";
-import { showActionMenu, type ActionMenuItem } from "../../lib/action-menu";
 import { repeatModeIcon } from "../now-playing/repeat-mode";
 
 let nowPlayingNavigationLockedUntil = 0;
 const NOW_PLAYING_NAVIGATION_LOCK_MS = 700;
 
-/** Opens Now Playing (optionally on the queue), ignoring repeat taps while it presents. */
+/** Opens Now Playing on the requested panel, ignoring repeat taps while it presents. */
 export function useOpenNowPlaying() {
   const router = useRouter();
 
   return useCallback(
-    ({ queue = false }: { queue?: boolean } = {}) => {
+    ({ queue, lyrics }: { queue?: boolean; lyrics?: boolean } = {}) => {
       const now = Date.now();
       if (now < nowPlayingNavigationLockedUntil) return;
 
       nowPlayingNavigationLockedUntil = now + NOW_PLAYING_NAVIGATION_LOCK_MS;
       void Haptics.selectionAsync();
 
-      if (queue) {
+      if (queue || lyrics) {
         router.push({
           pathname: "/now-playing",
-          params: { queue: "1" },
+          params: queue ? { queue: "1" } : { lyrics: "1" },
         });
       } else {
         router.push("/now-playing");
@@ -424,7 +423,7 @@ export function PadMiniPlayer() {
             <PadIconButton
               icon="quote.bubble"
               accessibilityLabel="Lyrics"
-              onPress={() => openNowPlaying()}
+              onPress={() => openNowPlaying({ lyrics: true })}
             />
           )}
           <PadIconButton
@@ -485,57 +484,8 @@ function PadTrackActionsButton({ track }: { track: TrackListItem }) {
   const openActions = useCallback(() => {
     void Haptics.selectionAsync();
 
-    const items: ActionMenuItem[] = [
-      { label: "Play", onPress: actions.play },
-      {
-        label: actions.favorite
-          ? "Remove from favorites"
-          : "Add to favorites",
-        onPress: actions.toggleFavorite,
-      },
-      { label: "Track info", onPress: actions.openInfo },
-      ...(actions.canShare ? [{ label: "Share…", onPress: actions.openShare }] : []),
-      { label: "Add to playlist…", onPress: actions.openPlaylistPicker },
-      {
-        label: actions.downloading ? "Downloading…" : "Download file…",
-        onPress: actions.download,
-        disabled: actions.downloading,
-      },
-    ];
-
-    if (actions.hasAlbum) {
-      items.push({ label: "View album", onPress: actions.openAlbum });
-    }
-    if (actions.canEditMetadata) {
-      items.push({
-        label: "Edit metadata",
-        onPress: actions.openEditMetadata,
-      });
-    }
-    if (actions.hasEditableAlbum) {
-      items.push({
-        label: "Edit album & cover",
-        onPress: actions.openEditAlbum,
-      });
-    }
-    if (actions.owned) {
-      items.push({
-        label: actions.deleting ? "Deleting…" : "Delete from my library",
-        onPress: actions.deleteTrack,
-        destructive: true,
-        disabled: actions.deleting,
-      });
-    }
-
-    showActionMenu({
-      title: track.title,
-      message: track.artist ?? undefined,
-      items,
-      tintColor: theme.color.accent,
-      userInterfaceStyle: theme.scheme,
-      anchor: findNodeHandle(buttonRef.current) ?? undefined,
-    });
-  }, [actions, theme.color.accent, theme.scheme, track.artist, track.title]);
+    showTrackActionMenu(track, actions, theme, findNodeHandle(buttonRef.current) ?? undefined);
+  }, [actions, theme, track]);
 
   return (
     <Pressable

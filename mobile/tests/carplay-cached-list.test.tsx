@@ -7,11 +7,15 @@ import { CarPlayBridge } from "../components/carplay-bridge";
 import { playlistTracksOptions } from "../lib/playlist-tracks-query";
 import { invalidateLibrary, qk } from "../lib/query-keys";
 import { retryQuery } from "../lib/query-policy";
-import type { CarPlayListTemplate, CarPlaySelectEvent } from "../modules/carplay";
+import type { CarPlayListItem, CarPlayListTemplate, CarPlaySelectEvent } from "../modules/carplay";
 import { mountHeadless } from "./fixtures/headless-root";
 
 const h = vi.hoisted(() => ({
   select: (_: CarPlaySelectEvent) => {},
+  openQueue: () => {},
+  queueChanged: () => {},
+  queue: { queue: [] as TrackListItem[], index: 0, progress: { upcoming: 0 } },
+  jumpTo: vi.fn(),
   push: vi.fn(async (_: CarPlayListTemplate) => {}),
   update: vi.fn(async (_: CarPlayListTemplate) => {}),
   finish: vi.fn(async (_: string) => {}),
@@ -29,7 +33,10 @@ vi.mock("../modules/carplay", () => {
     addCarPlayDisconnectListener: listen,
     addCarPlayNowPlayingButtonListener: listen,
     addCarPlayProtectedDataListener: listen,
-    addCarPlayUpNextListener: listen,
+    addCarPlayUpNextListener: (listener: typeof h.openQueue) => {
+      h.openQueue = listener;
+      return listen();
+    },
     addCarPlaySelectListener: (listener: typeof h.select) => {
       h.select = listener;
       return listen();
@@ -71,16 +78,20 @@ vi.mock("../context/favorites", () => ({
   useFavorite: () => false,
   useFavoriteActions: () => ({ toggle: () => {} }),
 }));
-vi.mock("../context/player", () => {
-  const controls = { play: h.play };
-  const queue = { queue: [], index: 0, progress: { upcoming: 0 } };
+vi.mock("../context/player", async () => {
+  const { useSyncExternalStore } = await import("react");
+  const controls = { play: h.play, jumpTo: h.jumpTo };
+  const subscribe = (listener: () => void) => {
+    h.queueChanged = listener;
+    return () => {};
+  };
   const playback = { shuffle: false, repeat: "off" };
   return {
     isPlayingRemotely: () => false,
     useCurrentTrack: () => null,
     usePlayerControls: () => controls,
     usePlayerPlayback: () => playback,
-    usePlayerQueue: () => queue,
+    usePlayerQueue: () => useSyncExternalStore(subscribe, () => h.queue),
     usePlayTrack: () => h.play,
   };
 });
@@ -113,7 +124,8 @@ let answer: {
 };
 
 beforeEach(async () => {
-  for (const mock of [h.push, h.update, h.finish, h.play]) mock.mockClear();
+  for (const mock of [h.push, h.update, h.finish, h.play, h.jumpTo]) mock.mockClear();
+  h.queue = { queue: [], index: 0, progress: { upcoming: 0 } };
   h.offline = false;
   h.playlistTracksUpdate.mockReset().mockImplementation(
     () => new Promise((resolve, reject) => { answer = { resolve, reject }; }),
@@ -133,6 +145,34 @@ afterEach(async () => {
 
 const tap = (itemId: string, templateId = "tab:playlists") =>
   act(async () => h.select({ selectionId: "tap", templateId, itemId }));
+
+it("updates Up Next after an insertion and a jump, keeping duplicate positions distinct", async () => {
+  const changeQueue = (queue: TrackListItem[], index: number) => act(async () => {
+    h.queue = { queue, index, progress: { upcoming: queue.length - index - 1 } };
+    h.queueChanged();
+  });
+  const [a, b, c] = ["A", "B", "C"].map((id) => ({ id, title: id, duration_ms: 10 }));
+  await changeQueue([a, b, b], 0);
+  expect(h.update.mock.calls.some(([list]) => list.id === "push:queue")).toBe(false);
+  await act(async () => h.openQueue());
+  expect(opened().sections[0].items.map((row) => row.text)).toEqual(["B", "B"]);
+  const changed = [a, c, b, b];
+  await changeQueue(changed, 0);
+  const items = updated()?.sections[0].items;
+  expect(items?.map((row) => row.text)).toEqual(["C", "B", "B"]);
+  expect(h.push).toHaveBeenCalledOnce();
+  const selectRow = (row: CarPlayListItem) =>
+    act(async () => h.select({
+      selectionId: "queue-tap", templateId: opened().id, itemId: row.id, queueTrackId: row.queueTrackId,
+    }));
+  await selectRow(opened().sections[0].items[0]);
+  expect(h.jumpTo).not.toHaveBeenCalled();
+  expect(h.finish).toHaveBeenCalledWith("queue-tap");
+  await selectRow(items![2]);
+  expect(h.jumpTo).toHaveBeenCalledWith(3);
+  await changeQueue(changed, 2);
+  expect(updated()?.sections[0].items.map((row) => row.id)).toEqual(["queued:3"]);
+});
 
 it("opens a cached playlist while the server is silent, and frees the row", async () => {
   await tap("playlist:p");

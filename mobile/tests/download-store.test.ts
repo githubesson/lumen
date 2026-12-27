@@ -963,6 +963,87 @@ describe("pending ownership after restart", () => {
 });
 
 describe("journal and transfer scheduling", () => {
+  it("rechecks native transfers before a manual download and reuses a surviving task", async () => {
+    const store = await freshStore();
+    await store.downloadTrack(t("a"), "playlist:p");
+    const lookup = vi.mocked(getExistingDownloadTasks).mockClear()
+      .mockRejectedValueOnce(new Error("not ready"))
+      .mockResolvedValueOnce([h.tasks[0]] as never);
+    const restored = await freshStore();
+    await restored.hydrate();
+    expect(lookup).toHaveBeenCalledOnce();
+    await restored.downloadTrack(t("a"), "track");
+    expect(lookup).toHaveBeenCalledTimes(2);
+    expect(createDownloadTask).toHaveBeenCalledOnce();
+    await finishTask(restored, "a", MP3_HEAD);
+    expect(restored.hasOwner("playlist:p")).toBe(true);
+    expect(restored.hasOwner("track")).toBe(true);
+  });
+
+  it("keeps the existing observer when a later lookup returns a manually started transfer", async () => {
+    const lookup = vi.mocked(getExistingDownloadTasks)
+      .mockRejectedValueOnce(new Error("not ready"))
+      .mockRejectedValueOnce(new Error("still unavailable"));
+    const store = await freshStore();
+    await store.hydrate();
+    await store.downloadTrack(t("a"), "track");
+    const [running] = h.tasks;
+    const onDone = running.cbs.done;
+    lookup.mockResolvedValueOnce([running] as never);
+    await store.resumePending();
+    expect(lookup).toHaveBeenCalledTimes(3);
+    expect(running.cbs.done).toBe(onDone);
+    expect(createDownloadTask).toHaveBeenCalledOnce();
+    await finishTask(store, "a", MP3_HEAD);
+    expect(store.isDownloaded("a")).toBe(true);
+  });
+
+  it("retries a failed task lookup once on reconnect before submitting missing work", async () => {
+    const store = await freshStore();
+    await store.downloadPlaylist("p", [t("running"), t("waiting"), t("cancelled")]);
+    const [running, , cancelled] = h.tasks;
+    h.tasks.length = 0;
+    const lookup = vi.mocked(getExistingDownloadTasks).mockClear()
+      .mockRejectedValueOnce(new Error("not ready"))
+      .mockRejectedValueOnce(new Error("still unavailable"))
+      .mockResolvedValueOnce([running, cancelled] as never);
+    const restored = await freshStore();
+    await restored.hydrate();
+    expect(lookup).toHaveBeenCalledOnce();
+    await restored.removeOwner("cancelled", "playlist:p");
+    await restored.resumePending();
+    expect(h.tasks).toHaveLength(0);
+    expect(restored.isActive("waiting")).toBe(false);
+    await Promise.all([restored.resumePending(), restored.resumePending()]);
+    expect(lookup).toHaveBeenCalledTimes(3);
+    expect(h.tasks.map((task) => task.id)).toEqual([`${restored.accountKey}:waiting`]);
+    expect(restored.isActive("running")).toBe(true);
+    expect(cancelled.stop).toHaveBeenCalledOnce();
+    expect(restored.isActive("cancelled")).toBe(false);
+    await restored.resumePending();
+    expect(lookup).toHaveBeenCalledTimes(3);
+    expect(h.tasks).toHaveLength(1);
+  });
+
+  it("keeps a playlist removal made while a retry checks native transfers", async () => {
+    const store = await freshStore();
+    await store.downloadPlaylist("p", [t("a")]);
+    h.tasks.length = 0;
+    const gate = deferred<Awaited<ReturnType<typeof getExistingDownloadTasks>>>();
+    const lookup = vi.mocked(getExistingDownloadTasks).mockClear()
+      .mockRejectedValueOnce(new Error("not ready"))
+      .mockReturnValueOnce(gate.promise);
+    const restored = await freshStore();
+    await restored.hydrate();
+    const retry = restored.downloadPlaylist("p", [t("a")]);
+    await vi.waitFor(() => expect(lookup).toHaveBeenCalledTimes(2));
+    await restored.removePlaylist("p");
+    gate.resolve([]);
+    await retry;
+    expect(h.tasks).toHaveLength(0);
+    expect(restored.isActive("a")).toBe(false);
+  });
+
   it("lets a user retry a queued transfer after the native task search failed", async () => {
     const store = await freshStore();
     await store.downloadTrack(t("a"), "playlist:p");
@@ -1259,6 +1340,29 @@ describe("journal and transfer scheduling", () => {
     await finishTask(store, "a", MP3_HEAD);
     expect(selector.read()).toMatchObject({ downloaded: 2, active: 0, total: 3, status: "partial" });
     detach();
+  });
+
+  it("distinguishes complete availability from each playlist's retained tracks", async () => {
+    seedDownloads(["a", "b"], "playlist:first");
+    const store = await freshStore();
+    await store.hydrate();
+    const { playlistProgress } = await import("../lib/downloads/playlist-progress");
+    const tracks = [t("a"), t("a"), t("b")];
+    const first = playlistProgress(store, tracks, "first");
+    const second = playlistProgress(store, tracks, "second");
+    const changed = vi.fn();
+    const stop = second.subscribe(changed);
+    expect(first.read()).toMatchObject({ status: "downloaded", retained: 3 });
+    expect(second.read()).toMatchObject({ status: "downloaded", retained: 0 });
+    await store.downloadPlaylist("second", [t("a")]);
+    expect(second.read()).toMatchObject({ status: "downloaded", retained: 2 });
+    await store.downloadPlaylist("second", tracks);
+    expect(second.read()).toMatchObject({ status: "downloaded", retained: 3 });
+    await store.removePlaylist("first");
+    expect(first.read()).toMatchObject({ status: "downloaded", retained: 0 });
+    expect(second.read()).toMatchObject({ status: "downloaded", retained: 3 });
+    expect(createDownloadTask).not.toHaveBeenCalled();
+    stop();
   });
 });
 

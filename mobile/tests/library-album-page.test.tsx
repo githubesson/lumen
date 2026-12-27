@@ -1,12 +1,20 @@
 import React, { type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, expect, it, vi } from "vitest";
+import { albumCoverUrl, ApiError } from "@music-library/core";
 import AlbumDetailScreen from "../app/(tabs)/(library,browse)/albums/[id]";
+import AlbumEditScreen from "../app/(tabs)/(library,browse)/albums/edit";
+import ArtistDetailScreen from "../app/(tabs)/(library,browse)/artists/[id]";
 import { ALBUM_TRACK_LIST_PROPS } from "../components/album-track-list";
 
 const mock = vi.hoisted(() => ({
   album: {} as Record<string, unknown>,
-  tracks: [] as { id: string; title: string; artist?: string; track_no?: number }[],
+  revision: 0,
+  preview: "",
+  tracks: undefined as { id: string; title: string; artist?: string; track_no?: number }[] | undefined,
+  tracksError: null as ApiError | null,
+  metadataError: null as ApiError | null,
+  retry: vi.fn(),
   footer: {} as Record<string, unknown>,
   moreBy: {} as { artist?: string; onOpenArtist?: unknown },
   moreByArgs: [] as unknown[],
@@ -20,6 +28,9 @@ const mock = vi.hoisted(() => ({
 }));
 vi.mock("../lib/use-screen-poll", () => ({ useScreenPoll: () => (base: number | false) => base }));
 vi.mock("react-native", () => ({
+  Text: () => null,
+  Switch: () => null,
+  ScrollView: ({ children }: { children?: ReactNode }) => children,
   View: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
   Pressable: ({ children }: { children?: ReactNode }) => <button>{children}</button>,
   PixelRatio: { get: () => 3 },
@@ -27,8 +38,12 @@ vi.mock("react-native", () => ({
 vi.mock("@tanstack/react-query", () => ({
   useQueryClient: () => ({ setQueryData: vi.fn() }),
   useQuery: ({ queryKey }: { queryKey: unknown[] }) => {
-    if (queryKey[2] === "album") return { data: mock.album, refetch: vi.fn() };
-    if (queryKey[2] === "album-tracks") return { data: mock.tracks, refetch: vi.fn() };
+    const metadata = { isError: !!mock.metadataError, error: mock.metadataError, refetch: vi.fn() };
+    if (queryKey[2] === "album") return { ...metadata, data: mock.album };
+    if (queryKey[2] === "artist") return { ...metadata, data: { id: "ar1", name: "Band" } };
+    if (queryKey[2] === "album-tracks" || queryKey[2] === "artist-tracks") {
+      return { data: mock.tracks, isError: !!mock.tracksError, error: mock.tracksError, refetch: mock.retry };
+    }
     return { data: 0 };
   },
 }));
@@ -40,6 +55,7 @@ vi.mock("expo-router", () => ({
     },
   },
   useLocalSearchParams: () => ({ id: "a1" }),
+  useSegments: () => [],
   useRouter: () => ({ push: vi.fn() }),
 }));
 vi.mock("expo-symbols", () => ({ SymbolView: () => null }));
@@ -92,9 +108,29 @@ vi.mock("../lib/album-more-by", () => ({
   },
 }));
 vi.mock("../components/album-track-row", () => ({ AlbumTrackRow: () => null }));
+vi.mock("../lib/album-cover-revisions", () => ({ useAlbumCoverRevision: () => mock.revision }));
+vi.mock("../lib/pick-cover", () => ({}));
+vi.mock("../components/cached-artwork", () => ({
+  CachedArtwork: ({ source }: { source: { uri: string } }) => {
+    mock.preview = source.uri;
+    return null;
+  },
+}));
+vi.mock("../components/buttons", () => ({ PrimaryButton: () => null, SecondaryButton: () => null }));
+vi.mock("../components/form-field", () => ({
+  FormField: ({ children }: { children?: ReactNode }) => children,
+  FormTextInput: () => null, FormError: () => null,
+}));
+vi.mock("../components/primitives", () => ({ Card: () => null }));
+vi.mock("../components/header-buttons", () => ({}));
+vi.mock("../components/artist/artist-hero", () => ({ ArtistHero: () => null, ARTIST_AVATAR_SIZE: 120 }));
+vi.mock("../components/artist/artist-discography", () => ({ ArtistDiscography: () => null }));
+vi.mock("../components/artist/artist-play-controls", () => ({ ArtistPlayControls: () => null }));
+vi.mock("../components/track-row", () => ({ TrackRow: () => null }));
+vi.mock("../components/section", () => ({ Section: () => null }));
 vi.mock("../components/empty-state", () => ({
-  EmptyState: ({ message }: { message?: string }) => <span>{message}</span>,
-  retryAction: () => undefined,
+  EmptyState: ({ message, action }: { message?: string; action?: string }) => <span>{message} {action}</span>,
+  retryAction: (_: unknown, tracks: { refetch: unknown }) => tracks.refetch === mock.retry ? "Retry" : undefined,
 }));
 vi.mock("../components/dock/dock-context", () => ({
   useBottomDockInset: () => 0,
@@ -110,10 +146,13 @@ vi.mock("../lib/use-play-queue", () => ({ usePlayQueue: () => vi.fn(), listPlayb
 vi.mock("../lib/album-download", () => ({ useAlbumDownloadAction: () => undefined }));
 vi.mock("../lib/use-image-failure", () => ({ useImageFailure: () => ({ failed: false, onError: () => {} }) }));
 vi.mock("../theme/theme", () => ({
-  useTheme: () => ({ space: { lg: 16, md: 12 }, color: { bg: "black", fg: "white", accent: "blue" } }),
+  useTheme: () => ({ space: { lg: 16, md: 12 }, radius: { md: 12 }, color: { bg: "black", fg: "white", accent: "blue" } }),
 }));
 
 beforeEach(() => {
+  mock.revision = 0;
+  mock.tracksError = null;
+  mock.metadataError = null;
   mock.album = {
     id: "a1",
     title: "Record",
@@ -133,6 +172,31 @@ beforeEach(() => {
     { id: "t2", title: "Two", artist: "Band", track_no: 2 },
   ];
   mock.moreByArgs = [];
+});
+
+it("reopens the album editor with the latest shared cover revision", () => {
+  renderToStaticMarkup(<AlbumEditScreen />);
+  const first = mock.preview;
+  mock.revision = 123;
+  renderToStaticMarkup(<AlbumEditScreen />);
+  expect(mock.preview).not.toBe(first);
+  expect(mock.preview).toBe(albumCoverUrl("a1", 360, 123));
+});
+
+it.each([
+  { name: "album", Screen: AlbumDetailScreen },
+  { name: "artist", Screen: ArtistDetailScreen },
+])("offers a retry on missing songs and keeps saved songs on the $name page", ({ Screen }) => {
+  mock.tracksError = new ApiError(503, "Offline");
+  mock.metadataError = mock.tracksError;
+  expect(renderToStaticMarkup(<Screen />)).not.toContain("Retry");
+  expect(mock.list).toMatchObject({ data: mock.tracks });
+  mock.metadataError = null;
+  mock.tracksError = new ApiError(404, "Gone");
+  expect(renderToStaticMarkup(<Screen />)).toContain("Retry");
+  mock.tracksError = new ApiError(503, "Offline");
+  mock.tracks = undefined;
+  expect(renderToStaticMarkup(<Screen />)).toContain("Retry");
 });
 
 it("uses the fixed album cells without native clipping", () => {

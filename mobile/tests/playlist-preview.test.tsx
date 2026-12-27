@@ -1,6 +1,6 @@
 import { ApiError, type TrackListItem } from "@music-library/core";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act } from "react";
+import { act, type ReactNode } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import PlaylistDetailScreen from "../app/(tabs)/(playlists)/[id]";
 import { playlistTracksOptions } from "../lib/playlist-tracks-query";
@@ -11,11 +11,22 @@ import { mountHeadless } from "./fixtures/headless-root";
 const h = vi.hoisted(() => ({
   read: vi.fn(),
   rows: [] as string[],
-  menu: undefined as { canEdit: boolean; tracks: TrackListItem[] } | undefined,
+  menu: undefined as { canEdit: boolean; tracks: TrackListItem[]; onToggleReorder: () => void } | undefined,
+  selectSort: undefined as ((key: "title") => void) | undefined,
+  pressPlay: undefined as (() => void) | undefined,
+  play: vi.fn(),
   note: vi.fn(),
   sync: vi.fn(),
 }));
-vi.mock("react-native", () => ({ View: () => null, Text: () => null, Pressable: () => null, StyleSheet: { create: (styles: unknown) => styles } }));
+vi.mock("react-native", () => ({
+  View: ({ children }: { children?: ReactNode }) => children,
+  Text: () => null,
+  Pressable: ({ accessibilityLabel, onPress }: { accessibilityLabel: string; onPress: () => void }) => {
+    if (accessibilityLabel === "Play playlist") h.pressPlay = onPress;
+    return null;
+  },
+  StyleSheet: { create: (styles: unknown) => styles },
+}));
 vi.mock("expo-router", () => ({
   useLocalSearchParams: () => ({ id: "p" }),
   useRouter: () => ({}),
@@ -28,14 +39,13 @@ vi.mock("expo-router", () => ({
 }));
 vi.mock("expo-router/react-navigation", () => ({ useHeaderHeight: () => 0 }));
 vi.mock("expo-symbols", () => ({ SymbolView: () => null }));
-vi.mock("expo-haptics", () => ({}));
+vi.mock("expo-haptics", () => ({ selectionAsync: vi.fn(), impactAsync: vi.fn(), ImpactFeedbackStyle: {} }));
 vi.mock("react-native-reorderable-list", () => ({}));
-vi.mock("@shopify/flash-list", () => ({
-  FlashList: ({ data }: { data: { track: TrackListItem }[] }) => {
-    h.rows = data.map(({ track }) => track.id);
-    return null;
-  },
-}));
+function List({ data, ListHeaderComponent }: { data: { track: TrackListItem }[]; ListHeaderComponent: ReactNode }) {
+  h.rows = data.map(({ track }) => track.id);
+  return ListHeaderComponent;
+}
+vi.mock("@shopify/flash-list", () => ({ FlashList: List }));
 vi.mock("@music-library/core", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@music-library/core")>()),
   useAuth: () => ({ me: { id: "u" } }),
@@ -54,17 +64,20 @@ vi.mock("../components/empty-state", () => ({
 vi.mock("../components/cover-art", () => ({}));
 vi.mock("../components/playlists/playlist-detail-header", () => ({
   PlaylistHero: () => null, PlaylistMoreMenu: () => null, PlaylistStatusGlyphs: () => null,
+  SortMenuButton: ({ onSelect }: { onSelect: typeof h.selectSort }) => {
+    h.selectSort = onSelect;
+    return null;
+  },
   PLAYLIST_CONTROL_SIZE: 40,
 }));
 vi.mock("../components/dock/dock-context", () => ({
-  useBottomDockInset: () => 0, useDockControls: () => ({}), useDockScrollHandler: () => ({}),
+  useBottomDockInset: () => 0, useDockControls: () => ({ expand: vi.fn() }), useDockScrollHandler: () => ({}),
 }));
 vi.mock("../components/swipe/swipeable-track-row", () => ({}));
-vi.mock("../components/steady-reorderable-list", () => ({}));
-vi.mock("../context/player", () => ({ usePlayerPlayback: () => ({}), usePlayTrack: () => vi.fn() }));
+vi.mock("../components/steady-reorderable-list", () => ({ SteadyReorderableList: List }));
+vi.mock("../context/player", () => ({ usePlayerPlayback: () => ({ shuffle: false }), usePlayTrack: () => h.play }));
 vi.mock("../lib/use-screen-poll", () => ({ useScreenPoll: () => () => false }));
-vi.mock("../lib/use-play-queue", () => ({ usePlayQueue: () => vi.fn() }));
-vi.mock("../lib/use-track-sort", () => ({ useTrackSort: () => ({ sortKey: "custom" }) }));
+vi.mock("../lib/use-play-queue", () => ({ usePlayQueue: () => vi.fn(), listPlaybackQueue: (tracks: TrackListItem[]) => tracks }));
 vi.mock("../lib/use-track-row-presentation", () => ({}));
 vi.mock("../lib/downloads", () => ({
   useDownloadedPlaylistTracks: () => [],
@@ -129,6 +142,23 @@ it("enables editing and syncing only the final rows", async () => {
   expect(h.menu).toMatchObject({ canEdit: true, tracks: [{ id: "Final" }] });
   expect(h.note).toHaveBeenCalledOnce();
   expect(h.sync).toHaveBeenCalledExactlyOnceWith("p", [expect.objectContaining({ id: "Final" })], expect.anything());
+});
+
+it("hides sorting during reorder and plays the rows in their drag order", async () => {
+  const saved = full("Zebra");
+  saved.data.tracks.push({ ...full("Ant").data.tracks[0], position: 1 });
+  await act(async () => resolve(saved));
+  await advance(1);
+  await act(async () => h.selectSort!("title"));
+  expect(h.rows).toEqual(["Ant", "Zebra"]);
+  h.selectSort = undefined;
+  await act(async () => h.menu!.onToggleReorder());
+  expect(h.selectSort).toBeUndefined();
+  expect(h.rows).toEqual(["Zebra", "Ant"]);
+  h.pressPlay!();
+  expect(h.play.mock.calls[0]).toMatchObject([{ id: "Zebra" }, [{ id: "Zebra" }, { id: "Ant" }]]);
+  await act(async () => h.menu!.onToggleReorder());
+  expect(h.selectSort).toBeDefined();
 });
 
 it("retires the preview on a refusal", async () => {

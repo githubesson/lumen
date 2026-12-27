@@ -3,20 +3,11 @@ import { PixelRatio, Pressable, StyleSheet, Text, View } from "react-native";
 import { CachedArtwork as Image } from "../cached-artwork";
 import { SymbolView } from "expo-symbols";
 import * as Haptics from "expo-haptics";
-import { useQuery } from "@tanstack/react-query";
-import {
-  api,
-  replayRequest,
-  useLocalDay,
-  type ApiError,
-  type Period,
-  type ReplayData,
-} from "@music-library/core";
+import { useLocalDay, type Period } from "@music-library/core";
 import { SETTINGS_INSET } from "./settings-card";
 import { subscribeAppActive } from "../../lib/app-resume";
 import { coverCollage } from "../../lib/cover-collage";
-import { qk } from "../../lib/query-keys";
-import { QUERY_STALE_TIME } from "../../lib/query-policy";
+import { useReplayQuery } from "../../lib/use-replay-query";
 import { replayTeaser, type ReplayTeaser } from "../../lib/settings/replay-teaser";
 import { useTheme } from "../../theme/theme";
 
@@ -35,16 +26,7 @@ export function useReplayTeaser(): ReplayYearTeaser {
   // Recomputed when the local day changes, as on the Replay screen, so the
   // year (and its cache key) roll over on New Year's Day.
   const today = useLocalDay(subscribeAppActive);
-  const request = useMemo(
-    () => ({ ...replayRequest(THIS_YEAR), asOf: today }),
-    [today],
-  );
-  const { range } = request;
-  const query = useQuery<ReplayData, ApiError>({
-    queryKey: qk.replay(request.cacheKey),
-    queryFn: ({ signal }) => api.getReplay(range, { signal }),
-    staleTime: QUERY_STALE_TIME.replay,
-  });
+  const { query, range } = useReplayQuery(THIS_YEAR, today);
   const data = query.data;
   const teaser = useMemo(
     () => replayTeaser(data, Math.round(COLLAGE * PixelRatio.get())),
