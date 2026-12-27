@@ -190,7 +190,10 @@ func save(body io.Reader, target string, reuse bool) (filePath string, existing 
 	if err := tmp.Close(); err != nil {
 		return target, false, err
 	}
-	if reuse && n > 0 && pathExists(name) && !isPage(tmpPath) {
+	if n == 0 {
+		return target, false, errors.New("empty download")
+	}
+	if reuse && pathExists(name) && !isPage(tmpPath) {
 		if sameContent(name, tmpPath) {
 			return name, true, nil
 		}

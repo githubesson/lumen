@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -272,6 +273,7 @@ type helperEvent struct {
 }
 
 func (s *Scanner) readEvents(ctx context.Context, pin Pin, destBase string, r io.Reader, summary *ScanSummary, retained map[string]retainedFile) error {
+	var recordErr error
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for sc.Scan() {
@@ -349,7 +351,7 @@ func (s *Scanner) readEvents(ctx context.Context, pin Pin, destBase string, r io
 		case StatusFailed:
 			summary.Failed++
 		}
-		_ = s.Store.RecordDownload(ctx, DownloadInput{
+		err := s.Store.RecordDownload(ctx, DownloadInput{
 			PinID:      pin.ID,
 			SourcePath: sourcePath,
 			FilePath:   ev.Path,
@@ -359,8 +361,12 @@ func (s *Scanner) readEvents(ctx context.Context, pin Pin, destBase string, r io
 			TrackID:    trackID,
 			Metadata:   eventMetadata(pin, ev),
 		})
+		// Drain all helper events even if a history write failed.
+		if err != nil && recordErr == nil {
+			recordErr = fmt.Errorf("record filen download: %w", err)
+		}
 	}
-	return sc.Err()
+	return errors.Join(recordErr, sc.Err())
 }
 
 func helperPathInDestination(destBase, p string) (string, bool) {

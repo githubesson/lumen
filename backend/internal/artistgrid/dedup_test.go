@@ -40,7 +40,7 @@ func TestPreviousStillPresentAfterDedup(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := scanner.previousStillPresent(ctx, history, pin.ID, tc.SourceURL, &summary); got != tc.WantPresent {
+			if got := scanner.previousStillPresent(ctx, &scanRun{history: history}, pin.ID, tc.SourceURL, &summary); got != tc.WantPresent {
 				t.Fatalf("present = %v, want %v", got, tc.WantPresent)
 			}
 			wantExisting := 0
@@ -195,7 +195,7 @@ func TestRecordedSkipFinality(t *testing.T) {
 	scanner := Scanner{Store: store}
 	for reason, final := range reasons {
 		var summary ScanSummary
-		if got := scanner.previousStillPresent(ctx, history, pin.ID, "https://files.example/"+reason, &summary); got != final || (summary.Skipped == 1) != final {
+		if got := scanner.previousStillPresent(ctx, &scanRun{history: history}, pin.ID, "https://files.example/"+reason, &summary); got != final || (summary.Skipped == 1) != final {
 			t.Errorf("%q: settled=%v skipped=%d, want final=%v", reason, got, summary.Skipped, final)
 		}
 	}
@@ -215,7 +215,7 @@ func TestRecordedSkipFinality(t *testing.T) {
 			t.Fatal(err)
 		}
 		var summary ScanSummary
-		if got := scanner.previousStillPresent(ctx, history, pin.ID, link[0], &summary); got != want {
+		if got := scanner.previousStillPresent(ctx, &scanRun{history: history}, pin.ID, link[0], &summary); got != want {
 			t.Errorf("%s resolved to %s: settled=%v, want %v", link[0], link[1], got, want)
 		}
 	}
@@ -260,10 +260,11 @@ func TestRecordDownloadDropsTheTrackOfAFileItLeaves(t *testing.T) {
 			}
 		}
 	}
-	scanner.record(ctx, history, DownloadInput{PinID: pin.ID, SourceURL: link, FilePath: old, Status: StatusFailed, Error: "download 503"})
+	run := &scanRun{history: history}
+	scanner.record(ctx, run, DownloadInput{PinID: pin.ID, SourceURL: link, FilePath: old, Status: StatusFailed, Error: "download 503"})
 	check("failed on the same file", &trackID)
-	scanner.record(ctx, history, DownloadInput{PinID: pin.ID, SourceURL: link, Status: StatusFailed, Error: "download 503"})
+	scanner.record(ctx, run, DownloadInput{PinID: pin.ID, SourceURL: link, Status: StatusFailed, Error: "download 503"})
 	check("failed before a file", &trackID)
-	scanner.record(ctx, history, DownloadInput{PinID: pin.ID, SourceURL: link, FilePath: filepath.Join(root, "Song-1.mp3"), Status: StatusDownloaded})
+	scanner.record(ctx, run, DownloadInput{PinID: pin.ID, SourceURL: link, FilePath: filepath.Join(root, "Song-1.mp3"), Status: StatusDownloaded})
 	check("saved to another file", nil)
 }

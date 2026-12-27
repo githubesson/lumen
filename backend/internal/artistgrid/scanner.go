@@ -149,6 +149,12 @@ func (s *Scanner) repairTrackerID(ctx context.Context, pin *Pin) {
 	pin.TrackerID = trackerID
 }
 
+// Keep recording the remaining links if one history write fails.
+type scanRun struct {
+	history   map[string]Download
+	recordErr error
+}
+
 func (s *Scanner) scanPin(ctx context.Context, pin Pin, summary *ScanSummary) error {
 	destBase, err := pinscan.Destination(ctx, s.Roots, pin.RootID, pin.RootPath, pin.DestinationSubdir)
 	if err != nil {
@@ -171,6 +177,7 @@ func (s *Scanner) scanPin(ctx context.Context, pin Pin, summary *ScanSummary) er
 		return fmt.Errorf("load artistgrid download history: %w", err)
 	}
 
+	run := &scanRun{history: history}
 	// Share and list lookups go through the same SSRF-hardened client as the
 	// downloads: they hit hosts named by untrusted tracker URLs.
 	expander := &sourceurl.Expander{HTTP: s.downloadClient()}
@@ -189,7 +196,7 @@ func (s *Scanner) scanPin(ctx context.Context, pin Pin, summary *ScanSummary) er
 			summary.Seen++
 			if sourceurl.ShouldSkipURL(sourceURL) {
 				summary.Skipped++
-				s.record(ctx, history, DownloadInput{
+				s.record(ctx, run, DownloadInput{
 					PinID:     pin.ID,
 					SourceURL: sourceURL,
 					Status:    StatusSkipped,
@@ -198,12 +205,12 @@ func (s *Scanner) scanPin(ctx context.Context, pin Pin, summary *ScanSummary) er
 				})
 				continue
 			}
-			if s.previousStillPresent(ctx, history, pin.ID, sourceURL, summary) {
+			if s.previousStillPresent(ctx, run, pin.ID, sourceURL, summary) {
 				continue
 			}
 			if link.Skip != "" {
 				summary.Skipped++
-				s.record(ctx, history, DownloadInput{
+				s.record(ctx, run, DownloadInput{
 					PinID:     pin.ID,
 					SourceURL: sourceURL,
 					Status:    StatusSkipped,
@@ -223,7 +230,7 @@ func (s *Scanner) scanPin(ctx context.Context, pin Pin, summary *ScanSummary) er
 				var skipErr downloadfile.SkipError
 				if errors.As(err, &skipErr) {
 					summary.Skipped++
-					s.record(ctx, history, DownloadInput{
+					s.record(ctx, run, DownloadInput{
 						PinID:       pin.ID,
 						SourceURL:   sourceURL,
 						ResolvedURL: resolvedURL,
@@ -236,7 +243,7 @@ func (s *Scanner) scanPin(ctx context.Context, pin Pin, summary *ScanSummary) er
 					continue
 				}
 				summary.Failed++
-				s.record(ctx, history, DownloadInput{
+				s.record(ctx, run, DownloadInput{
 					PinID:       pin.ID,
 					SourceURL:   sourceURL,
 					ResolvedURL: resolvedURL,
@@ -257,7 +264,7 @@ func (s *Scanner) scanPin(ctx context.Context, pin Pin, summary *ScanSummary) er
 			if ingestInserted {
 				summary.Ingested++
 			}
-			s.record(ctx, history, DownloadInput{
+			s.record(ctx, run, DownloadInput{
 				PinID:       pin.ID,
 				SourceURL:   sourceURL,
 				ResolvedURL: resolvedURL,
@@ -267,6 +274,9 @@ func (s *Scanner) scanPin(ctx context.Context, pin Pin, summary *ScanSummary) er
 				Metadata:    metadata,
 			})
 		}
+	}
+	if run.recordErr != nil {
+		return run.recordErr
 	}
 	if s.Logger != nil {
 		s.Logger.Info("artistgrid scan complete",
@@ -285,12 +295,15 @@ func (s *Scanner) scanPin(ctx context.Context, pin Pin, summary *ScanSummary) er
 // record stores a download outcome and mirrors it into the scan's history
 // (the pin's downloads by source URL), so a link listed twice in one scan
 // sees how the first went.
-func (s *Scanner) record(ctx context.Context, history map[string]Download, in DownloadInput) {
+func (s *Scanner) record(ctx context.Context, run *scanRun, in DownloadInput) {
 	if err := s.Store.RecordDownload(ctx, in); err != nil {
+		if run.recordErr == nil {
+			run.recordErr = fmt.Errorf("record artistgrid download: %w", err)
+		}
 		return
 	}
 	key := dbtext.Clean(in.SourceURL)
-	d := history[key]
+	d := run.history[key]
 	d.PinID, d.SourceURL, d.ResolvedURL = in.PinID, key, in.ResolvedURL
 	d.Status, d.Error, d.Metadata = in.Status, in.Error, in.Metadata
 	if in.FilePath != "" && in.FilePath != d.FilePath {
@@ -300,15 +313,15 @@ func (s *Scanner) record(ctx context.Context, history map[string]Download, in Do
 	if in.TrackID != nil {
 		d.TrackID = in.TrackID
 	}
-	history[key] = d
+	run.history[key] = d
 }
 
 // previousStillPresent settles a link the pin has handled before: a final
 // skip (downloadfile.SkipFinal) stands, and a download whose file is still
 // there counts as existing rather than being fetched again. It reports
 // whether the link is settled.
-func (s *Scanner) previousStillPresent(ctx context.Context, history map[string]Download, pinID uuid.UUID, sourceURL string, summary *ScanSummary) bool {
-	prev, ok := history[dbtext.Clean(sourceURL)]
+func (s *Scanner) previousStillPresent(ctx context.Context, run *scanRun, pinID uuid.UUID, sourceURL string, summary *ScanSummary) bool {
+	prev, ok := run.history[dbtext.Clean(sourceURL)]
 	if !ok {
 		return false
 	}
@@ -325,7 +338,7 @@ func (s *Scanner) previousStillPresent(ctx context.Context, history map[string]D
 		if pinscan.DownloadPresent(ctx, s.Store.db, prev.FilePath, prev.TrackID) {
 			if prev.TrackID == nil {
 				trackID, inserted := s.ingestPath(ctx, prev.FilePath, TrackContext{}, false)
-				s.record(ctx, history, DownloadInput{
+				s.record(ctx, run, DownloadInput{
 					PinID:       pinID,
 					SourceURL:   sourceURL,
 					ResolvedURL: prev.ResolvedURL,

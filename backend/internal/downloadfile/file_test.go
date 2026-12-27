@@ -494,3 +494,20 @@ func TestSaveSeesAPageBehindAByteOrderMark(t *testing.T) {
 		t.Fatalf("got %q existing=%v %v", got, existing, err)
 	}
 }
+
+func TestSaveRejectsEmptyBody(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "track.mp3")
+	if path, reused, err := Save(strings.NewReader(""), target); err == nil || reused || path != target {
+		t.Fatalf("Save returned %q, existing %v, error %v", path, reused, err)
+	}
+	if _, err := SaveNew(strings.NewReader(""), target); err == nil {
+		t.Fatal("SaveNew accepted an empty body")
+	}
+	if files, err := os.ReadDir(dir); err != nil || len(files) != 0 {
+		t.Fatalf("files left behind %v, error %v", files, err)
+	}
+	if path, reused, err := Save(strings.NewReader("song"), target); err != nil || reused || path != target {
+		t.Fatalf("retry returned %q, existing %v, error %v", path, reused, err)
+	}
+}

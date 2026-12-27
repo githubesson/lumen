@@ -70,3 +70,16 @@ func TestPickFilenameDecodesExtendedFilename(t *testing.T) {
 		t.Fatalf("got %q", got)
 	}
 }
+
+func TestPickFilenameDecodesURLComponentOnce(t *testing.T) {
+	for encoded, want := range map[string]string{
+		"a%2520b.flac": "a%20b.flac",
+		"a%20b%2Eflac": "a b.flac",
+		"a%2Fb.flac":   "a_b.flac",
+	} {
+		got := PickFilename(&http.Response{}, "https://files.example/media/"+encoded, "fallback")
+		if got != want {
+			t.Errorf("%s gave %q, want %q", encoded, got, want)
+		}
+	}
+}

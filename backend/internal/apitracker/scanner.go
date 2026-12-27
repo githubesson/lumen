@@ -126,7 +126,8 @@ type scanRun struct {
 	pin Pin
 	// history is the pin's downloads by source URL, loaded once per scan and
 	// kept current by record.
-	history map[string]Download
+	history   map[string]Download
+	recordErr error
 	// settled holds the source URLs this scan has handled. A link listed
 	// under several entries keeps the first entry's tags: comparing the next
 	// entry's against them would re-apply tags back and forth every scan.
@@ -280,6 +281,9 @@ func (s *Scanner) scanPin(ctx context.Context, pin Pin, summary *ScanSummary) er
 			})
 		}
 	}
+	if run.recordErr != nil {
+		return run.recordErr
+	}
 	if s.Logger != nil {
 		s.Logger.Info("api tracker scan complete",
 			"pin", pin.ID,
@@ -313,6 +317,9 @@ func (s *Scanner) record(ctx context.Context, run *scanRun, in DownloadInput) {
 	key := dbtext.Clean(in.SourceURL)
 	run.settled[key] = true
 	if err := s.Store.RecordDownload(ctx, in); err != nil {
+		if run.recordErr == nil {
+			run.recordErr = fmt.Errorf("record api tracker download: %w", err)
+		}
 		return
 	}
 	d := run.history[key]

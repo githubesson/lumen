@@ -298,3 +298,20 @@ func checkPixeldrainDownload(t *testing.T, status, resolved, filePath string, er
 		t.Fatalf("file %q: %q, %v", filePath, data, readErr)
 	}
 }
+
+func TestBuildContextFullCreditLabels(t *testing.T) {
+	for _, entry := range []Entry{
+		{Name: "Song (Without You) (Produced by Pat) (Featuring Jules)"},
+		{Name: "Song (Without You)", Fields: map[string]any{"extra": "(Produced by Pat) (Featuring Jules)"}},
+		{Name: "Song (Without You)", LessCommonFields: map[string]any{"producer": "Produced by Pat", "featured": "Featuring Jules"}},
+	} {
+		got := BuildContext(Tracker{}, Pin{}, entry)
+		if got.Title != "Song (Without You)" || got.Composer != "Pat" || strings.Join(got.Featured, ", ") != "Jules" {
+			t.Errorf("credits for %+v = %+v", entry, got)
+		}
+	}
+	got := BuildContext(Tracker{}, Pin{}, Entry{LessCommonFields: map[string]any{"producer": "Prodigy", "featured": "Without You"}})
+	if got.Composer != "Prodigy" || strings.Join(got.Featured, ", ") != "Without You" {
+		t.Errorf("bare credits = %+v", got)
+	}
+}

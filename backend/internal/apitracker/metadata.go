@@ -199,8 +199,8 @@ func firstYear(values ...string) int {
 var (
 	yearPlainRe             = regexp.MustCompile(`\b(?:19|20)\d{2}\b`)
 	apiTrackerCreditGroupRe = regexp.MustCompile(`\(([^()]+)\)`)
-	apiTrackerProdRe        = regexp.MustCompile(`(?i)^(?:(?:prod|produced by)\.?)\s*`)
-	apiTrackerFeatRe        = regexp.MustCompile(`(?i)^(?:(?:feat|ft|featuring|w/|with)\.?)\s*`)
+	apiTrackerProdRe        = regexp.MustCompile(`(?i)^(?:produced\s+by|prod)(?:\.\s*|\s+|$)`)
+	apiTrackerFeatRe        = regexp.MustCompile(`(?i)^(?:(?:featuring|feat|ft|with)(?:\.\s*|\s+|$)|w/\s*)`)
 )
 
 func ParseYear(text string) int {

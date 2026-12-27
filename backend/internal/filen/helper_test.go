@@ -126,3 +126,25 @@ process.exitCode = 1
 		t.Fatalf("scan err = %v", err)
 	}
 }
+
+func TestScanPinReportsHistoryFailure(t *testing.T) {
+	scanner, pin := helperScanner(t, `
+for (const name of ["first.txt", "second.txt"]) {
+  console.log(JSON.stringify({event: "file", status: "skipped", relPath: name}))
+}
+`)
+	ctx := t.Context()
+	scanner.Store = NewStore(testdb.FailOnce(t, scanner.Store.db, "INSERT INTO filen_downloads"))
+	summary, scanErr := scanner.ScanPin(ctx, pin)
+	if scanErr == nil || summary.Skipped != 2 {
+		t.Fatalf("scan = %+v, err = %v", summary, scanErr)
+	}
+	saved, err := scanner.Store.GetPin(ctx, pin.ID)
+	if err != nil || saved.LastSuccessAt != nil || saved.LastError != scanErr.Error() {
+		t.Fatalf("scan status = %+v, err = %v", saved, err)
+	}
+	rows, err := scanner.Store.ListDownloads(ctx, pin.ID, 10)
+	if err != nil || len(rows) != 1 || rows[0].SourcePath != "second.txt" {
+		t.Fatalf("remaining history = %+v, err = %v", rows, err)
+	}
+}
