@@ -27,6 +27,8 @@ const config: DesktopConfig = {
 async function desktopBridge(page: Page) {
   await page.addInitScript((config) => {
     const saves: DesktopConfigPatch[] = [];
+    const damaged = sessionStorage.getItem("damaged-config");
+    if (damaged) config.backendUrl = "";
     const bridge: Partial<RendererElectronApi> = {
       isElectron: true,
       platform: "win32",
@@ -34,8 +36,12 @@ async function desktopBridge(page: Page) {
         if (sessionStorage.getItem("fail-read")) throw new Error("IPC unavailable");
         return config;
       },
+      testServer: async (url: string) => ({ ok: true, url }),
       updateConfig: async ({ discordCard, ...patch }: DesktopConfigPatch) => {
         saves.push({ discordCard, ...patch });
+        if (damaged && !patch.resetInvalidConfig) {
+          return { ok: false, error: "Invalid config.json", invalidConfig: true };
+        }
         // Like the desktop app, merge the card options sent onto the saved card.
         Object.assign(config, patch, { discordCard: { ...config.discordCard, ...discordCard } });
         if (patch.nowPlayingApiEnabled !== undefined) {
@@ -215,6 +221,25 @@ test("a persistent desktop settings read failure offers a working reload", async
   await page.evaluate(() => sessionStorage.removeItem("fail-read"));
   await page.getByRole("button", { name: "Reload" }).click();
   await expect(page.locator("tbody tr").first()).toBeVisible();
+});
+
+test("setup only resets damaged settings after an explicit choice", async ({ page }, testInfo) => {
+  await page.evaluate(() => sessionStorage.setItem("damaged-config", "yes"));
+  await page.reload();
+  await page.getByRole("button", { name: "Get started" }).click();
+  await page.getByRole("textbox", { name: "Server address" }).fill(config.backendUrl);
+  await page.getByRole("button", { name: "Continue" }).click();
+  await page.getByRole("switch", { name: "Stay on top" }).click();
+  const reset = page.getByRole("button", { name: "Reset settings" });
+  await expect(reset).toHaveCount(0);
+  await page.getByRole("button", { name: "Finish setup" }).click();
+  await expect(page.getByRole("alert")).toContainText("backup");
+  await checkUI(page, testInfo, { exceptions: desktopExceptions });
+  await reset.click();
+  await expect(reset).toHaveCount(0);
+  const saves = await page.evaluate(() => (window as unknown as { desktopSaves: DesktopConfigPatch[] }).desktopSaves);
+  const choices = { backendUrl: config.backendUrl, discordEnabled: true, alwaysOnTop: true };
+  expect(saves).toEqual([choices, { ...choices, resetInvalidConfig: true }]);
 });
 
 test("mini player device errors retain the destructive color while active", async ({ page }) => {

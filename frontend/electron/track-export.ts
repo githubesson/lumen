@@ -59,18 +59,20 @@ async function publishFile(temp: string, target: string): Promise<void> {
   try {
     await fsp.link(temp, target);
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code !== "EPERM" && code !== "ENOTSUP" && code !== "ENOSYS" && code !== "EOPNOTSUPP") throw error;
+    // Drivers report unsupported links in different ways, including EISDIR.
+    // Only a known collision can skip the exclusive copy.
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") throw error;
     await fsp.copyFile(temp, target, fs.constants.COPYFILE_EXCL);
   }
 }
 
-async function publishExport(temp: string, folder: string, filename: string): Promise<void> {
+async function publishExport(temp: string, folder: string, filename: string, signal: AbortSignal): Promise<void> {
   const safe = sanitizeExportFilename(filename);
   const parsed = path.parse(safe);
   const stem = parsed.name || "track";
   const ext = parsed.ext;
   for (let i = 0; i < 10000; i += 1) {
+    signal.throwIfAborted();
     const candidate = path.join(
       folder,
       i === 0 ? `${stem}${ext}` : `${stem} (${i})${ext}`,
@@ -91,10 +93,11 @@ export function downloadToFile(
   folder: string,
   filename: string,
   cookieHeader: string,
+  signal: AbortSignal,
 ): Promise<void> {
   return withTemporaryFile(folder, async (temp) => {
-    await downloadToTemp(localProxy, urlString, temp, cookieHeader);
-    await publishExport(temp, folder, filename);
+    await downloadToTemp(localProxy, urlString, temp, cookieHeader, signal);
+    await publishExport(temp, folder, filename, signal);
   });
 }
 
@@ -103,6 +106,7 @@ function downloadToTemp(
   urlString: string,
   dest: string,
   cookieHeader: string,
+  signal: AbortSignal,
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     const attempt = (currentUrl: string, redirects: number) => {
@@ -113,6 +117,7 @@ function downloadToTemp(
       const sendCookie = cookieHeader && isAppOrigin(localProxy, target);
       const req = lib.get(
         {
+          signal,
           protocol: target.protocol,
           hostname: target.hostname,
           port: target.port || (target.protocol === "https:" ? 443 : 80),
@@ -141,7 +146,7 @@ function downloadToTemp(
           }
 
           // Wait for the stream to close even if the request errors mid-body.
-          resolve(pipeline(res, fs.createWriteStream(dest, { flags: "wx" })));
+          resolve(pipeline(res, fs.createWriteStream(dest, { flags: "wx" }), { signal }));
         },
       );
       req.on("error", reject);
