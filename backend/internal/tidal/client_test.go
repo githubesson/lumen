@@ -752,13 +752,53 @@ func TestFullAlbumTrackCapIsIncomplete(t *testing.T) {
 }
 
 func TestFullAlbumWithTitlelessTrackIsIncomplete(t *testing.T) {
+	var offsets []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		offsets = append(offsets, r.URL.Query().Get("offset"))
+		if len(offsets) > 2 {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
 		_, _ = w.Write([]byte(`{"data":{"id":7,"title":"R","numberOfTracks":2,"items":[` +
 			`{"type":"track","item":{"id":1,"title":"One"}},{"type":"track","item":{"id":2,"title":""}}]}}`))
 	}))
-	defer srv.Close()
-	if _, err := NewClient(Config{HifiAPIURL: srv.URL}).FullAlbum(context.Background(), "7"); !errors.Is(err, ErrIncompleteAlbum) {
-		t.Fatalf("err = %v, want ErrIncompleteAlbum", err)
+	_, err := NewClient(Config{HifiAPIURL: srv.URL}).FullAlbum(t.Context(), "7")
+	srv.Close()
+	if !errors.Is(err, ErrIncompleteAlbum) || !slices.Equal(offsets, []string{"0", "0"}) {
+		t.Fatalf("err = %v, offsets = %v, want ErrIncompleteAlbum after one retry", err, offsets)
+	}
+}
+
+func TestCompleteAlbumRetriesAnIncompleteFirstPage(t *testing.T) {
+	for total, want := range map[int][]int{3: {0, 0}, 150: {0, 0, 100}} {
+		var offsets []int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+			offsets = append(offsets, offset)
+			var items []string
+			for i := offset; i < min(total, offset+albumPageSize); i++ {
+				title := fmt.Sprintf("Track %d", i+1)
+				if len(offsets) == 1 && i == 1 {
+					title = ""
+				}
+				items = append(items, fmt.Sprintf(`{"item":{"id":%d,"title":%q}}`, i+1, title))
+			}
+			fmt.Fprintf(w, `{"data":{"id":7,"numberOfTracks":%d,"items":[%s]}}`, total, strings.Join(items, ","))
+		}))
+		c := NewClient(Config{HifiAPIURL: srv.URL})
+		page, err := c.Album(t.Context(), "7", 0, 0)
+		if err != nil || page.HasAllTracks() {
+			srv.Close()
+			t.Fatalf("expected a partial first page, got %v", err)
+		}
+		album, err := c.CompleteAlbum(t.Context(), "7", page)
+		srv.Close()
+		if err != nil || !album.HasAllTracks() || len(album.Tracks) != total || album.Tracks[1].Title != "Track 2" {
+			t.Errorf("%d tracks: got %d, complete = %v, err = %v", total, len(album.Tracks), album.HasAllTracks(), err)
+		}
+		if !slices.Equal(offsets, want) {
+			t.Errorf("%d tracks: offsets = %v, want %v", total, offsets, want)
+		}
 	}
 }
 

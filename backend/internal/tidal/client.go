@@ -391,6 +391,22 @@ func (c *Client) FullAlbum(ctx context.Context, id string) (Album, error) {
 // CompleteAlbum continues FullAlbum from a first page fetched with Album's
 // default limit. The caller can still use the original page on a later error.
 func (c *Client) CompleteAlbum(ctx context.Context, id string, album Album) (Album, error) {
+	// Missing track IDs or titles can be transient. Retry that first page
+	// once before requesting any more pages.
+	if album.incompleteItems > 0 {
+		retry, err := c.Album(ctx, id, albumPageSize, 0)
+		if err != nil {
+			return Album{}, err
+		}
+		if retry.incompleteItems > 0 {
+			return Album{}, ErrIncompleteAlbum
+		}
+		album = retry
+	}
+	return c.readAlbumPages(ctx, id, album)
+}
+
+func (c *Client) readAlbumPages(ctx context.Context, id string, album Album) (Album, error) {
 	seen := map[string]bool{}
 	tracks := make([]Track, 0, len(album.Tracks))
 	keep := func(ts []Track) (added int) {
