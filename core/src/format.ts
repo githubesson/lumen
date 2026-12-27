@@ -97,7 +97,5 @@ export function displayText(value: string | null | undefined, fallback = ""): st
     .replace(/Ã¢â\u0082¬â€œ/g, "—")
     .replace(/Ã\u0085Â\u0081/g, "L")
     .replace(/Ã\u0084/g, "")
-    .replace(/Â/g, "")
-    .replace(/Ã/g, "")
     .trim();
 }

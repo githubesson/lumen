@@ -445,6 +445,7 @@ export function usePlayerCore({
   // to restore the duration.
   const resetClockForTrackChange = useCallback((trackId: string) => {
     if (loadedTrackIdRef.current === trackId) return;
+    playbackReportedRef.current = null;
     moveClock(0, 0);
     setDuration(0);
   }, [moveClock]);
@@ -688,7 +689,6 @@ export function usePlayerCore({
         startTrack(track);
       }
       resetClockForTrackChange(track.id);
-      playbackReportedRef.current = null;
     },
     [addRest, clearPlaybackError, isTrackPlayable, notePick, resetClockForTrackChange, retryFailedTrack, shuffle, startTrack],
   );
@@ -915,7 +915,6 @@ export function usePlayerCore({
       queueStateRef.current = { ...queueStateRef.current, current: track, index: i };
       startTrack(track);
       resetClockForTrackChange(track.id);
-      playbackReportedRef.current = null;
     },
     [clearPreparedNext, notePick, queue, resetClockForTrackChange, startTrack],
   );

@@ -271,7 +271,7 @@ describe("replayAlbumSubtitle", () => {
 
   it("leaves out an artist that is missing or cleans to nothing", () => {
     expect(replayAlbumSubtitle({ plays: 2 })).toBe("2 plays");
-    expect(replayAlbumSubtitle({ artist: "Â", plays: 2 })).toBe("2 plays");
+    expect(replayAlbumSubtitle({ artist: "   ", plays: 2 })).toBe("2 plays");
   });
 });
 

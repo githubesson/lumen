@@ -1,22 +1,22 @@
 import { api, probeStreamUrl } from "./api";
 import type { TrackDetail, TrackListItem } from "./api";
+import { utf8ByteLength } from "./utf8";
 import { rawFetch } from "./api-transport";
 
-/**
- * Strip characters that are illegal in a filename on Windows, macOS, or iOS,
- * collapse whitespace, and cap the length well under the 255-byte limit that
- * every target filesystem shares.
- */
+/** Keep room for the audio extension and numbered copies on byte-limited volumes. */
 export function sanitizeFilename(name: string): string {
-  return (
-    name
-      // Control characters are exactly what we want to strip from a filename.
-      // eslint-disable-next-line no-control-regex
-      .replace(/[<>:"/\\|?*\u0000-\u001F]/g, "_")
-      .replace(/\s+/g, " ")
-      .replace(/[. ]+$/g, "")
-      .slice(0, 180)
-  );
+  const clean = name
+    // eslint-disable-next-line no-control-regex
+    .replace(/[<>:"/\\|?*\u0000-\u001F]/g, "_")
+    .replace(/\s+/g, " ");
+  let stem = "";
+  let bytes = 0;
+  for (const char of clean) {
+    bytes += utf8ByteLength(char);
+    if (bytes > 220 || stem.length + char.length > 180) break;
+    stem += char;
+  }
+  return stem.replace(/[. ]+$/g, "");
 }
 
 /**
@@ -32,7 +32,7 @@ export function downloadFilename(
   const artists = detail?.artists?.map((artist) => artist.name).filter(Boolean);
   const artist = artists?.length ? artists.join(", ") : track.artist;
   const base = [artist, detail?.title || track.title].filter(Boolean).join(" - ");
-  const name = sanitizeFilename(base || "track");
+  const name = sanitizeFilename(base) || "track";
   return ext && !name.toLowerCase().endsWith(`.${ext}`) ? `${name}.${ext}` : name;
 }
 

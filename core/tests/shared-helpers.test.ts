@@ -25,6 +25,10 @@ import {
 import type { PlaybackActivity, TrackListItem } from "../src/api";
 import type { PlaybackDevice } from "../src/player/activity-sync";
 
+it("preserves real letters while repairing known broken text sequences", () => {
+  expect(displayText("JOÃO Ângela Â· Â")).toBe("JOÃO Ângela · Â");
+});
+
 describe("sanitizeFilename", () => {
   it("replaces filesystem-illegal characters", () => {
     expect(sanitizeFilename('a<b>c:d"e/f\\g|h?i*j')).toBe("a_b_c_d_e_f_g_h_i_j");

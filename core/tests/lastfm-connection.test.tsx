@@ -28,6 +28,17 @@ afterEach(() => {
 });
 
 describe("Last.fm connection lifecycle", () => {
+  it("offers a retry instead of checking forever after an initial failure", async () => {
+    vi.mocked(api.getLastFMStatus).mockRejectedValueOnce(new Error("offline"));
+    const { result } = renderHook(() => useLastFMConnection({ openAuthorization: vi.fn() }));
+    await waitFor(() => expect(result.current.error).toBeTruthy());
+    expect(lastFMConnectionState(result.current.status, result.current.error).kind).toBe("failed");
+    act(() => result.current.retry());
+    await waitFor(() => expect(result.current.status?.configured).toBe(true));
+    expect(result.current.error).toBeNull();
+    expect(api.getLastFMStatus).toHaveBeenCalledTimes(2);
+  });
+
   it("starts native authorization while the browser sheet is still open", async () => {
     const browser = deferred<void>();
     const authorization = deferred<{ username: string }>();

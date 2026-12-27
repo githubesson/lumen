@@ -2,7 +2,7 @@
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { api, setBaseUrl } from "../src/api";
-import { usePlaybackActivityPublisher, usePlaybackRemoteSession } from "../src/player/activity-sync";
+import { sendRemotePlaybackCommand, usePlaybackActivityPublisher, usePlaybackRemoteSession } from "../src/player/activity-sync";
 import { remotePlayerState, useRemotePlaybackCommands } from "../src/player/remote-control";
 import type { PlayerState } from "../src/player/player-core";
 import type { AudioAdapter, AudioAdapterEvent } from "../src/player/audio-adapter";
@@ -337,6 +337,33 @@ it("keeps a minimal current track when its optional metadata alone exceeds the b
   rerender({ ...state, queue: largeTracks, current: largeTracks[70] });
   expect(socket.queue()).toMatchObject({ tracks: [tracks[70]], index: 0, offset: 70, total: 120 });
   expect(new Blob([JSON.stringify(socket.sent.at(-1))]).size).toBeLessThanOrEqual(65_536);
+});
+
+it.each([0, 21, 49])("fits remote play in one frame around selection %i", async (index) => {
+  const { socket } = await setup();
+  const queue = tracks.slice(0, 50).map((t) => ({ ...t, title: "音".repeat(300), artist: "A".repeat(480) }));
+  const track = queue[index];
+  const result = sendRemotePlaybackCommand("other", "play_track", { track, queue });
+  const frame = socket.sent.at(-1)!;
+  expect(frame.type).toBe("playback.command");
+  expect(new TextEncoder().encode(JSON.stringify(frame)).length).toBeLessThanOrEqual(65536);
+  const sent = (frame.args as { queue: typeof queue }).queue;
+  expect(sent).toContainEqual(track);
+  expect(sent.length).toBeLessThan(50);
+  expect(sent.length).toBeGreaterThan(35);
+  expect(queue).toHaveLength(50);
+  socket.receive({ type: "playback.command_result", command_id: frame.command_id,
+    source_device_id: "local", target_device_id: "other", status: "applied" });
+  await expect(result).resolves.toMatchObject({ status: "applied" });
+});
+
+it("rejects a single oversized track without reporting an open socket as disconnected", async () => {
+  const { socket } = await setup();
+  const track = { ...tracks[0], title: "音".repeat(30000) };
+  const sent = socket.sent.length;
+  await expect(sendRemotePlaybackCommand("other", "play_track", { track, queue: [track] }))
+    .resolves.toMatchObject({ status: "rejected" });
+  expect(socket.sent).toHaveLength(sent);
 });
 
 it("does not send an oversized frame even when the activity envelope itself is too large", async () => {

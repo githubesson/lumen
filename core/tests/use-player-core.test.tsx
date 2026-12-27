@@ -1137,6 +1137,21 @@ describe("usePlayerCore", () => {
     expect(api.recordPlay).toHaveBeenCalledTimes(1);
   });
 
+  it("keeps a reported listen when the same track is selected without restarting", async () => {
+    const { result, state, emit } = await setup();
+    const tracks = queue4();
+    act(() => result.current.controls.play(tracks[0], tracks));
+    state.dur = 100;
+    state.time = 40;
+    act(() => emit("timeupdate"));
+    act(() => result.current.controls.play(tracks[0], tracks));
+    act(() => emit("timeupdate"));
+    act(() => result.current.controls.jumpTo(0));
+    act(() => emit("timeupdate"));
+    expect(state.time).toBe(40);
+    expect(api.recordPlay).toHaveBeenCalledExactlyOnceWith("a", 0.4);
+  });
+
   it("writes a volume change still inside the debounce when the player unmounts", async () => {
     const storage = createMemoryStorage();
     const { result, unmount } = await setup({ storage });

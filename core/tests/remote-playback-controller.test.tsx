@@ -11,6 +11,7 @@ import {
   useRemotePlaybackController,
   type UseRemotePlaybackControllerOptions,
 } from "../src/player/use-remote-playback-controller";
+import { deferred } from "./deferred";
 import { createPlayerControls } from "./player-controls";
 
 const mock = vi.hoisted(() => ({
@@ -94,6 +95,27 @@ afterEach(() => {
 });
 
 describe("useRemotePlaybackController", () => {
+  it("keeps a delayed volume reply scoped to the original target", async () => {
+    const { result, rerender, options } = setup();
+    mock.session.devices = [device(), device({ deviceId: "other", activity: activity({ volume: 0.9 }) })];
+    rerender({ ...options });
+    const first = deferred<{ status: string }>();
+    const second = deferred<{ status: string }>();
+    mock.send.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    act(() => result.current.remote.selectTarget("desktop"));
+    act(() => result.current.controls.setVolume(0.3));
+    expect(result.current.remote.commandPending).toBe(true);
+    act(() => result.current.remote.selectTarget("other"));
+    expect(result.current.remote.commandPending).toBe(false);
+    act(() => result.current.controls.next());
+    await act(async () => first.resolve({ status: "applied" }));
+    expect(result.current.displayedState.volume).toBe(0.9);
+    expect(result.current.remote.commandPending).toBe(true);
+    expect(result.current.remote.lastCommandResult).toBeNull();
+    await act(async () => second.resolve({ status: "applied" }));
+    expect(result.current.remote.commandPending).toBe(false);
+  });
+
   it("shows the local player until a target is selected", () => {
     const { result, options } = setup();
     expect(result.current.displayedState).toBe(localState);

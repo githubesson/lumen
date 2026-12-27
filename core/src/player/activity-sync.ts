@@ -291,6 +291,23 @@ export function usePlaybackRemoteSession(): PlaybackRemoteSessionSnapshot {
   return snapshot;
 }
 
+// Keep the nearest neighbours in playback order without changing the source list.
+function fitCommandQueue(message: PlaybackSyncCommandRequestMessage, bytes: number): boolean {
+  const { queue, track } = message.args;
+  if (!Array.isArray(queue) || !track || typeof track !== "object" || !("id" in track)) return false;
+  const index = queue.findIndex((entry) => entry?.id === track.id);
+  if (index < 0) return false;
+  let start = 0;
+  let end = queue.length;
+  while (bytes > PLAYBACK_SOCKET_MAX_BYTES && end - start > 1) {
+    const removed = index - start > end - index - 1 ? queue[start++] : queue[--end];
+    bytes -= utf8ByteLength(JSON.stringify(removed)) + 1;
+  }
+  if (bytes > PLAYBACK_SOCKET_MAX_BYTES) return false;
+  message.args = { ...message.args, queue: queue.slice(start, end) };
+  return true;
+}
+
 export function sendRemotePlaybackCommand(
   targetDeviceId: string,
   action: RemotePlaybackCommandAction,
@@ -308,7 +325,7 @@ export function sendRemotePlaybackCommand(
     });
   }
 
-  const sent = sendSocketMessage(transport.socket, {
+  const message: PlaybackSyncCommandRequestMessage = {
     type: "playback.command",
     protocol: PLAYBACK_SYNC_PROTOCOL,
     revision: ++transport.revision.current,
@@ -316,13 +333,13 @@ export function sendRemotePlaybackCommand(
     target_device_id: targetDeviceId,
     action,
     args,
-  });
-  if (!sent) {
+  };
+  if (!sendSocketMessage(transport.socket, message)) {
     return Promise.resolve({
       commandId,
       sourceDeviceId: transport.deviceId,
       targetDeviceId,
-      status: "disconnected",
+      status: transport.socket.readyState === WebSocket.OPEN ? "rejected" : "disconnected",
       error: "could not send playback command",
     });
   }
@@ -721,8 +738,13 @@ function sendSocketMessage(
 ): boolean {
   if (!socket || socket.readyState !== WebSocket.OPEN) return false;
   try {
-    const serialized = JSON.stringify(message);
-    if (utf8ByteLength(serialized) > PLAYBACK_SOCKET_MAX_BYTES) return false;
+    let serialized = JSON.stringify(message);
+    const bytes = utf8ByteLength(serialized);
+    if (bytes > PLAYBACK_SOCKET_MAX_BYTES) {
+      if (message.type !== "playback.command" || message.action !== "play_track" || !fitCommandQueue(message, bytes)) return false;
+      serialized = JSON.stringify(message);
+      if (utf8ByteLength(serialized) > PLAYBACK_SOCKET_MAX_BYTES) return false;
+    }
     socket.send(serialized);
     return true;
   } catch {

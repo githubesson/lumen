@@ -29,6 +29,17 @@ function detail(overrides: Partial<TrackDetail> = {}): TrackDetail {
   };
 }
 
+it("preserves complete Unicode characters and space for the file extension", () => {
+  for (const title of ["音".repeat(90), "a" + "🎵".repeat(99)]) {
+    const name = downloadFilename({ ...track, artist: undefined, title }, null, "mp3");
+    expect(new TextEncoder().encode(name).length).toBeLessThanOrEqual(255);
+    expect(name.endsWith(".mp3")).toBe(true);
+    expect(title.startsWith(name.slice(0, -4))).toBe(true);
+    expect(name).not.toMatch(/[\uD800-\uDFFF]/u);
+  }
+  expect(downloadFilename({ ...track, artist: undefined, title: "... " }, null, "mp3")).toBe("track.mp3");
+});
+
 describe("downloadFilename", () => {
   it("falls back to the row's artist when no detail is loaded", () => {
     expect(downloadFilename(track, null, "mp3")).toBe("Row Artist - Row Title.mp3");
