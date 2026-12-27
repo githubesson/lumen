@@ -172,6 +172,8 @@ const replayWindow = `ph.user_id = $1
 			  AND ph.played_at >= (SELECT COALESCE($2::timestamptz, '-infinity'))
 			  AND ph.played_at <  (SELECT COALESCE($3::timestamptz, 'infinity'))`
 
+const replayTrack = "t.deleted_at IS NULL AND " + trackVisibleP1
+
 // replayPlays starts the queries of the page and the card: the window's plays
 // counted once per track, so each breakdown adds up tracks instead of reading
 // the history again. Plays of deleted tracks and of other users' uploads stay
@@ -193,7 +195,7 @@ func replayPlays(columns string) string {
 			SELECT COUNT(*) > (SELECT reltuples / 8 FROM pg_class WHERE oid = 'tracks'::regclass) AS yes
 			FROM counted
 		), found AS MATERIALIZED (
-			` + replayJoin("counted", "t.id, "+columns, "tracks t", "t.id", "t.deleted_at IS NULL AND "+trackVisibleP1) + `
+			` + replayJoin("counted", "t.id, "+columns, "tracks t", "t.id", replayTrack) + `
 		), played AS NOT MATERIALIZED (
 			SELECT * FROM found WHERE id IS NOT NULL
 		), unseen AS (
@@ -257,7 +259,7 @@ var replayTotals = `
 				LEFT JOIN track_artists ta ON ta.track_id = t.id
 				LEFT JOIN artists ar ON ar.id = ta.artist_id
 				GROUP BY t.id, a.title, c.plays
-				ORDER BY c.plays DESC, t.title ASC, t.id ASC
+				ORDER BY c.plays DESC, t.id ASC
 			) top_track)`
 
 // replayBreakdowns fills in everything that is counted from the window's
@@ -324,14 +326,17 @@ func (s *Store) replayBreakdowns(ctx context.Context, p ReplayStatsParams, out *
 		&out.Summary.UniqueArtists, &out.TopArtists, &out.TopAlbums, &out.TopGenres, &out.Activity)
 }
 
-// replayAvailableYears steps from the newest play of one year to the newest
-// play before it: one index probe per year instead of a read of every play.
+// replayAvailableYears steps from the newest reportable play of one year to
+// the newest one before it. The scalar check keeps the history index scan
+// under LIMIT, skipping deleted and private tracks until it finds a match.
 func (s *Store) replayAvailableYears(ctx context.Context, viewerID uuid.UUID, out *ReplayData) error {
+	const reportable = `(SELECT ` + replayTrack + ` FROM tracks t WHERE t.id = ph.track_id)`
 	rows, err := s.db.Query(ctx, `
 		WITH RECURSIVE newest(at) AS (
 			SELECT (
 				SELECT ph.played_at FROM play_history ph
 				WHERE ph.user_id = $1
+				  AND `+reportable+`
 				ORDER BY ph.played_at DESC
 				LIMIT 1
 			)
@@ -339,6 +344,7 @@ func (s *Store) replayAvailableYears(ctx context.Context, viewerID uuid.UUID, ou
 			SELECT (
 				SELECT ph.played_at FROM play_history ph
 				WHERE ph.user_id = $1 AND ph.played_at < date_trunc('year', newest.at)
+				  AND `+reportable+`
 				ORDER BY ph.played_at DESC
 				LIMIT 1
 			)
@@ -377,8 +383,7 @@ func (s *Store) ReplayTopTrackIDs(ctx context.Context, p ReplayStatsParams, limi
 	rows, err := s.db.Query(ctx, `
 		SELECT ph.track_id
 		FROM play_history ph
-		JOIN tracks t ON t.id = ph.track_id AND t.deleted_at IS NULL
-		    AND `+trackVisibleP1+`
+		JOIN tracks t ON t.id = ph.track_id AND `+replayTrack+`
 		WHERE ph.user_id = $1
 		  AND ($2::timestamptz IS NULL OR ph.played_at >= $2)
 		  AND ($3::timestamptz IS NULL OR ph.played_at <  $3)
