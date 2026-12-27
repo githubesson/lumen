@@ -8,7 +8,7 @@ import { File } from "expo-file-system";
 /** Validate the prefix and type before writing into the user-selected folder.
  * URLSession streams straight to a temporary file on iOS. Other platforms
  * consume the Expo response stream with bounded memory. */
-export async function downloadStreamToFile(url: string, destination: File) {
+export async function downloadStreamToFile(url: string, destination: File, ext?: string) {
   const { mediaTempFile, writeResponse } = await import("./media-files");
   const native = process.env.EXPO_OS === "ios" ? await import("../modules/lumen-transfers") : null;
   let temp: File | undefined;
@@ -37,7 +37,7 @@ export async function downloadStreamToFile(url: string, destination: File) {
     } finally {
       reader.close();
     }
-    const target = availableDestination(destination);
+    const target = availableDestination(destination, ext);
     // Another writer may claim the name between the check and the native copy.
     await temp.copy(target, { overwrite: false });
     return target;
@@ -46,9 +46,11 @@ export async function downloadStreamToFile(url: string, destination: File) {
   }
 }
 
-function availableDestination(destination: File) {
+function availableDestination(destination: File, ext?: string) {
   if (!destination.exists) return destination;
-  const { parentDirectory, name, extension } = destination;
+  const { parentDirectory, name, extension: fileExtension } = destination;
+  // With no known audio format, even a suffix like ".abc" belongs to the title.
+  const extension = ext && fileExtension.toLowerCase() === `.${ext}` ? fileExtension : "";
   const stem = name.slice(0, name.length - extension.length);
   for (let suffix = 1; ; suffix += 1) {
     const candidate = new File(parentDirectory, `${stem} (${suffix})${extension}`);
