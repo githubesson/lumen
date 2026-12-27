@@ -30,7 +30,10 @@ async function desktopBridge(page: Page) {
     const bridge: Partial<RendererElectronApi> = {
       isElectron: true,
       platform: "win32",
-      getConfig: async () => config,
+      getConfig: async () => {
+        if (sessionStorage.getItem("fail-read")) throw new Error("IPC unavailable");
+        return config;
+      },
       updateConfig: async ({ discordCard, ...patch }: DesktopConfigPatch) => {
         saves.push({ discordCard, ...patch });
         // Like the desktop app, merge the card options sent onto the saved card.
@@ -202,4 +205,62 @@ test("settings close at once with reduced motion", async ({ page }) => {
     return { open, closed: !!dialog.closest("[data-closed]"), transition: style.transitionProperty, opacity: style.opacity };
   });
   expect(closing).toEqual({ open: "none", closed: true, transition: "none", opacity: "0" });
+});
+
+test("a persistent desktop settings read failure offers a working reload", async ({ page }, testInfo) => {
+  await page.evaluate(() => sessionStorage.setItem("fail-read", "yes"));
+  await page.reload();
+  await expect(page.getByRole("heading", { name: "Could not load desktop settings" })).toBeVisible();
+  await checkUI(page, testInfo, { exceptions: desktopExceptions });
+  await page.evaluate(() => sessionStorage.removeItem("fail-read"));
+  await page.getByRole("button", { name: "Reload" }).click();
+  await expect(page.locator("tbody tr").first()).toBeVisible();
+});
+
+test("mini player device errors retain the destructive color while active", async ({ page }) => {
+  const device = page.locator(".utility > .device-picker-btn");
+  const color = await device.evaluate((button) => {
+    const sample = document.createElement("span");
+    sample.style.color = "var(--destructive)";
+    button.append(sample);
+    const expected = getComputedStyle(sample).color;
+    sample.remove();
+    document.documentElement.setAttribute("data-mini-player", "");
+    button.classList.add("error");
+    return expected;
+  });
+  await expect(device).toHaveCSS("color", color);
+  await device.evaluate((button) => button.classList.add("active"));
+  await expect(device).toHaveCSS("color", color);
+});
+
+test("reduced motion stops synced lyric transitions and smooth scrolling", async ({ page }) => {
+  await page.evaluate(() => {
+    Element.prototype.scrollTo = new Proxy(Element.prototype.scrollTo, {
+      apply(scroll, element: Element, args) {
+        if (element.classList.contains("player-lyrics-scroll")) {
+          element.setAttribute("data-scroll", args[0]?.behavior ?? "auto");
+        }
+        return Reflect.apply(scroll, element, args);
+      },
+    });
+    for (const audio of document.querySelectorAll("audio")) {
+      if (audio.duration > 14) audio.currentTime = 14;
+    }
+  });
+  await page.locator(".topbar").getByRole("button", { name: "Toggle lyrics panel" }).click();
+  const lyrics = page.locator(".lyrics-sidebar .player-lyrics-scroll");
+  await expect(lyrics.locator(".player-lyric-word").first()).toHaveCSS("transition-duration", "0s");
+  await expect(lyrics).toHaveCSS("scroll-behavior", "auto");
+  await expect(lyrics).toHaveAttribute("data-scroll", "auto");
+});
+
+test("a failed command palette import offers a reload", async ({ page }, testInfo) => {
+  await page.route("**/components/CommandPalette.tsx*", (route) => route.abort());
+  await page.keyboard.press("ControlOrMeta+k");
+  const dialog = page.getByRole("dialog", { name: "Could not load this feature" });
+  await expect(dialog.getByRole("button", { name: "Reload" })).toBeVisible();
+  await checkUI(page, testInfo, { exceptions: desktopExceptions });
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
 });

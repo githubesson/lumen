@@ -43,6 +43,7 @@ export function useDesktopSettings(enabled: boolean) {
   if (!config) return null;
 
   const save = async (key: Key, patch: DesktopConfigPatch) => {
+    if (pending[key]) return;
     const id = session.current;
     const live = () => session.current === id;
     setPending((p) => ({ ...p, [key]: true }));

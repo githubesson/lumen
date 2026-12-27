@@ -112,6 +112,7 @@ export default function SettingsDialog({ open, onClose }: Props) {
     status: lastFM,
     busy: lastFMBusy,
     error: lastFMError,
+    retry: retryLastFM,
     connect: connectLastFM,
     disconnect: disconnectLastFM,
   } = useLastFMConnection({
@@ -360,6 +361,9 @@ export default function SettingsDialog({ open, onClose }: Props) {
               description={lastFMState.description}
               error={lastFMState.error}
             >
+              {lastFMState.kind === "failed" && (
+                <Button size="sm" onClick={retryLastFM}>Retry</Button>
+              )}
               {lastFM?.configured &&
                 (lastFM.connected ? (
                   <Button

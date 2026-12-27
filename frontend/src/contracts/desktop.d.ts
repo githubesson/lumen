@@ -196,7 +196,7 @@ export interface ElectronApi {
   exportTrackFiles(
     items: ExportTrackFileItem[],
   ): Promise<ExportTrackFilesResult>;
-  getTweaks(): Promise<{ tweaks: Partial<Tweaks>; audioSinkId: string }>;
+  getTweaks(): Promise<{ tweaks: Partial<Tweaks>; audioSinkId?: string }>;
   saveTweaks(payload: {
     tweaks?: Partial<Tweaks>;
     audioSinkId?: string;

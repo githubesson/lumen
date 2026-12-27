@@ -191,7 +191,7 @@
     opacity: 0.45;
   }
 
-  .player-lyric-word {
+  .player-lyrics-scroll-line .player-lyric-word {
     transition: none;
   }
 }

@@ -271,7 +271,6 @@ export async function clearDiscordActivity(): Promise<void> {
   } catch {
     // Discord may have exited between the renderer request and this call.
   }
-  cancelRetry();
 }
 
 export async function teardownDiscordPresence(): Promise<void> {

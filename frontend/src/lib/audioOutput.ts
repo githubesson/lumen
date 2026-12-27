@@ -88,45 +88,46 @@ export function AudioOutputProvider({ audioRefs, children }: ProviderProps) {
     return localStorage.getItem(STORAGE_KEY) ?? "";
   });
   const [error, setError] = useState<string | null>(null);
-  // Track the desired sinkId separately so we can re-apply after the audio
-  // element mounts late (the ref is null on first render).
-  const desiredRef = useRef<string>(deviceId);
-  // Keep the ref current from an effect: writing refs during render is illegal
-  // under concurrent React (a render that is thrown away still mutates it) and
-  // is rejected by the React Compiler.
-  useEffect(() => {
-    desiredRef.current = deviceId;
-  }, [deviceId]);
+  // A new choice or unmount supersedes any pending desktop read or sink
+  // failure, including when a device is selected twice.
+  const generation = useRef(0);
+  const desiredRef = useRef(deviceId);
+  const remember = useCallback((id: string, saveDesktop: boolean) => {
+    desiredRef.current = id;
+    setDeviceId(id);
+    try {
+      if (id) localStorage.setItem(STORAGE_KEY, id);
+      else localStorage.removeItem(STORAGE_KEY);
+    } catch {
+      // Storage may be disabled.
+    }
+    if (saveDesktop && isElectron()) {
+      void saveTweaks({ audioSinkId: id }).catch(() => {});
+    }
+  }, []);
 
   const applySink = useCallback(
     async (id: string) => {
+      const request = ++generation.current;
       const elements = audioRefs
         .map((ref) => ref.current as AudioElementWithSink | null)
         .filter((el): el is AudioElementWithSink => !!el?.setSinkId);
       if (!elements.length) return;
       try {
         await Promise.all(elements.map((el) => el.setSinkId!(id)));
-        setError(null);
+        if (request === generation.current) setError(null);
       } catch (e) {
-        const msg = (e as Error).message || String(e);
-        setError(msg);
-        // If the persisted device disappeared, fall back to the default so
-        // the user isn't stuck with silent audio next launch.
+        if (request !== generation.current) return;
+        setError((e as Error).message || String(e));
         if ((e as DOMException).name === "NotFoundError" && id !== "") {
-          setDeviceId("");
-          desiredRef.current = "";
-          try {
-            localStorage.removeItem(STORAGE_KEY);
-          } catch {
-            // ignore
-          }
+          remember("", true);
           await Promise.all(
             elements.map((el) => el.setSinkId!("").catch(() => {})),
           );
         }
       }
     },
-    [audioRefs],
+    [audioRefs, remember],
   );
 
   const refresh = useCallback(async (requestLabels = true) => {
@@ -147,66 +148,46 @@ export function AudioOutputProvider({ audioRefs, children }: ProviderProps) {
 
   const selectDevice = useCallback(
     async (id: string) => {
-      desiredRef.current = id;
-      setDeviceId(id);
-      try {
-        if (id) localStorage.setItem(STORAGE_KEY, id);
-        else localStorage.removeItem(STORAGE_KEY);
-      } catch {
-        // ignore
-      }
-      if (isElectron()) {
-        void saveTweaks({ audioSinkId: id });
-      }
+      remember(id, true);
       await applySink(id);
     },
-    [applySink],
+    [applySink, remember],
   );
 
-  // Desktop configuration remains canonical across port-collision fallbacks
-  // and upgrades from versions that used a random proxy port.
-  useEffect(() => {
-    if (!isElectron()) return;
-    let cancelled = false;
-    getTweaks()
-      .then(({ audioSinkId }) => {
-        if (cancelled || !audioSinkId || audioSinkId === desiredRef.current) return;
-        desiredRef.current = audioSinkId;
-        setDeviceId(audioSinkId);
-        // The elements may already have mounted (and taken the default);
-        // if not, the mount effect below applies desiredRef when they do.
-        void applySink(audioSinkId);
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, [applySink]);
-
-  // Apply the persisted sinkId once the audio element mounts. The element
-  // is owned by `PlayerProvider`, so the ref may resolve a tick after we do.
   useEffect(() => {
     if (!supported) return;
-    let cancelled = false;
     let frame: number | null = null;
     const tryApply = () => {
       frame = null;
-      if (cancelled) return;
       if (audioRefs.some((ref) => !ref.current)) {
         frame = requestAnimationFrame(tryApply);
         return;
       }
-      const id = desiredRef.current || DEFAULT_DEVICE_ID;
+      const id = desiredRef.current;
       // A fresh element already plays to the default device.
-      if (id === DEFAULT_DEVICE_ID) return;
-      void applySink(id);
+      if (id && id !== DEFAULT_DEVICE_ID) void applySink(id);
     };
-    tryApply();
+    // Read desktop settings before applying origin storage. An explicit
+    // empty id means system default. Only an absent id needs migration.
+    const request = generation.current;
+    const restore = async () => {
+      if (isElectron()) {
+        const settings = await getTweaks().catch(() => null);
+        if (request !== generation.current) return;
+        if (typeof settings?.audioSinkId === "string") {
+          remember(settings.audioSinkId, false);
+        } else if (settings && desiredRef.current) {
+          remember(desiredRef.current, true);
+        }
+      }
+      tryApply();
+    };
+    void restore();
     return () => {
-      cancelled = true;
+      generation.current += 1;
       if (frame !== null) cancelAnimationFrame(frame);
     };
-  }, [supported, applySink, audioRefs]);
+  }, [supported, applySink, audioRefs, remember]);
 
   const value = useMemo<AudioOutputCtx>(
     () => ({ supported, devices, deviceId, error, selectDevice, refresh }),

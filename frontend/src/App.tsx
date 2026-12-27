@@ -6,7 +6,9 @@ import ForceReset from "./pages/ForceReset";
 import Shell from "./components/Shell";
 import WindowControls from "./components/WindowControls";
 import StartupConnection from "./components/StartupConnection";
-import { useDesktopConfig } from "./lib/desktopConfig";
+import CenteredCard from "./components/CenteredCard";
+import { Button } from "./components/Button";
+import { useDesktopConfigState } from "./lib/desktopConfig";
 import { isElectron } from "./lib/platform";
 import { PlaylistsProvider } from "./context/Playlists";
 
@@ -45,7 +47,7 @@ const PageFallback = () => (
 export default function App() {
   const { status, me, refreshError } = useAuth();
   const { pathname } = useLocation();
-  const desktopConfig = useDesktopConfig();
+  const desktopConfig = useDesktopConfigState();
   const [changingServer, setChangingServer] = useState(false);
 
   useEffect(() => {
@@ -57,6 +59,16 @@ export default function App() {
   if (isElectron()) {
     // Nothing to sign in to until the app knows its server.
     if (!desktopConfig) return null;
+    if (desktopConfig === "failed") {
+      return (
+        <>
+          <WindowControls className="root-window-controls" />
+          <CenteredCard title="Could not load desktop settings">
+            <Button variant="primary" onClick={() => window.location.reload()}>Reload</Button>
+          </CenteredCard>
+        </>
+      );
+    }
     if (!desktopConfig.backendUrl || (changingServer && !me)) {
       return (
         <>
