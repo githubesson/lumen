@@ -535,6 +535,13 @@ describe("request deadlines", () => {
     await expectAbortAfter(api.musicRootUsage(), 315_000);
   });
 
+  it("allows time to verify copies only when removing a folder with its tracks", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("fetch", hangingFetch());
+    await expectAbortAfter(api.deleteMusicRoot("root"), 2 * 60 * 60_000 + 15_000);
+    await expectAbortAfter(api.deleteMusicRoot("root", { purge: false }), 30_000);
+  });
+
   it("still aborts ordinary requests at 30s", async () => {
     vi.useFakeTimers();
     vi.stubGlobal("fetch", hangingFetch());

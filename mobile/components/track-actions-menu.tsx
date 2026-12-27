@@ -646,10 +646,10 @@ function useResolvedTrackActionModel(
     if (offlineStore.playbackSyncSuspended()) return;
     setDownloading(true);
     try {
-      const { filename } = await prepareTrackDownload(track);
+      const { filename, ext } = await prepareTrackDownload(track);
       if (offlineStore.playbackSyncSuspended()) return;
       const destination = new File(selectedDir, filename);
-      const file = await downloadStreamToFile(downloadStreamUrl(track.id), destination);
+      const file = await downloadStreamToFile(downloadStreamUrl(track.id), destination, ext);
 
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
       Alert.alert("Downloaded", `Saved ${file.name}.`);
